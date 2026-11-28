@@ -271,13 +271,25 @@ def run_neon_checks(
     for role, url in role_urls.items():
         if not connection.is_pooled_url(url):
             raise AssertionError(f"role {role!r} URL is not pooled: {redact_url(url)}")
-        with connection.connect(url) as conn:
-            who = conn.execute("SELECT current_user AS u, current_database() AS d").fetchone()
-            assert who and who["u"] == role, f"connected as {who!r}, expected role {role!r}"
-            for i in range(10):
-                row = conn.execute("SELECT count(*) AS n FROM campaigns WHERE id <> %s", (f"__probe_{i}",)).fetchone()
-                assert row is not None and row["n"] >= 0
-            conn.execute("SELECT pg_advisory_xact_lock(%s)", (0x5241_4545,))
+        # After dropping & recreating a role with the same name, PgBouncer can briefly
+        # hand out a stale cached backend referencing the old OID ("invalid role OID");
+        # retrying once or twice lets PgBouncer discard the stale backend cleanly.
+        for attempt in range(4):
+            try:
+                with connection.connect(url) as conn:
+                    who = conn.execute("SELECT current_user AS u, current_database() AS d").fetchone()
+                    assert who and who["u"] == role, f"connected as {who!r}, expected role {role!r}"
+                    for i in range(10):
+                        row = conn.execute("SELECT count(*) AS n FROM campaigns WHERE id <> %s", (f"__probe_{i}",)).fetchone()
+                        assert row is not None and row["n"] >= 0
+                    conn.execute("SELECT pg_advisory_xact_lock(%s)", (0x5241_4545,))
+                break
+            except psycopg.Error as exc:
+                if "invalid role OID" in str(exc) and attempt < 3:
+                    log(f"    retrying {role} after stale PgBouncer pool entry ({exc})")
+                    time.sleep(2)
+                    continue
+                raise
         log(f"    OK: {role} connected via {redact_url(url)} (10x parameterized queries + pg_advisory_xact_lock passed)")
 
     # 4. Negative least-privilege RBAC checks on every role.
