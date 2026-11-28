@@ -118,11 +118,14 @@ def _upsert_role(conn, role: str, password: str, *, grants_only: bool = False) -
         if not password:
             raise MigrationError(f"password is not set for role {role!r}")
         lit = sql.Literal(password)
+        # Omit NOSUPERUSER: on PostgreSQL 16+ (including Neon), non-superuser CREATEROLE
+        # users cannot mention SUPERUSER/NOSUPERUSER in ALTER ROLE. NOSUPERUSER is the
+        # default on CREATE ROLE, and _is_privileged_role() below verifies it explicitly.
         if exists:
-            conn.execute(sql.SQL("ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}")
+            conn.execute(sql.SQL("ALTER ROLE {} WITH LOGIN NOCREATEDB NOCREATEROLE PASSWORD {}")
                          .format(ident, lit))
         else:
-            conn.execute(sql.SQL("CREATE ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}")
+            conn.execute(sql.SQL("CREATE ROLE {} WITH LOGIN NOCREATEDB NOCREATEROLE PASSWORD {}")
                          .format(ident, lit))
     elif not exists:
         raise MigrationError(

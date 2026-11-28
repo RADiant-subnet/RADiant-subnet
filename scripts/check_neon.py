@@ -149,6 +149,22 @@ class NeonClient:
     def delete_role(self, project_id: str, branch_id: str, role_name: str) -> None:
         self.request("DELETE", f"/projects/{project_id}/branches/{branch_id}/roles/{urllib.parse.quote(role_name, safe='')}")
 
+    def restart_branch_endpoints(self, project_id: str, branch_id: str, verbose: bool = False) -> None:
+        """Restart compute endpoints on ``branch_id`` to flush stale PgBouncer role-OID pools."""
+        eps = self.request("GET", f"/projects/{project_id}/branches/{branch_id}/endpoints").get("endpoints", [])
+        for ep in eps:
+            ep_id = ep.get("id")
+            if not ep_id:
+                continue
+            if verbose:
+                print(f"[neon] restarting endpoint {ep_id} to flush PgBouncer role cache...", flush=True)
+            self.request("POST", f"/projects/{project_id}/endpoints/{ep_id}/restart")
+            for _ in range(30):
+                cur = self.request("GET", f"/projects/{project_id}/endpoints/{ep_id}").get("endpoint", {})
+                if cur.get("current_state") == "active":
+                    break
+                time.sleep(2)
+
     def connection_uri(
         self,
         project_id: str,
@@ -374,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         if args.ensure_roles:
-            drop_privileged_service_roles(
+            dropped = drop_privileged_service_roles(
                 owner_direct_url=owner_direct_url,
                 role_names=SERVICE_ROLES,
                 client=client,
@@ -382,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
                 branch_id=branch_id,
                 verbose=args.verbose,
             )
+            if dropped and client and args.project_id and branch_id:
+                client.restart_branch_endpoints(args.project_id, branch_id, verbose=args.verbose)
 
         role_passwords = {
             role: os.environ.get(env_key, "").strip() or secrets.token_hex(24)
