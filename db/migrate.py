@@ -78,17 +78,38 @@ def migrate(url: str, directory: Path = MIGRATIONS_DIR) -> list[str]:
 
 
 def _can_manage_roles(conn) -> bool:
-    """True when the connected user can CREATE/ALTER roles (False on managed Postgres like Neon)."""
-    row = conn.execute("SELECT rolsuper OR rolcreaterole AS ok FROM pg_roles WHERE rolname = current_user").fetchone()
+    """True when the connected user (directly or via role membership, e.g. neon_superuser) can CREATE/ALTER roles."""
+    row = conn.execute("""
+        SELECT bool_or(r.rolsuper OR r.rolcreaterole) AS ok
+        FROM pg_roles r
+        WHERE pg_has_role(current_user, r.oid, 'USAGE')
+    """).fetchone()
     return bool(row and row["ok"])
 
 
-def _upsert_role(conn, role: str, password: str, *, grants_only: bool = False) -> bool:
-    """Create or update a role when permitted, else verify it already exists.
+def _is_privileged_role(conn, role: str) -> bool:
+    """True if ``role`` is a superuser or member of Neon's ``neon_superuser`` role."""
+    row = conn.execute("""
+        SELECT EXISTS (
+            SELECT 1 FROM pg_roles r
+            WHERE r.rolname = %s
+              AND (r.rolsuper
+                   OR EXISTS (
+                       SELECT 1 FROM pg_roles ns
+                       WHERE ns.rolname = 'neon_superuser'
+                         AND pg_has_role(r.oid, ns.oid, 'MEMBER')
+                   ))
+        ) AS privileged
+    """, (role,)).fetchone()
+    return bool(row and row["privileged"])
 
-    Returns True if role attributes (CREATE/ALTER ROLE) were managed, False when
-    running in managed/grants-only mode (e.g. Neon, where roles are created in
-    the Neon console/API and neondb_owner only applies GRANT/REVOKE).
+
+def _upsert_role(conn, role: str, password: str, *, grants_only: bool = False) -> bool:
+    """Create or update a least-privilege SQL role when permitted, else verify it exists.
+
+    Refuses roles that hold superuser or ``neon_superuser`` privileges (e.g. roles
+    created via the Neon Console/API, which automatically inherit ``neon_superuser``
+    and bypass table-level GRANT/REVOKE).
     """
     ident = sql.Identifier(role)
     exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
@@ -105,8 +126,14 @@ def _upsert_role(conn, role: str, password: str, *, grants_only: bool = False) -
                          .format(ident, lit))
     elif not exists:
         raise MigrationError(
-            f"role {role!r} does not exist and current user cannot CREATE ROLE (e.g. Neon); "
-            f"create {role!r} in your database console/API first, then rerun db.migrate --grants-only"
+            f"role {role!r} does not exist and current user cannot CREATE ROLE; "
+            f"create {role!r} as a non-privileged SQL role first, then rerun db.migrate --grants-only"
+        )
+    if _is_privileged_role(conn, role):
+        raise MigrationError(
+            f"role {role!r} has superuser or neon_superuser privileges (roles created via the Neon "
+            f"Console/API inherit neon_superuser and bypass least-privilege GRANT/REVOKE); drop {role!r} "
+            f"and let `python -m db.migrate` create it as a standard SQL role with a password instead"
         )
     dbname = conn.execute("SELECT current_database() AS d").fetchone()["d"]
     conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(dbname), ident))

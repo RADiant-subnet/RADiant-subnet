@@ -291,9 +291,13 @@ RADIANT_NETWORK=test
 RADIANT_NETUID=292
 RADIANT_DATABASE_URL=${NEON_OWNER_DIRECT_URL}
 RADIANT_DB_READONLY_ROLE=radiant_readonly
+RADIANT_DB_READONLY_PASSWORD=${RADIANT_DB_READONLY_PASSWORD}
 RADIANT_DB_API_ROLE=radiant_api
+RADIANT_DB_API_PASSWORD=${RADIANT_DB_API_PASSWORD}
 RADIANT_DB_WATCHER_ROLE=radiant_watcher
+RADIANT_DB_WATCHER_PASSWORD=${RADIANT_DB_WATCHER_PASSWORD}
 RADIANT_DB_WORKER_ROLE=radiant_worker
+RADIANT_DB_WORKER_PASSWORD=${RADIANT_DB_WORKER_PASSWORD}
 RADIANT_FEE_RECIPIENT=${RADIANT_FEE_RECIPIENT}
 RADIANT_FEE_TAO=${RADIANT_FEE_TAO:-0.01}
 RADIANT_S3_ENDPOINT_URL=${RADIANT_S3_ENDPOINT_URL}
@@ -388,7 +392,7 @@ remote "sudo bash -s" <<REMOTE_BOOT
 set -euo pipefail
 set -a; source /etc/radiant/admin.env; set +a
 cd /opt/radiant
-.venv/bin/python -m db.migrate --grants-only
+.venv/bin/python -m db.migrate
 .venv/bin/python -m storage.bucket
 .venv/bin/python -m campaign.seed --manifest campaign/fixtures/${R45_CAMPAIGN_ID}.json
 .venv/bin/python -m campaign.set_status ${R45_CAMPAIGN_ID} open || true

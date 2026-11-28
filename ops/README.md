@@ -14,7 +14,7 @@ The `ops/systemd/` deployment is portable across **any Linux VM with `systemd`**
 ## 1. Provision Neon Postgres (Production DB)
 
 1. Create a Neon project and database (e.g. `neondb`).
-2. Create four login roles in the **Neon Console** (or Neon API) and record their passwords:
+2. **Do NOT create the service roles via the Neon Console or Neon API** — Neon automatically grants `neon_superuser` to Console/API-created roles, which bypasses table-level `GRANT`/`REVOKE`. Instead, generate four passwords (`openssl rand -hex 24`), put them in `/etc/radiant/admin.env` (`RADIANT_DB_{API,WATCHER,WORKER,READONLY}_PASSWORD`), and let `python -m db.migrate` create them as true least-privilege SQL roles (`NOSUPERUSER NOCREATEDB NOCREATEROLE`):
    - `radiant_api` — Intake API (`api.env`)
    - `radiant_watcher` — Chain watcher (`watcher.env`)
    - `radiant_worker` — Gate worker (`worker.env`)
@@ -23,7 +23,7 @@ The `ops/systemd/` deployment is portable across **any Linux VM with `systemd`**
    - **Direct (unpooled):** `ep-xxxx.<region>.aws.neon.tech` — **required** for `admin.env` (`python -m db.migrate` uses session-level `pg_advisory_lock` and refuses pooled URLs).
    - **Pooled (`-pooler.`):** `ep-xxxx-pooler.<region>.aws.neon.tech` — recommended for `api.env`, `watcher.env`, and `worker.env` (`db/connection.py` automatically sets `prepare_threshold=None` for `-pooler.` URLs so psycopg3 works cleanly with Neon's PgBouncer transaction pooler). Direct URLs also work for runtime services.
 
-> **Why `--grants-only`?** Neon's `neondb_owner` role cannot run `CREATE ROLE` / `ALTER ROLE`. Running `python -m db.migrate --grants-only` with `admin.env` verifies the pre-created roles exist and applies exact least-privilege `REVOKE`/`GRANT` rules on every table and sequence without needing service role passwords in `admin.env`.
+> **Security check built into `db.migrate`:** `db.migrate` refuses any service/readonly role that holds `rolsuper` or `neon_superuser` membership. (`--grants-only` remains available for other managed Postgres providers that lack `CREATEROLE` and provide non-privileged pre-created roles.)
 
 ---
 
@@ -87,7 +87,7 @@ Run migrations and apply least-privilege Neon grants using `admin.env`:
 sudo bash -c '
   set -a; source /etc/radiant/admin.env; set +a
   cd /opt/radiant
-  .venv/bin/python -m db.migrate --grants-only
+  .venv/bin/python -m db.migrate
   .venv/bin/python -m storage.bucket
 '
 ```
@@ -130,7 +130,7 @@ sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -f
 ```bash
 git pull
 sudo ./ops/install_systemd.sh
-sudo bash -c 'set -a; source /etc/radiant/admin.env; set +a; cd /opt/radiant && .venv/bin/python -m db.migrate --grants-only'
+sudo bash -c 'set -a; source /etc/radiant/admin.env; set +a; cd /opt/radiant && .venv/bin/python -m db.migrate'
 sudo systemctl restart radiant-api radiant-watcher radiant-worker
 ```
 

@@ -1,4 +1,4 @@
-"""Unit tests for managed Postgres (Neon) connection and --grants-only migration support."""
+"""Unit tests for managed Postgres (Neon) connection, --grants-only, and neon_superuser guards."""
 
 from __future__ import annotations
 
@@ -19,16 +19,19 @@ class _FakeCur:
 
 
 class _FakeConn:
-    def __init__(self, *, can_manage: bool, existing_roles: set[str]):
+    def __init__(self, *, can_manage: bool, existing_roles: set[str], privileged_roles: set[str] | None = None):
         self.can_manage = can_manage
         self.existing_roles = existing_roles
+        self.privileged_roles = privileged_roles or set()
         self.executed: list[str] = []
 
     def execute(self, query, params=()):
         text = query.as_string(None) if hasattr(query, "as_string") else str(query)
         self.executed.append(text)
-        if "rolsuper OR rolcreaterole" in text:
+        if "rolsuper OR r.rolcreaterole" in text:
             return _FakeCur({"ok": self.can_manage})
+        if "AS privileged" in text:
+            return _FakeCur({"privileged": params[0] in self.privileged_roles})
         if "FROM pg_roles WHERE rolname" in text:
             return _FakeCur({"?": 1} if params[0] in self.existing_roles else None)
         if "current_database()" in text:
@@ -66,8 +69,12 @@ def test_connect_disables_prepared_statements_for_neon_pooler_urls(monkeypatch):
     assert "prepare_threshold" not in seen[1]
 
 
-def test_grants_only_skips_create_alter_role_for_neon(monkeypatch):
-    conn = _FakeConn(can_manage=False, existing_roles={"radiant_api", "radiant_readonly"})
+def test_grants_only_skips_create_alter_role_and_rejects_privileged(monkeypatch):
+    conn = _FakeConn(
+        can_manage=False,
+        existing_roles={"radiant_api", "radiant_readonly", "radiant_watcher"},
+        privileged_roles={"radiant_watcher"},
+    )
 
     @contextlib.contextmanager
     def fake_connect(url, **kw):
@@ -75,7 +82,7 @@ def test_grants_only_skips_create_alter_role_for_neon(monkeypatch):
 
     monkeypatch.setattr(migrate, "connect", fake_connect)
 
-    # Pre-created roles get GRANT/REVOKE without CREATE/ALTER ROLE or needing passwords.
+    # Non-privileged pre-created roles get GRANT/REVOKE without CREATE/ALTER ROLE.
     migrate.ensure_readonly_role("postgresql://neon/neondb", "radiant_readonly", "", grants_only=True)
     configured = migrate.ensure_service_roles("postgresql://neon/neondb", {"api": ("radiant_api", "")}, grants_only=True)
     assert configured == ["radiant_api"]
@@ -86,6 +93,10 @@ def test_grants_only_skips_create_alter_role_for_neon(monkeypatch):
     # Missing role in managed mode raises a clear operator error.
     with pytest.raises(migrate.MigrationError, match="does not exist"):
         migrate.ensure_service_roles("postgresql://neon/neondb", {"worker": ("radiant_worker", "")}, grants_only=True)
+
+    # Role that inherited neon_superuser / superuser is refused loud and clear.
+    with pytest.raises(migrate.MigrationError, match="neon_superuser"):
+        migrate.ensure_service_roles("postgresql://neon/neondb", {"watcher": ("radiant_watcher", "")}, grants_only=True)
 
 
 def test_migrate_rejects_pooled_url():

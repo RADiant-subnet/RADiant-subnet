@@ -53,19 +53,8 @@ def test_neon_redact_url_and_export_env(tmp_path: Path):
     assert "NEON_API_DATABASE_URL=" in out.read_text()
 
 
-def test_neon_client_ensure_roles_idempotent(monkeypatch):
-    posted: list[str] = []
-
-    def fake_request(self, method, path, payload=None):
-        if method == "GET" and path.endswith("/roles"):
-            return {"roles": [{"name": "neondb_owner"}, {"name": "radiant_api"}]}
-        if method == "POST" and path.endswith("/roles"):
-            posted.append(payload["role"]["name"])
-            return {"role": {"name": payload["role"]["name"]}}
-        raise AssertionError(f"unexpected {method} {path}")
-
-    monkeypatch.setattr(check_neon.NeonClient, "request", fake_request)
-    client = check_neon.NeonClient("key")
-    created = client.ensure_roles("proj-1", "br-1", check_neon.SERVICE_ROLES)
-    assert created == ["radiant_watcher", "radiant_worker", "radiant_readonly"]
-    assert posted == ["radiant_watcher", "radiant_worker", "radiant_readonly"]
+def test_neon_with_credentials():
+    base = "postgresql://neondb_owner:oldpass@ep-cool-pooler.eu-west-2.aws.neon.tech/neondb?channel_binding=require&sslmode=require"
+    rewritten = check_neon.with_credentials(base, "radiant_api", "p@ss/123")
+    assert rewritten.startswith("postgresql://radiant_api:p%40ss%2F123@ep-cool-pooler.eu-west-2.aws.neon.tech/neondb?")
+    assert "channel_binding=require&sslmode=require" in rewritten
