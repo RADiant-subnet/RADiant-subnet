@@ -19,10 +19,10 @@ Every phase keeps this current. Anything deferred to launch goes here.
 
 ## R4.5 Production VM (Hippius CVM), Neon DB & systemd E2E
 
-- [ ] Provision a Hippius AMD SEV-SNP Confidential VM via the Hippius Compute API (`https://api.hippius.com/api`) and verify hardware attestation (`GET /api/compute/vms/{id}/attestation/`), keeping `ops/install_systemd.sh` and `ops/systemd/` portable to regular VMs and bare-metal.
-- [ ] Create Neon Postgres roles (`radiant_api`, `radiant_watcher`, `radiant_worker`, `radiant_readonly`) and run real-credential Neon integration checks (`db.migrate --grants-only` on direct URL, pooled-URL rejection in `db.migrate`, `-pooler.` runtime queries & `pg_advisory_xact_lock`, and negative least-privilege checks).
-- [ ] Bootstrap the validator stack on the Hippius CVM with `ops/install_systemd.sh`, optional `tmpfs` on `/var/lib/radiant/scratch`, `/etc/radiant/*.env`, and Caddy TLS; verify `radiant-{api,watcher,worker}` and `caddy` under `systemd`.
-- [ ] Run the DenseNet base miner end-to-end on/against the Hippius CVM using explicit `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` (not macOS `modal setup`): `radiant-sdk validate` -> `submit --wait` -> `radiant-watcher.service` -> `radiant-worker.service` -> `queued` with private pin in `radiant-bittensor` and `.env` stripped on Hippius S3.
+- [x] Provision a Hippius AMD SEV-SNP Confidential VM via the Hippius Compute API (`https://api.hippius.com/api`) and verify hardware attestation (`GET /api/compute/vms/{id}/attestation/` — `hipc-1580-314e1fd3`, `verdict: "attested"`), keeping `ops/install_systemd.sh` and `ops/systemd/` portable to regular VMs and bare-metal.
+- [x] Create Neon Postgres SQL roles (`radiant_api`, `radiant_watcher`, `radiant_worker`, `radiant_readonly`) via `db.migrate` (avoiding Neon API `neon_superuser`) and pass real-credential Neon integration checks (pooled-URL rejection in `db.migrate`, `-pooler.` runtime queries & `pg_advisory_xact_lock`, and negative least-privilege RBAC checks).
+- [x] Bootstrap the validator stack on the Hippius CVM with `ops/install_systemd.sh`, `4G` `tmpfs` on `/var/lib/radiant/scratch`, `/etc/radiant/*.env`, and Caddy; verify `radiant-{api,watcher,worker}` and `caddy` under `systemd`.
+- [x] Run the DenseNet base miner end-to-end on/against the Hippius CVM using explicit `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` (clean `HOME`, no `~/.modal.toml`): `radiant-sdk validate` -> `submit` (`8543847-8`) -> `radiant-watcher.service` -> `radiant-worker.service` -> `queued` with private pin in `radiant-bittensor`, `/logs` served, `.env` stripped on Hippius S3, and clean VM `tmpfs` scratch.
 
 ## Storage checks (moved from R0 to R3)
 
