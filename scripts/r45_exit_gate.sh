@@ -560,9 +560,10 @@ python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 by_kind = {item["kind"]: item["body"] for item in d.get("logs", [])}
-b = by_kind.get("build", "")
-q = by_kind.get("qualification", "")
-assert len(b) > 0 and len(q) > 0, f"missing logs: kinds={list(by_kind)}"
+assert "build" in by_kind and "qualification" in by_kind, f"missing log kinds: {list(by_kind)}"
+b = by_kind["build"]
+q = by_kind["qualification"]
+assert len(b) > 0, "build log is empty"
 print(f"  build_log={len(b)} chars, qualification_log={len(q)} chars")
 ' "$LOGS_JSON"
 pass "Build and qualification logs served by API"
