@@ -166,19 +166,25 @@ if [[ -n "$VM_IP" ]]; then
   info "Using explicit R45_VM_HOST=${VM_IP} (regular VM / bare-metal or pre-resolved CVM)"
 else
   if [[ -z "$VM_ID" && "$SKIP_VM_CREATE" -eq 0 ]]; then
-    [[ -n "${HIPPIUS_VM_FLAVOR:-}" ]] || fail "Set HIPPIUS_VM_FLAVOR in ${ENV_FILE} (run: python3 scripts/hippius_vm.py catalog)"
-    [[ -n "${HIPPIUS_VM_REGION:-}" ]] || fail "Set HIPPIUS_VM_REGION in ${ENV_FILE} (run: python3 scripts/hippius_vm.py catalog)"
-    [[ -n "${HIPPIUS_SSH_KEY_ID:-}" ]] || fail "Set HIPPIUS_SSH_KEY_ID in ${ENV_FILE} (run: python3 scripts/hippius_vm.py catalog)"
-    info "Creating Hippius AMD SEV-SNP Confidential VM (${HIPPIUS_VM_NAME:-radiant-r45-validator}, flavor=${HIPPIUS_VM_FLAVOR}, region=${HIPPIUS_VM_REGION})..."
+    [[ -n "${HIPPIUS_VM_FLAVOR:-}" ]] || fail "Set HIPPIUS_VM_FLAVOR in ${ENV_FILE} (e.g. medium; run: python3 scripts/hippius_vm.py catalog)"
+    [[ -n "${HIPPIUS_VM_REGION:-}" ]] || fail "Set HIPPIUS_VM_REGION in ${ENV_FILE} (e.g. FR; must have free public IPs)"
     CREATE_ARGS=(
       create
       --name "${HIPPIUS_VM_NAME:-radiant-r45-validator}"
       --flavor "${HIPPIUS_VM_FLAVOR}"
       --region "${HIPPIUS_VM_REGION}"
-      --ssh-key-id "${HIPPIUS_SSH_KEY_ID}"
       --wait
     )
+    if [[ -n "${HIPPIUS_SSH_KEY_ID:-}" ]]; then
+      CREATE_ARGS+=(--ssh-key-id "${HIPPIUS_SSH_KEY_ID}")
+    elif [[ -f "${R45_SSH_KEY_PATH}.pub" ]]; then
+      info "No HIPPIUS_SSH_KEY_ID set; passing ${R45_SSH_KEY_PATH}.pub directly"
+      CREATE_ARGS+=(--ssh-public-key-file "${R45_SSH_KEY_PATH}.pub")
+    else
+      fail "Set HIPPIUS_SSH_KEY_ID or ensure ${R45_SSH_KEY_PATH}.pub exists"
+    fi
     [[ -n "${HIPPIUS_VM_IMAGE:-}" ]] && CREATE_ARGS+=(--image "${HIPPIUS_VM_IMAGE}")
+    info "Creating Hippius AMD SEV-SNP Confidential VM (${HIPPIUS_VM_NAME:-radiant-r45-validator}, flavor=${HIPPIUS_VM_FLAVOR}, region=${HIPPIUS_VM_REGION}, public_ip=true)..."
     VM_JSON="${WORKDIR}/vm.json"
     python3 scripts/hippius_vm.py --json "${CREATE_ARGS[@]}" > "$VM_JSON"
     VM_ID="$(python3 -c 'import json,sys; from scripts.hippius_vm import extract_vm_id; print(extract_vm_id(json.load(open(sys.argv[1]))))' "$VM_JSON")"
@@ -195,6 +201,13 @@ else
   fi
 fi
 [[ -n "$VM_IP" ]] || fail "Could not resolve VM public IP"
+
+if [[ -n "$VM_ID" ]]; then
+  FW_PORTS=(22)
+  [[ "$R45_API_SITE" != :* ]] && FW_PORTS+=(80 443)
+  info "Ensuring Hippius edge firewall allows TCP ports (${FW_PORTS[*]}) on vm_id=${VM_ID}..."
+  python3 scripts/hippius_vm.py open-ports "$VM_ID" "${FW_PORTS[@]}"
+fi
 
 if [[ -n "$VM_ID" && "$SKIP_ATTESTATION" -eq 0 ]]; then
   info "Checking Hippius SEV-SNP hardware attestation for vm_id=${VM_ID}..."

@@ -90,6 +90,18 @@ class HippiusClient:
                 raise
         return []
 
+    def add_ssh_key(self, name: str, public_key: str) -> dict[str, Any]:
+        return self.request("POST", "/ssh-keys/", {"name": name, "public_key": public_key.strip()})
+
+    def ensure_ssh_key(self, name: str, public_key: str) -> dict[str, Any]:
+        pub = public_key.strip()
+        pub_parts = pub.split()[:2]
+        for existing in self.ssh_keys():
+            ex_pub = str(existing.get("public_key", "")).strip()
+            if ex_pub == pub or (pub_parts and ex_pub.split()[:2] == pub_parts):
+                return existing
+        return self.add_ssh_key(name, pub)
+
     def flavors(self) -> list[dict[str, Any]]:
         return self.get_list("/compute/flavors/")
 
@@ -98,6 +110,9 @@ class HippiusClient:
 
     def regions(self) -> list[dict[str, Any]]:
         return self.get_list("/compute/regions/")
+
+    def public_ip_availability(self) -> dict[str, Any]:
+        return self.request("GET", "/compute/public-ip/availability/")
 
     def list_vms(self) -> list[dict[str, Any]]:
         return self.get_list("/compute/vms/")
@@ -111,19 +126,58 @@ class HippiusClient:
         name: str,
         flavor: str,
         region: str,
-        ssh_key_ids: list[int | str],
+        ssh_key_ids: list[int | str] | None = None,
+        ssh_public_key: str = "",
         image: str = "",
+        public_ip: bool = True,
     ) -> dict[str, Any]:
-        parsed_keys: list[int | str] = [int(k) if str(k).isdigit() else k for k in ssh_key_ids]
         body: dict[str, Any] = {
             "name": name,
             "flavor": flavor,
-            "region": region,
-            "ssh_key_ids": parsed_keys,
+            "public_ip": public_ip,
         }
+        if region:
+            body["region"] = region
+        if ssh_key_ids:
+            body["ssh_key_ids"] = [int(k) if str(k).isdigit() else k for k in ssh_key_ids]
+        if ssh_public_key:
+            body["ssh_public_key"] = ssh_public_key.strip()
         if image:
             body["image"] = image
         return self.request("POST", "/compute/vms/", body)
+
+    def get_firewall(self, vm_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/compute/vms/{vm_id}/firewall/")
+
+    def ensure_firewall_tcp_ports(self, vm_id: str, ports: list[str]) -> dict[str, Any]:
+        """Ensure TCP inbound rules exist for ``ports`` (e.g. ['22', '80', '443'])."""
+        fw = self.get_firewall(vm_id)
+        rules = list(fw.get("rules") or [])
+        covered: set[str] = set()
+        for r in rules:
+            if r.get("enabled", True) and r.get("protocol") == "tcp":
+                r_ports = r.get("ports") or []
+                if not r_ports:  # [] = all TCP ports
+                    return fw
+                covered.update(str(p) for p in r_ports)
+        missing = [str(p) for p in ports if str(p) not in covered]
+        if not missing:
+            return fw
+        clean_rules = [
+            {k: r[k] for k in ("protocol", "ports", "source_cidrs", "description", "enabled") if k in r}
+            for r in rules
+        ]
+        clean_rules.append({
+            "protocol": "tcp",
+            "ports": missing,
+            "source_cidrs": [],
+            "description": "RADiant validator (SSH / Caddy)",
+            "enabled": True,
+        })
+        payload: dict[str, Any] = {"rules": clean_rules}
+        if fw.get("revision") is not None:
+            payload["base_revision"] = fw["revision"]
+        return self.request("PUT", f"/compute/vms/{vm_id}/firewall/", payload)
 
     def attestation(self, vm_id: str) -> dict[str, Any]:
         return self.request("GET", f"/compute/vms/{vm_id}/attestation/")
@@ -188,10 +242,18 @@ def wait_for_vm_ready(client: HippiusClient, vm_id: str, timeout_s: int = 300, p
         last = client.get_vm(vm_id)
         status = extract_vm_status(last)
         ip = extract_vm_ip(last)
-        print(f"[hippius_vm] vm={vm_id} status={status} ip={ip or '(pending)'}", file=sys.stderr, flush=True)
+        net_ready = last.get("network_ready")
+        boot_phase = last.get("boot_phase") or "-"
+        print(
+            f"[hippius_vm] vm={vm_id} status={status} boot={boot_phase} ip={ip or '(pending)'} network_ready={net_ready}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if last.get("public_ip_error"):
+            raise RuntimeError(f"VM {vm_id} public_ip_error: {last['public_ip_error']}")
         if status in FAILED_STATUSES:
             raise RuntimeError(f"VM {vm_id} entered terminal failure state {status!r}: {json.dumps(last)}")
-        if status in RUNNING_STATUSES and ip:
+        if status in RUNNING_STATUSES and ip and (net_ready is None or net_ready is True):
             return last
         time.sleep(poll_s)
     raise TimeoutError(f"Timed out after {timeout_s}s waiting for VM {vm_id} (last status={extract_vm_status(last)!r})")
@@ -216,11 +278,21 @@ def main(argv: list[str] | None = None) -> int:
     pc = sub.add_parser("create", help="create a Hippius AMD SEV-SNP Confidential VM")
     pc.add_argument("--name", required=True)
     pc.add_argument("--flavor", required=True)
-    pc.add_argument("--region", required=True)
+    pc.add_argument("--region", default="")
     pc.add_argument("--image", default="")
-    pc.add_argument("--ssh-key-id", action="append", required=True, dest="ssh_key_ids")
+    pc.add_argument("--ssh-key-id", action="append", default=[], dest="ssh_key_ids")
+    pc.add_argument("--ssh-public-key-file", default="", help="path to .pub file if not using --ssh-key-id")
+    pc.add_argument("--no-public-ip", action="store_true", help="do not attach a dedicated public IPv4")
     pc.add_argument("--wait", action="store_true", help="wait until VM is running with an IP")
-    pc.add_argument("--timeout", type=int, default=300)
+    pc.add_argument("--timeout", type=int, default=420)
+
+    pk = sub.add_parser("add-ssh-key", help="register a local .pub SSH key on Hippius (idempotent)")
+    pk.add_argument("--name", required=True)
+    pk.add_argument("--pub-file", required=True)
+
+    pfw = sub.add_parser("open-ports", help="ensure TCP inbound ports are allowed in the VM firewall")
+    pfw.add_argument("vm_id")
+    pfw.add_argument("ports", nargs="+", help="TCP ports, e.g. 22 80 443")
 
     ps = sub.add_parser("status", help="fetch status and IP of a VM")
     ps.add_argument("vm_id")
@@ -244,9 +316,27 @@ def main(argv: list[str] | None = None) -> int:
                 "flavors": client.flavors(),
                 "images": client.images(),
                 "regions": client.regions(),
+                "public_ip_availability": client.public_ip_availability(),
                 "ssh_keys": client.ssh_keys(),
             }
             print(json.dumps(out, indent=2))
+            return 0
+
+        if args.cmd == "add-ssh-key":
+            pub_text = open(os.path.expanduser(args.pub_file), encoding="utf-8").read().strip()
+            key = client.ensure_ssh_key(args.name, pub_text)
+            if args.json:
+                print(json.dumps(key, indent=2))
+            else:
+                print(f"ssh_key_id={key.get('id')} name={key.get('name')} fingerprint={key.get('fingerprint', '-')}")
+            return 0
+
+        if args.cmd == "open-ports":
+            fw = client.ensure_firewall_tcp_ports(args.vm_id, args.ports)
+            if args.json:
+                print(json.dumps(fw, indent=2))
+            else:
+                print(f"vm_id={args.vm_id} firewall state={fw.get('state', 'ok')} rules={len(fw.get('rules') or [])}")
             return 0
 
         if args.cmd == "list":
@@ -265,12 +355,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "create":
+            ssh_pub = ""
+            if args.ssh_public_key_file:
+                ssh_pub = open(os.path.expanduser(args.ssh_public_key_file), encoding="utf-8").read().strip()
+            if not args.ssh_key_ids and not ssh_pub:
+                raise ValueError("pass --ssh-key-id or --ssh-public-key-file")
             created = client.create_vm(
                 name=args.name,
                 flavor=args.flavor,
                 region=args.region,
                 ssh_key_ids=args.ssh_key_ids,
+                ssh_public_key=ssh_pub,
                 image=args.image,
+                public_ip=not args.no_public_ip,
             )
             vm_id = extract_vm_id(created)
             if not vm_id:
