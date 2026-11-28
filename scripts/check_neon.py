@@ -1,0 +1,362 @@
+"""Real-credential Neon Postgres setup & integration check for R4.5.
+
+Using the Neon API v2 (``NEON_API_KEY`` + ``NEON_PROJECT_ID``), this script can:
+  1. Ensure the target Neon branch exists (creating it from ``production`` /
+     the project default branch if ``--ensure-branch`` is passed).
+  2. Ensure the four least-privilege roles exist on that branch
+     (``radiant_api``, ``radiant_watcher``, ``radiant_worker``, ``radiant_readonly``)
+     when ``--ensure-roles`` is passed.
+  3. Fetch direct (unpooled) and pooled (``-pooler.``) connection URIs via
+     ``GET /projects/{project_id}/connection_uri``.
+  4. Verify all Neon production guarantees end-to-end:
+     - ``db.migrate.migrate`` refuses pooled (``-pooler.``) URLs.
+     - ``db.migrate.migrate`` + ``--grants-only`` succeeds on the direct URL.
+     - Runtime ``-pooler.`` connections run repeated parameterized queries (10x,
+       exercising ``prepare_threshold=None``) and ``pg_advisory_xact_lock`` cleanly.
+     - Negative RBAC checks prove each role is denied unauthorized tables/writes.
+  5. Optionally write a ``0600`` shell env file (``--export-env-file``) containing
+     the fetched Neon URIs for ``scripts/r45_exit_gate.sh`` without ever printing
+     passwords to stdout or stderr.
+
+Usage:
+    uv run --extra validator python -m scripts.check_neon --ensure-branch --ensure-roles --verbose
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import psycopg
+
+from db import connection, migrate
+
+NEON_API_BASE = "https://console.neon.tech/api/v2"
+SERVICE_ROLES = ("radiant_api", "radiant_watcher", "radiant_worker", "radiant_readonly")
+
+
+def redact_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    user = parsed.username or ""
+    auth = f"{user}:***@" if user else ""
+    q = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme}://{auth}{host}{port}{parsed.path}{q}"
+
+
+class NeonAPIError(RuntimeError):
+    def __init__(self, status: int, path: str, body: str) -> None:
+        super().__init__(f"Neon API {status} on {path}: {body[:500]}")
+        self.status = status
+        self.path = path
+        self.body = body
+
+
+class NeonClient:
+    def __init__(self, api_key: str, base_url: str = NEON_API_BASE, timeout_s: float = 30.0) -> None:
+        if not api_key:
+            raise ValueError("NEON_API_KEY is not set")
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+
+    def request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Accept": "application/json",
+            "User-Agent": "radiant-subnet-r45/1.0",
+        }
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise NeonAPIError(exc.code, path, body) from None
+
+    def list_branches(self, project_id: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/projects/{project_id}/branches").get("branches", [])
+
+    def create_branch(self, project_id: str, name: str, parent_id: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "branch": {"name": name},
+            "endpoints": [{"type": "read_write"}],
+        }
+        if parent_id:
+            body["branch"]["parent_id"] = parent_id
+        return self.request("POST", f"/projects/{project_id}/branches", body)
+
+    def ensure_branch(self, project_id: str, branch_name: str, create: bool = False, verbose: bool = False) -> dict[str, Any]:
+        branches = self.list_branches(project_id)
+        for b in branches:
+            if b.get("name") == branch_name or b.get("id") == branch_name:
+                if verbose:
+                    print(f"[neon] using existing branch name={b['name']} id={b['id']}", flush=True)
+                return b
+        if not create:
+            names = [b.get("name") for b in branches]
+            raise RuntimeError(f"Neon branch {branch_name!r} not found (available: {names}); pass --ensure-branch to create it")
+        parent = next((b for b in branches if b.get("default") or b.get("primary")), branches[0] if branches else None)
+        parent_id = parent["id"] if parent else None
+        if verbose:
+            print(f"[neon] creating branch {branch_name!r} from parent={parent_id or 'default'}...", flush=True)
+        resp = self.create_branch(project_id, branch_name, parent_id=parent_id)
+        branch = resp["branch"]
+        # Wait briefly for the branch's compute endpoint to become ready.
+        for _ in range(30):
+            cur = self.request("GET", f"/projects/{project_id}/branches/{branch['id']}").get("branch", branch)
+            if cur.get("current_state") in ("ready", "active", None):
+                return cur
+            time.sleep(2)
+        return branch
+
+    def list_roles(self, project_id: str, branch_id: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/projects/{project_id}/branches/{branch_id}/roles").get("roles", [])
+
+    def ensure_roles(self, project_id: str, branch_id: str, role_names: tuple[str, ...], verbose: bool = False) -> list[str]:
+        existing = {r["name"] for r in self.list_roles(project_id, branch_id)}
+        created: list[str] = []
+        for role in role_names:
+            if role in existing:
+                if verbose:
+                    print(f"[neon] role {role!r} already exists on branch {branch_id}", flush=True)
+                continue
+            if verbose:
+                print(f"[neon] creating role {role!r} on branch {branch_id}...", flush=True)
+            self.request("POST", f"/projects/{project_id}/branches/{branch_id}/roles", {"role": {"name": role}})
+            created.append(role)
+        return created
+
+    def connection_uri(
+        self,
+        project_id: str,
+        *,
+        branch_id: str,
+        database_name: str,
+        role_name: str,
+        pooled: bool,
+    ) -> str:
+        qs = urllib.parse.urlencode({
+            "branch_id": branch_id,
+            "database_name": database_name,
+            "role_name": role_name,
+            "pooled": "true" if pooled else "false",
+        })
+        uri = self.request("GET", f"/projects/{project_id}/connection_uri?{qs}").get("uri", "")
+        if not uri:
+            raise RuntimeError(f"Neon did not return a connection_uri for role={role_name!r} pooled={pooled}")
+        return uri
+
+
+def _expect_privilege_error(conn: psycopg.Connection, label: str, query: str) -> None:
+    try:
+        with conn.transaction():
+            conn.execute(query)
+    except psycopg.errors.InsufficientPrivilege:
+        return
+    except psycopg.errors.ReadOnlySqlTransaction:
+        return
+    except psycopg.Error as exc:
+        raise AssertionError(f"{label}: expected InsufficientPrivilege, got {type(exc).__name__}: {exc}") from None
+    raise AssertionError(f"{label}: query unexpectedly SUCCEEDED — least-privilege RBAC failed!")
+
+
+def run_neon_checks(
+    *,
+    owner_direct_url: str,
+    owner_pooled_url: str,
+    role_urls: dict[str, str],
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Run all R4.5 real-credential Neon Postgres checks."""
+    def log(msg: str) -> None:
+        if verbose:
+            print(f"[check_neon] {msg}", flush=True)
+
+    # 1. Pooled URL must be rejected by db.migrate.
+    log(f"1/4 verifying db.migrate rejects pooled URL ({redact_url(owner_pooled_url)})")
+    if not connection.is_pooled_url(owner_pooled_url):
+        raise AssertionError(f"expected pooled URL to contain '-pooler.': {redact_url(owner_pooled_url)}")
+    try:
+        migrate.migrate(owner_pooled_url)
+    except migrate.MigrationError as exc:
+        log(f"    OK: rejected pooled URL ({exc})")
+    else:
+        raise AssertionError("db.migrate unexpectedly accepted a pooled URL")
+
+    # 2. Direct URL migrations + --grants-only role grants.
+    log(f"2/4 running db.migrate + --grants-only on direct URL ({redact_url(owner_direct_url)})")
+    if connection.is_pooled_url(owner_direct_url):
+        raise AssertionError(f"direct URL must not contain '-pooler.': {redact_url(owner_direct_url)}")
+    applied = migrate.migrate(owner_direct_url)
+    migrate.ensure_readonly_role(owner_direct_url, "radiant_readonly", "", grants_only=True)
+    svc_roles = migrate.ensure_service_roles(
+        owner_direct_url,
+        {
+            "api": ("radiant_api", ""),
+            "watcher": ("radiant_watcher", ""),
+            "worker": ("radiant_worker", ""),
+        },
+        grants_only=True,
+    )
+    log(f"    OK: applied={applied or 'none (up to date)'}, service_roles={svc_roles}")
+
+    # 3. Runtime -pooler. queries (10x parameterized loop -> exercises prepare_threshold=None) + xact advisory lock.
+    log("3/4 verifying pooled runtime queries (10x parameterized loop) & pg_advisory_xact_lock on all 4 roles")
+    for role, url in role_urls.items():
+        if not connection.is_pooled_url(url):
+            raise AssertionError(f"role {role!r} URL is not pooled: {redact_url(url)}")
+        with connection.connect(url) as conn:
+            who = conn.execute("SELECT current_user AS u, current_database() AS d").fetchone()
+            assert who and who["u"] == role, f"connected as {who!r}, expected role {role!r}"
+            # Run >5 parameterized queries to prove psycopg3 doesn't fail with DuplicatePreparedStatement on PgBouncer.
+            for i in range(10):
+                row = conn.execute("SELECT count(*) AS n FROM campaigns WHERE id <> %s", (f"__probe_{i}",)).fetchone()
+                assert row is not None and row["n"] >= 0
+            # Transaction-level advisory lock (used by worker/watcher/api).
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (0x5241_4545,))
+        log(f"    OK: {role} connected via {redact_url(url)} (10x parameterized queries + pg_advisory_xact_lock passed)")
+
+    # 4. Negative least-privilege RBAC checks on every role.
+    log("4/4 verifying least-privilege RBAC isolation on Neon")
+    with connection.connect(role_urls["radiant_readonly"]) as conn:
+        conn.execute("SELECT count(*) FROM campaigns").fetchone()
+        conn.execute("SELECT count(*) FROM submissions").fetchone()
+        _expect_privilege_error(conn, "radiant_readonly DELETE campaigns", "DELETE FROM campaigns WHERE id = '__ro_probe'")
+        _expect_privilege_error(conn, "radiant_readonly CREATE TABLE", "CREATE TABLE __ro_should_fail (id int)")
+    log("    OK: radiant_readonly SELECT allowed, DELETE/CREATE denied")
+
+    with connection.connect(role_urls["radiant_api"]) as conn:
+        conn.execute("SELECT count(*) FROM campaigns").fetchone()
+        conn.execute("SELECT count(*) FROM upload_authorizations").fetchone()
+        _expect_privilege_error(conn, "radiant_api DELETE campaigns", "DELETE FROM campaigns WHERE id = '__api_probe'")
+        _expect_privilege_error(conn, "radiant_api UPDATE submissions", "UPDATE submissions SET state = 'rejected' WHERE id = -1")
+        _expect_privilege_error(conn, "radiant_api DELETE upload_authorizations", "DELETE FROM upload_authorizations WHERE id = -1")
+    log("    OK: radiant_api SELECT allowed, writes to campaigns/submissions and DELETE upload_authorizations denied")
+
+    with connection.connect(role_urls["radiant_watcher"]) as conn:
+        conn.execute("SELECT count(*) FROM submissions").fetchone()
+        _expect_privilege_error(conn, "radiant_watcher DELETE campaigns", "DELETE FROM campaigns WHERE id = '__w_probe'")
+        _expect_privilege_error(conn, "radiant_watcher UPDATE submissions", "UPDATE submissions SET state = 'rejected' WHERE id = -1")
+        _expect_privilege_error(conn, "radiant_watcher SELECT upload_authorizations", "SELECT count(*) FROM upload_authorizations")
+    log("    OK: radiant_watcher SELECT submissions allowed, campaigns/UPDATE submissions/upload_authorizations denied")
+
+    with connection.connect(role_urls["radiant_worker"]) as conn:
+        conn.execute("SELECT count(*) FROM submissions").fetchone()
+        conn.execute("SELECT count(*) FROM upload_authorizations").fetchone()
+        _expect_privilege_error(conn, "radiant_worker DELETE campaigns", "DELETE FROM campaigns WHERE id = '__wk_probe'")
+        _expect_privilege_error(conn, "radiant_worker DELETE submissions", "DELETE FROM submissions WHERE id = -1")
+    log("    OK: radiant_worker SELECT allowed, DELETE campaigns / DELETE submissions denied")
+
+    return {
+        "applied_migrations": applied,
+        "service_roles": svc_roles,
+        "roles_verified": list(role_urls.keys()),
+    }
+
+
+def write_exported_env(path: Path, values: dict[str, str]) -> None:
+    lines = ["# Generated by scripts/check_neon.py (0600); do not commit."]
+    for k, v in values.items():
+        lines.append(f"{k}={shlex.quote(v)}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m scripts.check_neon")
+    p.add_argument("--project-id", default=os.environ.get("NEON_PROJECT_ID", ""))
+    p.add_argument("--branch", default=os.environ.get("NEON_BRANCH", "r45-testnet"))
+    p.add_argument("--database", default=os.environ.get("NEON_DATABASE", "neondb"))
+    p.add_argument("--owner-role", default=os.environ.get("NEON_OWNER_ROLE", "neondb_owner"))
+    p.add_argument("--ensure-branch", action="store_true", help="create the branch from default if missing")
+    p.add_argument("--ensure-roles", action="store_true", help="create the 4 least-privilege roles if missing")
+    p.add_argument("--export-env-file", type=Path, default=None, help="write fetched Neon URLs to a 0600 shell env file")
+    p.add_argument("--verbose", "-v", action="store_true")
+    args = p.parse_args(argv)
+
+    try:
+        api_key = os.environ.get("NEON_API_KEY", "").strip()
+        if api_key and args.project_id:
+            client = NeonClient(api_key)
+            branch = client.ensure_branch(args.project_id, args.branch, create=args.ensure_branch, verbose=args.verbose)
+            branch_id = branch["id"]
+            if args.ensure_roles:
+                client.ensure_roles(args.project_id, branch_id, SERVICE_ROLES, verbose=args.verbose)
+            owner_direct_url = client.connection_uri(
+                args.project_id, branch_id=branch_id, database_name=args.database, role_name=args.owner_role, pooled=False
+            )
+            owner_pooled_url = client.connection_uri(
+                args.project_id, branch_id=branch_id, database_name=args.database, role_name=args.owner_role, pooled=True
+            )
+            role_urls = {
+                role: client.connection_uri(
+                    args.project_id, branch_id=branch_id, database_name=args.database, role_name=role, pooled=True
+                )
+                for role in SERVICE_ROLES
+            }
+        else:
+            # Fallback for operators providing pre-fetched URLs directly via env vars.
+            owner_direct_url = os.environ.get("NEON_OWNER_DIRECT_URL", "").strip()
+            owner_pooled_url = os.environ.get("NEON_OWNER_POOLED_URL", "").strip()
+            role_urls = {
+                "radiant_api": os.environ.get("NEON_API_DATABASE_URL", "").strip(),
+                "radiant_watcher": os.environ.get("NEON_WATCHER_DATABASE_URL", "").strip(),
+                "radiant_worker": os.environ.get("NEON_WORKER_DATABASE_URL", "").strip(),
+                "radiant_readonly": os.environ.get("NEON_READONLY_DATABASE_URL", "").strip(),
+            }
+            missing = [k for k, v in [("NEON_OWNER_DIRECT_URL", owner_direct_url), ("NEON_OWNER_POOLED_URL", owner_pooled_url), *role_urls.items()] if not v]
+            if missing:
+                raise RuntimeError(
+                    "Set NEON_API_KEY + NEON_PROJECT_ID, or provide explicit Neon URLs (missing: "
+                    + ", ".join(missing)
+                    + ")"
+                )
+
+        summary = run_neon_checks(
+            owner_direct_url=owner_direct_url,
+            owner_pooled_url=owner_pooled_url,
+            role_urls=role_urls,
+            verbose=args.verbose,
+        )
+        if args.export_env_file:
+            write_exported_env(
+                args.export_env_file,
+                {
+                    "NEON_OWNER_DIRECT_URL": owner_direct_url,
+                    "NEON_OWNER_POOLED_URL": owner_pooled_url,
+                    "NEON_API_DATABASE_URL": role_urls["radiant_api"],
+                    "NEON_WATCHER_DATABASE_URL": role_urls["radiant_watcher"],
+                    "NEON_WORKER_DATABASE_URL": role_urls["radiant_worker"],
+                    "NEON_READONLY_DATABASE_URL": role_urls["radiant_readonly"],
+                },
+            )
+            if args.verbose:
+                print(f"[check_neon] exported Neon URIs (0600) to {args.export_env_file}", flush=True)
+
+        print(f"check_neon: PASSED ({json.dumps(summary)})")
+        return 0
+    except Exception as exc:
+        print(f"check_neon: FAILED: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

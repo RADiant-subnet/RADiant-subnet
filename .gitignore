@@ -4,6 +4,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+!.env.r45.example
 !.env.template
 .pytest_cache/
 .ruff_cache/
