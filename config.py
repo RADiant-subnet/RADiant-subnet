@@ -36,6 +36,8 @@ class Settings:
     watcher_db_password: str
     worker_db_role: str
     worker_db_password: str
+    round_worker_db_role: str
+    round_worker_db_password: str
     # solution-zip bucket: MinIO locally, or Hippius / Backblaze by endpoint URL
     s3_endpoint_url: str
     s3_region: str
@@ -56,6 +58,13 @@ class Settings:
     # DataHive (R5)
     datahive_api_base: str
     datahive_api_key: str
+    datahive_api_mode: str
+    datahive_demo_api_base: str
+    datahive_demo_api_key: str
+    datahive_fetch_concurrency: int
+    validator_egress_ip: str
+    audit_hmac_secret: str
+    shuffle_secret: str
     max_rounds_per_24h: int
     # gate worker (R4)
     sandbox_gpu_wait_s: int
@@ -84,6 +93,8 @@ class Settings:
             watcher_db_password=e.get("RADIANT_DB_WATCHER_PASSWORD", ""),
             worker_db_role=e.get("RADIANT_DB_WORKER_ROLE", "radiant_worker"),
             worker_db_password=e.get("RADIANT_DB_WORKER_PASSWORD", ""),
+            round_worker_db_role=e.get("RADIANT_DB_ROUND_WORKER_ROLE", "radiant_round_worker"),
+            round_worker_db_password=e.get("RADIANT_DB_ROUND_WORKER_PASSWORD", ""),
             s3_endpoint_url=e.get("RADIANT_S3_ENDPOINT_URL", ""),
             s3_region=e.get("RADIANT_S3_REGION", "us-east-1"),
             s3_bucket=e.get("RADIANT_S3_BUCKET", "radiant-solutions"),
@@ -100,6 +111,13 @@ class Settings:
             max_payment_age_blocks=_int(e, "RADIANT_MAX_PAYMENT_AGE_BLOCKS", 7200),
             datahive_api_base=e.get("DATAHIVE_API_BASE", ""),
             datahive_api_key=e.get("DATAHIVE_API_KEY", ""),
+            datahive_api_mode=e.get("DATAHIVE_API_MODE", "spec").strip().lower() or "spec",
+            datahive_demo_api_base=e.get("DATAHIVE_DEMO_API_BASE", "https://demo-radiology-api-12345.azurewebsites.net/api"),
+            datahive_demo_api_key=e.get("DATAHIVE_DEMO_API_KEY", ""),
+            datahive_fetch_concurrency=_int(e, "DATAHIVE_FETCH_CONCURRENCY", 8),
+            validator_egress_ip=e.get("RADIANT_VALIDATOR_EGRESS_IP", "").strip(),
+            audit_hmac_secret=e.get("RADIANT_AUDIT_HMAC_SECRET", ""),
+            shuffle_secret=e.get("RADIANT_SHUFFLE_SECRET", ""),
             max_rounds_per_24h=_int(e, "MAX_ROUNDS_PER_24H", 3),
             sandbox_gpu_wait_s=_int(e, "SANDBOX_GPU_WAIT_S", 900),
             infra_retry_after_s=_int(e, "RADIANT_INFRA_RETRY_AFTER_S", 900),
@@ -116,6 +134,10 @@ class Settings:
             raise ValueError("RADIANT_NETUID must be set for test and finney (testnet RADiant is 292)")
         if s.max_rounds_per_24h < 1:
             raise ValueError("MAX_ROUNDS_PER_24H must be at least 1")
+        if s.datahive_api_mode not in ("spec", "demo"):
+            raise ValueError("DATAHIVE_API_MODE must be 'spec' or 'demo'")
+        if s.datahive_fetch_concurrency < 1:
+            raise ValueError("DATAHIVE_FETCH_CONCURRENCY must be at least 1")
         if s.max_payment_age_blocks < 0:
             raise ValueError("RADIANT_MAX_PAYMENT_AGE_BLOCKS must be non-negative")
         return s

@@ -3171,7 +3171,9 @@ sdk = [
 validator = [
     { name = "boto3" },
     { name = "fastapi" },
+    { name = "pillow" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "requests" },
     { name = "uvicorn" },
 ]
 
@@ -3192,10 +3194,12 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'r0'", specifier = ">=1.26" },
     { name = "opencv-python-headless", marker = "extra == 'r0-models'", specifier = ">=4.10" },
     { name = "pillow", marker = "extra == 'r0'", specifier = ">=10.4" },
+    { name = "pillow", marker = "extra == 'validator'", specifier = ">=10.4" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'validator'", specifier = ">=3.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3" },
     { name = "requests", marker = "extra == 'r0'", specifier = ">=2.32" },
     { name = "requests", marker = "extra == 'sdk'", specifier = ">=2.32" },
+    { name = "requests", marker = "extra == 'validator'", specifier = ">=2.32" },
     { name = "safetensors", marker = "extra == 'sdk'", specifier = ">=0.4" },
     { name = "scikit-learn", marker = "extra == 'r0-models'", specifier = ">=1.5" },
     { name = "torch", marker = "extra == 'r0-models'", specifier = ">=2.4" },

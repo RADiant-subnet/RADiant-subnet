@@ -51,6 +51,8 @@ _FORBIDDEN_ENV = (
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_IDENTITY_TOKEN",
     "HF_TOKEN", "HF_PIN_TOKEN", "AWS_SECRET_ACCESS_KEY",
     "RADIANT_S3_SECRET_KEY", "RADIANT_DATABASE_URL",
+    "DATAHIVE_API_KEY", "DATAHIVE_DEMO_API_KEY",
+    "RADIANT_AUDIT_HMAC_SECRET", "RADIANT_SHUFFLE_SECRET",
 )
 
 # Public warmup set: sizes like real chest X-rays, including non-square and
@@ -263,10 +265,25 @@ def qualify(args) -> None:
           "labels": list(labels), "example_output": single})
 
 
+def _order_paths(paths: list[Path], order_seed: str) -> list[Path]:
+    """Deterministically shuffle input paths when a per-sandbox ``--order-seed`` is given."""
+    if not order_seed:
+        return paths
+    import random
+
+    out = list(paths)
+    try:
+        seed: int | str = int(order_seed, 16)
+    except ValueError:
+        seed = order_seed
+    random.Random(seed).shuffle(out)
+    return out
+
+
 def run(args) -> None:
     model, timing = load(args)
     _proto_write(LOADED_MARKER)
-    paths = sorted(Path(args.inputs).glob("*.npy"))
+    paths = _order_paths(sorted(Path(args.inputs).glob("*.npy")), getattr(args, "order_seed", ""))
     images = [np.load(p, allow_pickle=False) for p in paths]
     for p, img in zip(paths, images):
         if img.dtype != np.uint16 or img.ndim != 2:
@@ -287,6 +304,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--decimals", type=int, default=3)
     p.add_argument("--load-timeout", type=float, required=True)
     p.add_argument("--eval-timeout", type=float, default=600.0)
+    p.add_argument("--order-seed", default="", help="per-sandbox hex seed for shuffling --inputs order")
     p.add_argument("--token", default="")
     p.add_argument("--check-isolation", action="store_true")
     args = p.parse_args(argv)

@@ -191,6 +191,18 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("SELECT, DELETE", "upload_authorizations", False),
         ("SELECT, UPDATE", "intake_rejections", False),
     ],
+    "round_worker": [
+        ("SELECT", "campaigns", False),
+        ("SELECT", "submissions", False),
+        ("SELECT, INSERT, UPDATE", "round_data_draws", False),
+        ("USAGE, SELECT", "round_data_draws_id_seq", True),
+        ("SELECT, INSERT, UPDATE", "round_data_items", False),
+        ("SELECT, INSERT", "seen_eval_images", False),
+        ("SELECT, INSERT", "datahive_fetch_log", False),
+        ("USAGE, SELECT", "datahive_fetch_log_id_seq", True),
+        ("SELECT, INSERT", "datahive_breach_alerts", False),
+        ("USAGE, SELECT", "datahive_breach_alerts_id_seq", True),
+    ],
 }
 
 
@@ -243,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
             "api": (s.api_db_role, s.api_db_password),
             "watcher": (s.watcher_db_role, s.watcher_db_password),
             "worker": (s.worker_db_role, s.worker_db_password),
+            "round_worker": (s.round_worker_db_role, s.round_worker_db_password),
         }, grants_only=args.grants_only)
     except MigrationError as exc:
         print(f"migrate: {exc}", file=sys.stderr)

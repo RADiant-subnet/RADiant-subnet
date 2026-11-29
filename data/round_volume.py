@@ -1,0 +1,424 @@
+"""Option A evaluation data pipeline: CVM tmpfs fetch -> label-free read-only Modal Volume.
+
+Security boundary enforced by this module:
+  1. Runs ONLY on the trusted validator host (Hippius SEV-SNP CVM `radiant-round-worker`,
+     regular VM, or dev container) — NEVER inside a miner Modal sandbox.
+  2. Downloads PNGs from DataHive into a per-round directory under ``scratch_root``
+     (RAM-backed ``tmpfs`` at ``/var/lib/radiant/scratch`` on CVMs), verifies SHA-256,
+     decodes and strips all metadata into bare 2-D ``uint16`` ``.npy`` arrays named
+     with random 32-hex tokens (``<token>.npy``).
+  3. True labels, clinical findings, and DataHive filenames are written ONLY to
+     Postgres (``round_data_items``). ZERO labels, findings, JSON files, PNGs,
+     DataHive IDs, or secrets are ever uploaded to the Modal Volume.
+  4. Immediately deletes the local scratch directory in a ``finally`` block after
+     uploading to the ephemeral per-round Modal Volume.
+  5. ``teardown_round_volume`` deletes the Modal Volume as soon as the round settles.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from psycopg.types.json import Json
+
+from .adapter import InvalidImageError, decode_strip_uint16, opaque_item_id, random_volume_token
+from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
+from .draw import DrawSelection, compute_draw_seed, select_round_studies
+
+VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.npy$")
+
+
+class VolumeBackend(Protocol):
+    def upload_files(self, volume_name: str, files: dict[str, Path]) -> list[str]:
+        """Create/populate ``volume_name`` with ``{remote_filename: local_path}`` and return remote listing."""
+
+    def list_files(self, volume_name: str) -> list[str]:
+        """Return sorted remote filenames on ``volume_name``."""
+
+    def delete_volume(self, volume_name: str) -> None:
+        """Delete ``volume_name`` (idempotent if already absent)."""
+
+    def volume_exists(self, volume_name: str) -> bool:
+        """True if ``volume_name`` still exists."""
+
+
+class ModalVolumeBackend:
+    """Real Modal Volume backend (modal>=1.4)."""
+
+    def __init__(self, environment_name: str = "") -> None:
+        self.environment_name = environment_name or None
+
+    def upload_files(self, volume_name: str, files: dict[str, Path]) -> list[str]:
+        import modal
+
+        vol = modal.Volume.from_name(volume_name, create_if_missing=True, environment_name=self.environment_name)
+        with vol.batch_upload(force=True) as batch:
+            for remote_name, local_path in sorted(files.items()):
+                batch.put_file(str(local_path), f"/{remote_name}")
+        return self.list_files(volume_name)
+
+    def list_files(self, volume_name: str) -> list[str]:
+        import modal
+
+        vol = modal.Volume.from_name(volume_name, create_if_missing=False, environment_name=self.environment_name)
+        entries = vol.listdir("/", recursive=True)
+        return sorted(e.path.lstrip("/") for e in entries)
+
+    def delete_volume(self, volume_name: str) -> None:
+        import modal
+
+        modal.Volume.objects.delete(volume_name, allow_missing=True, environment_name=self.environment_name)
+
+    def volume_exists(self, volume_name: str) -> bool:
+        import modal
+
+        try:
+            vol = modal.Volume.from_name(volume_name, create_if_missing=False, environment_name=self.environment_name)
+            vol.listdir("/")
+            return True
+        except Exception:
+            return False
+
+
+class LocalDirVolumeBackend:
+    """Filesystem-backed Volume double for fast unit tests (mirrors Modal Volume semantics)."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _dir(self, volume_name: str) -> Path:
+        return self.root / volume_name
+
+    def upload_files(self, volume_name: str, files: dict[str, Path]) -> list[str]:
+        d = self._dir(volume_name)
+        d.mkdir(parents=True, exist_ok=True)
+        for remote_name, local_path in sorted(files.items()):
+            shutil.copy2(local_path, d / remote_name)
+        return self.list_files(volume_name)
+
+    def list_files(self, volume_name: str) -> list[str]:
+        d = self._dir(volume_name)
+        if not d.exists():
+            raise FileNotFoundError(f"volume {volume_name!r} does not exist")
+        return sorted(p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file())
+
+    def delete_volume(self, volume_name: str) -> None:
+        d = self._dir(volume_name)
+        if d.exists():
+            shutil.rmtree(d)
+
+    def volume_exists(self, volume_name: str) -> bool:
+        return self._dir(volume_name).exists()
+
+
+@dataclass(frozen=True)
+class PreparedRoundData:
+    draw_id: int
+    campaign_id: str
+    round_ordinal: int
+    draw_seed: str
+    listing_sha256: str
+    volume_name: str
+    volume_files: tuple[str, ...]
+    item_count: int
+    invalid_files: tuple[dict[str, str], ...]
+    eligible_labels: tuple[str, ...]
+    skipped_labels: tuple[str, ...]
+    scratch_dir: Path
+
+
+def assert_volume_is_label_free(remote_files: list[str], expected_tokens: set[str]) -> None:
+    """Hard invariant check: the per-round Volume must hold ONLY `<32hex>.npy` pixel files."""
+    expected_names = {f"{t}.npy" for t in expected_tokens}
+    bad = [f for f in remote_files if not VOLUME_FILE_RE.fullmatch(f)]
+    if bad:
+        raise RuntimeError(f"refusing non-pixel files on round Modal Volume: {bad}")
+    if set(remote_files) != expected_names:
+        raise RuntimeError(
+            f"round Modal Volume inventory mismatch: missing={sorted(expected_names - set(remote_files))}, "
+            f"extra={sorted(set(remote_files) - expected_names)}"
+        )
+
+
+def _log_fetch(conn, event_type: str, *, filename: str | None = None, draw_id: int | None = None,
+               detail: dict[str, Any] | None = None) -> None:
+    conn.execute(
+        "INSERT INTO datahive_fetch_log (event_type, filename, draw_id, detail) VALUES (%s, %s, %s, %s)",
+        (event_type, filename, draw_id, Json(detail or {})),
+    )
+
+
+def prepare_and_upload_round_volume(
+    conn,
+    client: DataHiveClient,
+    *,
+    campaign_id: str,
+    manifest: dict[str, Any],
+    round_ordinal: int,
+    seed_block: int,
+    seed_block_hash: str,
+    scratch_root: Path,
+    hmac_secret: str,
+    concurrency: int = 8,
+    date: str | None = None,
+    sample_size_override: int | None = None,
+    min_positives_override: int | None = None,
+    min_negatives_override: int | None = None,
+    modal_environment: str = "",
+    volume_backend: VolumeBackend | None = None,
+) -> PreparedRoundData:
+    """List, draw, fetch into tmpfs, strip metadata, upload label-free uint16 Volume, and store labels in Postgres."""
+    backend = volume_backend or ModalVolumeBackend(environment_name=modal_environment)
+    labels: list[str] = list(manifest["labels"])
+    data_pool = manifest.get("data_pool", {})
+    rounds_cfg = manifest.get("rounds", {})
+
+    sample_size = sample_size_override if sample_size_override is not None else int(rounds_cfg["round_sample_size"])
+    min_pos = min_positives_override if min_positives_override is not None else int(rounds_cfg["min_positives_per_label"])
+    min_neg = min_negatives_override if min_negatives_override is not None else int(rounds_cfg["min_negatives_per_label"])
+    countries = tuple(data_pool.get("countries") or ())
+    pos_cert = tuple(data_pool.get("positive_certainty") or ("definite", "probable"))
+
+    # 1. List unserved images from DataHive and record one fetch-log entry per HTTP page listed.
+    listing = client.list_all_files(date=date)
+    for page_idx in range(max(1, getattr(client, "last_list_pages", 1))):
+        _log_fetch(conn, "listed", detail={"count": len(listing), "page": page_idx + 1, "date": date, "mode": client.mode})
+
+    # 2. Load validator-side seen image hashes as duplicate backstop.
+    seen_hashes = {r["image_sha256"] for r in conn.execute("SELECT image_sha256 FROM seen_eval_images")}
+
+    # 3. Deterministic seeded stratified draw.
+    draw_seed = compute_draw_seed(seed_block_hash, campaign_id, round_ordinal)
+    selection: DrawSelection = select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=draw_seed,
+        sample_size=sample_size,
+        min_positives=min_pos,
+        min_negatives=min_neg,
+        positive_certainty=pos_cert,
+        countries=countries,
+        exclude_sha256s=seen_hashes,
+    )
+    if not selection.candidates:
+        raise RuntimeError(f"no eligible DataHive studies available for {campaign_id} round {round_ordinal}")
+
+    volume_name = f"radiant-round-{campaign_id}-r{round_ordinal}-{secrets.token_hex(4)}"
+    row = conn.execute(
+        """
+        INSERT INTO round_data_draws
+          (campaign_id, round_ordinal, seed_block, seed_block_hash, draw_seed, api_mode,
+           listing_json, listing_sha256, volume_name, volume_state, eligible_labels, skipped_labels)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)
+        RETURNING id
+        """,
+        (
+            campaign_id,
+            round_ordinal,
+            seed_block,
+            seed_block_hash,
+            selection.draw_seed,
+            client.mode,
+            Json(sorted(listing, key=lambda e: str(e["filename"]))),
+            selection.listing_sha256,
+            volume_name,
+            Json(list(selection.eligible_labels)),
+            Json(list(selection.skipped_labels)),
+        ),
+    ).fetchone()
+    draw_id = int(row["id"])
+
+    scratch_root = Path(scratch_root)
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    round_scratch = scratch_root / f"round-{draw_id}-{secrets.token_hex(4)}"
+    round_scratch.mkdir(parents=True, exist_ok=False)
+
+    staged_files: dict[str, Path] = {}
+    valid_items: list[dict[str, Any]] = []
+    invalid_files: list[dict[str, str]] = []
+    seen_in_round: set[str] = set()
+
+    try:
+        # 4. Download images in parallel into RAM tmpfs scratch & decode/strip to bare uint16 .npy.
+        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None]:
+            fname = str(cand.entry["filename"])
+            exp_sha = cand.entry.get("sha256") or None
+            c = client.clone()
+            try:
+                dl = c.download_image(fname, expected_sha256=exp_sha)
+                return cand, dl.data, dl.sha256, None
+            except (ChecksumMismatchError, DataHiveError) as exc:
+                return cand, None, None, str(exc)
+
+        with ThreadPoolExecutor(max_workers=min(max(1, concurrency), len(selection.candidates))) as pool:
+            results = list(pool.map(_download_one, selection.candidates))
+
+        for cand, raw_bytes, actual_sha, err in results:
+            fname = str(cand.entry["filename"])
+            if client.mode == "spec":
+                _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id)
+            if err or raw_bytes is None or actual_sha is None:
+                invalid_files.append({"filename": fname, "status": "invalid", "reason": (err or "download failed")[:180]})
+                continue
+            _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"bytes": len(raw_bytes)})
+
+            # Duplicate hash backstop (even if DataHive served an identical image under a new filename).
+            if actual_sha in seen_hashes or actual_sha in seen_in_round:
+                invalid_files.append({"filename": fname, "status": "invalid", "reason": "duplicate image sha256"})
+                continue
+
+            try:
+                pixels, npy_bytes = decode_strip_uint16(raw_bytes)
+            except InvalidImageError as exc:
+                invalid_files.append({"filename": fname, "status": "invalid", "reason": str(exc)[:180]})
+                continue
+
+            seen_in_round.add(actual_sha)
+            token = random_volume_token()
+            remote_name = f"{token}.npy"
+            local_path = round_scratch / remote_name
+            local_path.write_bytes(npy_bytes)
+            staged_files[remote_name] = local_path
+
+            valid_items.append({
+                "filename": fname,
+                "opaque_item_id": opaque_item_id(fname, hmac_secret),
+                "volume_token": token,
+                "image_sha256": actual_sha,
+                "pixel_sha256": hashlib.sha256(npy_bytes).hexdigest(),
+                "height": int(pixels.shape[0]),
+                "width": int(pixels.shape[1]),
+                "raw_bytes": len(raw_bytes),
+                "country": cand.entry.get("country"),
+                "study_date": cand.entry.get("date"),
+                "findings": cand.entry.get("findings", []),
+                "labels": cand.labels,
+            })
+
+        if not valid_items:
+            conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
+            raise RuntimeError(f"all {len(selection.candidates)} downloaded images were invalid for draw {draw_id}")
+
+        # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
+        expected_tokens = {it["volume_token"] for it in valid_items}
+        assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
+        remote_listing = backend.upload_files(volume_name, staged_files)
+        assert_volume_is_label_free(remote_listing, expected_tokens)
+
+        # 6. Persist true labels, findings, opaque IDs, and hashes ONLY in Postgres.
+        for idx, it in enumerate(valid_items):
+            conn.execute(
+                """
+                INSERT INTO round_data_items
+                  (draw_id, item_index, filename, opaque_item_id, volume_token, image_sha256,
+                   pixel_sha256, width, height, raw_bytes, country, study_date, findings_json, labels_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    draw_id,
+                    idx,
+                    it["filename"],
+                    it["opaque_item_id"],
+                    it["volume_token"],
+                    it["image_sha256"],
+                    it["pixel_sha256"],
+                    it["width"],
+                    it["height"],
+                    it["raw_bytes"],
+                    it["country"],
+                    it["study_date"],
+                    Json(it["findings"]),
+                    Json(it["labels"]),
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (image_sha256) DO NOTHING
+                """,
+                (it["image_sha256"], it["filename"], draw_id),
+            )
+
+        conn.execute("UPDATE round_data_draws SET volume_state = 'uploaded' WHERE id = %s", (draw_id,))
+
+        return PreparedRoundData(
+            draw_id=draw_id,
+            campaign_id=campaign_id,
+            round_ordinal=round_ordinal,
+            draw_seed=selection.draw_seed,
+            listing_sha256=selection.listing_sha256,
+            volume_name=volume_name,
+            volume_files=tuple(remote_listing),
+            item_count=len(valid_items),
+            invalid_files=tuple(invalid_files),
+            eligible_labels=selection.eligible_labels,
+            skipped_labels=selection.skipped_labels,
+            scratch_dir=round_scratch,
+        )
+    except Exception:
+        conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
+        try:
+            backend.delete_volume(volume_name)
+        except Exception:
+            pass
+        raise
+    finally:
+        # Always wipe local RAM/tmpfs scratch immediately once uploaded (or on error).
+        shutil.rmtree(round_scratch, ignore_errors=True)
+
+
+def teardown_round_volume(
+    conn,
+    draw_id: int,
+    *,
+    modal_environment: str = "",
+    volume_backend: VolumeBackend | None = None,
+) -> str:
+    """Delete the ephemeral per-round Modal Volume and record teardown in Postgres."""
+    backend = volume_backend or ModalVolumeBackend(environment_name=modal_environment)
+    row = conn.execute("SELECT volume_name FROM round_data_draws WHERE id = %s", (draw_id,)).fetchone()
+    if not row or not row["volume_name"]:
+        raise LookupError(f"round_data_draws id={draw_id} has no volume_name")
+    vol_name = str(row["volume_name"])
+    backend.delete_volume(vol_name)
+    conn.execute(
+        "UPDATE round_data_draws SET volume_state = 'deleted', torn_down_at = now() WHERE id = %s",
+        (draw_id,),
+    )
+    return vol_name
+
+
+def report_round_feedback(
+    conn,
+    client: DataHiveClient,
+    draw_id: int,
+    *,
+    status: str,
+    invalid_files: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
+) -> dict[str, Any]:
+    """Send POST /feedback for every served image in ``draw_id`` ('used' or 'unused') plus any invalid ones."""
+    if status not in ("used", "unused"):
+        raise ValueError("status must be 'used' or 'unused'")
+    rows = conn.execute(
+        "SELECT filename FROM round_data_items WHERE draw_id = %s ORDER BY item_index",
+        (draw_id,),
+    ).fetchall()
+    payload = [{"filename": r["filename"], "status": status} for r in rows]
+    payload.extend(dict(item) for item in invalid_files)
+    resp = client.post_feedback(payload)
+    conn.execute(
+        "UPDATE round_data_items SET feedback_status = %s WHERE draw_id = %s",
+        (status, draw_id),
+    )
+    _log_fetch(conn, "feedback", draw_id=draw_id, detail={"status": status, "count": len(payload)})
+    return resp

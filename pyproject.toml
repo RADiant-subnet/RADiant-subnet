@@ -24,12 +24,14 @@ sdk = [
     "huggingface_hub>=0.26",
     "modal>=1.4",
 ]
-# Validator services (api, seed, migrations). The Docker image installs this.
+# Validator services (api, seed, migrations, data fetch). The Docker image installs this.
 validator = [
     "psycopg[binary]>=3.2",
     "fastapi>=0.115",
     "uvicorn>=0.32",
     "boto3>=1.35",
+    "requests>=2.32",
+    "pillow>=10.4",
 ]
 # R0 feasibility probes. Each probe imports only what it needs, so a missing
 # extra blocks that one gate instead of the whole run.

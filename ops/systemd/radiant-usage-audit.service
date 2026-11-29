@@ -1,0 +1,31 @@
+[Unit]
+Description=RADiant Daily DataHive /usage Breach Audit
+Documentation=file:///opt/radiant/ops/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=radiant-worker
+Group=radiant-worker
+WorkingDirectory=/opt/radiant
+EnvironmentFile=/etc/radiant/round-worker.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/tmp
+ExecStart=/opt/radiant/.venv/bin/python -m data.usage_audit --hours 25
+
+# Service isolation (portable across regular VMs, bare-metal, and Confidential VMs)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077

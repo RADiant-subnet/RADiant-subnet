@@ -18,6 +18,11 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] Run the DataHive fetch-time and rate-limit probe against staging, sized for 3 rounds of 100 studies a day, then run full 100-study stratified rounds on staging.
 - [ ] Re-run the DataHive probe against production before launch.
 
+## R5 Live data fetch (Demo API + v1 stand-in)
+
+- [x] `scripts/r5_exit_gate.sh` passed on 29 Nov against live Demo API + v1 OpenAPI stand-in + real Neon Postgres (`0006_round_data`) + real ephemeral Modal Volume (verified label-free `uint16` `.npy` inventory & read-back, immediate scratch wipe, Volume teardown, `/feedback`, and `/usage` breach alert on planted rogue download/foreign IP).
+- [ ] R6: install `radiant-usage-audit.service` / `radiant-usage-audit.timer` alongside `radiant-round-worker.service` in `ops/install_systemd.sh` and wire `round-worker.env` with `DATAHIVE_API_*`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, and `RADIANT_VALIDATOR_EGRESS_IP`.
+
 ## R4.5 Production VM (Hippius CVM), Neon DB & systemd E2E
 
 - [x] Provision a Hippius AMD SEV-SNP Confidential VM via the Hippius Compute API (`https://api.hippius.com/api`) and verify hardware attestation (`GET /api/compute/vms/{id}/attestation/` — `hipc-1580-314e1fd3`, `verdict: "attested"`), keeping `ops/install_systemd.sh` and `ops/systemd/` portable to regular VMs and bare-metal.

@@ -1,0 +1,224 @@
+"""DataHive API v1 client (docs/datahive-api-v1.openapi.yaml) with Demo API compatibility.
+
+Supports two modes:
+  - ``spec``: full DataHive API v1 (staging, production, or the local v1 stand-in).
+  - ``demo``: older Demo API routes (GET /files, GET /metadata/{name}, GET /files/{name}),
+              normalized into v1-shaped FileEntry dicts.
+
+Never import or instantiate this module inside a Modal miner sandbox.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+import requests
+
+
+class DataHiveError(RuntimeError):
+    def __init__(self, status: int, body: str, retry_after: str | None = None) -> None:
+        self.status = status
+        self.body = body
+        self.retry_after = retry_after
+        super().__init__(f"DataHive HTTP {status}: {body[:250]}")
+
+
+class ChecksumMismatchError(RuntimeError):
+    """Downloaded image bytes did not match the SHA-256 reported by DataHive."""
+
+
+@dataclass(frozen=True)
+class DownloadedImage:
+    filename: str
+    data: bytes
+    sha256: str
+    expected_sha256: str | None
+    link_s: float
+    download_s: float
+
+
+class DataHiveClient:
+    """Thread-safe-capable HTTP client for DataHive API v1 (+ demo mode)."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        mode: str = "spec",
+        timeout_s: float = 60.0,
+        max_retries: int = 3,
+        session: requests.Session | None = None,
+    ) -> None:
+        if not base_url:
+            raise ValueError("DataHive base_url is required")
+        if mode not in ("spec", "demo"):
+            raise ValueError(f"mode must be 'spec' or 'demo', got {mode!r}")
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.mode = mode
+        self.timeout_s = timeout_s
+        self.max_retries = max_retries
+        self.last_list_pages = 0
+        self._session = session or requests.Session()
+        self._session.headers["x-api-key"] = api_key
+
+    def clone(self) -> "DataHiveClient":
+        """Independent requests.Session for worker threads (avoids sharing one Session across threads)."""
+        return DataHiveClient(
+            self.base_url,
+            self.api_key,
+            mode=self.mode,
+            timeout_s=self.timeout_s,
+            max_retries=self.max_retries,
+        )
+
+    def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None,
+                 json_body: dict[str, Any] | None = None) -> requests.Response:
+        url = f"{self.base_url}{path}"
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+        for attempt in range(self.max_retries + 1):
+            r = self._session.request(
+                method, url, params=clean_params or None, json=json_body, timeout=self.timeout_s
+            )
+            if r.status_code == 429 or r.status_code >= 500:
+                if attempt < self.max_retries:
+                    retry_after = r.headers.get("Retry-After")
+                    delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (0.5 * (2**attempt))
+                    time.sleep(min(delay, 30.0))
+                    continue
+            if r.status_code >= 400:
+                raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
+            return r
+        raise AssertionError("unreachable")
+
+    def list_files(
+        self,
+        *,
+        date: str | None = None,
+        condition: str | None = None,
+        country: str | None = None,
+        page: int = 1,
+        page_size: int = 500,
+    ) -> dict[str, Any]:
+        if self.mode == "demo":
+            body = self._request("GET", "/files").json()
+            raw = body if isinstance(body, list) else body.get("files", [])
+            names = sorted(f if isinstance(f, str) else f["filename"] for f in raw)
+
+            def _fetch_meta(name: str) -> dict[str, Any]:
+                c = self.clone()
+                meta = c.get_metadata(name)
+                return {
+                    "filename": name,
+                    "date": meta.get("date", "2026-01-01"),
+                    "country": meta.get("country", "ZZ"),
+                    "sex": meta.get("sex", "U"),
+                    "size_bytes": meta.get("size_bytes", 0),
+                    "sha256": meta.get("sha256", ""),
+                    "findings": meta.get("findings", []),
+                }
+
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(names)))) as pool:
+                entries = list(pool.map(_fetch_meta, names))
+            if condition:
+                cl = condition.strip().lower()
+                entries = [
+                    e for e in entries
+                    if any(str(f.get("condition", "")).strip().lower() == cl for f in e.get("findings", []))
+                ]
+            if country:
+                entries = [e for e in entries if e.get("country") == country]
+            if date:
+                entries = [e for e in entries if e.get("date") == date]
+            return {"page": 1, "page_size": len(entries), "total": len(entries), "files": entries}
+
+        return self._request(
+            "GET",
+            "/files",
+            params={"date": date, "condition": condition, "country": country, "page": page, "page_size": page_size},
+        ).json()
+
+    def list_all_files(
+        self,
+        *,
+        date: str | None = None,
+        condition: str | None = None,
+        country: str | None = None,
+        page_size: int = 500,
+    ) -> list[dict[str, Any]]:
+        """Fetch all pages of unserved files, sorted deterministically by filename."""
+        out: list[dict[str, Any]] = []
+        page = 1
+        pages = 0
+        while True:
+            body = self.list_files(date=date, condition=condition, country=country, page=page, page_size=page_size)
+            pages += 1
+            files = body.get("files", [])
+            out.extend(files)
+            if self.mode == "demo" or not files or len(out) >= int(body.get("total", len(out))):
+                break
+            page += 1
+        self.last_list_pages = pages
+        out.sort(key=lambda e: str(e["filename"]))
+        return out
+
+    def get_file_url(self, filename: str) -> dict[str, Any]:
+        if self.mode == "demo":
+            raise NotImplementedError("demo mode serves PNG bytes directly on GET /files/{filename}")
+        return self._request("GET", f"/files/{filename}/url").json()
+
+    def download_image(self, filename: str, *, expected_sha256: str | None = None) -> DownloadedImage:
+        """Download raw PNG bytes and verify SHA-256 when known."""
+        if self.mode == "demo":
+            t0 = time.monotonic()
+            r = self._request("GET", f"/files/{filename}")
+            dl_s = time.monotonic() - t0
+            data = r.content
+            actual = hashlib.sha256(data).hexdigest()
+            if expected_sha256 and actual != expected_sha256:
+                raise ChecksumMismatchError(f"{filename}: sha256 {actual} != expected {expected_sha256}")
+            return DownloadedImage(filename, data, actual, expected_sha256, 0.0, dl_s)
+
+        t0 = time.monotonic()
+        link = self.get_file_url(filename)
+        link_s = time.monotonic() - t0
+        exp = link.get("sha256") or expected_sha256
+        t1 = time.monotonic()
+        # Presigned download links must be fetched without x-api-key (spec p. 3).
+        r = requests.get(link["url"], timeout=self.timeout_s)
+        dl_s = time.monotonic() - t1
+        if r.status_code >= 400:
+            raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
+        data = r.content
+        actual = hashlib.sha256(data).hexdigest()
+        if exp and actual != exp:
+            raise ChecksumMismatchError(f"{filename}: sha256 {actual} != expected {exp}")
+        return DownloadedImage(filename, data, actual, exp, link_s, dl_s)
+
+    def get_metadata(self, filename: str) -> dict[str, Any]:
+        return self._request("GET", f"/metadata/{filename}").json()
+
+    def list_dates(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/dates").json()
+
+    def get_usage(self, *, from_ts: str | None = None, to_ts: str | None = None) -> dict[str, Any]:
+        if self.mode == "demo":
+            raise NotImplementedError("demo API does not expose /usage")
+        return self._request("GET", "/usage", params={"from": from_ts, "to": to_ts}).json()
+
+    def post_feedback(self, files: list[dict[str, Any]]) -> dict[str, Any]:
+        if not files:
+            return {"accepted": 0}
+        if self.mode == "demo":
+            return {"accepted": 0}
+        return self._request("POST", "/feedback", json_body={"files": files}).json()
+
+    def reset(self) -> dict[str, Any]:
+        if self.mode == "demo":
+            return {"reset": True}
+        return self._request("POST", "/reset").json()
