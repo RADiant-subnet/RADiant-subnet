@@ -1,4 +1,4 @@
-"""``submit``: upload, pay and commit one validated solution (Pareton's fee order).
+"""``submit``: upload, pay and commit one validated solution.
 
 1. The receipt must match this zip, the campaign's current manifest and the
    SDK version, and be under 24 hours old (checked before anything else).

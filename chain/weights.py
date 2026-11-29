@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Mapping
 
 logger = logging.getLogger("radiant.chain.weights")
@@ -18,7 +19,7 @@ def validate_weight_vector(weights: Mapping[int | str, float]) -> dict[int, floa
         w = float(raw_w)
         if uid < 0:
             raise ValueError(f"negative UID: {uid}")
-        if w < 0 or w > 1.000001:
+        if not math.isfinite(w) or w < 0 or w > 1.000001:
             raise ValueError(f"weight out of [0, 1] for UID {uid}: {w}")
         if w > 0:
             parsed[uid] = w
@@ -38,28 +39,33 @@ def submit_weights_on_chain(
     subtensor: Any = None,
     wallet: Any = None,
 ) -> tuple[bool, str]:
-    """Submit normalised weights via Bittensor's ``Subtensor.set_weights``."""
+    """Submit normalised weights via Bittensor 11.x ``bt.SetWeights`` (auto-handles commit-reveal)."""
+    import bittensor as bt
+
     clean = validate_weight_vector(weights)
     uids = list(clean.keys())
     vals = [clean[u] for u in uids]
 
-    if subtensor is None or wallet is None:
-        import bittensor as bt
+    owned_subtensor = subtensor is None
+    if subtensor is None:
+        subtensor = bt.Subtensor(network=network)
+    if wallet is None:
+        wallet = bt.Wallet(name=wallet_name, hotkey=wallet_hotkey)
 
-        subtensor = subtensor or bt.Subtensor(network=network)
-        wallet = wallet or bt.Wallet(name=wallet_name, hotkey=wallet_hotkey)
+    try:
+        intent = bt.SetWeights(netuid=netuid, uids=uids, weights=vals)
+        res = subtensor.execute(intent, wallet)
+    finally:
+        if owned_subtensor and hasattr(subtensor, "close"):
+            try:
+                subtensor.close()
+            except Exception:
+                pass
 
-    res = subtensor.set_weights(
-        wallet=wallet,
-        netuid=netuid,
-        uids=uids,
-        weights=vals,
-        wait_for_inclusion=True,
-    )
     if isinstance(res, tuple):
         ok, msg = bool(res[0]), str(res[1])
     else:
         ok = bool(getattr(res, "success", res))
-        msg = str(getattr(res, "message", getattr(res, "extrinsic_id", "")))
+        msg = str(getattr(res, "extrinsic_id", None) or getattr(res, "message", ""))
     logger.info("set_weights netuid=%d uids=%s ok=%s msg=%s", netuid, uids, ok, msg)
     return ok, msg

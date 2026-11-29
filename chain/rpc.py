@@ -1,4 +1,4 @@
-"""Bittensor RPC helpers (bittensor 11.x SDK), ported from Pareton chain/rpc.py at 9745a76.
+"""Bittensor RPC helpers (bittensor 11.x SDK).
 
 11.x split the SDK: sync low-level client (`bt.Subtensor`: block info, extrinsic
 submit) and async graph reads (`bittensor.metagraph.fetch` / `fetch_commitments`

@@ -1,6 +1,6 @@
 """Hotkey-signed, expiring authorization for one immutable solution upload.
 
-Ported from Pareton storage/upload_auth.py. The miner signs the canonical
+Hotkey-signed upload authorization. The miner signs the canonical
 fields with its hotkey; the API verifies with the public key only, then
 presigns one PUT. Replays hit the same upload UUID and checksum, and the
 store's If-None-Match makes them idempotent, so no nonce table is needed.

@@ -33,10 +33,17 @@ def _seed_block_and_hash(s: config.Settings) -> tuple[int, str]:
     from chain.rpc import fetch_finalized_block_hash
 
     sub = bt.Subtensor(network=s.network)
-    current = int(sub.block)
-    seed_block = max(1, current - 2)
-    block_hash = fetch_finalized_block_hash(sub, seed_block, finality_depth=1, attempts=3, delay_s=5.0)
-    return seed_block, block_hash
+    try:
+        current = int(sub.block)
+        seed_block = max(1, current - 2)
+        block_hash = fetch_finalized_block_hash(sub, seed_block, finality_depth=1, attempts=3, delay_s=5.0)
+        return seed_block, block_hash
+    finally:
+        if hasattr(sub, "close"):
+            try:
+                sub.close()
+            except Exception:
+                pass
 
 
 def run_once(s: config.Settings) -> list[dict]:

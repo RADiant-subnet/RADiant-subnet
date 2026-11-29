@@ -112,12 +112,13 @@ systemctl daemon-reload
 cat <<EOF
 
 Done. Next steps:
-  1. Edit ${ETC_DIR}/{admin,api,watcher,worker,caddy}.env with your Neon DB URLs,
-     Hippius S3 keys, Modal/HF tokens, and public API domain.
+  1. Edit ${ETC_DIR}/{admin,api,watcher,worker,round-worker,weights,caddy}.env with your
+     Neon DB URLs, Hippius S3 keys, Modal/HF/DataHive tokens, RADIANT_BURN_UID (owner UID),
+     and public API domain.
   2. Run database migrations & least-privilege SQL role setup (using Neon's DIRECT URL):
        sudo bash -c 'set -a; source ${ETC_DIR}/admin.env; set +a; \\
          cd ${INSTALL_DIR} && .venv/bin/python -m db.migrate'
   3. Seed and open a campaign (see ${INSTALL_DIR}/ops/README.md).
   4. Enable and start the services:
-       sudo systemctl enable --now radiant-api radiant-watcher radiant-worker caddy
+       sudo systemctl enable --now radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights radiant-usage-audit.timer caddy
 EOF

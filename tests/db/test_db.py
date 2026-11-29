@@ -28,12 +28,11 @@ def seed_out(capsys, *args):
 
 
 def test_migrations_apply_once_and_detect_edits(db_url, tmp_path):
-    assert mig.migrate(db_url) == ["0001_campaigns", "0002_submissions", "0003_upload_limits",
-                                   "0004_gates", "0005_hardening"]
+    assert mig.migrate(db_url) == ["0001_initial"]
     assert mig.migrate(db_url) == []
     edited = tmp_path / "m"
     shutil.copytree(mig.MIGRATIONS_DIR, edited)
-    (edited / "0001_campaigns.sql").write_text((edited / "0001_campaigns.sql").read_text() + "\n-- edit\n")
+    (edited / "0001_initial.sql").write_text((edited / "0001_initial.sql").read_text() + "\n-- edit\n")
     with pytest.raises(mig.MigrationError, match="changed"):
         mig.migrate(db_url, edited)
 

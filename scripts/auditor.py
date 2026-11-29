@@ -1,4 +1,4 @@
-"""Pareton-style auditor validator: copy the owner's weights unchanged every 360 blocks.
+"""Auditor validator: copy the owner's weights unchanged every 360 blocks.
 
     python -m scripts.auditor --api-url https://api.radiant.example --once --dry-run
     python -m scripts.auditor --api-url https://api.radiant.example --wallet-name val --wallet-hotkey default
@@ -120,10 +120,17 @@ def main(argv: list[str] | None = None) -> int:
         try:
             current_block: int | None = None
             if not args.once:
-                from chain.bittensor import connect_subtensor
+                import bittensor as bt
 
-                subtensor = connect_subtensor(args.network)
-                current_block = int(subtensor.get_current_block())
+                subtensor = bt.Subtensor(network=args.network)
+                try:
+                    current_block = int(subtensor.block)
+                finally:
+                    if hasattr(subtensor, "close"):
+                        try:
+                            subtensor.close()
+                        except Exception:
+                            pass
                 if last_block is not None and (current_block - last_block) < args.interval_blocks:
                     time.sleep(args.poll_s)
                     continue

@@ -4,6 +4,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 
 ## Before mainnet launch
 
+- [ ] **CRITICAL — Set `RADIANT_BURN_UID` to the actual owner validator UID:** `RADIANT_BURN_UID` currently defaults to `0` as a placeholder. Once the mainnet subnet slot is registered and the owner validator's actual UID is known, set `RADIANT_BURN_UID=<owner_uid>` in `/etc/radiant/weights.env` (and verify on `/v1/weights` before starting live emissions).
 - [ ] **Payment address for mainnet:** set `RADIANT_FEE_RECIPIENT` in the mainnet validator's `.env` to the mainnet owner coldkey, and add that address to `TRUSTED_FEE_RECIPIENTS["finney"]` in `radiant_sdk/submit.py` (empty today, so `submit` refuses to pay on finney). Release the SDK with it before the first mainnet campaign opens.
 - [ ] Point `DATAHIVE_API_BASE` from DataHive's staging API to its production API.
 - [ ] Make the production API domain the SDK's default `RADIANT_API_URL`.

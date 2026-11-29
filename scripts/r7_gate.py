@@ -16,7 +16,7 @@ Verifies every R7 requirement end-to-end against real services:
      - `GET /v1/campaigns/{id}/leader` returns the active leader with revealed pin metadata.
      - `GET /v1/campaigns/{id}/submissions/{sha256}/solution` returns presigned Hippius S3 GET URL
        (fetched & hash-verified) and `?raw=1` streams the verified stripped zip.
-  4. Pareton auditor (`scripts.auditor.run_once --dry-run`) fetches live `GET /v1/weights` and matches
+  4. Auditor (`scripts.auditor.run_once --dry-run`) fetches live `GET /v1/weights` and matches
      the owner validator's weight vector identically.
   5. `radiant-sdk prepare --from <sha256>` (`fork_revealed`) forks the revealed solution from the live API,
      verifies `code_sha256` & zero `.env`, and writes `.env.template` with the public HF pin repo/revision.
@@ -282,7 +282,7 @@ def main() -> int:
         else:
             raise RuntimeError("live FastAPI failed to become healthy")
 
-        # GET /v1/weights + Pareton auditor
+        # GET /v1/weights + auditor
         aud_res = auditor.run_once(
             api_url=base_http,
             network=s.network,

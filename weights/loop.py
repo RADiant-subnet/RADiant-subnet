@@ -26,12 +26,20 @@ def _current_block(s: config.Settings) -> int:
         return int(time.time())
     import bittensor as bt
 
-    return int(bt.Subtensor(network=s.network).block)
+    sub = bt.Subtensor(network=s.network)
+    try:
+        return int(sub.block)
+    finally:
+        if hasattr(sub, "close"):
+            try:
+                sub.close()
+            except Exception:
+                pass
 
 
 def run_once(s: config.Settings, *, block_override: int | None = None, dry_run: bool = False) -> dict:
     block = block_override if block_override is not None else _current_block(s)
-    with connect(s.require_database()) as conn:
+    with connect(s.require_database(), autocommit=True) as conn:
         vec = build_weight_vector(conn, current_block=block, burn_uid=s.burn_uid, persist=True)
         set_ok = False
         tx_msg = ""

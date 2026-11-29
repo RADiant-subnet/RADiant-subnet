@@ -1,4 +1,4 @@
-"""Locked Modal GPU/CPU pricing for deterministic round cost accounting (SN85 style).
+"""Locked Modal GPU/CPU pricing for deterministic round cost accounting.
 
 Cost uses the GPU actually observed inside the sandbox (normalised from
 ``torch.cuda.get_device_name(0)``) whenever available, falling back to the

@@ -1,4 +1,4 @@
-"""Round trigger, stale-round reaper, and leader lookup (SN10 round/create.py style)."""
+"""Round trigger, stale-round reaper, and leader lookup."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from campaign import store as campaign_store
 from .budget import can_start_round
 
 ROUND_LOCK_KEY = 0x5241_4452  # "RADR"
-STALE_HEARTBEAT_S = 1800  # 30 min (Pareton default)
+STALE_HEARTBEAT_S = 1800  # 30 min default
 
 
 @dataclass(frozen=True)

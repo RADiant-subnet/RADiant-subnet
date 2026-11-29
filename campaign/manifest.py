@@ -1,7 +1,7 @@
 """Campaign manifest: the pinned terms, their canonical form and hash.
 
 A manifest file (see campaign/fixtures/) holds the pinned terms plus three
-operational fields that are deliberately *outside* the hash, as in Pareton:
+operational fields that are deliberately *outside* the hash:
 
     title            display name
     submission_fee   the initial fee; later fees are block-effective history

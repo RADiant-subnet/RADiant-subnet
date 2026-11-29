@@ -6,51 +6,55 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 # The installable part is the miner SDK (radiant_sdk). The validator code in
-# this repo runs from source in the Docker image.
-dependencies = ["numpy>=1.26"]
+# this repo runs from source under systemd (production) or Docker (dev/CI).
+# All direct dependencies are pinned to exact tested versions so neither
+# `pip install 'radiant-subnet[sdk] @ ...'` nor validator deploys can pick up
+# silent breaking API updates.
+dependencies = ["numpy==2.5.5"]
 
 [project.scripts]
 radiant-sdk = "radiant_sdk.cli:main"
 
 [project.optional-dependencies]
-# Chain access (watcher, weights, and `radiant-sdk submit`). Same SDK
-# version Pareton runs, so the ported chain code behaves the same.
+# Chain access (watcher, round-worker, weights, auditor, and `radiant-sdk submit`).
 chain = ["bittensor==11.0.2"]
-# What `radiant-sdk validate` needs on a miner's machine.
+# What `radiant-sdk validate` and `submit` need on a miner's machine.
 sdk = [
     "bittensor==11.0.2",
-    "safetensors>=0.4",
-    "requests>=2.32",
-    "huggingface_hub>=0.26",
-    "modal>=1.4",
+    "safetensors==0.8.0",
+    "requests==2.34.2",
+    "huggingface-hub==2.5.0",
+    "modal==1.6.4",
 ]
-# Validator services (api, seed, migrations, data fetch). The Docker image installs this.
+# Validator services (api, watcher, worker, round-worker, weights, migrations, seed).
 validator = [
-    "psycopg[binary]>=3.2",
-    "fastapi>=0.115",
-    "uvicorn>=0.32",
-    "boto3>=1.35",
-    "requests>=2.32",
-    "pillow>=10.4",
+    "psycopg[binary]==3.3.9",
+    "fastapi==0.165.0",
+    "uvicorn==0.54.0",
+    "pydantic==2.14.4",
+    "boto3==1.44.12",
+    "botocore==1.44.12",
+    "requests==2.34.2",
+    "pillow==13.0.0",
 ]
-# R0 feasibility probes. Each probe imports only what it needs, so a missing
-# extra blocks that one gate instead of the whole run.
+# R0 feasibility probes.
 r0 = [
-    "boto3>=1.35",
-    "requests>=2.32",
-    "modal>=1.4",
-    "huggingface_hub>=0.26",
-    "numpy>=1.26",
-    "pillow>=10.4",
+    "boto3==1.44.12",
+    "botocore==1.44.12",
+    "requests==2.34.2",
+    "modal==1.6.4",
+    "huggingface-hub==2.5.0",
+    "numpy==2.5.5",
+    "pillow==13.0.0",
 ]
 r0-models = [
-    "torch>=2.4",
-    "torchvision>=0.19",
-    "torchxrayvision>=1.5",
-    "opencv-python-headless>=4.10",
-    "scikit-learn>=1.5",
+    "torch==2.15.0",
+    "torchvision==0.29.2",
+    "torchxrayvision==1.5.7",
+    "opencv-python-headless==5.1.0.95",
+    "scikit-learn==1.9.1",
 ]
-dev = ["pytest>=8.3", "moto[server]>=5.0", "httpx>=0.27"]
+dev = ["pytest==9.2.0", "moto[server]==5.2.6", "httpx==0.29.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,7 +1,7 @@
-"""Reveal policy, deliberately outside manifest_hash (as Pareton's patch_visibility).
+"""Reveal policy, deliberately outside manifest_hash.
 
 RADiant reveals every evaluated submission, so the default is
-``public_after_reveal`` with Pareton's 48 h delay. A campaign may add a fast
+``public_after_reveal`` with a 48 h delay. A campaign may add a fast
 reveal: when a round's leader has quality Q below
 ``fast_reveal_quality_threshold``, every entry scored in that round uses the
 shorter ``fast_reveal_delay_s`` instead (decided 26 Nov).

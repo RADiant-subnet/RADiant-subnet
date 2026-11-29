@@ -27,7 +27,7 @@ class InfraUnavailable(Exception):
 
 
 # Infrastructure, never a miner fault. In rounds and in g8 qualification these
-# make an entry infra_failed: not scored, requeued once (as Pareton), and only
+# make an entry infra_failed: not scored, requeued once, and only
 # a second one is terminal. Anything after the harness's start marker is the
 # miner's (crash, timeout, bad output).
 GPU_UNAVAILABLE = "GPU_UNAVAILABLE"

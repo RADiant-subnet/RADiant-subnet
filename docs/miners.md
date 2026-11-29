@@ -99,3 +99,32 @@ Every rejection has a stable code, and the validator gives the same one
 (`radiant_sdk/reasons.py`). `GPU_UNAVAILABLE` (exit status 4) is not your
 solution: Modal had no free GPU of the type you chose. Retry, wait longer
 with `--gpu-wait`, or pick another GPU the campaign allows.
+
+## Reveals, Leaderboard & Forking
+
+Every evaluated submission (winner or loser) is revealed after its first
+completed round settles:
+
+- **Standard reveal delay:** 48 hours (`visibility.reveal_delay_s`), unless the
+  campaign sets `visibility.mode = "private"`.
+- **Fast reveal:** if the round's leader scored below the campaign's
+  `fast_reveal_quality_threshold`, every submission scored in that round uses
+  the shorter `fast_reveal_delay_s` instead.
+- **What is revealed:** your stripped code zip (with `.env` removed and verified
+  against your committed `code_sha256`) is published to the public storage
+  prefix, and your validator-pinned Hugging Face weights repo is switched from
+  private to public. Once revealed, a submission stays public permanently.
+
+Inspect the active leader, check reveal status, or fork any revealed solution:
+
+```bash
+# Current campaign leader & latest subnet weights
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/leader"
+curl -s "$RADIANT_API_URL/v1/weights"
+
+# Check reveal status & presigned download URL for a submission
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/submissions/sha256:<hash>/solution"
+
+# Fork a revealed solution into a clean directory with a pre-filled .env.template
+radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --api-url "$RADIANT_API_URL" --out my-fork
+```

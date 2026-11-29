@@ -1,7 +1,7 @@
 """Offline Modal sandbox on L4 and L40S: isolation, observed GPU, model load.
 
-Ported from vidaio's scripts/competition_modal_phase0_probe.py and extended to
-GPUs and a timed model load. Per GPU it builds one image that bakes the
+Modal sandbox feasibility probe for offline GPUs and timed model loads.
+Per GPU it builds one image that bakes the
 torchxrayvision DenseNet-121 weights in at build time (network on), then runs
 a sandbox with block_network=True and no secrets that:
 

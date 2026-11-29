@@ -2,7 +2,7 @@
 
 The parent (``build_image``) runs ``python -m build.modal_image SPEC.json``
 and kills its whole process group when ``modal_build_timeout_s`` passes, so a
-hostile build can't run on past its deadline (vidaio's lesson: an in-process
+hostile build can't run on past its deadline (an in-process
 build can't be stopped). The child builds the image the SDK builds for
 ``validate`` (same layers, same base), with the code minus .env and the
 weights from g5, and prints ``RADIANT_IMAGE_ID <id>``. Its whole output is

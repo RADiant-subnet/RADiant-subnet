@@ -1,4 +1,4 @@
-"""Presigned solution uploads and bounded fetches (Pareton storage/s3.py, for zips).
+"""Presigned solution uploads and bounded fetches for solution zips.
 
 The API presigns a PUT that pins the zip's sha256 (x-amz-checksum-sha256) and
 If-None-Match: *, under a key that names the campaign and hotkey. The watcher

@@ -1,6 +1,6 @@
 """Verify the submission-fee transfer referenced by a solution commitment.
 
-Ported unchanged in substance from Pareton chain/payment.py (commit 9745a76).
+On-chain TAO transfer verification for submission fee proofs.
 
 A miner pays the fee as a normal coldkey-signed transfer and puts the
 payment's `(block, extrinsic_index)` in the commitment. Everything here works

@@ -1,4 +1,4 @@
-"""Compute per-campaign decaying leader emissions and burn residual (Pareton SN10 style).
+"""Compute per-campaign decaying leader emissions and burn residual.
 
 Rules:
   - Only ``open`` campaigns pay emissions; draft, closed, and archived pay nobody.
@@ -25,7 +25,7 @@ from round.create import current_leader
 
 
 def linear_decay_share(emission_rule: Mapping[str, Any], blocks_held: int) -> float:
-    """Pareton linear_decay: linearly from start_weight down to floor_weight over decay_blocks."""
+    """Linear decay from start_weight down to floor_weight over decay_blocks."""
     name = emission_rule.get("name", "linear_decay")
     if name != "linear_decay":
         raise ValueError(f"unsupported emission rule: {name!r}")

@@ -1,1 +1,1 @@
-"""Isolated Modal execution helpers and locked hardware pricing (ported from SN85)."""
+"""Isolated Modal execution helpers and locked hardware pricing."""

@@ -8,7 +8,7 @@
 An infrastructure failure (no GPU within SANDBOX_GPU_WAIT_S, a Modal or
 storage error, a validator bug) is never scored or rejected. The submission
 goes back to pending once; a second infrastructure failure is terminal until
-an operator requeues it (as Pareton's infra_failed).
+an operator requeues it.
 
 Every external effect goes through ``Deps``, so the pipeline runs the same
 in tests (fakes) and in the worker (Modal, Hugging Face, the bucket).

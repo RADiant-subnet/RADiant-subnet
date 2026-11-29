@@ -1,1 +1,1 @@
-"""Chain access: commitments, fee proofs, RPC helpers (ported from Pareton)."""
+"""Chain access: commitments, fee proofs, RPC helpers, and weight submission."""

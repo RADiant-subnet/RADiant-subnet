@@ -1,4 +1,4 @@
-"""Unit tests for R7: emissions/weights, Pareton auditor, reveal engine, HF visibility, and SDK fork."""
+"""Unit tests for R7: emissions/weights, auditor, reveal engine, HF visibility, and SDK fork."""
 
 from __future__ import annotations
 
@@ -278,6 +278,40 @@ def test_validate_weight_vector_and_auditor() -> None:
     assert res["set_on_chain"] is True
     assert res["message"] == "0xabc"
     assert submitted == [{0: 0.92, 7: 0.08}]
+
+
+def test_submit_weights_on_chain_uses_bt_set_weights_intent() -> None:
+    from chain.weights import submit_weights_on_chain
+
+    executed: list[Any] = []
+
+    class _FakeResult:
+        success = True
+        extrinsic_id = "8549001-2"
+
+    class _FakeSubtensor:
+        def execute(self, intent: Any, wallet: Any) -> _FakeResult:
+            executed.append((intent, wallet))
+            return _FakeResult()
+
+    ok, msg = submit_weights_on_chain(
+        network="test",
+        netuid=292,
+        wallet_name="w",
+        wallet_hotkey="hk",
+        weights={0: 0.9, 7: 0.1},
+        subtensor=_FakeSubtensor(),
+        wallet="fake-wallet",
+    )
+    assert ok is True
+    assert msg == "8549001-2"
+    assert len(executed) == 1
+    intent, wallet = executed[0]
+    assert type(intent).__name__ == "SetWeights"
+    assert intent.netuid == 292
+    assert intent.uids == [0, 7]
+    assert intent.weights == pytest.approx([0.9, 0.1])
+    assert wallet == "fake-wallet"
 
 
 # ── 2. Reveal engine & HF visibility tests ──────────────────────────────────

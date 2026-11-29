@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R7 Exit Gate: emissions (linear_decay + burn), Pareton auditor, reveal sweep
+# R7 Exit Gate: emissions (linear_decay + burn), auditor, reveal sweep
 # (Hippius S3 public publish + real HF private->public pin switch + permanence),
 # live API (/v1/weights, /leader, /solution), and `radiant-sdk prepare --from`.
 #

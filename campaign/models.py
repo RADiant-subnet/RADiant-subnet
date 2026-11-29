@@ -368,7 +368,7 @@ EMISSION_KEYS = {"name", "start_weight", "floor_weight", "decay_blocks"}
 
 
 def validate_emission_rule(value: Any) -> dict[str, Any]:
-    """Pareton's linear_decay, defaults start 0.10, floor 0.02, 201,600 blocks."""
+    """Validate linear_decay emission rule (defaults: start 0.10, floor 0.02, 201,600 blocks)."""
     v = _section(value, "emission_rule", EMISSION_KEYS)
     name = v.get("name", "linear_decay")
     if name not in EMISSION_RULE_NAMES:

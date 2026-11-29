@@ -1,6 +1,6 @@
 """Turn on-chain solution commitments into queued submissions, exactly once.
 
-Ported from Pareton chain/watcher.py and adapted to solution zips. For each
+On-chain commitment scanner for solution zips. For each
 registered hotkey's latest RADiant commitment, in chain order:
 
 1. the campaign exists and is open

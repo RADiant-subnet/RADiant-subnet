@@ -10,7 +10,7 @@ Positional pipe format within 384 bytes:
 * ``object_key`` is the key in the validator's bucket that the API presigned:
   ``<prefix>/private/campaigns/<campaign>/solutions/<hotkey>/<upload_uuid>.zip``.
   The hotkey in it must be the committing hotkey (locator ownership).
-* The fee proof is the transfer's ``(block, extrinsic index)``, as Pareton.
+* The fee proof is the transfer's ``(block, extrinsic index)``.
 
 Finney's CommitmentInfo allows three 128-byte Raw fields, so the encoded
 string must fit in 384 bytes. Only the latest commitment per hotkey counts.

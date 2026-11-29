@@ -1,6 +1,6 @@
 """Exact campaign fees and block-effective, append-only fee history.
 
-Ported from Pareton's campaign/fees.py. Amounts are decimal strings in TAO,
+Campaign fee validation and history. Amounts are decimal strings in TAO,
 never floats, and must resolve to a whole RAO. The fee sits outside
 manifest_hash: changing it appends a history entry effective from a block,
 and the watcher (R3) checks each payment against the fee at the payment's

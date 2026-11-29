@@ -1,4 +1,4 @@
-"""Environment-driven settings, in one place (SN10 style).
+"""Environment-driven settings, in one place.
 
 Every service reads its settings here. Values come from the process
 environment (docker-compose passes each service only the variables it

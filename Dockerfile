@@ -20,12 +20,17 @@ COPY api ./api
 COPY build ./build
 COPY campaign ./campaign
 COPY chain ./chain
+COPY data ./data
 COPY db ./db
 COPY gate ./gate
 COPY radiant_sdk ./radiant_sdk
+COPY round ./round
+COPY sandbox ./sandbox
+COPY scripts ./scripts
 COPY storage ./storage
+COPY weights ./weights
 COPY worker ./worker
 
-RUN useradd --system --uid 10001 --no-create-home radiant && mkdir -p /scratch && chown radiant /scratch
+RUN useradd --system --uid 10001 --no-create-home radiant && mkdir -p /scratch /round-scratch && chown radiant /scratch /round-scratch
 USER radiant
 ENV HOME=/tmp

@@ -1,7 +1,7 @@
 """Gate g4: reject solution code that hides what it does (rule set ``radiant-v1``).
 
-Adapted from Pareton's gate/obfuscation.py (deterministic, same answer every
-time) for whole solution files rather than patch lines. It doesn't try to
+Deterministic static obfuscation scan for whole solution files (same answer
+every time). It doesn't try to
 prove code honest; it refuses the constructs that make code hard to review
 or that build behaviour at runtime: executing strings, decoding payloads,
 reflection with computed names, loading native code, and text aimed at

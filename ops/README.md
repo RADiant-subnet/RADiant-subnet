@@ -7,21 +7,25 @@
 | **Production / Testnet VM** | **Neon Postgres** (managed) | **Hippius S3** | Native **`systemd`** + **Caddy** (`ops/systemd/`) |
 | **Local dev & CI** | Local Postgres 17 (`docker-compose.yml`) | Local MinIO (`docker-compose.yml`) | `docker compose` |
 
-The `ops/systemd/` deployment is portable across **any Linux VM with `systemd`** — regular cloud VMs (Hetzner, AWS, GCP, etc.), bare-metal servers, and Confidential CPU VMs (AMD SEV-SNP / Intel TDX). No Docker daemon, local Postgres, MinIO, or Adminer is required on the production host.
+The `ops/systemd/` deployment is portable across **any Linux VM with `systemd`** — Hippius AMD SEV-SNP Confidential VMs, regular cloud VMs (Hetzner, AWS, GCP, etc.), and bare-metal servers. No Docker daemon, local Postgres, MinIO, or Adminer is required on the production host.
+
+For architecture, secret boundaries, auditor setup, and operator CLIs, see [docs/validators.md](../docs/validators.md).
 
 ---
 
 ## 1. Provision Neon Postgres (Production DB)
 
 1. Create a Neon project and database (e.g. `neondb`).
-2. **Do NOT create the service roles via the Neon Console or Neon API** — Neon automatically grants `neon_superuser` to Console/API-created roles, which bypasses table-level `GRANT`/`REVOKE`. Instead, generate four passwords (`openssl rand -hex 24`), put them in `/etc/radiant/admin.env` (`RADIANT_DB_{API,WATCHER,WORKER,READONLY}_PASSWORD`), and let `python -m db.migrate` create them as true least-privilege SQL roles (`NOSUPERUSER NOCREATEDB NOCREATEROLE`):
-   - `radiant_api` — Intake API (`api.env`)
+2. **Do NOT create the service roles via the Neon Console or Neon API** — Neon automatically grants `neon_superuser` to Console/API-created roles, which bypasses table-level `GRANT`/`REVOKE`. Instead, generate six passwords (`openssl rand -hex 24`), put them in `/etc/radiant/admin.env`, and let `python -m db.migrate` create them as true least-privilege SQL roles (`NOSUPERUSER NOCREATEDB NOCREATEROLE`):
+   - `radiant_api` — Intake & public API (`api.env`)
    - `radiant_watcher` — Chain watcher (`watcher.env`)
-   - `radiant_worker` — Gate worker (`worker.env`)
+   - `radiant_worker` — Gate & reveal worker (`worker.env`)
+   - `radiant_round_worker` — Round worker & daily `/usage` audit (`round-worker.env`)
+   - `radiant_weights` — Emissions & `set_weights` loop (`weights.env`)
    - `radiant_readonly` — Read-only operator inspection (`psql`)
 3. Note the two Neon hostnames for your branch:
    - **Direct (unpooled):** `ep-xxxx.<region>.aws.neon.tech` — **required** for `admin.env` (`python -m db.migrate` uses session-level `pg_advisory_lock` and refuses pooled URLs).
-   - **Pooled (`-pooler.`):** `ep-xxxx-pooler.<region>.aws.neon.tech` — recommended for `api.env`, `watcher.env`, and `worker.env` (`db/connection.py` automatically sets `prepare_threshold=None` for `-pooler.` URLs so psycopg3 works cleanly with Neon's PgBouncer transaction pooler). Direct URLs also work for runtime services.
+   - **Pooled (`-pooler.`):** `ep-xxxx-pooler.<region>.aws.neon.tech` — recommended for all five runtime services (`db/connection.py` automatically sets `prepare_threshold=None` for `-pooler.` URLs so psycopg3 works cleanly with Neon's PgBouncer transaction pooler).
 
 > **Security check built into `db.migrate`:** `db.migrate` refuses any service/readonly role that holds `rolsuper` or `neon_superuser` membership. (`--grants-only` remains available for other managed Postgres providers that lack `CREATEROLE` and provide non-privileged pre-created roles.)
 
@@ -30,12 +34,12 @@ The `ops/systemd/` deployment is portable across **any Linux VM with `systemd`**
 ## 2. Prepare the Linux Host
 
 Install prerequisites on any modern Linux distro (Ubuntu 24.04 / Debian 12+ / RHEL / etc.):
-- `python3` (>= 3.12)
+- `python3` (3.12)
 - [`uv`](https://docs.astral.sh/uv/)
 - [`caddy`](https://caddyserver.com/docs/install) (with ports `80/tcp` and `443/tcp` open to the internet)
 - `rsync` (recommended for clean upgrades)
 
-Ensure DNS for your API domain (e.g. `api.radiant.example`) points to the host's public IP before starting Caddy.
+Ensure DNS for your API domain (e.g. `api.radiant.example`) points to the host's public IP before starting Caddy. Share the host's static egress IP with DataHive for API key & presigned URL allowlisting.
 
 ---
 
@@ -48,34 +52,38 @@ sudo ./ops/install_systemd.sh
 ```
 
 What this does (idempotently — safe to re-run on upgrades):
-- Creates isolated system users: `radiant-api`, `radiant-watcher`, `radiant-worker`.
+- Creates isolated system users: `radiant-api`, `radiant-watcher`, `radiant-worker`, `radiant-round-worker`, `radiant-weights`.
 - Syncs code into `/opt/radiant` and installs locked dependencies (`uv sync --frozen --extra validator --extra chain --extra sdk`).
-- Creates `/var/lib/radiant/scratch` (`0750`, owned by `radiant-worker`) and `/etc/radiant` (`0700`, owned by `root:root`).
-- Copies missing templates into `/etc/radiant/{admin,api,watcher,worker,caddy}.env` (`0600 root:root`). Existing `.env` files are never overwritten.
-- Installs `radiant-{api,watcher,worker}.service`, `/etc/caddy/Caddyfile`, and `/etc/systemd/system/caddy.service.d/override.conf`, then runs `systemctl daemon-reload`.
+- Creates `/var/lib/radiant/scratch` (`0750`, `radiant-worker`), `/var/lib/radiant/round-scratch` (`0750`, `radiant-round-worker`), `/var/lib/radiant/weights` (`0700`, `radiant-weights`), and `/etc/radiant` (`0700`, `root:root`).
+- Copies missing templates into `/etc/radiant/{admin,api,watcher,worker,round-worker,weights,caddy}.env` (`0600 root:root`). Existing `.env` files are never overwritten.
+- Installs `radiant-{api,watcher,worker,round-worker,weights}.service`, `radiant-usage-audit.{service,timer}`, `/etc/caddy/Caddyfile`, and `/etc/systemd/system/caddy.service.d/override.conf`, then runs `systemctl daemon-reload`.
 
-Fill in secrets in each `/etc/radiant/*.env` file:
-- `/etc/radiant/admin.env` — Neon **direct** URL (`neondb_owner`), `RADIANT_FEE_RECIPIENT`, Hippius S3 keys. Never loaded by daemons.
-- `/etc/radiant/api.env` — Neon URL (`radiant_api`), Hippius S3 keys. **No** Modal, HF, DataHive, or wallet keys.
-- `/etc/radiant/watcher.env` — Neon URL (`radiant_watcher`), Hippius S3 keys, fee-exempt hotkeys.
-- `/etc/radiant/worker.env` — Neon URL (`radiant_worker`), Hippius S3 keys, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `HF_PIN_ORG`/`HF_PIN_TOKEN`.
+Fill in secrets in each `/etc/radiant/*.env` file (single-quote Neon URLs containing `&` so bash `source` never backgrounds them):
+- `/etc/radiant/admin.env` — Neon **direct** URL (`neondb_owner`), all six role passwords, `RADIANT_FEE_RECIPIENT`, Hippius S3 keys. Never loaded by daemons.
+- `/etc/radiant/api.env` — Neon pooled URL (`radiant_api`), Hippius S3 keys. **No** Modal, HF, DataHive, or wallet keys.
+- `/etc/radiant/watcher.env` — Neon pooled URL (`radiant_watcher`), Hippius S3 keys, fee-exempt hotkeys.
+- `/etc/radiant/worker.env` — Neon pooled URL (`radiant_worker`), Hippius S3 keys, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `HF_PIN_ORG`/`HF_PIN_TOKEN`.
+- `/etc/radiant/round-worker.env` — Neon pooled URL (`radiant_round_worker`), `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, `RADIANT_VALIDATOR_EGRESS_IP`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`.
+- `/etc/radiant/weights.env` — Neon pooled URL (`radiant_weights`), `RADIANT_BURN_UID` (**CRITICAL: set to the actual owner validator UID once the subnet slot is registered!**), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`. Place **only** the hotkey file (never a coldkey) under `/var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys/<hotkey>` owned by `radiant-weights:radiant-weights` (`0600`).
 - `/etc/radiant/caddy.env` — `RADIANT_API_SITE=<your-domain>` and `RADIANT_API_UPSTREAM=127.0.0.1:8000`.
 
 ---
 
 ## 4. Optional: RAM-Backed Scratch (`tmpfs`)
 
-By default `/var/lib/radiant/scratch` is an ordinary directory on disk, which works on any regular VM or bare-metal server.
+By default `/var/lib/radiant/scratch` and `/var/lib/radiant/round-scratch` are directories on disk, which works on any regular VM or bare-metal server.
 
-On **Confidential CPU VMs (AMD SEV-SNP / Intel TDX)** — or any VM with sufficient RAM where you want zero scratch data on persistent disk — mount `tmpfs` on `/var/lib/radiant/scratch` so miner zips, weights, and future DataHive evaluation images stay exclusively in (hardware-encrypted) RAM:
+On **Confidential CPU VMs (AMD SEV-SNP / Intel TDX)** — or any VM with sufficient RAM where you want zero miner zips, weights, or DataHive evaluation images touching persistent disk — mount `tmpfs` on both scratch directories so transient artifacts stay exclusively in (hardware-encrypted) RAM:
 
 ```bash
-# Add to /etc/fstab (adjust size to fit concurrent evaluations):
-echo 'tmpfs /var/lib/radiant/scratch tmpfs size=8G,mode=0750,uid=radiant-worker,gid=radiant-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
+# Add to /etc/fstab (adjust sizes to fit available RAM):
+echo 'tmpfs /var/lib/radiant/scratch tmpfs size=4G,mode=0750,uid=radiant-worker,gid=radiant-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
+echo 'tmpfs /var/lib/radiant/round-scratch tmpfs size=4G,mode=0750,uid=radiant-round-worker,gid=radiant-round-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
 sudo mount /var/lib/radiant/scratch
+sudo mount /var/lib/radiant/round-scratch
 ```
 
-The `radiant-worker.service` unit works identically with or without this mount.
+The systemd units work identically with or without these mounts.
 
 ---
 
@@ -103,10 +111,17 @@ sudo bash -c '
 '
 ```
 
-Enable and start all services:
+Enable and start all services and the daily `/usage` audit timer:
 
 ```bash
-sudo systemctl enable --now radiant-api radiant-watcher radiant-worker caddy
+sudo systemctl enable --now \
+  radiant-api \
+  radiant-watcher \
+  radiant-worker \
+  radiant-round-worker \
+  radiant-weights \
+  radiant-usage-audit.timer \
+  caddy
 ```
 
 Verify health:
@@ -122,8 +137,8 @@ curl -fsS "https://$(grep '^RADIANT_API_SITE=' /etc/radiant/caddy.env | cut -d= 
 
 ### Logs & Status
 ```bash
-sudo systemctl status radiant-api radiant-watcher radiant-worker caddy
-sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -f
+sudo systemctl status radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights radiant-usage-audit.timer caddy
+sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -u radiant-round-worker -u radiant-weights -f
 ```
 
 ### Upgrades
@@ -131,11 +146,11 @@ sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -f
 git pull
 sudo ./ops/install_systemd.sh
 sudo bash -c 'set -a; source /etc/radiant/admin.env; set +a; cd /opt/radiant && .venv/bin/python -m db.migrate'
-sudo systemctl restart radiant-api radiant-watcher radiant-worker
+sudo systemctl restart radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights
 ```
 
 ### Read-Only DB Inspection
 Use `psql` (or any SQL client over TLS) with the `radiant_readonly` Neon connection string — no Adminer container is needed in production.
 
 ### Backups
-Neon provides built-in point-in-time recovery (PITR) and branch snapshots. Before mainnet launch, pair Neon PITR with a scheduled off-Neon `pg_dump` to object storage (see `TODO.md`).
+Neon provides built-in point-in-time recovery (PITR) and branch snapshots. Before mainnet launch, pair Neon PITR with a scheduled off-Neon `pg_dump` to object storage and a documented restore drill (tracked in `TODO.md`).

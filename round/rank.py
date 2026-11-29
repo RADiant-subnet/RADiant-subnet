@@ -1,4 +1,4 @@
-"""Crown decision and void rules for a scored round (Pareton SN10 crown rule).
+"""Crown decision and void rules for a scored round.
 
 Rules:
   1. Leader ``infra_failed`` -> round is VOID (``void_leader_infra``); challengers

@@ -1,6 +1,6 @@
 """Hippius / Backblaze presigned PUT with checksum and If-None-Match.
 
-RADiant adopts Pareton's upload path: the API presigns a PUT that pins
+RADiant upload path probe: the API presigns a PUT that pins
 x-amz-checksum-sha256 (the zip's hash) and If-None-Match: * (no overwrite), and
 the miner PUTs the solution zip to it. This probe checks that each S3-compatible
 provider enforces both, using a throwaway key under r0-probe/ that it deletes.
@@ -87,7 +87,7 @@ def client_for(t: S3Target):
 
 def presign_put(client, bucket: str, key: str, body: bytes, expires: int,
                 content_length: int | None = None) -> tuple[str, dict[str, str]]:
-    """Pareton's presign parameters, plus a signed Content-Length (as RADiant's storage/s3.py)."""
+    """Presign parameters matching RADiant's storage/s3.py (checksum, If-None-Match, Content-Length)."""
     checksum = checksum_b64(body)
     params = {"Bucket": bucket, "Key": key, "ContentType": "application/zip", "ChecksumSHA256": checksum,
               "IfNoneMatch": "*"}
