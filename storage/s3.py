@@ -118,3 +118,33 @@ def put_object(s: config.Settings, key: str, data: bytes) -> None:
 
 def delete_object(s: config.Settings, key: str) -> None:
     client(s, timeout_s=30).delete_object(Bucket=s.s3_bucket, Key=key)
+
+
+def public_object_key_for(s: config.Settings, campaign_id: str, sha256: str) -> str:
+    """Public S3 object key for a revealed stripped code zip."""
+    import re
+
+    if not re.fullmatch(r"[a-z0-9-]{2,24}", campaign_id):
+        raise ValueError(f"invalid campaign_id for public key: {campaign_id!r}")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", sha256):
+        raise ValueError(f"invalid sha256 for public key: {sha256!r}")
+    digest = sha256.removeprefix("sha256:")
+    return f"{s.s3_prefix}/public/campaigns/{campaign_id}/solutions/{digest}.code.zip"
+
+
+def presign_get(
+    s: config.Settings,
+    key: str,
+    *,
+    expires_in: int = 300,
+    filename: str | None = None,
+) -> str:
+    """Generate a short-lived presigned GET URL for a revealed solution zip."""
+    params: dict[str, str] = {"Bucket": s.s3_bucket, "Key": key, "ResponseContentType": "application/zip"}
+    if filename:
+        params["ResponseContentDisposition"] = f'attachment; filename="{filename}"'
+    return client(s, presign=True).generate_presigned_url(
+        "get_object",
+        Params=params,
+        ExpiresIn=expires_in,
+    )

@@ -1,0 +1,39 @@
+[Unit]
+Description=RADiant Validator Weights Loop (linear decay emissions + on-chain set_weights)
+Documentation=file:///opt/radiant/ops/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=radiant-weights
+Group=radiant-weights
+WorkingDirectory=/opt/radiant
+EnvironmentFile=/etc/radiant/weights.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/var/lib/radiant/weights
+ExecStart=/opt/radiant/.venv/bin/python -m weights.loop
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=60
+
+# Service isolation (portable across Hippius CVMs, regular cloud VMs, and bare-metal)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/radiant/weights
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

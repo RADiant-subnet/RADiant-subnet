@@ -39,9 +39,30 @@ def _miner_env(path: str | None) -> None:
 
 
 def cmd_prepare(args) -> int:
-    from .packaging import prepare
+    from dataclasses import asdict
 
-    result = prepare(Path(args.src), Path(args.out))
+    from .packaging import fork_revealed, prepare
+    from .validate import _check_url
+
+    if args.from_sha256:
+        if not args.campaign:
+            raise ValueError("prepare --from requires --campaign <campaign_id>")
+        base = _check_url(args.api_url or os.environ.get("RADIANT_API_URL", ""))
+        short = args.from_sha256.removeprefix("sha256:")[:12]
+        out_dir = Path(args.out or args.src or f"fork-{short}")
+        forked = fork_revealed(
+            args.from_sha256,
+            args.campaign,
+            out_dir,
+            api_url=base,
+            force=args.force,
+        )
+        print(json.dumps(asdict(forked), indent=2))
+        return 0
+
+    if not args.src:
+        raise ValueError("prepare requires a source directory (or --from <sha256> --campaign <id>)")
+    result = prepare(Path(args.src), Path(args.out or "build"))
     print(json.dumps({"zip": result.zip_path, "sha256": result.sha256, "code_sha256": result.code_sha256,
                       "files": result.files, "skipped": result.skipped}, indent=2))
     return 0
@@ -120,9 +141,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--miner-env", help="miner settings file (default ./miner.env)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("prepare", help="clean solution directory -> deterministic solution.zip")
-    sp.add_argument("src")
-    sp.add_argument("--out", default="build")
+    sp = sub.add_parser("prepare", help="clean solution directory -> deterministic solution.zip (or --from <sha256> to fork)")
+    sp.add_argument("src", nargs="?", default=None)
+    sp.add_argument("--out", default=None)
+    sp.add_argument("--from", dest="from_sha256", default=None,
+                    help="fork a revealed submission sha256 into --out with pre-filled .env.template")
+    sp.add_argument("--campaign", default=None, help="campaign id (required with --from)")
+    sp.add_argument("--api-url", default=None, help="default: RADIANT_API_URL (used with --from)")
+    sp.add_argument("--force", action="store_true", help="overwrite non-empty --out when forking")
     sp.set_defaults(fn=cmd_prepare)
 
     sp = sub.add_parser("lock", help="requirements.in -> hash-locked requirements.lock for the sandbox")

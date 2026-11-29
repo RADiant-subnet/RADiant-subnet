@@ -20,6 +20,7 @@ logger = logging.getLogger("radiant.worker")
 
 def main(argv: list[str] | None = None) -> int:
     from storage import s3
+    from storage.visibility import sweep_reveals
     from worker.pipeline import drain, real_deps
     from worker.reaper import reap
 
@@ -34,13 +35,20 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with connect(s.require_database(), autocommit=True) as conn:
                 done = drain(conn, deps, s)
+                revealed = sweep_reveals(conn, s)
                 if time.monotonic() - last_reap > 3600 or args.once:
                     reap(conn, lambda key: s3.delete_object(s, key))
                     last_reap = time.monotonic()
             for sid, state in done:
                 logger.info("submission %d -> %s", sid, state)
+            for rev in revealed:
+                logger.info("submission %d -> revealed (%s)", rev.submission_id, rev.public_object_key)
             if args.once:
-                print(json.dumps([{"submission_id": i, "state": st} for i, st in done], indent=2))
+                print(json.dumps({
+                    "submissions": [{"submission_id": i, "state": st} for i, st in done],
+                    "revealed": [{"submission_id": r.submission_id, "public_object_key": r.public_object_key,
+                                  "pin_public": r.pin_public} for r in revealed],
+                }, indent=2))
                 return 0
         except Exception:
             logger.exception("worker cycle failed; retrying")

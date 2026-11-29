@@ -59,7 +59,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [x] Safetensors reference weights published under the RADiant org at `radiant-bittensor/densenet121-res224-all-safetensors@22f17963` and pinned in the reference miner.
 - [ ] R3: a public API domain behind Caddy for miners on other machines.
 - [ ] R3: point the app's `RADIANT_S3_*` at whichever store the storage probe passes (Hippius or MinIO); the R0 probe uses `R0_HIPPIUS_S3_*`.
-- [ ] R7: `radiant-sdk prepare --from <hash>` to fork a revealed solution.
+- [x] R7: `radiant-sdk prepare --from <hash>` to fork a revealed solution (`scripts/r7_exit_gate.sh` passed on 29 Nov against Neon 6-role RBAC, Hippius S3, real `radiant-bittensor` HF private→public reveal, live API, and `scripts/auditor.py`).
 - [ ] R8: verify Neon PITR retention plus scheduled off-Neon `pg_dump` backups to object storage and a restore drill in `ops/README.md`; the database holds fee history, leader history and round evidence.
 - [x] Production deployment runbook (`ops/README.md`, `ops/systemd/`, `ops/install_systemd.sh`) using Neon Postgres + Hippius S3 + portable `systemd` units (regular VM, bare-metal, or Confidential CPU VM); keep `docker-compose.yml` for local dev/CI.
 - [ ] R8: extend `ops/README.md` with DataHive, weights/wallet, and alerting sections as R5–R8 land, alongside `docs/miners.md`.

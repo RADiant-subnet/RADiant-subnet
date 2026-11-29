@@ -43,12 +43,20 @@ import psycopg
 from db import connection, migrate
 
 NEON_API_BASE = "https://console.neon.tech/api/v2"
-SERVICE_ROLES = ("radiant_api", "radiant_watcher", "radiant_worker", "radiant_round_worker", "radiant_readonly")
+SERVICE_ROLES = (
+    "radiant_api",
+    "radiant_watcher",
+    "radiant_worker",
+    "radiant_round_worker",
+    "radiant_weights",
+    "radiant_readonly",
+)
 ROLE_PASSWORD_ENV = {
     "radiant_api": "RADIANT_DB_API_PASSWORD",
     "radiant_watcher": "RADIANT_DB_WATCHER_PASSWORD",
     "radiant_worker": "RADIANT_DB_WORKER_PASSWORD",
     "radiant_round_worker": "RADIANT_DB_ROUND_WORKER_PASSWORD",
+    "radiant_weights": "RADIANT_DB_WEIGHTS_PASSWORD",
     "radiant_readonly": "RADIANT_DB_READONLY_PASSWORD",
 }
 
@@ -275,6 +283,7 @@ def run_neon_checks(
             "watcher": ("radiant_watcher", role_passwords["radiant_watcher"]),
             "worker": ("radiant_worker", role_passwords["radiant_worker"]),
             "round_worker": ("radiant_round_worker", role_passwords["radiant_round_worker"]),
+            "weights": ("radiant_weights", role_passwords["radiant_weights"]),
         },
     )
     log(f"    OK: applied={applied or 'none (up to date)'}, sql_roles={svc_roles + ['radiant_readonly']}")
@@ -348,6 +357,14 @@ def run_neon_checks(
         _expect_privilege_error(conn, "radiant_round_worker DELETE submissions", "DELETE FROM submissions WHERE id = -1")
         _expect_privilege_error(conn, "radiant_round_worker SELECT upload_authorizations", "SELECT count(*) FROM upload_authorizations")
     log("    OK: radiant_round_worker rounds/draws allowed, DELETE campaigns/submissions & upload_authorizations denied")
+
+    with connection.connect(role_urls["radiant_weights"]) as conn:
+        conn.execute("SELECT count(*) FROM weight_sets").fetchone()
+        conn.execute("SELECT count(*) FROM leader_history").fetchone()
+        _expect_privilege_error(conn, "radiant_weights DELETE campaigns", "DELETE FROM campaigns WHERE id = '__wt_probe'")
+        _expect_privilege_error(conn, "radiant_weights UPDATE submissions", "UPDATE submissions SET state = 'rejected' WHERE id = -1")
+        _expect_privilege_error(conn, "radiant_weights SELECT upload_authorizations", "SELECT count(*) FROM upload_authorizations")
+    log("    OK: radiant_weights weight_sets/leader_history allowed, DELETE campaigns / UPDATE submissions / upload_authorizations denied")
 
     return role_urls, {
         "applied_migrations": applied,
@@ -432,11 +449,13 @@ def main(argv: list[str] | None = None) -> int:
                     "NEON_WATCHER_DATABASE_URL": role_urls["radiant_watcher"],
                     "NEON_WORKER_DATABASE_URL": role_urls["radiant_worker"],
                     "NEON_ROUND_WORKER_DATABASE_URL": role_urls["radiant_round_worker"],
+                    "NEON_WEIGHTS_DATABASE_URL": role_urls["radiant_weights"],
                     "NEON_READONLY_DATABASE_URL": role_urls["radiant_readonly"],
                     "RADIANT_DB_API_PASSWORD": role_passwords["radiant_api"],
                     "RADIANT_DB_WATCHER_PASSWORD": role_passwords["radiant_watcher"],
                     "RADIANT_DB_WORKER_PASSWORD": role_passwords["radiant_worker"],
                     "RADIANT_DB_ROUND_WORKER_PASSWORD": role_passwords["radiant_round_worker"],
+                    "RADIANT_DB_WEIGHTS_PASSWORD": role_passwords["radiant_weights"],
                     "RADIANT_DB_READONLY_PASSWORD": role_passwords["radiant_readonly"],
                 },
             )

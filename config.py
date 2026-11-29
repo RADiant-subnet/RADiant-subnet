@@ -38,6 +38,8 @@ class Settings:
     worker_db_password: str
     round_worker_db_role: str
     round_worker_db_password: str
+    weights_db_role: str
+    weights_db_password: str
     # solution-zip bucket: MinIO locally, or Hippius / Backblaze by endpoint URL
     s3_endpoint_url: str
     s3_region: str
@@ -74,6 +76,11 @@ class Settings:
     # Hugging Face pins (R4; worker only)
     hf_pin_org: str
     hf_pin_token: str
+    # Emissions & weights (R7; weights service only)
+    burn_uid: int
+    weights_interval_blocks: int
+    validator_wallet_name: str
+    validator_wallet_hotkey: str
     # API
     api_host: str
     api_port: int
@@ -95,6 +102,8 @@ class Settings:
             worker_db_password=e.get("RADIANT_DB_WORKER_PASSWORD", ""),
             round_worker_db_role=e.get("RADIANT_DB_ROUND_WORKER_ROLE", "radiant_round_worker"),
             round_worker_db_password=e.get("RADIANT_DB_ROUND_WORKER_PASSWORD", ""),
+            weights_db_role=e.get("RADIANT_DB_WEIGHTS_ROLE", "radiant_weights"),
+            weights_db_password=e.get("RADIANT_DB_WEIGHTS_PASSWORD", ""),
             s3_endpoint_url=e.get("RADIANT_S3_ENDPOINT_URL", ""),
             s3_region=e.get("RADIANT_S3_REGION", "us-east-1"),
             s3_bucket=e.get("RADIANT_S3_BUCKET", "radiant-solutions"),
@@ -125,6 +134,10 @@ class Settings:
             modal_environment=e.get("RADIANT_MODAL_ENVIRONMENT", ""),
             hf_pin_org=e.get("HF_PIN_ORG", ""),
             hf_pin_token=e.get("HF_PIN_TOKEN", ""),
+            burn_uid=_int(e, "RADIANT_BURN_UID", 0),
+            weights_interval_blocks=_int(e, "RADIANT_WEIGHTS_INTERVAL_BLOCKS", 360),
+            validator_wallet_name=e.get("RADIANT_VALIDATOR_WALLET", ""),
+            validator_wallet_hotkey=e.get("RADIANT_VALIDATOR_HOTKEY", ""),
             api_host=e.get("RADIANT_API_HOST", "0.0.0.0"),
             api_port=_int(e, "RADIANT_API_PORT", 8000),
         )

@@ -196,3 +196,156 @@ def submission_logs(sha256: str, response: Response) -> dict[str, Any]:
     if not rows:
         raise HTTPException(404, "no logs for that submission")
     return {"sha256": sha256, "logs": [{"submission_id": r["id"], "kind": r["kind"], "body": r["body"]} for r in rows]}
+
+
+# ── emissions, leader, and reveal (R7) ──────────────────────────────────────
+
+@app.get("/v1/weights")
+def weights(response: Response) -> dict[str, Any]:
+    """Latest weight vector computed by the owner validator (copied by auditors)."""
+    from weights.build import latest_weight_set
+
+    response.headers["Cache-Control"] = "no-store"
+    with connect() as conn:
+        latest = latest_weight_set(conn)
+    if latest is None:
+        raise HTTPException(404, "no weight set computed yet")
+    return latest
+
+
+@app.get("/v1/campaigns/{campaign_id}/leader")
+def campaign_leader(campaign_id: str, response: Response) -> dict[str, Any]:
+    """Current crown holder for a campaign, or leader=null when vacant."""
+    from round.create import current_leader
+
+    response.headers["Cache-Control"] = "no-store"
+    with connect() as conn:
+        camp = store.get_campaign(conn, campaign_id)
+        if camp is None:
+            raise HTTPException(404, "no such campaign")
+        leader = current_leader(conn, campaign_id)
+        if leader is None:
+            return {"campaign_id": campaign_id, "leader": None}
+        sub = conn.execute(
+            """
+            SELECT id, sha256, code_sha256, revealed_at, pin_repo, pin_revision, pin_public
+            FROM submissions
+            WHERE id = %s
+            """,
+            (leader["submission_id"],),
+        ).fetchone()
+    revealed = bool(sub and sub["revealed_at"] is not None)
+    return {
+        "campaign_id": campaign_id,
+        "leader": {
+            "submission_id": int(leader["submission_id"]),
+            "hotkey": leader["hotkey"],
+            "round_id": leader["round_id"],
+            "event": leader["event"],
+            "won_at_block": int(leader["won_at_block"]),
+            "is_seed_leader": bool(leader["is_seed_leader"]),
+            "score": leader["score"],
+            "quality": leader["quality"],
+            "sha256": sub["sha256"] if sub else None,
+            "code_sha256": sub["code_sha256"] if sub else None,
+            "revealed": revealed,
+            "revealed_at": sub["revealed_at"].isoformat() if revealed else None,
+            "pin_repo": sub["pin_repo"] if revealed else None,
+            "pin_revision": sub["pin_revision"] if revealed else None,
+            "pin_public": bool(sub["pin_public"]) if revealed else False,
+        },
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/submissions/{sha256}/solution")
+def submission_solution(
+    campaign_id: str,
+    sha256: str,
+    response: Response,
+    raw: bool = False,
+) -> Any:
+    """Reveal status, presigned download, or raw verified stripped zip (when ?raw=1)."""
+    import config
+    from storage import s3
+    from storage.visibility import RevealIntegrityError, reveal_eligibility, verify_stripped_zip
+
+    response.headers["Cache-Control"] = "no-store"
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", sha256):
+        raise HTTPException(400, "expected sha256:<64 hex>")
+    with connect() as conn:
+        camp = store.get_campaign(conn, campaign_id)
+        if camp is None:
+            raise HTTPException(404, "no such campaign")
+        sub = conn.execute(
+            """
+            SELECT id FROM submissions
+            WHERE campaign_id = %s AND sha256 = %s
+            ORDER BY id DESC LIMIT 1
+            """,
+            (campaign_id, sha256),
+        ).fetchone()
+        if sub is None:
+            raise HTTPException(404, "no such submission in campaign")
+        elig = reveal_eligibility(conn, int(sub["id"]))
+        if elig is None:
+            raise HTTPException(404, "no such submission in campaign")
+        limits = (camp["manifest"] or {}).get("limits", {})
+        max_zip_mb = int(limits.get("max_solution_zip_mb", 64))
+        max_unzipped_mb = int(limits.get("max_solution_unzipped_mb", 256))
+
+    s = config.settings()
+    filename = f"{sha256.removeprefix('sha256:')[:16]}.code.zip"
+
+    if raw:
+        if not elig.already_revealed or not elig.public_object_key:
+            raise HTTPException(403, "solution is not revealed yet")
+        try:
+            data = s3.fetch_bounded(s, elig.public_object_key, max_zip_mb * 1_000_000)
+            verify_stripped_zip(
+                data,
+                elig.code_sha256,
+                max_zip_mb=max_zip_mb,
+                max_unzipped_mb=max_unzipped_mb,
+            )
+        except RevealIntegrityError as exc:
+            raise HTTPException(500, f"revealed artifact integrity check failed: {exc}") from None
+        except Exception:
+            raise HTTPException(503, "revealed solution storage unavailable") from None
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Radiant-Code-Sha256": elig.code_sha256,
+            },
+        )
+
+    download_url: str | None = None
+    if elig.already_revealed and elig.public_object_key:
+        try:
+            download_url = s3.presign_get(
+                s,
+                elig.public_object_key,
+                expires_in=s.presign_expires_s,
+                filename=filename,
+            )
+        except Exception:
+            download_url = None
+
+    return {
+        "submission_id": elig.submission_id,
+        "campaign_id": elig.campaign_id,
+        "sha256": elig.sha256,
+        "code_sha256": elig.code_sha256,
+        "revealed": elig.already_revealed,
+        "revealed_at": elig.revealed_at.isoformat() if elig.revealed_at else None,
+        "eligible_at": elig.eligible_at.isoformat() if elig.eligible_at else None,
+        "delay_s": elig.delay_s,
+        "fast_reveal": elig.fast_reveal,
+        "public_object_key": elig.public_object_key if elig.already_revealed else None,
+        "download_url": download_url,
+        "pin_repo": elig.pin_repo if elig.already_revealed else None,
+        "pin_revision": elig.pin_revision if elig.already_revealed else None,
+        "pin_public": elig.pin_public if elig.already_revealed else False,
+    }

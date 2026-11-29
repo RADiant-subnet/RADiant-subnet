@@ -173,6 +173,7 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("SELECT", "rounds", False),
         ("SELECT", "round_entries", False),
         ("SELECT", "leader_history", False),
+        ("SELECT", "weight_sets", False),
     ],
     "watcher": [
         ("SELECT", "campaigns", False),
@@ -193,6 +194,8 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("SELECT", "campaign_disqualifications", False),
         ("SELECT, DELETE", "upload_authorizations", False),
         ("SELECT, UPDATE", "intake_rejections", False),
+        ("SELECT", "rounds", False),
+        ("SELECT", "round_entries", False),
     ],
     "round_worker": [
         ("SELECT", "campaigns", False),
@@ -213,6 +216,17 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("USAGE, SELECT", "round_entries_id_seq", True),
         ("SELECT, INSERT", "leader_history", False),
         ("USAGE, SELECT", "leader_history_id_seq", True),
+    ],
+    "weights": [
+        ("SELECT", "campaigns", False),
+        ("SELECT", "submissions", False),
+        ("SELECT", "rounds", False),
+        ("SELECT", "round_entries", False),
+        ("SELECT", "leader_history", False),
+        ("SELECT", "registered_hotkeys", False),
+        ("SELECT", "campaign_disqualifications", False),
+        ("SELECT, INSERT, UPDATE", "weight_sets", False),
+        ("USAGE, SELECT", "weight_sets_id_seq", True),
     ],
 }
 
@@ -267,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             "watcher": (s.watcher_db_role, s.watcher_db_password),
             "worker": (s.worker_db_role, s.worker_db_password),
             "round_worker": (s.round_worker_db_role, s.round_worker_db_password),
+            "weights": (s.weights_db_role, s.weights_db_password),
         }, grants_only=args.grants_only)
     except MigrationError as exc:
         print(f"migrate: {exc}", file=sys.stderr)

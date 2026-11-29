@@ -89,3 +89,19 @@ def pin(weights_dir: Path, *, org: str, token: str, campaign_id: str, hotkey: st
             except Exception:
                 pass
         raise
+
+
+def make_public(repo: str, *, token: str, expected_revision: str | None = None) -> dict[str, str | bool]:
+    """Switch a pinned model repo from private to public and verify its visibility + revision (R7)."""
+    from huggingface_hub import HfApi
+
+    if not token:
+        raise RuntimeError("HF_PIN_TOKEN must be set to publish a pinned repo")
+    api = HfApi(token=token)
+    api.update_repo_settings(repo_id=repo, private=False, repo_type="model")
+    info = api.model_info(repo, revision=expected_revision or None)
+    if info.private:
+        raise RuntimeError(f"{repo} remained private after update_repo_settings")
+    if expected_revision and info.sha != expected_revision:
+        raise RuntimeError(f"{repo} revision mismatch: expected {expected_revision}, got {info.sha}")
+    return {"repo": repo, "private": False, "sha": str(info.sha or "")}
