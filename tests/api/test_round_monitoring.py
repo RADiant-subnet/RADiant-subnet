@@ -1,0 +1,265 @@
+"""Tests for round monitoring API routes and `radiant-sdk rounds` CLI formatting."""
+
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from api import server
+from radiant_sdk.cli import format_round_detail, format_rounds_list, main as sdk_main
+
+
+class _Cursor:
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self._rows = list(rows or [])
+
+    def fetchone(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+
+class _FakeApiConn:
+    def __init__(self) -> None:
+        self.t0 = datetime(2026, 11, 29, 21, 0, 0, tzinfo=timezone.utc)
+        self.campaign = {
+            "id": "testnet-cxr-01",
+            "title": "Testnet CXR",
+            "status": "open",
+            "manifest_version": 1,
+            "manifest": {"rounds": {"round_size": 5}},
+            "manifest_hash": "sha256:" + "1" * 64,
+            "submission_fee_history": [{"amount_tao": "0.01", "recipient": "5A", "effective_from_block": 0}],
+            "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 172800,
+                           "fast_reveal_quality_threshold": None, "fast_reveal_delay_s": None},
+            "opened_at_block": 100,
+            "created_at": self.t0,
+            "updated_at": self.t0,
+        }
+        self.round_row = {
+            "id": 12,
+            "campaign_id": "testnet-cxr-01",
+            "round_ordinal": 3,
+            "status": "completed",
+            "void_reason": None,
+            "seed_block": 8549100,
+            "leader_submission_id": 31,
+            "winner_submission_id": 42,
+            "leader_quality": 0.8421,
+            "overtaken": True,
+            "eligible_labels": ["fibrosis", "pneumonia"],
+            "skipped_labels": [],
+            "started_at": self.t0,
+            "heartbeat_at": self.t0,
+            "settled_at": self.t0,
+            "entry_count": 2,
+        }
+        self.entries = [
+            {
+                "entry_id": 201,
+                "round_id": 12,
+                "round_ordinal": 3,
+                "round_status": "completed",
+                "submission_id": 42,
+                "sha256": "sha256:" + "a" * 64,
+                "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
+                "role": "challenger",
+                "status": "scored",
+                "reason_code": None,
+                "gpu_requested": "T4",
+                "gpu_observed": "T4",
+                "host_load_s": 11.2,
+                "host_eval_s": 8.34,
+                "sandbox_wall_s": 19.54,
+                "cost_usd": 0.00444,
+                "quality_score": 0.8421,
+                "speed_score": 0.951,
+                "cost_score": 1.0,
+                "final_score": 0.8812,
+                "per_label_metrics": {
+                    "fibrosis": {"auroc": 0.88, "quality": 0.85},
+                    "pneumonia": {"auroc": 0.86, "quality": 0.83},
+                },
+                "failed_items": 0,
+                "completed_at": self.t0,
+                "campaign_id": "testnet-cxr-01",
+                "eligible_labels": ["fibrosis", "pneumonia"],
+                "skipped_labels": [],
+                "settled_at": self.t0,
+            },
+            {
+                "entry_id": 200,
+                "round_id": 12,
+                "round_ordinal": 3,
+                "round_status": "completed",
+                "submission_id": 31,
+                "sha256": "sha256:" + "b" * 64,
+                "hotkey": "5HK123456789012345678901234567890123456789012xyz",
+                "role": "leader",
+                "status": "scored",
+                "reason_code": None,
+                "gpu_requested": "L4",
+                "gpu_observed": "L4",
+                "host_load_s": 10.0,
+                "host_eval_s": 7.93,
+                "sandbox_wall_s": 17.93,
+                "cost_usd": 0.00617,
+                "quality_score": 0.8001,
+                "speed_score": 1.0,
+                "cost_score": 0.72,
+                "final_score": 0.8105,
+                "per_label_metrics": {"fibrosis": {"auroc": 0.82, "quality": 0.80}},
+                "failed_items": 0,
+                "completed_at": self.t0,
+                "campaign_id": "testnet-cxr-01",
+                "eligible_labels": ["fibrosis", "pneumonia"],
+                "skipped_labels": [],
+                "settled_at": self.t0,
+            },
+        ]
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()) -> _Cursor:
+        q = " ".join(query.split())
+        if "FROM campaigns WHERE id = %s" in q:
+            return _Cursor([self.campaign] if params[0] == "testnet-cxr-01" else [])
+        if "SELECT count(*) AS n FROM submissions WHERE campaign_id = %s AND state = 'queued'" in q:
+            return _Cursor([{"n": 2}])
+        if "FROM rounds r WHERE r.campaign_id = %s" in q:
+            return _Cursor([self.round_row])
+        if "FROM rounds WHERE campaign_id = %s ORDER BY round_ordinal DESC LIMIT 1" in q:
+            return _Cursor([self.round_row])
+        if "FROM rounds WHERE id = %s" in q:
+            return _Cursor([self.round_row] if params[0] == 12 else [])
+        if "FROM round_entries re JOIN submissions s ON s.id = re.submission_id WHERE re.round_id = %s" in q:
+            return _Cursor(self.entries if params[0] == 12 else [])
+        if "WHERE re.round_id = %s AND re.id = %s" in q:
+            hit = [e for e in self.entries if e["round_id"] == params[0] and e["entry_id"] == params[1]]
+            return _Cursor(hit)
+        if "FROM leader_history lh" in q:
+            return _Cursor([{
+                "id": 9,
+                "round_id": 12,
+                "submission_id": 42,
+                "sha256": "sha256:" + "a" * 64,
+                "hotkey": self.entries[0]["hotkey"],
+                "event": "overtaken",
+                "won_at_block": 8549100,
+                "is_seed_leader": False,
+                "score": 0.8812,
+                "quality": 0.8421,
+                "created_at": self.t0,
+            }])
+        if "FROM submissions s LEFT JOIN LATERAL" in q:
+            return _Cursor([{
+                "id": 42,
+                "hotkey": self.entries[0]["hotkey"],
+                "sha256": "sha256:" + "a" * 64,
+                "code_sha256": "sha256:" + "c" * 64,
+                "state": "scored",
+                "gpu": "T4",
+                "commit_block": 8549050,
+                "reason_code": None,
+                "revealed_at": None,
+                "created_at": self.t0,
+                "updated_at": self.t0,
+                "latest_round_id": 12,
+                "latest_score": 0.8812,
+                "latest_quality": 0.8421,
+            }])
+        if "FROM submissions WHERE sha256 = %s" in q:
+            return _Cursor([{
+                "id": 42,
+                "campaign_id": "testnet-cxr-01",
+                "hotkey": self.entries[0]["hotkey"],
+                "state": "scored",
+                "commit_block": 8549050,
+                "reason_code": None,
+                "reason_detail": None,
+                "pin_repo": "radiant-bittensor/rad-testnet-cxr-01-hk-s42",
+                "revealed_at": None,
+                "payment_block": 8549049,
+                "payment_tx": 3,
+            }] if params[0] == "sha256:" + "a" * 64 else [])
+        if "FROM round_entries re JOIN rounds rd ON rd.id = re.round_id WHERE re.submission_id = %s" in q:
+            return _Cursor([e for e in self.entries if e["submission_id"] == params[0]])
+        if "FROM submission_events" in q:
+            return _Cursor([{"state": "scored", "at": self.t0}])
+        if "FROM intake_rejections" in q:
+            return _Cursor([])
+        raise AssertionError(f"Unexpected SQL in _FakeApiConn: {q}")
+
+
+def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
+    fake_conn = _FakeApiConn()
+
+    @contextmanager
+    def _fake_connect(*_args, **_kwargs):
+        yield fake_conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    # 1. List rounds + queued count
+    r = client.get("/v1/campaigns/testnet-cxr-01/rounds")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "no-store"
+    list_body = r.json()
+    assert list_body["queued_challengers"] == 2
+    assert list_body["round_size"] == 5
+    assert list_body["rounds"][0]["round_id"] == 12
+    assert client.get("/v1/campaigns/missing/rounds").status_code == 404
+
+    # 2. Latest round & /v1/rounds/{id} — zero predictions_json or raw tokens
+    r_lat = client.get("/v1/campaigns/testnet-cxr-01/rounds/latest")
+    assert r_lat.status_code == 200
+    detail = r_lat.json()
+    assert detail == client.get("/v1/rounds/12").json()
+    assert len(detail["entries"]) == 2
+    assert detail["entries"][0]["final_score"] == 0.8812
+    for entry in detail["entries"]:
+        assert "predictions_json" not in entry
+        assert "volume_token" not in entry
+        assert "filename" not in entry
+    assert client.get("/v1/rounds/999").status_code == 404
+
+    # 3. Single entry report
+    r_rep = client.get("/v1/rounds/12/entries/201/report")
+    assert r_rep.status_code == 200
+    assert r_rep.json()["per_label_metrics"]["fibrosis"]["auroc"] == 0.88
+    assert client.get("/v1/rounds/12/entries/999/report").status_code == 404
+
+    # 4. Leader history & campaign submissions
+    r_lh = client.get("/v1/campaigns/testnet-cxr-01/leader-history")
+    assert r_lh.status_code == 200 and r_lh.json()["history"][0]["event"] == "overtaken"
+
+    r_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions?state=scored")
+    assert r_subs.status_code == 200 and r_subs.json()["submissions"][0]["latest_score"] == 0.8812
+
+    # 5. Enriched /v1/submissions/{sha256} includes round_entries scores
+    r_sub = client.get(f"/v1/submissions/sha256:{'a' * 64}")
+    assert r_sub.status_code == 200
+    sub_body = r_sub.json()["submissions"][0]
+    assert len(sub_body["round_entries"]) == 1
+    assert sub_body["round_entries"][0]["final_score"] == 0.8812
+
+    # 6. Terminal formatters & `radiant-sdk rounds` CLI
+    list_txt = format_rounds_list(list_body)
+    assert "Queued challengers: 2/5" in list_txt and "#3" in list_txt
+    detail_txt = format_round_detail(detail)
+    assert "*WINNER" in detail_txt and "fibrosis:auroc=0.880/q=0.850" in detail_txt
+
+    monkeypatch.setattr(
+        "radiant_sdk.submit._http",
+        lambda _method, url: detail if url.endswith("/rounds/latest") else list_body,
+    )
+    assert sdk_main(["rounds", "--campaign", "testnet-cxr-01", "--api-url", "http://127.0.0.1:8000"]) == 0
+    assert "Queued challengers: 2/5" in capsys.readouterr().out
+
+    assert sdk_main(["rounds", "--campaign", "testnet-cxr-01", "--round", "latest",
+                     "--api-url", "http://127.0.0.1:8000", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["round_id"] == 12

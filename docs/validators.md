@@ -81,9 +81,15 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | `GET /v1/campaigns` | Non-draft campaigns (`?include_drafts=1` for drafts) |
 | `GET /v1/campaigns/{id}` | Campaign manifest, `manifest_hash`, fee history, reveal policy |
 | `GET /v1/campaigns/{id}/leader` | Current crown holder (`pin_repo` exposed only after reveal) |
+| `GET /v1/campaigns/{id}/leader-history` | Crown timeline (`seeded`, `overtaken`, `defended`, `vacated`) |
+| `GET /v1/campaigns/{id}/submissions` | Submissions in a campaign (filterable by `?hotkey=` and `?state=`) |
+| `GET /v1/campaigns/{id}/rounds` | Recent rounds + current `queued_challengers` count |
+| `GET /v1/campaigns/{id}/rounds/latest` | Full scorecard for the campaign's most recent round |
+| `GET /v1/rounds/{round_id}` | Full scorecard for one round (sorted by final score; zero raw predictions) |
+| `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Detailed per-label metrics, timings, cost, and hardware for one entry |
 | `GET /v1/campaigns/{id}/submissions/{sha256}/solution` | Reveal schedule/status, presigned S3 download URL once revealed (`?raw=1` streams re-verified stripped zip) |
 | `POST /v1/uploads/solution` | Hotkey-signed presigned PUT for registered, non-disqualified hotkeys |
-| `GET /v1/submissions/{sha256}` | Submission state, events, and intake rejections |
+| `GET /v1/submissions/{sha256}` | Submission state, events, round scores, and intake rejections |
 | `GET /v1/submissions/{sha256}/logs` | Redacted `build` and `qualification` logs only (never round logs) |
 | `GET /v1/weights` | Latest owner weight vector and per-campaign emission breakdown |
 

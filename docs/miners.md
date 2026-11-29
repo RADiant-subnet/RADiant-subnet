@@ -115,11 +115,24 @@ completed round settles:
   prefix, and your validator-pinned Hugging Face weights repo is switched from
   private to public. Once revealed, a submission stays public permanently.
 
-Inspect the active leader, check reveal status, or fork any revealed solution:
+Inspect rounds, check your submission's scores, or fork any revealed solution:
 
 ```bash
-# Current campaign leader & latest subnet weights
+# Monitor recent rounds + queued challenger count
+radiant-sdk rounds --campaign testnet-cxr-01
+
+# Full per-round scorecard (Quality / Speed / Cost / Final / per-label AUROC)
+radiant-sdk rounds --campaign testnet-cxr-01 --round latest
+radiant-sdk rounds --campaign testnet-cxr-01 --round <round_id>
+
+# Submission status, gating events, and round scores
+radiant-sdk status sha256:<hash>
+
+# Raw JSON endpoints (also usable with curl)
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/rounds"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/rounds/latest"
 curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/leader"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/leader-history"
 curl -s "$RADIANT_API_URL/v1/weights"
 
 # Check reveal status & presigned download URL for a submission

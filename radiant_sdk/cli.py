@@ -1,10 +1,12 @@
-"""radiant-sdk: lock | prepare | validate | submit | status.
+"""radiant-sdk: lock | prepare | validate | submit | status | rounds.
 
     radiant-sdk lock requirements.in --out requirements.lock
     radiant-sdk prepare ./my-miner --out build
+    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --out my-fork
     radiant-sdk validate build/solution.zip --campaign testnet-cxr-01 [--api-url URL | --manifest FILE]
     radiant-sdk submit build/solution.zip --campaign testnet-cxr-01
     radiant-sdk status <sha256>
+    radiant-sdk rounds --campaign testnet-cxr-01 [--round latest|<id>]
 
 ``submit`` checks the validation receipt before it does anything else: it
 refuses to presign, upload or pay unless a passing receipt for this exact
@@ -120,6 +122,115 @@ def cmd_submit(args) -> int:
     return 0
 
 
+def _short_hk(hk: str | None) -> str:
+    if not hk:
+        return "-"
+    return f"{hk[:6]}...{hk[-4:]}" if len(hk) > 13 else hk
+
+
+def _fmt_num(val, fmt: str = ".4f", suffix: str = "") -> str:
+    if val is None:
+        return "-"
+    return f"{float(val):{fmt}}{suffix}"
+
+
+def format_rounds_list(payload: dict) -> str:
+    lines = [
+        f"Campaign: {payload['campaign_id']} | Queued challengers: {payload.get('queued_challengers', 0)}/{payload.get('round_size', '?')}",
+    ]
+    rounds = payload.get("rounds") or []
+    if not rounds:
+        lines.append("(no rounds yet)")
+        return "\n".join(lines)
+    lines.append(f"{'ROUND':<6} {'ID':<6} {'STATUS':<10} {'SEED_BLOCK':<11} {'ENTRIES':<8} {'LEADER_Q':<9} {'OVERTAKEN':<10} SETTLED_AT")
+    for r in rounds:
+        settled = r.get("settled_at") or "-"
+        extra = f" ({r['void_reason']})" if r.get("void_reason") else ""
+        lines.append(
+            f"#{r['round_ordinal']:<5} {r['round_id']:<6} {r['status']:<10} {r['seed_block']:<11} "
+            f"{r.get('entry_count', 0):<8} {_fmt_num(r.get('leader_quality')):<9} "
+            f"{'yes' if r.get('overtaken') else 'no':<10} {settled}{extra}"
+        )
+    return "\n".join(lines)
+
+
+def format_round_detail(payload: dict) -> str:
+    void_note = f" ({payload['void_reason']})" if payload.get("void_reason") else ""
+    lines = [
+        f"Round #{payload['round_ordinal']} (id={payload['round_id']}, campaign={payload['campaign_id']}) "
+        f"| status={payload['status']}{void_note} | seed_block={payload['seed_block']} "
+        f"| overtaken={'yes' if payload.get('overtaken') else 'no'}",
+    ]
+    elig = payload.get("eligible_labels") or []
+    skipped = payload.get("skipped_labels") or []
+    if elig:
+        lines.append(f"Eligible labels: {', '.join(elig)}" + (f" | Skipped: {', '.join(skipped)}" if skipped else ""))
+    entries = payload.get("entries") or []
+    if not entries:
+        lines.append("(no entries)")
+        return "\n".join(lines)
+    winner_id = payload.get("winner_submission_id")
+    lines.append(
+        f"{'RANK':<5} {'ROLE':<11} {'SUB':<6} {'HOTKEY':<14} {'STATUS':<13} "
+        f"{'FINAL':<8} {'QUALITY':<8} {'SPEED':<8} {'COST':<8} {'GPU':<6} {'EVAL_S':<8} COST_USD"
+    )
+    for idx, e in enumerate(entries, start=1):
+        tags = []
+        if winner_id is not None and e["submission_id"] == winner_id:
+            tags.append("*WINNER")
+        if e.get("reason_code"):
+            tags.append(f"({e['reason_code']})")
+        tag_str = ("  " + " ".join(tags)) if tags else ""
+        cost_str = f"${float(e['cost_usd']):.5f}" if e.get("cost_usd") is not None else "-"
+        lines.append(
+            f"{idx:<5} {e['role']:<11} #{e['submission_id']:<5} {_short_hk(e.get('hotkey')):<14} {e['status']:<13} "
+            f"{_fmt_num(e.get('final_score')):<8} {_fmt_num(e.get('quality_score')):<8} "
+            f"{_fmt_num(e.get('speed_score')):<8} {_fmt_num(e.get('cost_score')):<8} "
+            f"{(e.get('gpu_observed') or e.get('gpu_requested') or '-'):<6} "
+            f"{_fmt_num(e.get('host_eval_s'), '.2f', 's'):<8} {cost_str}{tag_str}"
+        )
+        plm = e.get("per_label_metrics") or {}
+        if plm:
+            parts = []
+            for lbl in sorted(plm):
+                m = plm[lbl]
+                if isinstance(m, dict):
+                    auroc = m.get("auroc")
+                    q = m.get("quality")
+                    parts.append(f"{lbl}:auroc={_fmt_num(auroc, '.3f')}/q={_fmt_num(q, '.3f')}")
+                else:
+                    parts.append(f"{lbl}={m}")
+            lines.append(f"      per-label: {', '.join(parts)}")
+    return "\n".join(lines)
+
+
+def cmd_rounds(args) -> int:
+    from .submit import _http
+    from .validate import _check_url
+
+    base = _check_url(args.api_url or os.environ.get("RADIANT_API_URL", ""))
+    try:
+        if args.round:
+            if args.round == "latest":
+                if not args.campaign:
+                    raise ValueError("--round latest requires --campaign <campaign_id>")
+                data = _http("GET", f"{base}/v1/campaigns/{args.campaign}/rounds/latest")
+            else:
+                if not args.round.isdigit():
+                    raise ValueError(f"--round must be 'latest' or a numeric round id, got {args.round!r}")
+                data = _http("GET", f"{base}/v1/rounds/{int(args.round)}")
+            print(json.dumps(data, indent=2) if args.json else format_round_detail(data))
+        else:
+            if not args.campaign:
+                raise ValueError("rounds requires --campaign <campaign_id> (or --round <round_id>)")
+            data = _http("GET", f"{base}/v1/campaigns/{args.campaign}/rounds?limit={int(args.limit)}")
+            print(json.dumps(data, indent=2) if args.json else format_rounds_list(data))
+    except ValueError as exc:
+        print(f"radiant-sdk rounds: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def cmd_status(args) -> int:
     from .submit import _http
     from .validate import _check_url
@@ -182,10 +293,18 @@ def main(argv: list[str] | None = None) -> int:
                             help="seconds to wait for Modal GPU capacity before giving up (default 900)")
         sp.set_defaults(fn=fn)
 
-    sp = sub.add_parser("status", help="submission state and gate log")
+    sp = sub.add_parser("status", help="submission state, gate log, and round scores")
     sp.add_argument("sha256")
     sp.add_argument("--api-url", default=None)
     sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("rounds", help="monitor campaign rounds and inspect per-round scorecards")
+    sp.add_argument("--campaign", default=None, help="campaign id (required for listing rounds or --round latest)")
+    sp.add_argument("--round", default=None, help="'latest' or numeric round id to show full scorecard")
+    sp.add_argument("--limit", type=int, default=20, help="number of recent rounds to list (default 20)")
+    sp.add_argument("--api-url", default=None, help="default: RADIANT_API_URL")
+    sp.add_argument("--json", action="store_true", help="print raw JSON instead of formatted tables")
+    sp.set_defaults(fn=cmd_rounds)
 
     args = p.parse_args(argv)
     _miner_env(args.miner_env)

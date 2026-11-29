@@ -163,13 +163,60 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
         raise HTTPException(400, "expected sha256:<64 hex>")
     with connect() as conn:
         subs = store.find_submissions(conn, sha256)
-        out = [{"submission_id": r["id"], "campaign_id": r["campaign_id"], "hotkey": r["hotkey"],
-                "state": r["state"], "commit_block": r["commit_block"],
-                "reason_code": r.get("reason_code"), "reason_detail": r.get("reason_detail"),
+        out = []
+        for r in subs:
+            entries = conn.execute(
+                """
+                SELECT re.id AS entry_id, re.round_id, rd.round_ordinal, rd.status AS round_status,
+                       re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+                       re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
+                       re.quality_score, re.speed_score, re.cost_score, re.final_score,
+                       re.per_label_metrics, re.failed_items, rd.settled_at
+                FROM round_entries re
+                JOIN rounds rd ON rd.id = re.round_id
+                WHERE re.submission_id = %s
+                ORDER BY rd.round_ordinal DESC, re.id DESC
+                """,
+                (r["id"],),
+            ).fetchall()
+            out.append({
+                "submission_id": r["id"],
+                "campaign_id": r["campaign_id"],
+                "hotkey": r["hotkey"],
+                "state": r["state"],
+                "commit_block": r["commit_block"],
+                "reason_code": r.get("reason_code"),
+                "reason_detail": r.get("reason_detail"),
                 "pin_repo": r.get("pin_repo"),
+                "revealed": r.get("revealed_at") is not None,
                 "payment": None if r["payment_block"] is None else f"{r['payment_block']}-{r['payment_tx']}",
-                "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])]}
-               for r in subs]
+                "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])],
+                "round_entries": [
+                    {
+                        "entry_id": int(e["entry_id"]),
+                        "round_id": int(e["round_id"]),
+                        "round_ordinal": int(e["round_ordinal"]),
+                        "round_status": e["round_status"],
+                        "role": e["role"],
+                        "status": e["status"],
+                        "reason_code": e["reason_code"],
+                        "gpu_requested": e["gpu_requested"],
+                        "gpu_observed": e["gpu_observed"],
+                        "host_load_s": e["host_load_s"],
+                        "host_eval_s": e["host_eval_s"],
+                        "sandbox_wall_s": e["sandbox_wall_s"],
+                        "cost_usd": e["cost_usd"],
+                        "quality_score": e["quality_score"],
+                        "speed_score": e["speed_score"],
+                        "cost_score": e["cost_score"],
+                        "final_score": e["final_score"],
+                        "per_label_metrics": e["per_label_metrics"] or {},
+                        "failed_items": int(e["failed_items"] or 0),
+                        "settled_at": e["settled_at"].isoformat() if e["settled_at"] else None,
+                    }
+                    for e in entries
+                ],
+            })
         rejected = [{"hotkey": r["hotkey"], "commit_block": r["commit_block"], "campaign_id": r["campaign_id"],
                      "reason": r["reason"], "last_seen": r["last_seen"].isoformat()}
                     for r in store.rejections_for(conn, sha256)]
@@ -348,4 +395,309 @@ def submission_solution(
         "pin_repo": elig.pin_repo if elig.already_revealed else None,
         "pin_revision": elig.pin_revision if elig.already_revealed else None,
         "pin_public": elig.pin_public if elig.already_revealed else False,
+    }
+
+
+# ── round monitoring & scorecards ───────────────────────────────────────────
+
+def _entry_public(row: dict[str, Any]) -> dict[str, Any]:
+    """Serialize one round_entry without raw predictions or internal dataset tokens."""
+    return {
+        "entry_id": int(row["entry_id"]),
+        "round_id": int(row["round_id"]),
+        "submission_id": int(row["submission_id"]),
+        "sha256": row["sha256"],
+        "hotkey": row["hotkey"],
+        "role": row["role"],
+        "status": row["status"],
+        "reason_code": row["reason_code"],
+        "gpu_requested": row["gpu_requested"],
+        "gpu_observed": row["gpu_observed"],
+        "host_load_s": row["host_load_s"],
+        "host_eval_s": row["host_eval_s"],
+        "sandbox_wall_s": row["sandbox_wall_s"],
+        "cost_usd": row["cost_usd"],
+        "quality_score": row["quality_score"],
+        "speed_score": row["speed_score"],
+        "cost_score": row["cost_score"],
+        "final_score": row["final_score"],
+        "per_label_metrics": row["per_label_metrics"] or {},
+        "failed_items": int(row["failed_items"] or 0),
+        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
+    }
+
+
+def _round_detail_payload(conn, r_row: dict[str, Any]) -> dict[str, Any]:
+    entries = conn.execute(
+        """
+        SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
+               re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+               re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
+               re.quality_score, re.speed_score, re.cost_score, re.final_score,
+               re.per_label_metrics, re.failed_items, re.completed_at
+        FROM round_entries re
+        JOIN submissions s ON s.id = re.submission_id
+        WHERE re.round_id = %s
+        ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
+        """,
+        (r_row["id"],),
+    ).fetchall()
+    return {
+        "round_id": int(r_row["id"]),
+        "campaign_id": r_row["campaign_id"],
+        "round_ordinal": int(r_row["round_ordinal"]),
+        "status": r_row["status"],
+        "void_reason": r_row["void_reason"],
+        "seed_block": int(r_row["seed_block"]),
+        "leader_submission_id": r_row["leader_submission_id"],
+        "winner_submission_id": r_row["winner_submission_id"],
+        "leader_quality": r_row["leader_quality"],
+        "overtaken": bool(r_row["overtaken"]),
+        "eligible_labels": list(r_row["eligible_labels"] or []),
+        "skipped_labels": list(r_row["skipped_labels"] or []),
+        "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
+        "heartbeat_at": r_row["heartbeat_at"].isoformat() if r_row["heartbeat_at"] else None,
+        "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
+        "entries": [_entry_public(e) for e in entries],
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/submissions")
+def campaign_submissions(
+    campaign_id: str,
+    response: Response,
+    hotkey: str | None = None,
+    state: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List submissions in a campaign (newest first), filterable by hotkey or state."""
+    response.headers["Cache-Control"] = "no-store"
+    lim = max(1, min(limit, 200))
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        clauses = ["s.campaign_id = %s"]
+        params: list[Any] = [campaign_id]
+        if hotkey:
+            clauses.append("s.hotkey = %s")
+            params.append(hotkey)
+        if state:
+            clauses.append("s.state = %s")
+            params.append(state)
+        params.append(lim)
+        rows = conn.execute(
+            f"""
+            SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu,
+                   s.commit_block, s.reason_code, s.revealed_at, s.created_at, s.updated_at,
+                   le.round_id AS latest_round_id, le.final_score AS latest_score,
+                   le.quality_score AS latest_quality
+            FROM submissions s
+            LEFT JOIN LATERAL (
+                SELECT re.round_id, re.final_score, re.quality_score
+                FROM round_entries re
+                WHERE re.submission_id = s.id
+                ORDER BY re.id DESC
+                LIMIT 1
+            ) le ON true
+            WHERE {' AND '.join(clauses)}
+            ORDER BY s.id DESC
+            LIMIT %s
+            """,
+            tuple(params),
+        ).fetchall()
+    return {
+        "campaign_id": campaign_id,
+        "submissions": [
+            {
+                "submission_id": int(r["id"]),
+                "hotkey": r["hotkey"],
+                "sha256": r["sha256"],
+                "code_sha256": r["code_sha256"],
+                "state": r["state"],
+                "gpu": r["gpu"],
+                "commit_block": int(r["commit_block"]),
+                "reason_code": r["reason_code"],
+                "revealed": r["revealed_at"] is not None,
+                "latest_round_id": r["latest_round_id"],
+                "latest_score": r["latest_score"],
+                "latest_quality": r["latest_quality"],
+                "created_at": r["created_at"].isoformat(),
+                "updated_at": r["updated_at"].isoformat(),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/rounds")
+def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> dict[str, Any]:
+    """List rounds for a campaign (newest first) along with queued challenger count."""
+    response.headers["Cache-Control"] = "no-store"
+    lim = max(1, min(limit, 100))
+    with connect() as conn:
+        camp = store.get_campaign(conn, campaign_id)
+        if camp is None:
+            raise HTTPException(404, "no such campaign")
+        queued_row = conn.execute(
+            "SELECT count(*) AS n FROM submissions WHERE campaign_id = %s AND state = 'queued'",
+            (campaign_id,),
+        ).fetchone()
+        rows = conn.execute(
+            """
+            SELECT r.id, r.campaign_id, r.round_ordinal, r.status, r.void_reason, r.seed_block,
+                   r.leader_submission_id, r.winner_submission_id, r.leader_quality, r.overtaken,
+                   r.eligible_labels, r.skipped_labels, r.started_at, r.heartbeat_at, r.settled_at,
+                   (SELECT count(*) FROM round_entries re WHERE re.round_id = r.id) AS entry_count
+            FROM rounds r
+            WHERE r.campaign_id = %s
+            ORDER BY r.round_ordinal DESC
+            LIMIT %s
+            """,
+            (campaign_id, lim),
+        ).fetchall()
+    rounds_cfg = (camp["manifest"] or {}).get("rounds", {})
+    return {
+        "campaign_id": campaign_id,
+        "round_size": int(rounds_cfg.get("round_size", 5)),
+        "queued_challengers": int(queued_row["n"]) if queued_row else 0,
+        "rounds": [
+            {
+                "round_id": int(r["id"]),
+                "round_ordinal": int(r["round_ordinal"]),
+                "status": r["status"],
+                "void_reason": r["void_reason"],
+                "seed_block": int(r["seed_block"]),
+                "leader_submission_id": r["leader_submission_id"],
+                "winner_submission_id": r["winner_submission_id"],
+                "leader_quality": r["leader_quality"],
+                "overtaken": bool(r["overtaken"]),
+                "eligible_labels": list(r["eligible_labels"] or []),
+                "skipped_labels": list(r["skipped_labels"] or []),
+                "entry_count": int(r["entry_count"] or 0),
+                "started_at": r["started_at"].isoformat() if r["started_at"] else None,
+                "heartbeat_at": r["heartbeat_at"].isoformat() if r["heartbeat_at"] else None,
+                "settled_at": r["settled_at"].isoformat() if r["settled_at"] else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/rounds/latest")
+def campaign_latest_round(campaign_id: str, response: Response) -> dict[str, Any]:
+    """Full scorecard for a campaign's most recent round."""
+    response.headers["Cache-Control"] = "no-store"
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        r_row = conn.execute(
+            """
+            SELECT id, campaign_id, round_ordinal, status, void_reason, seed_block,
+                   leader_submission_id, winner_submission_id, leader_quality, overtaken,
+                   eligible_labels, skipped_labels, started_at, heartbeat_at, settled_at
+            FROM rounds
+            WHERE campaign_id = %s
+            ORDER BY round_ordinal DESC
+            LIMIT 1
+            """,
+            (campaign_id,),
+        ).fetchone()
+        if r_row is None:
+            raise HTTPException(404, "no rounds yet for this campaign")
+        return _round_detail_payload(conn, r_row)
+
+
+@app.get("/v1/rounds/{round_id}")
+def round_detail(round_id: int, response: Response) -> dict[str, Any]:
+    """Full scorecard for one round (entries sorted by final score)."""
+    response.headers["Cache-Control"] = "no-store"
+    with connect() as conn:
+        r_row = conn.execute(
+            """
+            SELECT id, campaign_id, round_ordinal, status, void_reason, seed_block,
+                   leader_submission_id, winner_submission_id, leader_quality, overtaken,
+                   eligible_labels, skipped_labels, started_at, heartbeat_at, settled_at
+            FROM rounds
+            WHERE id = %s
+            """,
+            (round_id,),
+        ).fetchone()
+        if r_row is None:
+            raise HTTPException(404, "no such round")
+        return _round_detail_payload(conn, r_row)
+
+
+@app.get("/v1/rounds/{round_id}/entries/{entry_id}/report")
+def round_entry_report(round_id: int, entry_id: int, response: Response) -> dict[str, Any]:
+    """Detailed score, per-label metrics, timings, cost, and hardware for one round entry."""
+    response.headers["Cache-Control"] = "no-store"
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
+                   re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+                   re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
+                   re.quality_score, re.speed_score, re.cost_score, re.final_score,
+                   re.per_label_metrics, re.failed_items, re.completed_at,
+                   r.campaign_id, r.round_ordinal, r.status AS round_status,
+                   r.eligible_labels, r.skipped_labels, r.settled_at
+            FROM round_entries re
+            JOIN rounds r ON r.id = re.round_id
+            JOIN submissions s ON s.id = re.submission_id
+            WHERE re.round_id = %s AND re.id = %s
+            """,
+            (round_id, entry_id),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(404, "no such round entry")
+    out = _entry_public(row)
+    out.update({
+        "campaign_id": row["campaign_id"],
+        "round_ordinal": int(row["round_ordinal"]),
+        "round_status": row["round_status"],
+        "eligible_labels": list(row["eligible_labels"] or []),
+        "skipped_labels": list(row["skipped_labels"] or []),
+        "settled_at": row["settled_at"].isoformat() if row["settled_at"] else None,
+    })
+    return out
+
+
+@app.get("/v1/campaigns/{campaign_id}/leader-history")
+def campaign_leader_history(campaign_id: str, response: Response, limit: int = 50) -> dict[str, Any]:
+    """Crown timeline for a campaign (newest first)."""
+    response.headers["Cache-Control"] = "no-store"
+    lim = max(1, min(limit, 200))
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        rows = conn.execute(
+            """
+            SELECT lh.id, lh.round_id, lh.submission_id, s.sha256, lh.hotkey,
+                   lh.event, lh.won_at_block, lh.is_seed_leader, lh.score, lh.quality, lh.created_at
+            FROM leader_history lh
+            LEFT JOIN submissions s ON s.id = lh.submission_id
+            WHERE lh.campaign_id = %s
+            ORDER BY lh.id DESC
+            LIMIT %s
+            """,
+            (campaign_id, lim),
+        ).fetchall()
+    return {
+        "campaign_id": campaign_id,
+        "history": [
+            {
+                "id": int(r["id"]),
+                "round_id": r["round_id"],
+                "submission_id": r["submission_id"],
+                "sha256": r["sha256"],
+                "hotkey": r["hotkey"],
+                "event": r["event"],
+                "won_at_block": int(r["won_at_block"]),
+                "is_seed_leader": bool(r["is_seed_leader"]),
+                "score": r["score"],
+                "quality": r["quality"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in rows
+        ],
     }
