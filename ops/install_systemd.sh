@@ -17,6 +17,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_DIR="${RADIANT_INSTALL_DIR:-/opt/radiant}"
 ETC_DIR="${RADIANT_ETC_DIR:-/etc/radiant}"
 SCRATCH_DIR="${RADIANT_SCRATCH_DIR:-/var/lib/radiant/scratch}"
+ROUND_SCRATCH_DIR="${RADIANT_ROUND_SCRATCH_DIR:-/var/lib/radiant/round-scratch}"
 SYSTEMD_DIR="/etc/systemd/system"
 
 UV_BIN="$(command -v uv || true)"
@@ -38,7 +39,7 @@ NOLOGIN="/usr/sbin/nologin"
 [[ -x "$NOLOGIN" ]] || NOLOGIN="/bin/false"
 
 echo "==> Ensuring dedicated service users"
-for svc_user in radiant-api radiant-watcher radiant-worker; do
+for svc_user in radiant-api radiant-watcher radiant-worker radiant-round-worker; do
     if ! id -u "$svc_user" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir /nonexistent --shell "$NOLOGIN" "$svc_user"
     fi
@@ -73,9 +74,10 @@ echo "==> Installing Python dependencies with uv"
 chown -R root:root "$INSTALL_DIR"
 chmod -R a+rX "$INSTALL_DIR"
 
-echo "==> Preparing ${SCRATCH_DIR} and ${ETC_DIR}"
+echo "==> Preparing ${SCRATCH_DIR}, ${ROUND_SCRATCH_DIR}, and ${ETC_DIR}"
 install -d -m 0755 /var/lib/radiant
 install -d -o radiant-worker -g radiant-worker -m 0750 "$SCRATCH_DIR"
+install -d -o radiant-round-worker -g radiant-round-worker -m 0750 "$ROUND_SCRATCH_DIR"
 install -d -o root -g root -m 0700 "$ETC_DIR"
 
 for tmpl in "${INSTALL_DIR}"/ops/systemd/env/*.env.example; do
@@ -90,7 +92,7 @@ for tmpl in "${INSTALL_DIR}"/ops/systemd/env/*.env.example; do
 done
 
 echo "==> Installing systemd unit files"
-for unit in radiant-api.service radiant-watcher.service radiant-worker.service; do
+for unit in radiant-api.service radiant-watcher.service radiant-worker.service radiant-round-worker.service radiant-usage-audit.service radiant-usage-audit.timer; do
     install -o root -g root -m 0644 "${INSTALL_DIR}/ops/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
 done
 

@@ -21,7 +21,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 ## R5 Live data fetch (Demo API + v1 stand-in)
 
 - [x] `scripts/r5_exit_gate.sh` passed on 29 Nov against live Demo API + v1 OpenAPI stand-in + real Neon Postgres (`0006_round_data`) + real ephemeral Modal Volume (verified label-free `uint16` `.npy` inventory & read-back, immediate scratch wipe, Volume teardown, `/feedback`, and `/usage` breach alert on planted rogue download/foreign IP).
-- [ ] R6: install `radiant-usage-audit.service` / `radiant-usage-audit.timer` alongside `radiant-round-worker.service` in `ops/install_systemd.sh` and wire `round-worker.env` with `DATAHIVE_API_*`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, and `RADIANT_VALIDATOR_EGRESS_IP`.
+- [x] R6: install `radiant-usage-audit.service` / `radiant-usage-audit.timer` alongside `radiant-round-worker.service` in `ops/install_systemd.sh` and wire `round-worker.env` with `DATAHIVE_API_*`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, and `RADIANT_VALIDATOR_EGRESS_IP`.
 
 ## R4.5 Production VM (Hippius CVM), Neon DB & systemd E2E
 
@@ -49,9 +49,9 @@ Every phase keeps this current. Anything deferred to launch goes here.
 
 - [x] R3: `radiant-sdk submit` presign, PUT, fee payment and commitment, and `status` against the intake API.
 - [x] R4: g7 builds in a killable child process.
-- [ ] R6: time evaluation from outside the round sandbox (the harness's own timings are for reports only).
+- [x] R6: time evaluation from outside the round sandbox (the harness's own timings are for reports only).
 - [x] R4: a qualification sandbox that never starts is `infra_failed`, requeued once after a back-off; stuck requests are replaced every 2 min.
-- [ ] R6: the same rule for round sandboxes, and a leader infra failure voids the round.
+- [x] R6: the same rule for round sandboxes, and a leader infra failure voids the round.
 - [ ] Before launch: decide whether to swap the synthetic warmup set for licensed public X-rays.
 
 ## Found in the 27 Nov review of R0 to R2
@@ -94,6 +94,6 @@ Every phase keeps this current. Anything deferred to launch goes here.
 ## Found in the 27 Nov review of the C1–C5 / H1–H7 hardening commits
 
 - [x] A zip whose code does not hash to its commitment is deleted on rejection (intake no longer inflates zips, so these reach g1 with `.env` still inside).
-- [ ] R6: compute round scores on the validator from the raw predictions. The harness's protocol token is readable by in-process miner code (`/proc/self/cmdline`, module globals), so a verdict or marker printed inside the sandbox is a hint, never evidence. g8 qualification is a smoke test and accepts this.
+- [x] R6: compute round scores on the validator from the raw predictions. The harness's protocol token is readable by in-process miner code (`/proc/self/cmdline`, module globals), so a verdict or marker printed inside the sandbox is a hint, never evidence. g8 qualification is a smoke test and accepts this.
 - [ ] R8: clean up worker scratch for submissions left in terminal `infra_failed` (kept so `worker.admin requeue` can resume without the miner's HF token; it can hold the original zip and weights) after a retention window.
 - [x] docs/miners.md says extras install from wheels only (`--only-binary=:all:`), so sdist-only dependencies are refused.

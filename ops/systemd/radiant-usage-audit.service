@@ -6,8 +6,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User=radiant-worker
-Group=radiant-worker
+User=radiant-round-worker
+Group=radiant-round-worker
 WorkingDirectory=/opt/radiant
 EnvironmentFile=/etc/radiant/round-worker.env
 Environment=PYTHONUNBUFFERED=1

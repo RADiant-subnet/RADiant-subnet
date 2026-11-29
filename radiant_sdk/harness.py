@@ -182,13 +182,23 @@ class _Watchdog:
         self._timer.cancel()
 
 
-def _device() -> str:
+def _device_info() -> tuple[str, str | None]:
     try:
         import torch
 
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        if torch.cuda.is_available():
+            try:
+                name = str(torch.cuda.get_device_name(0))
+            except Exception:
+                name = None
+            return "cuda", name
+        return "cpu", None
     except ImportError:
-        return "cpu"
+        return "cpu", None
+
+
+def _device() -> str:
+    return _device_info()[0]
 
 
 def load(args) -> tuple[ChestXRayClassifier, dict[str, float]]:
@@ -205,13 +215,16 @@ def load(args) -> tuple[ChestXRayClassifier, dict[str, float]]:
         except Exception:
             fail(R.INIT_FAILED, traceback.format_exc())
         t_import = time.monotonic() - t0
-        device = _device()
+        device, observed_gpu = _device_info()
         try:
             model.load_model(Path(args.weights), device)
         except Exception:
             fail(R.LOAD_CRASH, traceback.format_exc())
-    return model, {"import_s": round(t_import, 3), "load_total_s": round(time.monotonic() - t0, 3),
-                   "device": device, "load_timeout_s": args.load_timeout}
+    out: dict[str, Any] = {"import_s": round(t_import, 3), "load_total_s": round(time.monotonic() - t0, 3),
+                           "device": device, "load_timeout_s": args.load_timeout}
+    if observed_gpu:
+        out["observed_gpu"] = observed_gpu
+    return model, out
 
 
 def evaluate(model: ChestXRayClassifier, images: list[np.ndarray], batch_size: int, decimals: int,

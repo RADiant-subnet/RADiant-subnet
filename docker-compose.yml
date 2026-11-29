@@ -71,6 +71,8 @@ services:
       RADIANT_DB_WATCHER_PASSWORD: ${RADIANT_DB_WATCHER_PASSWORD:?set RADIANT_DB_WATCHER_PASSWORD in .env}
       RADIANT_DB_WORKER_ROLE: ${RADIANT_DB_WORKER_ROLE:-radiant_worker}
       RADIANT_DB_WORKER_PASSWORD: ${RADIANT_DB_WORKER_PASSWORD:?set RADIANT_DB_WORKER_PASSWORD in .env}
+      RADIANT_DB_ROUND_WORKER_ROLE: ${RADIANT_DB_ROUND_WORKER_ROLE:-radiant_round_worker}
+      RADIANT_DB_ROUND_WORKER_PASSWORD: ${RADIANT_DB_ROUND_WORKER_PASSWORD:-}
       RADIANT_S3_ENDPOINT_URL: ${RADIANT_S3_ENDPOINT_URL:-http://minio:9000}
       RADIANT_S3_REGION: ${RADIANT_S3_REGION:-us-east-1}
       RADIANT_S3_BUCKET: ${RADIANT_S3_BUCKET:-radiant-solutions}
@@ -162,6 +164,35 @@ services:
       init:
         condition: service_completed_successfully
 
+  round-worker:
+    <<: *app
+    profiles: ["rounds"]
+    command: ["python", "-m", "worker.round_job"]
+    environment:
+      RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
+      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_DATABASE_URL: postgresql://${RADIANT_DB_ROUND_WORKER_ROLE:-radiant_round_worker}:${RADIANT_DB_ROUND_WORKER_PASSWORD:?set RADIANT_DB_ROUND_WORKER_PASSWORD in .env}@postgres:5432/radiant
+      DATAHIVE_API_BASE: ${DATAHIVE_API_BASE:-}
+      DATAHIVE_API_KEY: ${DATAHIVE_API_KEY:-}
+      DATAHIVE_API_MODE: ${DATAHIVE_API_MODE:-spec}
+      DATAHIVE_FETCH_CONCURRENCY: ${DATAHIVE_FETCH_CONCURRENCY:-8}
+      MAX_ROUNDS_PER_24H: ${MAX_ROUNDS_PER_24H:-3}
+      RADIANT_AUDIT_HMAC_SECRET: ${RADIANT_AUDIT_HMAC_SECRET:-}
+      RADIANT_SHUFFLE_SECRET: ${RADIANT_SHUFFLE_SECRET:-}
+      RADIANT_VALIDATOR_EGRESS_IP: ${RADIANT_VALIDATOR_EGRESS_IP:-}
+      RADIANT_WORKER_SCRATCH: /round-scratch
+      RADIANT_POLL_INTERVAL_S: ${RADIANT_POLL_INTERVAL_S:-30}
+      SANDBOX_GPU_WAIT_S: ${SANDBOX_GPU_WAIT_S:-900}
+      RADIANT_INFRA_RETRY_AFTER_S: ${RADIANT_INFRA_RETRY_AFTER_S:-900}
+      MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:-}
+      MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
+      RADIANT_MODAL_ENVIRONMENT: ${RADIANT_MODAL_ENVIRONMENT:-}
+    volumes:
+      - round_scratch:/round-scratch
+    depends_on:
+      init:
+        condition: service_completed_successfully
+
   caddy:
     image: caddy:2.11.9-alpine
     restart: unless-stopped
@@ -191,6 +222,7 @@ services:
 volumes:
   pgdata:
   worker_scratch:
+  round_scratch:
   miniodata:
   caddy_data:
   caddy_config:

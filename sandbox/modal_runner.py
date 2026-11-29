@@ -1,0 +1,281 @@
+"""Isolated offline Modal Sandbox runner for round evaluation entries (R6).
+
+Every round entry (leader and each challenger) gets its own fresh Modal Sandbox:
+  - ``block_network=True``, ``secrets=[]``, ``include_oidc_identity_token=False``
+  - Mounts ONLY the ephemeral label-free per-round Volume read-only at ``/inputs``
+  - Active isolation probe (``--check-isolation``) verifies zero network/DNS/secrets
+  - Unique per-sandbox ``--order-seed`` shuffles input evaluation order
+  - External host-clock timing measures ``host_load_s`` and ``host_eval_s`` from
+    outside the sandbox so miner code cannot fake its own speed or bypass timeouts
+  - Round sandbox stdout/stderr is NEVER persisted or shown to miners; failures
+    surface only as stable reason codes.
+"""
+
+from __future__ import annotations
+
+import math
+import queue
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from radiant_sdk import reasons as R
+from radiant_sdk.harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER
+from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
+
+from .pricing import compute_cost_usd, normalize_observed_gpu
+
+
+@dataclass(frozen=True)
+class SandboxEvalOutcome:
+    status: str  # 'scored' | 'failed' | 'infra_failed'
+    reason_code: str | None
+    gpu_requested: str
+    gpu_observed: str
+    host_load_s: float
+    host_eval_s: float
+    sandbox_wall_s: float
+    cost_usd: float
+    predictions: dict[str, dict[str, float] | None]  # volume_token -> {label: prob} | None
+    failed_items: int
+
+
+def run_round_entry(
+    *,
+    image_id: str,
+    volume_name: str,
+    gpu: str,
+    cpus: int,
+    batch_size: int,
+    manifest: dict[str, Any],
+    total_megapixels: float,
+    order_seed: str,
+    gpu_wait_s: float = 900.0,
+    restart_after_s: float = 120.0,
+    modal_environment: str = "",
+) -> SandboxEvalOutcome:
+    """Run one contender's built Modal image against a read-only per-round Volume."""
+    import modal
+
+    limits = manifest["limits"]
+    harness_cfg = manifest["harness"]
+    load_limit = float(limits["model_load_timeout_s"])
+    eval_timeout_s = eval_timeout_for(limits, total_megapixels)
+
+    token = secrets.token_hex(16)
+    prefix = f"{token} "
+    started_marker = prefix + STARTED_MARKER
+    loaded_marker = prefix + LOADED_MARKER
+
+    cmd = [
+        "python", "-m", "radiant_sdk.harness", "run",
+        "--inputs", "/inputs",
+        "--labels", ",".join(manifest["labels"]),
+        "--batch-size", str(batch_size),
+        "--decimals", str(harness_cfg["prediction_decimals"]),
+        "--load-timeout", str(load_limit),
+        "--eval-timeout", str(eval_timeout_s),
+        "--order-seed", order_seed,
+        "--token", token,
+        "--check-isolation",
+    ]
+
+    env_name = modal_environment or None
+    try:
+        app = modal.App.lookup("radiant-round-eval", create_if_missing=True, environment_name=env_name)
+        image = modal.Image.from_id(image_id)
+        vol = modal.Volume.from_name(volume_name, create_if_missing=False, environment_name=env_name)
+    except Exception as exc:
+        return SandboxEvalOutcome(
+            status="infra_failed",
+            reason_code=R.SANDBOX_START_FAILED,
+            gpu_requested=gpu,
+            gpu_observed=gpu,
+            host_load_s=0.0,
+            host_eval_s=0.0,
+            sandbox_wall_s=0.0,
+            cost_usd=0.0,
+            predictions={},
+            failed_items=0,
+        )
+
+    kwargs = dict(
+        app=app,
+        image=image,
+        gpu=gpu,
+        cpu=(float(cpus), float(cpus)),
+        memory=(min(4096, manifest["hardware"]["max_memory_mib"]), manifest["hardware"]["max_memory_mib"]),
+        volumes={"/inputs": vol.read_only()},
+        block_network=True,
+        timeout=int(load_limit + eval_timeout_s + 120),
+        secrets=[],
+        include_oidc_identity_token=False,
+        workdir="/solution",
+        tags={"purpose": "radiant-round"},
+    )
+
+    try:
+        sb, q, started = start_sandbox(
+            modal,
+            cmd,
+            kwargs,
+            gpu=gpu,
+            wait_s=gpu_wait_s,
+            restart_after_s=restart_after_s,
+            started_marker=started_marker,
+        )
+    except R.InfraUnavailable as exc:
+        return SandboxEvalOutcome(
+            status="infra_failed",
+            reason_code=exc.code,
+            gpu_requested=gpu,
+            gpu_observed=gpu,
+            host_load_s=0.0,
+            host_eval_s=0.0,
+            sandbox_wall_s=0.0,
+            cost_usd=0.0,
+            predictions={},
+            failed_items=0,
+        )
+
+    lines: list[str] = []
+    loaded_at: float | None = None
+    finished_at: float | None = None
+    load_deadline = started + load_limit + 2.0
+    eval_deadline = started + load_limit + eval_timeout_s + 30.0
+    timeout_reason: str | None = None
+
+    try:
+        while True:
+            now = time.monotonic()
+            active_deadline = eval_deadline if loaded_at is not None else load_deadline
+            left = active_deadline - now
+            if left <= 0:
+                timeout_reason = R.LOAD_TIMEOUT if loaded_at is None else R.EVAL_TIMEOUT
+                break
+            try:
+                chunk = q.get(timeout=left)
+            except queue.Empty:
+                timeout_reason = R.LOAD_TIMEOUT if loaded_at is None else R.EVAL_TIMEOUT
+                break
+            if chunk is None:
+                finished_at = time.monotonic()
+                break
+            for text in chunk.splitlines(keepends=True):
+                stripped = text.strip()
+                if stripped == started_marker:
+                    continue
+                if stripped == loaded_marker:
+                    if loaded_at is None:
+                        loaded_at = time.monotonic()
+                        eval_deadline = loaded_at + eval_timeout_s + 15.0
+                    continue
+                # Only retain protocol result lines; round stdout is NEVER shown to miners.
+                if text.startswith(prefix + RESULT_PREFIX):
+                    lines.append(text)
+        if timeout_reason is None:
+            sb.wait(raise_on_termination=False)
+        finished_at = finished_at or time.monotonic()
+    finally:
+        try:
+            sb.terminate()
+        except Exception:
+            pass
+
+    wall_s = max(0.001, (finished_at or time.monotonic()) - started)
+    host_load_s = round((loaded_at - started), 4) if loaded_at is not None else round(wall_s, 4)
+    host_eval_s = round(max(0.001, (finished_at or time.monotonic()) - loaded_at), 4) if loaded_at is not None else 0.0
+
+    if timeout_reason is not None:
+        return SandboxEvalOutcome(
+            status="failed",
+            reason_code=timeout_reason,
+            gpu_requested=gpu,
+            gpu_observed=gpu,
+            host_load_s=host_load_s,
+            host_eval_s=host_eval_s,
+            sandbox_wall_s=round(wall_s, 4),
+            cost_usd=compute_cost_usd(gpu, wall_s, cpus=cpus),
+            predictions={},
+            failed_items=0,
+        )
+
+    try:
+        result = parse_result("".join(lines), prefix=prefix)
+    except R.SolutionRejected as exc:
+        return SandboxEvalOutcome(
+            status="failed",
+            reason_code=exc.code,
+            gpu_requested=gpu,
+            gpu_observed=gpu,
+            host_load_s=host_load_s,
+            host_eval_s=host_eval_s,
+            sandbox_wall_s=round(wall_s, 4),
+            cost_usd=compute_cost_usd(gpu, wall_s, cpus=cpus),
+            predictions={},
+            failed_items=0,
+        )
+
+    observed_gpu = normalize_observed_gpu(result.get("observed_gpu"), gpu)
+    cost_usd = compute_cost_usd(observed_gpu, wall_s, cpus=cpus)
+
+    if result.get("status") != "completed":
+        return SandboxEvalOutcome(
+            status="failed",
+            reason_code=str(result.get("reason_code") or R.EVAL_CRASH),
+            gpu_requested=gpu,
+            gpu_observed=observed_gpu,
+            host_load_s=host_load_s,
+            host_eval_s=host_eval_s,
+            sandbox_wall_s=round(wall_s, 4),
+            cost_usd=cost_usd,
+            predictions={},
+            failed_items=0,
+        )
+
+    if loaded_at is None or host_load_s > load_limit:
+        return SandboxEvalOutcome(
+            status="failed",
+            reason_code=R.LOAD_TIMEOUT if loaded_at is not None else R.SANDBOX_FAILED,
+            gpu_requested=gpu,
+            gpu_observed=observed_gpu,
+            host_load_s=host_load_s,
+            host_eval_s=host_eval_s,
+            sandbox_wall_s=round(wall_s, 4),
+            cost_usd=cost_usd,
+            predictions={},
+            failed_items=0,
+        )
+
+    raw_preds = result.get("predictions")
+    if not isinstance(raw_preds, dict):
+        return SandboxEvalOutcome(
+            status="failed",
+            reason_code=R.BAD_OUTPUT,
+            gpu_requested=gpu,
+            gpu_observed=observed_gpu,
+            host_load_s=host_load_s,
+            host_eval_s=host_eval_s,
+            sandbox_wall_s=round(wall_s, 4),
+            cost_usd=cost_usd,
+            predictions={},
+            failed_items=0,
+        )
+
+    # Validate external host eval time is finite and positive (used for relative speed S_i).
+    if not math.isfinite(host_eval_s) or host_eval_s <= 0:
+        host_eval_s = max(0.001, wall_s)
+
+    return SandboxEvalOutcome(
+        status="scored",
+        reason_code=None,
+        gpu_requested=gpu,
+        gpu_observed=observed_gpu,
+        host_load_s=host_load_s,
+        host_eval_s=host_eval_s,
+        sandbox_wall_s=round(wall_s, 4),
+        cost_usd=cost_usd,
+        predictions=raw_preds,
+        failed_items=int(result.get("failed_items") or 0),
+    )

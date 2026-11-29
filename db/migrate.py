@@ -170,6 +170,9 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("SELECT, INSERT", "upload_authorizations", False),
         ("USAGE, SELECT", "upload_authorizations_id_seq", True),
         ("SELECT", "campaign_disqualifications", False),
+        ("SELECT", "rounds", False),
+        ("SELECT", "round_entries", False),
+        ("SELECT", "leader_history", False),
     ],
     "watcher": [
         ("SELECT", "campaigns", False),
@@ -193,7 +196,9 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
     ],
     "round_worker": [
         ("SELECT", "campaigns", False),
-        ("SELECT", "submissions", False),
+        ("SELECT, UPDATE", "submissions", False),
+        ("SELECT, INSERT", "submission_events", False),
+        ("USAGE, SELECT", "submission_events_id_seq", True),
         ("SELECT, INSERT, UPDATE", "round_data_draws", False),
         ("USAGE, SELECT", "round_data_draws_id_seq", True),
         ("SELECT, INSERT, UPDATE", "round_data_items", False),
@@ -202,6 +207,12 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("USAGE, SELECT", "datahive_fetch_log_id_seq", True),
         ("SELECT, INSERT", "datahive_breach_alerts", False),
         ("USAGE, SELECT", "datahive_breach_alerts_id_seq", True),
+        ("SELECT, INSERT, UPDATE", "rounds", False),
+        ("USAGE, SELECT", "rounds_id_seq", True),
+        ("SELECT, INSERT, UPDATE", "round_entries", False),
+        ("USAGE, SELECT", "round_entries_id_seq", True),
+        ("SELECT, INSERT", "leader_history", False),
+        ("USAGE, SELECT", "leader_history_id_seq", True),
     ],
 }
 
