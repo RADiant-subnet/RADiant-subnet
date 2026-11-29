@@ -11,10 +11,11 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
 - [ ] Re-pin the Chainguard MinIO digest (`docker-compose.yml`, local dev only) as needed.
 
-## DataHive checks (moved from R0 to R5)
+## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
 
-- [ ] Run the DataHive reachability probe from the production validator host (Hippius CVM or regular/bare-metal VM) once staging exists (`python -m scripts.r0 datahive`), with the host egress IP on the key's allowlist.
-- [ ] Run the DataHive fetch-time and rate-limit probe against staging, sized for 3 rounds of 100 studies a day.
+- [ ] Share the production validator host's static IP (currently Hippius CVM `5.135.232.93`) with DataHive for `x-api-key` and presigned-link allowlisting.
+- [ ] Run the DataHive reachability probe from the production validator host once staging exists (`python -m scripts.r0 datahive`), with `DATAHIVE_API_MODE=spec`.
+- [ ] Run the DataHive fetch-time and rate-limit probe against staging, sized for 3 rounds of 100 studies a day, then run full 100-study stratified rounds on staging.
 - [ ] Re-run the DataHive probe against production before launch.
 
 ## R4.5 Production VM (Hippius CVM), Neon DB & systemd E2E

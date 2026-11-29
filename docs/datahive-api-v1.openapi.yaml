@@ -1,0 +1,311 @@
+openapi: 3.1.0
+info:
+  title: DataHive API for RADiant
+  version: 1.0.0-draft
+  description: |
+    Draft proposed by RADiant on 2026-11-27. It keeps the demo API's shape
+    (https://demo-radiology-api-12345.azurewebsites.net/api): the same /api base URL,
+    the same x-api-key header and the same /files and /metadata routes.
+
+    Changes from the demo:
+    - GET /files lists each unserved image's metadata, not only its filename.
+    - GET /files/{filename}/url returns a short-lived download link and replaces
+      GET /files/{filename}, which returned the PNG directly.
+    - GET /usage and POST /feedback are new.
+
+    Rules:
+    - Each image is unique per DICOM instance and is served to RADiant at most once.
+    - The first /files/{filename}/url call serves an image. Listing never does.
+    - Images are 16-bit grayscale PNG, MONOCHROME2, no windowing applied, upright,
+      with no patient details burned into the pixels.
+    - About 30% of each day's images are positive. Each day's list holds at least
+      800 images, including at least 60 positives of each condition (proposed).
+    - RADiant counts certainty definite or probable as positive, possible as not (proposed).
+    - Staging behaves like production, but holds at least 1,000 images with the same
+      mix of conditions, allows 2,000 images a day, and adds POST /reset (proposed).
+    - Values marked "proposed" are open to change.
+servers:
+  - url: https://{stagingHost}/api
+    description: Staging (development, no private medical data)
+    variables:
+      stagingHost:
+        default: staging.example.invalid
+  - url: https://{productionHost}/api
+    description: Production
+    variables:
+      productionHost:
+        default: api.example.invalid
+security:
+  - ApiKey: []
+paths:
+  /files:
+    get:
+      operationId: listFiles
+      summary: List images not yet served to RADiant under any of its keys, with their metadata
+      description: Never serves an image and never uses the daily limit. Results are sorted by filename so that pages stay stable.
+      parameters:
+        - name: date
+          in: query
+          description: Only images added on this UTC day. Optional.
+          schema: {type: string, format: date}
+        - name: condition
+          in: query
+          description: Only images with this finding, such as tuberculosis.
+          schema: {type: string}
+        - name: country
+          in: query
+          description: ISO 3166-1 alpha-2 code, such as ZA.
+          schema: {type: string, pattern: '^[A-Z]{2}$'}
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, default: 1}
+        - name: page_size
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 1000, default: 500}
+      responses:
+        '200':
+          description: A page of available images.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [page, page_size, total, files]
+                properties:
+                  page: {type: integer}
+                  page_size: {type: integer}
+                  total: {type: integer}
+                  files:
+                    type: array
+                    items: {$ref: '#/components/schemas/FileEntry'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+  /files/{filename}/url:
+    get:
+      operationId: getFileUrl
+      summary: Get a short-lived download link for one image, serving it
+      description: |
+        The first call serves the image: it leaves /files for good and counts toward
+        the daily limit. Calling again within 1 hour returns a new link without counting
+        again (proposed). The link expires after 15 minutes (proposed) and, where the
+        storage allows it, works only from RADiant's server IP.
+      parameters:
+        - $ref: '#/components/parameters/Filename'
+      responses:
+        '200':
+          description: A presigned download link.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [filename, url, expires_at, sha256]
+                properties:
+                  filename: {type: string}
+                  url: {type: string, format: uri}
+                  expires_at: {type: string, format: date-time}
+                  sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409':
+          description: Requested again after the 1-hour retry window.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+  /metadata/{filename}:
+    get:
+      operationId: getMetadata
+      summary: Structured findings for one image, unchanged from the demo
+      parameters:
+        - $ref: '#/components/parameters/Filename'
+      responses:
+        '200':
+          description: The image's findings and conclusion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [image_file, findings]
+                properties:
+                  image_file: {type: string}
+                  findings:
+                    type: array
+                    items: {$ref: '#/components/schemas/Finding'}
+                  radiologist_conclusion: {type: string}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /dates:
+    get:
+      operationId: listDates
+      summary: Days with unserved images, with counts
+      responses:
+        '200':
+          description: One entry per day.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [date, available]
+                  properties:
+                    date: {type: string, format: date}
+                    available: {type: integer, minimum: 0}
+        '401': {$ref: '#/components/responses/Error'}
+  /usage:
+    get:
+      operationId: getUsage
+      summary: Daily limit, use today, and every event in a past interval
+      parameters:
+        - name: from
+          in: query
+          schema: {type: string, format: date-time}
+        - name: to
+          in: query
+          schema: {type: string, format: date-time}
+      responses:
+        '200':
+          description: Usage for this key. events is present when from and to are given.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [daily_limit, used_today, remaining_today, resets_at]
+                properties:
+                  daily_limit: {type: integer, examples: [300]}
+                  used_today: {type: integer}
+                  remaining_today: {type: integer}
+                  resets_at: {type: string, format: date-time}
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      required: [at, type, ip]
+                      properties:
+                        at: {type: string, format: date-time}
+                        type:
+                          type: string
+                          description: downloaded comes from the storage access log.
+                          enum: [listed, url_issued, downloaded, metadata_read, auth_failed]
+                        filename: {type: [string, 'null']}
+                        ip: {type: string}
+        '401': {$ref: '#/components/responses/Error'}
+  /feedback:
+    post:
+      operationId: postFeedback
+      summary: Report what happened to each served image after a round
+      description: If no report arrives for an image within 72 hours of serving it (proposed), DataHive records it as used.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [filename, status]
+                    properties:
+                      filename: {type: string}
+                      status:
+                        type: string
+                        description: used = scored; unused = served but not scored, e.g. a cancelled round; invalid = couldn't be used.
+                        enum: [used, unused, invalid]
+                      reason:
+                        type: string
+                        description: Short reason, for status invalid.
+      responses:
+        '200':
+          description: Reports accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted: {type: integer}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+  /reset:
+    post:
+      operationId: resetServed
+      summary: Staging only. Clear the record of what RADiant has been served
+      description: Lets RADiant rerun tests against the same staging images. Production returns 404.
+      responses:
+        '200':
+          description: The record was cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reset]
+                properties:
+                  reset: {type: boolean, const: true}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    ApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+  parameters:
+    Filename:
+      name: filename
+      in: path
+      required: true
+      schema: {type: string, examples: [1.2.840.99999.1.467.png]}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    Finding:
+      description: The demo's finding fields.
+      type: object
+      required: [condition, descriptors, laterality, location, certainty]
+      properties:
+        condition: {type: string, examples: [silicosis]}
+        descriptors:
+          type: array
+          items: {type: string}
+        laterality: {type: [string, 'null']}
+        location: {type: [string, 'null']}
+        certainty:
+          type: string
+          enum: [definite, probable, possible]
+    FileEntry:
+      type: object
+      required: [filename, date, country, size_bytes, sha256, findings]
+      properties:
+        filename: {type: string}
+        date: {type: string, format: date, description: The UTC day the image was added to the list.}
+        country: {type: string, pattern: '^[A-Z]{2}$'}
+        sex: {type: string, enum: [F, M, U]}
+        size_bytes: {type: integer}
+        sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        findings:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/Finding'}
+  responses:
+    Error:
+      description: An error (401 missing or wrong key, 403 IP not allowed, 404 unknown filename, 400 bad request).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TooManyRequests:
+      description: The daily or per-minute limit is reached.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
