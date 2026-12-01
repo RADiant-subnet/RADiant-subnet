@@ -10,7 +10,12 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] Make the production API domain the SDK's default `RADIANT_API_URL`.
 - [x] The fee recipient is the owner coldkey in `.env` (`RADIANT_FEE_RECIPIENT`); seeding refuses without it.
 - [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
+- [ ] **Refresh locked Modal GPU/CPU pricing:** verify and update `LOCKED_GPU_USD_PER_S` / `LOCKED_CPU_USD_PER_S` in `sandbox/pricing.py` and `APPROX_USD_PER_S` in `radiant_sdk/validate.py` against the latest published Modal pricing page before opening mainnet campaigns.
 - [ ] Re-pin the Chainguard MinIO digest (`docker-compose.yml`, local dev only) as needed.
+
+## Future phases (post-R8)
+
+- [ ] **Lium static-IP Docker sandbox backend (alternative to Modal):** add support for running isolated offline Docker GPU sandboxes on a Lium host with a static IP (similar to SN10's Docker sandbox architecture) as a pluggable alternative to Modal, expanding GPU selection beyond Modal's catalog and unifying execution with a static egress IP.
 
 ## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
 
