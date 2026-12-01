@@ -14,7 +14,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 
 ## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
 
-- [ ] Share the production validator host's static IP (currently Hippius CVM `5.135.232.93`) with DataHive for `x-api-key` and presigned-link allowlisting.
+- [ ] Provision a fresh production Hippius CVM (the R4.5 test CVM `hipc-1580-314e1fd3` / `5.135.232.93` was deleted after verification to avoid idle billing) and share its new static IP with DataHive for `x-api-key` and presigned-link allowlisting.
 - [ ] Run the DataHive reachability probe from the production validator host once staging exists (`python -m scripts.r0 datahive`), with `DATAHIVE_API_MODE=spec`.
 - [ ] Run the DataHive fetch-time and rate-limit probe against staging, sized for 3 rounds of 100 studies a day, then run full 100-study stratified rounds on staging.
 - [ ] Re-run the DataHive probe against production before launch.
