@@ -11,6 +11,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [x] The fee recipient is the owner coldkey in `.env` (`RADIANT_FEE_RECIPIENT`); seeding refuses without it.
 - [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
 - [ ] **Refresh locked Modal GPU/CPU pricing:** verify and update `LOCKED_GPU_USD_PER_S` / `LOCKED_CPU_USD_PER_S` in `sandbox/pricing.py` and `APPROX_USD_PER_S` in `radiant_sdk/validate.py` against the latest published Modal pricing page before opening mainnet campaigns.
+- [ ] **Modal medical-data privacy / compliance sign-off:** code now enforces **Modal Volumes v2 (`version=2`)** (HIPAA-scoped with guaranteed purge-on-delete), zero medical data in Images/Snapshots/User code, and bare metadata-stripped `uint16` arrays under random tokens. Before running real clinical DataHive studies on Modal, confirm with DataHive & legal whether Modal's **Enterprise plan + signed HIPAA BAA** (`security@modal.com`) and/or GDPR DPA is required for the de-identified study tier (and do the same check for Neon Postgres).
 - [ ] Re-pin the Chainguard MinIO digest (`docker-compose.yml`, local dev only) as needed.
 
 ## Future phases (post-R8)

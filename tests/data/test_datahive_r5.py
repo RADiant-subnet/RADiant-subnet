@@ -366,3 +366,45 @@ def test_checksum_mismatch_rejected(tmp_path: Path):
         recs[0].sha256 = "0" * 64
         with pytest.raises(ChecksumMismatchError):
             client.download_image(recs[0].filename)
+
+
+def test_modal_volume_backend_enforces_v2(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+
+    calls: list[dict] = []
+
+    class _FakeBatch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def put_file(self, _src, _dst):
+            pass
+
+    class _FakeVol:
+        def batch_upload(self, force=False):
+            return _FakeBatch()
+
+        def listdir(self, _path, recursive=False):
+            return [types.SimpleNamespace(path="/00000000000000000000000000000001.npy")]
+
+    class _FakeVolumeCls:
+        @staticmethod
+        def from_name(name, **kw):
+            calls.append({"name": name, **kw})
+            return _FakeVol()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Volume = _FakeVolumeCls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    f = tmp_path / "00000000000000000000000000000001.npy"
+    f.write_bytes(b"x")
+    backend = round_volume.ModalVolumeBackend(environment_name="prod")
+    assert backend.upload_files("v-test", {f.name: f}) == [f.name]
+    assert backend.volume_exists("v-test") is True
+    assert len(calls) == 3
+    assert all(c.get("version") == 2 for c in calls)

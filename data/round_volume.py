@@ -34,6 +34,9 @@ from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveErro
 from .draw import DrawSelection, compute_draw_seed, select_round_studies
 
 VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.npy$")
+# Modal Volumes v2 is required for HIPAA-scoped medical workloads (v1 is out of scope
+# and does not guarantee purge-on-delete). Passing version=2 enforces v2 on create & open.
+MODAL_VOLUME_VERSION = 2
 
 
 class VolumeBackend(Protocol):
@@ -51,7 +54,7 @@ class VolumeBackend(Protocol):
 
 
 class ModalVolumeBackend:
-    """Real Modal Volume backend (modal>=1.4)."""
+    """Real Modal Volume v2 backend (modal==1.6.4, version=2 enforced)."""
 
     def __init__(self, environment_name: str = "") -> None:
         self.environment_name = environment_name or None
@@ -59,7 +62,12 @@ class ModalVolumeBackend:
     def upload_files(self, volume_name: str, files: dict[str, Path]) -> list[str]:
         import modal
 
-        vol = modal.Volume.from_name(volume_name, create_if_missing=True, environment_name=self.environment_name)
+        vol = modal.Volume.from_name(
+            volume_name,
+            create_if_missing=True,
+            version=MODAL_VOLUME_VERSION,
+            environment_name=self.environment_name,
+        )
         with vol.batch_upload(force=True) as batch:
             for remote_name, local_path in sorted(files.items()):
                 batch.put_file(str(local_path), f"/{remote_name}")
@@ -68,7 +76,12 @@ class ModalVolumeBackend:
     def list_files(self, volume_name: str) -> list[str]:
         import modal
 
-        vol = modal.Volume.from_name(volume_name, create_if_missing=False, environment_name=self.environment_name)
+        vol = modal.Volume.from_name(
+            volume_name,
+            create_if_missing=False,
+            version=MODAL_VOLUME_VERSION,
+            environment_name=self.environment_name,
+        )
         entries = vol.listdir("/", recursive=True)
         return sorted(e.path.lstrip("/") for e in entries)
 
@@ -81,7 +94,12 @@ class ModalVolumeBackend:
         import modal
 
         try:
-            vol = modal.Volume.from_name(volume_name, create_if_missing=False, environment_name=self.environment_name)
+            vol = modal.Volume.from_name(
+                volume_name,
+                create_if_missing=False,
+                version=MODAL_VOLUME_VERSION,
+                environment_name=self.environment_name,
+            )
             vol.listdir("/")
             return True
         except Exception:

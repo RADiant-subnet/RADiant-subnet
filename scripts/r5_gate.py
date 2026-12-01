@@ -147,7 +147,7 @@ def main() -> int:
             # Read back one file directly from Modal Volume to verify 2-D uint16 & zero labels.
             import modal
 
-            vol = modal.Volume.from_name(prepared.volume_name, create_if_missing=False, environment_name=modal_env or None)
+            vol = modal.Volume.from_name(prepared.volume_name, create_if_missing=False, version=2, environment_name=modal_env or None)
             sample_remote = remote_files[0]
             raw_npy = b"".join(vol.read_file(f"/{sample_remote}"))
             arr = np.load(io.BytesIO(raw_npy), allow_pickle=False)

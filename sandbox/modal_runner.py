@@ -85,7 +85,7 @@ def run_round_entry(
     try:
         app = modal.App.lookup("radiant-round-eval", create_if_missing=True, environment_name=env_name)
         image = modal.Image.from_id(image_id)
-        vol = modal.Volume.from_name(volume_name, create_if_missing=False, environment_name=env_name)
+        vol = modal.Volume.from_name(volume_name, create_if_missing=False, version=2, environment_name=env_name)
     except Exception as exc:
         return SandboxEvalOutcome(
             status="infra_failed",
