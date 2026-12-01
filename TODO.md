@@ -16,7 +16,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 
 ## Future phases (post-R8)
 
-- [ ] **Lium static-IP Docker sandbox backend (alternative to Modal):** add support for running isolated offline Docker GPU sandboxes on a Lium host with a static IP (similar to SN10's Docker sandbox architecture) as a pluggable alternative to Modal, expanding GPU selection beyond Modal's catalog and unifying execution with a static egress IP.
+- [ ] **Compliance-backed static-IP Docker GPU sandbox backend (optional alternative to Modal):** if GPU selection or pricing ever requires moving beyond Modal (`radiant-subnet` org + Volumes v2), add a pluggable offline Docker GPU sandbox runner on a **first-party, compliance-backed / hardware-attested GPU host** (e.g. GCP/AWS Confidential GPU VM, SOC 2 / BAA-capable bare-metal GPU host, or attested Confidential GPU CVM) — **never** an untrusted P2P GPU marketplace (such as Lium) where third-party operators hold host root access over sensitive medical data.
 
 ## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
 
