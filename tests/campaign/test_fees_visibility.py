@@ -39,9 +39,54 @@ def test_history_is_block_effective_and_append_only():
 
 
 def test_visibility_defaults_to_reveal_every_evaluated_submission():
-    assert validate_visibility(None) == {"mode": "public_after_reveal", "reveal_delay_s": 172800,
-                                         "fast_reveal_quality_threshold": None, "fast_reveal_delay_s": None}
+    default = validate_visibility(None)
+    assert default == {"mode": "public_after_reveal", "reveal_delay_s": 172800,
+                       "fast_reveal_quality_threshold": None, "fast_reveal_delay_s": None}
+    assert validate_visibility(default) == default
+    assert reveal_delay_for(default, 0.5) == 172800
     assert validate_visibility({"mode": "private"}) == {"mode": "private"}
+
+
+def test_set_fee_locks_campaign_row_before_selecting_default_recipient(monkeypatch):
+    import contextlib
+
+    from campaign import set_fee, store
+
+    events: list[str] = []
+    history = [{"amount_tao": "0.01", "recipient": "5LockedRecipient", "effective_from_block": 0}]
+
+    class FakeResult:
+        def fetchone(self):
+            return {"submission_fee_history": list(history)}
+
+    class FakeConn:
+        def execute(self, sql, params=None):
+            events.append(sql)
+            return FakeResult()
+
+    @contextlib.contextmanager
+    def fake_connect():
+        yield FakeConn()
+
+    appended: list[tuple] = []
+
+    def fake_append_fee(conn, cid, fee, block):
+        events.append("append_fee")
+        appended.append((cid, fee, block))
+        return {"submission_fee_history": [*history, {**fee, "effective_from_block": block}]}
+
+    monkeypatch.setattr(set_fee, "connect", fake_connect)
+    monkeypatch.setattr(store, "append_fee", fake_append_fee)
+
+    # Amount-only update locks row with FOR UPDATE before selecting default recipient.
+    assert set_fee.main(["testnet-cxr-01", "--amount-tao", "0.05", "--effective-from-block", "200"]) == 0
+    assert "FOR UPDATE" in events[0] and events[1] == "append_fee"
+    assert appended[-1] == ("testnet-cxr-01", {"amount_tao": "0.05", "recipient": "5LockedRecipient"}, 200)
+
+    # Explicit --recipient override is preserved.
+    assert set_fee.main(["testnet-cxr-01", "--amount-tao", "0.05", "--recipient", "5Override",
+                         "--effective-from-block", "300"]) == 0
+    assert appended[-1] == ("testnet-cxr-01", {"amount_tao": "0.05", "recipient": "5Override"}, 300)
 
 
 def test_fast_reveal_applies_only_below_threshold():

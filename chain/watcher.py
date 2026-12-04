@@ -122,6 +122,11 @@ def ingest(conn, com: SolutionCommitment, *, fetch_block: BlockFetcher | None, f
             if not check.ok:
                 return reject(check.reason)
 
+    # Serialize with the orphan-object reaper so it cannot delete com.object_key
+    # while ingest is verifying and recording the submission.
+    if conn is not None:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('radiant_object:' || %s))", (com.object_key,))
+
     limits = campaign["manifest"]["limits"]
     cap = limits["max_solution_zip_mb"] * 1_000_000
     try:
@@ -159,6 +164,9 @@ def scan(conn, meta: Any, revealed: dict[str, list[tuple[int, str]]], *, fetch_b
     ordered = sorted(build(meta, revealed).values(), key=lambda c: (c.commit_block, c.hotkey))
     results = []
     for com in ordered:
-        with conn.transaction():
-            results.append(ingest(conn, com, fetch_block=fetch_block, fetch_object=fetch_object, s=s))
+        try:
+            with conn.transaction():
+                results.append(ingest(conn, com, fetch_block=fetch_block, fetch_object=fetch_object, s=s))
+        except Exception:
+            logger.exception("ingest failed hotkey=%s commit_block=%d; continuing", com.hotkey[:10], com.commit_block)
     return results

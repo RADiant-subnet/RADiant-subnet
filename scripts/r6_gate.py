@@ -22,14 +22,18 @@ Verifies every R6 exit-gate requirement end-to-end against real services:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import json
 import os
 import secrets
 import shutil
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import config
 from campaign import store as campaign_store
 from campaign.manifest import load_manifest_file
 from data import round_volume, standin
@@ -92,17 +96,64 @@ def _insert_queued_submission(conn, campaign_id: str, hotkey: str, tag: str, com
     return int(row["id"])
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_isolated_db(conn, db_url: str, demo_hashes: list[str], *, check_shared_registry: bool = False) -> None:
+    """Require a disposable loopback DB or an explicit isolated Neon branch before destructive resets."""
+    host = (urllib.parse.urlsplit(db_url).hostname or "").lower()
+    if not (host and _is_loopback_host(host)):
+        if os.environ.get("R6_ISOLATED_DB", "").strip() != "1":
+            raise RuntimeError(
+                f"r6_gate resets seen_eval_images and verifies the global 24h round budget, so it requires "
+                f"a disposable loopback database (scripts/r6_exit_gate.sh --docker) or an isolated Neon "
+                f"branch with R6_ISOLATED_DB=1 (refusing non-loopback host {host!r})"
+            )
+        neon_branch = os.environ.get("NEON_BRANCH", "").strip().lower()
+        if neon_branch in ("main", "master", "prod", "production"):
+            raise RuntimeError(f"r6_gate refuses to run resets on protected branch {neon_branch!r}")
+    if check_shared_registry:
+        other = conn.execute(
+            "SELECT count(*) AS n FROM campaigns WHERE id NOT LIKE 'r6-gate-%'"
+        ).fetchone()["n"]
+        if int(other) > 0:
+            existing_seen = conn.execute(
+                "SELECT count(*) AS n FROM seen_eval_images WHERE image_sha256 = ANY(%s)",
+                (demo_hashes,),
+            ).fetchone()["n"]
+            if int(existing_seen) > 0:
+                raise RuntimeError(
+                    "r6_gate refuses to delete demo hashes from seen_eval_images on a database "
+                    "containing non-gate campaigns; use a disposable database or isolated Neon branch"
+                )
+
+
+def _reset_demo_seen_images(conn, db_url: str, demo_hashes: list[str], *, check_shared_registry: bool = False) -> None:
+    _validate_isolated_db(conn, db_url, demo_hashes, check_shared_registry=check_shared_registry)
+    conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", (demo_hashes,))
+
+
 def main() -> int:
     demo_base = os.environ.get("DATAHIVE_DEMO_API_BASE", "https://demo-radiology-api-12345.azurewebsites.net/api")
+    if not demo_base.startswith("https://"):
+        print("r6_gate: DATAHIVE_DEMO_API_BASE must use https://", file=sys.stderr)
+        return 2
     demo_key = os.environ.get("DATAHIVE_DEMO_API_KEY", "").strip()
     if not demo_key:
         print("r6_gate: DATAHIVE_DEMO_API_KEY is not set", file=sys.stderr)
         return 2
+    db_url = config.settings().require_database()
     modal_env = os.environ.get("RADIANT_MODAL_ENVIRONMENT", "").strip()
     hmac_secret = os.environ.get("RADIANT_AUDIT_HMAC_SECRET", "") or secrets.token_hex(32)
     shuffle_secret = os.environ.get("RADIANT_SHUFFLE_SECRET", "") or secrets.token_hex(32)
 
-    # Fresh isolated campaign ID per gate run so reruns on Neon r45-testnet never conflict.
+    # Fresh isolated campaign ID per gate run.
     campaign_id = f"r6-gate-{secrets.token_hex(3)}"
     raw_manifest = load_manifest_file(
         Path("campaign/fixtures/testnet-cxr-01.json"),
@@ -141,41 +192,60 @@ def main() -> int:
         **pinned["scoring_rule"],
         "label_weights": {lbl: 1.0 for lbl in pinned["labels"]},
     }
-    import json
-
-    tmp_mf = Path(tempfile.mktemp(suffix=".json"))
-    tmp_mf.write_text(json.dumps({**pinned, "title": f"R6 gate {campaign_id}", "submission_fee": raw_manifest.submission_fee, "visibility": raw_manifest.visibility}))
-    manifest_obj = load_manifest_file(tmp_mf, submission_fee=raw_manifest.submission_fee)
-    tmp_mf.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="radiant-r6manifest-") as manifest_dir:
+        tmp_mf = Path(manifest_dir) / "manifest.json"
+        tmp_mf.write_text(
+            json.dumps(
+                {
+                    **pinned,
+                    "title": f"R6 gate {campaign_id}",
+                    "submission_fee": raw_manifest.submission_fee,
+                    "visibility": raw_manifest.visibility,
+                }
+            )
+        )
+        manifest_obj = load_manifest_file(tmp_mf, submission_fee=raw_manifest.submission_fee)
     manifest = manifest_obj.pinned
+    demo_hashes = [r.sha256 for r in store.records.values()]
+
+    # Validate isolated DB and clean 24h round baseline before building or mutating anything.
+    with connect(db_url, autocommit=True) as conn:
+        _validate_isolated_db(conn, db_url, demo_hashes, check_shared_registry=True)
+        allowed0, used0 = can_start_round(conn, max_rounds_per_24h=3)
+        assert allowed0 and used0 == 0, (
+            f"r6_gate requires a clean isolated DB with 0 rounds in the last 24h, found {used0}"
+        )
 
     print("[r6_gate] 2/6 building real DenseNet reference miner Modal image (cached layers reused)...", flush=True)
     ref_image_id = _build_reference_image(manifest, modal_env)
     print(f"[r6_gate]     image_id={ref_image_id}", flush=True)
 
-    with connect(autocommit=True) as conn:
-        # Clean previous demo image hashes on this test branch so Demo API images can be drawn.
-        conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", ([r.sha256 for r in store.records.values()],))
-        campaign_store.insert_campaign(conn, manifest_obj, status="open")
-        sub_real = _insert_queued_submission(conn, campaign_id, "5HK_REAL_DENSENET", "real", 8545001, ref_image_id)
-        sub_strong = _insert_queued_submission(conn, campaign_id, "5HK_STRONG", "strong", 8545002, "im-synthetic-strong")
-        sub_fast_bad = _insert_queued_submission(conn, campaign_id, "5HK_FAST_BAD", "fastbad", 8545003, "im-synthetic-fastbad")
-        sub_crash = _insert_queued_submission(conn, campaign_id, "5HK_CRASH", "crash", 8545004, "im-synthetic-crash")
-        sub_infra = _insert_queued_submission(conn, campaign_id, "5HK_INFRA", "infra", 8545005, "im-synthetic-infra")
+    scratch: Path | None = None
+    campaign_created = False
+    try:
+        with connect(db_url, autocommit=True) as conn:
+            # Clean previous demo image hashes on this isolated DB so Demo API images can be drawn.
+            _reset_demo_seen_images(conn, db_url, demo_hashes, check_shared_registry=True)
+            campaign_store.insert_campaign(conn, manifest_obj, status="open")
+            campaign_created = True
+            sub_real = _insert_queued_submission(conn, campaign_id, "5HK_REAL_DENSENET", "real", 8545001, ref_image_id)
+            sub_strong = _insert_queued_submission(conn, campaign_id, "5HK_STRONG", "strong", 8545002, "im-synthetic-strong")
+            sub_fast_bad = _insert_queued_submission(conn, campaign_id, "5HK_FAST_BAD", "fastbad", 8545003, "im-synthetic-fastbad")
+            sub_crash = _insert_queued_submission(conn, campaign_id, "5HK_CRASH", "crash", 8545004, "im-synthetic-crash")
+            sub_infra = _insert_queued_submission(conn, campaign_id, "5HK_INFRA", "infra", 8545005, "im-synthetic-infra")
 
-    with standin.running_standin(store) as standin_url:
-        client = DataHiveClient(standin_url, store.api_key, mode="spec")
-        backend = round_volume.ModalVolumeBackend(environment_name=modal_env)
-        scratch = Path(tempfile.mkdtemp(prefix="radiant-r6scratch-"))
+        with standin.running_standin(store) as standin_url:
+            client = DataHiveClient(standin_url, store.api_key, mode="spec")
+            backend = round_volume.ModalVolumeBackend(environment_name=modal_env)
+            scratch = Path(tempfile.mkdtemp(prefix="radiant-r6scratch-"))
 
-        try:
             print("[r6_gate] 3/6 triggering & running 5-challenger round (Challenger 1 on REAL offline Modal T4 sandbox!)...", flush=True)
-            with connect(autocommit=True) as conn:
+            with connect(db_url, autocommit=True) as conn:
                 with conn.transaction():
                     created = trigger_round(
                         conn,
                         campaign_id,
-                        max_rounds_per_24h=100,  # tested explicitly in step 6 below
+                        max_rounds_per_24h=3,
                         seed_block=8545010,
                         seed_block_hash="0x66666666666666666666666666666666",
                     )
@@ -226,6 +296,19 @@ def main() -> int:
                 assert settlement.feedback_status == "used" and settlement.feedback_accepted == 8
                 assert settlement.scored_entries[sub_real].status == "scored"
                 assert settlement.scored_entries[sub_crash].status == "failed" and settlement.scored_entries[sub_crash].final_score == 0.0
+                # Verify persisted leader_history row: overtaken event, round ID, winner ID, and won_at_block=seed_block.
+                leader_row = current_leader(conn, campaign_id)
+                assert leader_row is not None, "expected persisted leader_history row after round 1"
+                assert leader_row["event"] == "overtaken", f"expected event='overtaken', got {leader_row['event']!r}"
+                assert leader_row["round_id"] == settlement.round_id, (
+                    f"leader round_id mismatch: {leader_row['round_id']} != {settlement.round_id}"
+                )
+                assert leader_row["submission_id"] == settlement.winner_submission_id, (
+                    f"leader submission_id mismatch: {leader_row['submission_id']} != {settlement.winner_submission_id}"
+                )
+                assert leader_row["won_at_block"] == 8545010, (
+                    f"leader won_at_block mismatch: {leader_row['won_at_block']} != 8545010"
+                )
                 # sub_infra hit 1st infra failure -> requeued back to queued with infra_failures=1!
                 infra_row = conn.execute("SELECT state, infra_failures FROM submissions WHERE id = %s", (sub_infra,)).fetchone()
                 assert infra_row["state"] == "queued" and infra_row["infra_failures"] == 1
@@ -279,14 +362,14 @@ def main() -> int:
 
                 print("[r6_gate] 5/6 verifying leader infra failure voids round (unused feedback, challenger retries preserved)...", flush=True)
                 client.reset()
-                conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", ([r.sha256 for r in store.records.values()],))
+                _reset_demo_seen_images(conn, db_url, demo_hashes)
                 # sub_infra is queued (infra_failures=1); make it old enough to trigger alone via round_max_wait_s.
                 conn.execute("UPDATE submissions SET updated_at = now() - interval '7 hours' WHERE id = %s", (sub_infra,))
                 with conn.transaction():
                     r2 = trigger_round(
                         conn,
                         campaign_id,
-                        max_rounds_per_24h=100,
+                        max_rounds_per_24h=3,
                         seed_block=8545020,
                         seed_block_hash="0x77777777777777777777777777777777",
                     )
@@ -312,13 +395,13 @@ def main() -> int:
 
                 print("[r6_gate] 6/6 verifying 2nd challenger infra failure -> terminal + MAX_ROUNDS_PER_24H=3 cap...", flush=True)
                 client.reset()
-                conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", ([r.sha256 for r in store.records.values()],))
+                _reset_demo_seen_images(conn, db_url, demo_hashes)
                 conn.execute("UPDATE submissions SET updated_at = now() - interval '7 hours' WHERE id = %s", (sub_infra,))
                 with conn.transaction():
                     r3 = trigger_round(
                         conn,
                         campaign_id,
-                        max_rounds_per_24h=100,
+                        max_rounds_per_24h=3,
                         seed_block=8545030,
                         seed_block_hash="0x88888888888888888888888888888888",
                     )
@@ -344,9 +427,9 @@ def main() -> int:
                 infra_term = conn.execute("SELECT state, infra_failures FROM submissions WHERE id = %s", (sub_infra,)).fetchone()
                 assert infra_term["state"] == "infra_failed" and infra_term["infra_failures"] == 2
 
-                # Now >= 3 rounds started in the last 24h -> global cap MAX_ROUNDS_PER_24H=3 MUST block a 4th round!
+                # Exactly 3 rounds started by this run in the last 24h -> global cap MAX_ROUNDS_PER_24H=3 MUST block a 4th round!
                 allowed, used_24h = can_start_round(conn, max_rounds_per_24h=3)
-                assert not allowed and used_24h >= 3
+                assert not allowed and used_24h == 3, f"expected exact 3 rounds in 24h, got allowed={allowed} used_24h={used_24h}"
                 sub_extra = _insert_queued_submission(conn, campaign_id, "5HK_EXTRA", "extra", 8545099, ref_image_id)
                 conn.execute("UPDATE submissions SET updated_at = now() - interval '7 hours' WHERE id = %s", (sub_extra,))
                 with conn.transaction():
@@ -358,12 +441,19 @@ def main() -> int:
                         seed_block_hash="0x99999999999999999999999999999999",
                     )
                 assert r4 is None, "4th round within 24h should have waited!"
-                assert current_leader(conn, campaign_id) is not None
+                final_leader = current_leader(conn, campaign_id)
+                assert final_leader is not None
+                assert final_leader["event"] == "overtaken"
+                assert final_leader["round_id"] == settlement.round_id
+                assert final_leader["submission_id"] == settlement.winner_submission_id
+                assert final_leader["won_at_block"] == 8545010
                 print(f"[r6_gate]     OK: 2nd infra failure is terminal; 4th round within 24h waited (used_24h={used_24h})", flush=True)
-        finally:
+    finally:
+        if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
+        if campaign_created:
             try:
-                with connect(autocommit=True) as c_end:
+                with connect(db_url, autocommit=True) as c_end:
                     campaign_store.set_status(c_end, campaign_id, "closed")
             except Exception:
                 pass

@@ -26,6 +26,10 @@ logger = logging.getLogger("radiant.round")
 EvalEntryFn = Callable[..., SandboxEvalOutcome]
 
 
+class RoundFencedError(RuntimeError):
+    """Raised when a round is no longer in 'running' state (e.g., already voided by a stale reaper)."""
+
+
 @dataclass(frozen=True)
 class RoundSettlement:
     round_id: int
@@ -69,7 +73,7 @@ def _settle_challenger_infra_failure(
             UPDATE submissions
             SET state = 'queued', infra_failures = %s, next_attempt_at = %s,
                 reason_code = %s, updated_at = now()
-            WHERE id = %s
+            WHERE id = %s AND state = 'in_round'
             """,
             (count, next_at, reason_code, sub_id),
         )
@@ -84,7 +88,7 @@ def _settle_challenger_infra_failure(
         UPDATE submissions
         SET state = 'infra_failed', infra_failures = %s, next_attempt_at = NULL,
             reason_code = %s, updated_at = now()
-        WHERE id = %s
+        WHERE id = %s AND state = 'in_round'
         """,
         (count, reason_code, sub_id),
     )
@@ -93,6 +97,72 @@ def _settle_challenger_infra_failure(
         (sub_id, Jsonb({"round_id": round_id, "reason_code": reason_code, "infra_failures": count})),
     )
     return "infra_failed"
+
+
+def _record_pending_feedback(
+    conn,
+    draw_id: int,
+    *,
+    status: str,
+    invalid_files: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+) -> None:
+    """Persist DataHive feedback intent durably before attempting the HTTP POST."""
+    if status not in ("used", "unused"):
+        raise ValueError("status must be 'used' or 'unused'")
+    conn.execute(
+        """
+        UPDATE round_data_draws
+        SET feedback_status = %s,
+            feedback_invalid_json = %s
+        WHERE id = %s AND feedback_sent_at IS NULL
+        """,
+        (status, Jsonb([dict(item) for item in invalid_files]), draw_id),
+    )
+
+
+def _deliver_pending_feedback(conn, client: DataHiveClient, draw_id: int) -> int:
+    """Send a persisted pending feedback report to DataHive and mark it sent only upon acceptance."""
+    row = conn.execute(
+        """
+        SELECT feedback_status, feedback_invalid_json
+        FROM round_data_draws
+        WHERE id = %s AND feedback_status IS NOT NULL AND feedback_sent_at IS NULL
+        """,
+        (draw_id,),
+    ).fetchone()
+    if row is None:
+        return 0
+    fb_status = str(row["feedback_status"])
+    invalid_files = list(row["feedback_invalid_json"] or [])
+    resp = round_volume.report_round_feedback(
+        conn, client, draw_id, status=fb_status, invalid_files=invalid_files
+    )
+    conn.execute(
+        "UPDATE round_data_draws SET feedback_sent_at = now() WHERE id = %s AND feedback_sent_at IS NULL",
+        (draw_id,),
+    )
+    return int(resp.get("accepted", 0))
+
+
+def retry_pending_feedback(conn, client: DataHiveClient) -> int:
+    """Retry any persisted DataHive feedback reports that have not yet been accepted."""
+    rows = conn.execute(
+        """
+        SELECT id
+        FROM round_data_draws
+        WHERE feedback_status IS NOT NULL AND feedback_sent_at IS NULL
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    delivered = 0
+    for r in rows:
+        did = int(r["id"])
+        try:
+            _deliver_pending_feedback(conn, client, did)
+            delivered += 1
+        except Exception:
+            logger.warning("retry DataHive feedback failed for draw_id=%d; will retry later", did, exc_info=True)
+    return delivered
 
 
 def execute_round(
@@ -139,31 +209,59 @@ def execute_round(
         volume_backend=volume_backend,
     )
 
-    conn.execute(
-        """
-        UPDATE rounds
-        SET draw_id = %s, eligible_labels = %s, skipped_labels = %s, heartbeat_at = now()
-        WHERE id = %s
-        """,
-        (prepared.draw_id, Jsonb(list(prepared.eligible_labels)), Jsonb(list(prepared.skipped_labels)), created.round_id),
-    )
-
     try:
+        attached = conn.execute(
+            """
+            UPDATE rounds
+            SET draw_id = %s, eligible_labels = %s, skipped_labels = %s, heartbeat_at = now()
+            WHERE id = %s AND status = 'running'
+            """,
+            (prepared.draw_id, Jsonb(list(prepared.eligible_labels)), Jsonb(list(prepared.skipped_labels)), created.round_id),
+        ).rowcount
+        if attached != 1:
+            with conn.transaction():
+                _record_pending_feedback(conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files)
+            raise RoundFencedError(f"round {created.round_id} is no longer running before draw attach")
+
         # 2. If zero labels met quota, void without penalising challengers and report images unused.
         if not prepared.eligible_labels:
-            conn.execute(
-                """
-                UPDATE rounds
-                SET status = 'void', void_reason = 'void_no_eligible_labels', settled_at = now()
-                WHERE id = %s
-                """,
-                (created.round_id,),
-            )
-            for sid in created.challenger_submission_ids:
-                conn.execute("UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s", (sid,))
-            fb = round_volume.report_round_feedback(
-                conn, client, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
-            )
+            fenced = False
+            with conn.transaction():
+                claimed = conn.execute(
+                    """
+                    UPDATE rounds
+                    SET status = 'void', void_reason = 'void_no_eligible_labels', settled_at = now()
+                    WHERE id = %s AND status = 'running'
+                    """,
+                    (created.round_id,),
+                ).rowcount
+                if claimed != 1:
+                    fenced = True
+                else:
+                    for sid in created.challenger_submission_ids:
+                        conn.execute(
+                            "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
+                            (sid,),
+                        )
+                    _record_pending_feedback(
+                        conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
+                    )
+            if fenced:
+                with conn.transaction():
+                    _record_pending_feedback(
+                        conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
+                    )
+                raise RoundFencedError(f"round {created.round_id} is no longer running during no-label void")
+
+            fb_accepted = 0
+            try:
+                fb_accepted = _deliver_pending_feedback(conn, client, prepared.draw_id)
+            except Exception:
+                logger.warning(
+                    "DataHive feedback delivery failed for draw_id=%d (status=unused); persisted for retry",
+                    prepared.draw_id,
+                    exc_info=True,
+                )
             return RoundSettlement(
                 round_id=created.round_id,
                 campaign_id=created.campaign_id,
@@ -176,7 +274,7 @@ def execute_round(
                 leader_quality=None,
                 scored_entries={},
                 feedback_status="unused",
-                feedback_accepted=int(fb.get("accepted", 0)),
+                feedback_accepted=fb_accepted,
             )
 
         # 3. Load Postgres-only ground-truth items for external scoring & megapixel budget.
@@ -215,8 +313,17 @@ def execute_round(
                 # Leader already hit infra failure: do not waste GPU time on challengers.
                 continue
 
+            hb = conn.execute(
+                "UPDATE rounds SET heartbeat_at = now() WHERE id = %s AND status = 'running'",
+                (created.round_id,),
+            ).rowcount
+            if hb != 1:
+                with conn.transaction():
+                    _record_pending_feedback(
+                        conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
+                    )
+                raise RoundFencedError(f"round {created.round_id} is no longer running before entry {sub_id}")
             conn.execute("UPDATE round_entries SET status = 'running' WHERE id = %s", (er["id"],))
-            conn.execute("UPDATE rounds SET heartbeat_at = now() WHERE id = %s", (created.round_id,))
 
             gpu, cpus, batch_size = _descriptor_for_submission(er, manifest)
             order_seed = sandbox_order_seed(shuffle_secret, prepared.draw_id, sub_id)
@@ -354,135 +461,168 @@ def execute_round(
             overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
         )
 
-        for sid, sc in scored.items():
-            conn.execute(
-                """
-                UPDATE round_entries
-                SET quality_score = %s, speed_score = %s, cost_score = %s, final_score = %s
-                WHERE round_id = %s AND submission_id = %s
-                """,
-                (sc.quality, sc.speed, sc.cost, sc.final_score, created.round_id, sid),
-            )
-
-        conn.execute(
-            """
-            UPDATE rounds
-            SET status = %s, void_reason = %s, winner_submission_id = %s,
-                overtaken = %s, leader_quality = %s, settled_at = now()
-            WHERE id = %s
-            """,
-            (
-                decision.status,
-                decision.void_reason,
-                decision.winner_submission_id,
-                decision.overtaken,
-                decision.leader_quality,
-                created.round_id,
-            ),
-        )
-
-        # 6. Settle submission states, leader_history, and DataHive /feedback.
+        # 6. Atomically commit terminal round status, entry scores, submission transitions,
+        #    leader_history, and durable pending DataHive feedback intent in one transaction.
         by_sub = {m.submission_id: m for m in metrics_list}
         hotkeys = {int(er["submission_id"]): str(er["hotkey"]) for er in entry_rows}
+        fb_status = "unused" if decision.status == "void" else "used"
+        fenced = False
 
-        if decision.status == "void":
-            if decision.void_reason == "void_leader_infra":
-                # Requeue ALL challengers back to queued WITHOUT spending their infra retry.
-                for sid in created.challenger_submission_ids:
-                    conn.execute("UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s", (sid,))
-                    conn.execute(
-                        "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'round_void_requeued', %s)",
-                        (sid, Jsonb({"round_id": created.round_id, "void_reason": decision.void_reason})),
-                    )
+        with conn.transaction():
+            claimed = conn.execute(
+                """
+                UPDATE rounds
+                SET status = %s, void_reason = %s, winner_submission_id = %s,
+                    overtaken = %s, leader_quality = %s, settled_at = now()
+                WHERE id = %s AND status = 'running'
+                """,
+                (
+                    decision.status,
+                    decision.void_reason,
+                    decision.winner_submission_id,
+                    decision.overtaken,
+                    decision.leader_quality,
+                    created.round_id,
+                ),
+            ).rowcount
+            if claimed != 1:
+                fenced = True
             else:
-                # All challengers hit infra failure -> apply normal per-challenger retry budget.
-                for sid in created.challenger_submission_ids:
-                    _settle_challenger_infra_failure(
-                        conn,
-                        sid,
-                        reason_code="GPU_UNAVAILABLE",
-                        round_id=created.round_id,
-                        retry_after_s=infra_retry_after_s,
-                    )
-            fb_status = "unused"
-        else:
-            for sid in created.challenger_submission_ids:
-                m = by_sub.get(sid)
-                if m is not None and m.status == "infra_failed":
-                    rc = conn.execute(
-                        "SELECT reason_code FROM round_entries WHERE round_id = %s AND submission_id = %s",
-                        (created.round_id, sid),
-                    ).fetchone()
-                    _settle_challenger_infra_failure(
-                        conn,
-                        sid,
-                        reason_code=(rc["reason_code"] if rc and rc["reason_code"] else "GPU_UNAVAILABLE"),
-                        round_id=created.round_id,
-                        retry_after_s=infra_retry_after_s,
-                    )
-                else:
-                    sc = scored.get(sid)
-                    conn.execute("UPDATE submissions SET state = 'scored', updated_at = now() WHERE id = %s", (sid,))
-                    conn.execute(
-                        "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'scored', %s)",
-                        (
-                            sid,
-                            Jsonb({
-                                "round_id": created.round_id,
-                                "status": m.status if m else "unknown",
-                                "final_score": sc.final_score if sc else 0.0,
-                                "quality": sc.quality if sc else 0.0,
-                            }),
-                        ),
-                    )
-
-            # Append leader_history event (defending preserves the original won_at_block!).
-            if decision.winner_submission_id is not None:
-                win_sid = decision.winner_submission_id
-                win_sc = scored[win_sid]
-                if decision.overtaken:
+                for sid, sc in scored.items():
                     conn.execute(
                         """
-                        INSERT INTO leader_history
-                          (campaign_id, round_id, submission_id, hotkey, event, won_at_block, is_seed_leader, score, quality)
-                        VALUES (%s, %s, %s, %s, 'overtaken', %s, false, %s, %s)
+                        UPDATE round_entries
+                        SET quality_score = %s, speed_score = %s, cost_score = %s, final_score = %s
+                        WHERE round_id = %s AND submission_id = %s
                         """,
-                        (
-                            created.campaign_id,
-                            created.round_id,
-                            win_sid,
-                            hotkeys[win_sid],
-                            created.seed_block,
-                            win_sc.final_score,
-                            win_sc.quality,
-                        ),
+                        (sc.quality, sc.speed, sc.cost, sc.final_score, created.round_id, sid),
                     )
-                else:
-                    prev = current_leader(conn, created.campaign_id)
-                    won_at = int(prev["won_at_block"]) if prev else created.seed_block
-                    is_seed = bool(prev["is_seed_leader"]) if prev else False
-                    conn.execute(
-                        """
-                        INSERT INTO leader_history
-                          (campaign_id, round_id, submission_id, hotkey, event, won_at_block, is_seed_leader, score, quality)
-                        VALUES (%s, %s, %s, %s, 'defended', %s, %s, %s, %s)
-                        """,
-                        (
-                            created.campaign_id,
-                            created.round_id,
-                            win_sid,
-                            hotkeys[win_sid],
-                            won_at,
-                            is_seed,
-                            win_sc.final_score,
-                            win_sc.quality,
-                        ),
-                    )
-            fb_status = "used"
 
-        fb = round_volume.report_round_feedback(
-            conn, client, prepared.draw_id, status=fb_status, invalid_files=prepared.invalid_files
-        )
+                if decision.status == "void":
+                    if decision.void_reason == "void_leader_infra":
+                        # Requeue ALL challengers back to queued WITHOUT spending their infra retry.
+                        for sid in created.challenger_submission_ids:
+                            conn.execute(
+                                "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
+                                (sid,),
+                            )
+                            conn.execute(
+                                "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'round_void_requeued', %s)",
+                                (sid, Jsonb({"round_id": created.round_id, "void_reason": decision.void_reason})),
+                            )
+                    else:
+                        # All challengers hit infra failure -> apply normal per-challenger retry budget,
+                        # preserving each challenger's recorded infrastructure failure reason.
+                        for sid in created.challenger_submission_ids:
+                            rc = conn.execute(
+                                "SELECT reason_code FROM round_entries WHERE round_id = %s AND submission_id = %s",
+                                (created.round_id, sid),
+                            ).fetchone()
+                            _settle_challenger_infra_failure(
+                                conn,
+                                sid,
+                                reason_code=(rc["reason_code"] if rc and rc["reason_code"] else "GPU_UNAVAILABLE"),
+                                round_id=created.round_id,
+                                retry_after_s=infra_retry_after_s,
+                            )
+                else:
+                    for sid in created.challenger_submission_ids:
+                        m = by_sub.get(sid)
+                        if m is not None and m.status == "infra_failed":
+                            rc = conn.execute(
+                                "SELECT reason_code FROM round_entries WHERE round_id = %s AND submission_id = %s",
+                                (created.round_id, sid),
+                            ).fetchone()
+                            _settle_challenger_infra_failure(
+                                conn,
+                                sid,
+                                reason_code=(rc["reason_code"] if rc and rc["reason_code"] else "GPU_UNAVAILABLE"),
+                                round_id=created.round_id,
+                                retry_after_s=infra_retry_after_s,
+                            )
+                        else:
+                            sc = scored.get(sid)
+                            conn.execute(
+                                "UPDATE submissions SET state = 'scored', updated_at = now() WHERE id = %s AND state = 'in_round'",
+                                (sid,),
+                            )
+                            conn.execute(
+                                "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'scored', %s)",
+                                (
+                                    sid,
+                                    Jsonb({
+                                        "round_id": created.round_id,
+                                        "status": m.status if m else "unknown",
+                                        "final_score": sc.final_score if sc else 0.0,
+                                        "quality": sc.quality if sc else 0.0,
+                                    }),
+                                ),
+                            )
+
+                    # Append leader_history event (defending preserves the original won_at_block!).
+                    if decision.winner_submission_id is not None:
+                        win_sid = decision.winner_submission_id
+                        win_sc = scored[win_sid]
+                        if decision.overtaken:
+                            conn.execute(
+                                """
+                                INSERT INTO leader_history
+                                  (campaign_id, round_id, submission_id, hotkey, event, won_at_block, is_seed_leader, score, quality)
+                                VALUES (%s, %s, %s, %s, 'overtaken', %s, false, %s, %s)
+                                """,
+                                (
+                                    created.campaign_id,
+                                    created.round_id,
+                                    win_sid,
+                                    hotkeys[win_sid],
+                                    created.seed_block,
+                                    win_sc.final_score,
+                                    win_sc.quality,
+                                ),
+                            )
+                        else:
+                            prev = current_leader(conn, created.campaign_id)
+                            won_at = int(prev["won_at_block"]) if prev else created.seed_block
+                            is_seed = bool(prev["is_seed_leader"]) if prev else False
+                            conn.execute(
+                                """
+                                INSERT INTO leader_history
+                                  (campaign_id, round_id, submission_id, hotkey, event, won_at_block, is_seed_leader, score, quality)
+                                VALUES (%s, %s, %s, %s, 'defended', %s, %s, %s, %s)
+                                """,
+                                (
+                                    created.campaign_id,
+                                    created.round_id,
+                                    win_sid,
+                                    hotkeys[win_sid],
+                                    won_at,
+                                    is_seed,
+                                    win_sc.final_score,
+                                    win_sc.quality,
+                                ),
+                            )
+
+                _record_pending_feedback(
+                    conn, prepared.draw_id, status=fb_status, invalid_files=prepared.invalid_files
+                )
+
+        if fenced:
+            with conn.transaction():
+                _record_pending_feedback(
+                    conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
+                )
+            raise RoundFencedError(f"round {created.round_id} is no longer running at settlement")
+
+        fb_accepted = 0
+        try:
+            fb_accepted = _deliver_pending_feedback(conn, client, prepared.draw_id)
+        except Exception:
+            logger.warning(
+                "DataHive feedback delivery failed for draw_id=%d (status=%s); persisted for retry",
+                prepared.draw_id,
+                fb_status,
+                exc_info=True,
+            )
         return RoundSettlement(
             round_id=created.round_id,
             campaign_id=created.campaign_id,
@@ -495,7 +635,7 @@ def execute_round(
             leader_quality=decision.leader_quality,
             scored_entries=scored,
             feedback_status=fb_status,
-            feedback_accepted=int(fb.get("accepted", 0)),
+            feedback_accepted=fb_accepted,
         )
     finally:
         # Always tear down the ephemeral per-round Modal Volume when the round ends.
@@ -504,4 +644,12 @@ def execute_round(
                 conn, prepared.draw_id, modal_environment=modal_environment, volume_backend=volume_backend
             )
         except Exception:
-            logger.exception("failed to tear down Modal Volume for draw_id=%d", prepared.draw_id)
+            logger.exception(
+                "failed to tear down Modal Volume via DB for draw_id=%d; attempting direct delete",
+                prepared.draw_id,
+            )
+            try:
+                backend = volume_backend or round_volume.ModalVolumeBackend(environment_name=modal_environment)
+                backend.delete_volume(prepared.volume_name)
+            except Exception:
+                logger.exception("failed direct Modal Volume delete for volume=%s", prepared.volume_name)

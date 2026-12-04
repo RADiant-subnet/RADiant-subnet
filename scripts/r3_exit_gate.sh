@@ -40,22 +40,56 @@ fi
 
 PROJECT=radiant-r3gate
 W=$(mktemp -d -t radiant-r3gate.XXXXXX)
+chmod 0700 "$W"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/radiant-r3gate"
+RESUME_ENV="${STATE_DIR}/env"
 rand() { python3 -c 'import secrets; print(secrets.token_hex(20))'; }
 port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
-HTTP_PORT=$(port); MINIO_PORT=$(port)
+HTTP_PORT=$(port); HTTPS_PORT=$(port); MINIO_PORT=$(port)
 # The fee recipient is the owner wallet in .env (RADIANT_FEE_RECIPIENT).
 RECIPIENT=$(bash -c 'set -a; source .env 2>/dev/null; echo "${RADIANT_FEE_RECIPIENT:-}"')
 [[ -n "$RECIPIENT" ]] || fail "set RADIANT_FEE_RECIPIENT (the owner coldkey) in .env"
-cat > "$W/env" <<EOF
+if [[ -n "$RESUME" && "$STORAGE" == "minio" ]]; then
+  [[ -f "$RESUME_ENV" ]] || fail "--storage minio --resume requires retained state from a prior --storage minio --keep run (missing $RESUME_ENV)"
+  install -m 0600 "$RESUME_ENV" "$W/env"
+  python3 - "$W/env" "$HTTP_PORT" "$HTTPS_PORT" "$MINIO_PORT" <<'PY'
+import sys
+path, http_p, https_p, minio_p = sys.argv[1:5]
+updates = {
+    "RADIANT_HTTP_BIND": f"127.0.0.1:{http_p}",
+    "RADIANT_HTTPS_BIND": f"127.0.0.1:{https_p}",
+    "RADIANT_S3_PRESIGN_ENDPOINT_URL": f"http://127.0.0.1:{minio_p}",
+}
+lines = open(path, encoding="utf-8").read().splitlines()
+seen = set()
+out = []
+for line in lines:
+    k = line.split("=", 1)[0]
+    if k in updates:
+        out.append(f"{k}={updates[k]}")
+        seen.add(k)
+    else:
+        out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+else
+  (
+    umask 077
+    cat > "$W/env" <<EOF
 POSTGRES_PASSWORD=$(rand)
 RADIANT_DB_READONLY_PASSWORD=$(rand)
 RADIANT_DB_API_PASSWORD=$(rand)
 RADIANT_DB_WATCHER_PASSWORD=$(rand)
 RADIANT_DB_WORKER_PASSWORD=$(rand)
+RADIANT_DB_ROUND_WORKER_PASSWORD=$(rand)
+RADIANT_DB_WEIGHTS_PASSWORD=$(rand)
 MINIO_ROOT_USER=radiant
 MINIO_ROOT_PASSWORD=$(rand)
 RADIANT_HTTP_BIND=127.0.0.1:${HTTP_PORT}
-RADIANT_HTTPS_BIND=127.0.0.1:$(port)
+RADIANT_HTTPS_BIND=127.0.0.1:${HTTPS_PORT}
 RADIANT_NETWORK=test
 RADIANT_NETUID=292
 RADIANT_FEE_RECIPIENT=${RECIPIENT}
@@ -64,16 +98,21 @@ RADIANT_POLL_INTERVAL_S=12
 RADIANT_S3_PRESIGN_ENDPOINT_URL=http://127.0.0.1:${MINIO_PORT}
 RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-01.json
 EOF
-if [[ "$STORAGE" == "hippius" ]]; then
-  # The bucket the storage probe passed on (R0_HIPPIUS_S3_* in .env), under its own prefix.
-  ( set -a; source .env; set +a
-    echo "RADIANT_S3_ENDPOINT_URL=$R0_HIPPIUS_S3_ENDPOINT"
-    echo "RADIANT_S3_PRESIGN_ENDPOINT_URL=$R0_HIPPIUS_S3_ENDPOINT"
-    echo "RADIANT_S3_REGION=$R0_HIPPIUS_S3_REGION"
-    echo "RADIANT_S3_BUCKET=$R0_HIPPIUS_S3_BUCKET"
-    echo "RADIANT_S3_ACCESS_KEY=$R0_HIPPIUS_S3_ACCESS_KEY"
-    echo "RADIANT_S3_SECRET_KEY=$R0_HIPPIUS_S3_SECRET_KEY" ) >> "$W/env"
-  grep -q '^RADIANT_S3_BUCKET=.' "$W/env" || { echo "R0_HIPPIUS_S3_* not set in .env; use --storage minio"; exit 2; }
+  )
+  if [[ "$STORAGE" == "hippius" ]]; then
+    # The bucket the storage probe passed on (R0_HIPPIUS_S3_* in .env), under its own prefix.
+    ( set -a; source .env; set +a
+      echo "RADIANT_S3_ENDPOINT_URL=$R0_HIPPIUS_S3_ENDPOINT"
+      echo "RADIANT_S3_PRESIGN_ENDPOINT_URL=$R0_HIPPIUS_S3_ENDPOINT"
+      echo "RADIANT_S3_REGION=$R0_HIPPIUS_S3_REGION"
+      echo "RADIANT_S3_BUCKET=$R0_HIPPIUS_S3_BUCKET"
+      echo "RADIANT_S3_ACCESS_KEY=$R0_HIPPIUS_S3_ACCESS_KEY"
+      echo "RADIANT_S3_SECRET_KEY=$R0_HIPPIUS_S3_SECRET_KEY" ) >> "$W/env"
+    grep -q '^RADIANT_S3_BUCKET=.' "$W/env" || { echo "R0_HIPPIUS_S3_* not set in .env; use --storage minio"; exit 2; }
+  elif [[ "$STORAGE" == "minio" ]]; then
+    mkdir -p "$STATE_DIR" && chmod 0700 "$STATE_DIR"
+    install -m 0600 "$W/env" "$RESUME_ENV"
+  fi
 fi
 cat > "$W/override.yml" <<EOF
 services:
@@ -85,12 +124,22 @@ services:
       - "127.0.0.1:$(port):8080"
 EOF
 dc() { docker compose --progress quiet -p "$PROJECT" --env-file "$W/env" -f docker-compose.yml -f "$W/override.yml" "$@"; }
-cleanup() { if [[ $KEEP -eq 0 ]]; then dc down -v --remove-orphans >/dev/null 2>&1 || true; rm -rf "$W"; fi; }
+cleanup() {
+  if [[ $KEEP -eq 0 ]]; then
+    dc down -v --remove-orphans >/dev/null 2>&1 || true
+    rm -rf "$W"
+    if [[ "$STORAGE" == "minio" ]]; then rm -f "$RESUME_ENV"; fi
+  else
+    rm -rf "$W"
+  fi
+}
 trap cleanup EXIT
 API="http://127.0.0.1:${HTTP_PORT}"
 
 echo "1. stack up ($STORAGE storage), campaign open, fee 0.01 testTAO to ${RECIPIENT:0:8}…"
-dc down -v --remove-orphans >/dev/null 2>&1 || true
+if [[ -z "$RESUME" || "$STORAGE" != "minio" ]]; then
+  dc down -v --remove-orphans >/dev/null 2>&1 || true
+fi
 dc up -d --build --wait >/dev/null
 dc run --rm --no-deps init python -m campaign.set_status testnet-cxr-01 open >/dev/null
 curl -fsS "$API/v1/info" | grep -q '"netuid":292' || fail "/v1/info does not report netuid 292"

@@ -42,7 +42,7 @@ def test_readonly_role_can_read_but_not_write(migrated, capsys):
     import os
 
     role = os.environ["RADIANT_DB_READONLY_ROLE"]
-    ro_url = migrated.replace("postgres:test@", f"{role}:ro-test@")
+    ro_url = psycopg.conninfo.make_conninfo(migrated, user=role, password="ro-test")
     with psycopg.connect(ro_url) as c:
         assert c.execute("SELECT count(*) FROM campaigns").fetchone()[0] == 1
         with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
@@ -70,9 +70,9 @@ def test_service_roles_enforce_least_privilege(db_url, monkeypatch):
     assert mig.main([]) == 0
     assert seed.main(["--manifest", str(FIXTURE), "--status", "open"]) == 0
     try:
-        api_url = db_url.replace("postgres:test@", f"{roles['api'][0]}:pw-api@")
-        watcher_url = db_url.replace("postgres:test@", f"{roles['watcher'][0]}:pw-watcher@")
-        worker_url = db_url.replace("postgres:test@", f"{roles['worker'][0]}:pw-worker@")
+        api_url = psycopg.conninfo.make_conninfo(db_url, user=roles["api"][0], password="pw-api")
+        watcher_url = psycopg.conninfo.make_conninfo(db_url, user=roles["watcher"][0], password="pw-watcher")
+        worker_url = psycopg.conninfo.make_conninfo(db_url, user=roles["worker"][0], password="pw-worker")
 
         # API: can SELECT campaigns and INSERT upload_authorizations, cannot UPDATE campaigns or INSERT submissions.
         with psycopg.connect(api_url, autocommit=True) as c:
@@ -107,13 +107,14 @@ def test_service_roles_enforce_least_privilege(db_url, monkeypatch):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 c.execute("UPDATE campaigns SET title = 'x'")
     finally:
-        pg_admin = db_url.rsplit("/", 1)[0] + "/postgres"
+        pg_admin = psycopg.conninfo.make_conninfo(db_url, dbname="postgres")
+        dbname = psycopg.conninfo.conninfo_to_dict(db_url)["dbname"]
         with psycopg.connect(db_url, autocommit=True) as c:
             for _, (role, _) in roles.items():
                 c.execute(f'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "{role}"')
                 c.execute(f'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "{role}"')
                 c.execute(f'REVOKE ALL ON SCHEMA public FROM "{role}"')
-                c.execute(f'REVOKE ALL ON DATABASE "{db_url.rsplit("/", 1)[1]}" FROM "{role}"')
+                c.execute(f'REVOKE ALL ON DATABASE "{dbname}" FROM "{role}"')
         with psycopg.connect(pg_admin, autocommit=True) as c:
             for _, (role, _) in roles.items():
                 c.execute(f'DROP ROLE IF EXISTS "{role}"')
@@ -199,3 +200,19 @@ def test_db_rejects_bad_rows_written_by_hand(migrated):
                      ("other-id", "t", Jsonb(m.pinned), m.manifest_hash,
                       Jsonb([{"amount_tao": "0.01", "recipient": "5A", "effective_from_block": 0}]),
                       Jsonb(m.visibility)))
+
+
+def test_conninfo_helpers_preserve_query_params_and_override_role_credentials():
+    base = "postgresql://admin:custompw@db.example.local:5433/postgres?sslmode=require&password=secret"
+    db_conn = psycopg.conninfo.make_conninfo(base, dbname="t_abc123")
+    parsed = psycopg.conninfo.conninfo_to_dict(db_conn)
+    assert parsed["dbname"] == "t_abc123"
+    assert parsed["password"] == "secret"
+    assert parsed["sslmode"] == "require"
+
+    ro_conn = psycopg.conninfo.make_conninfo(db_conn, user="ro_t_abc123", password="ro-test")
+    ro_parsed = psycopg.conninfo.conninfo_to_dict(ro_conn)
+    assert ro_parsed["user"] == "ro_t_abc123"
+    assert ro_parsed["password"] == "ro-test"
+    assert ro_parsed["dbname"] == "t_abc123"
+    assert ro_parsed["sslmode"] == "require"

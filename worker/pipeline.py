@@ -52,6 +52,10 @@ class Duplicate(Exception):
     pass
 
 
+class LeaseLost(Exception):
+    """Raised when another worker reclaimed this submission's lease."""
+
+
 @dataclass
 class Deps:
     """External effects. The worker wires the real ones (see ``real_deps``)."""
@@ -71,6 +75,7 @@ class Run:
     sub: dict
     campaign: dict
     scratch: Path
+    lease_until: Any = None
     data: bytes | None = None
     files: dict[str, bytes] | None = None
     events: list[str] = field(default_factory=list)
@@ -78,19 +83,40 @@ class Run:
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
+def _assert_lease(conn, sub_id: int, expected_lease: Any) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM submissions WHERE id = %s AND state = 'gating' AND lease_until = %s FOR SHARE",
+        (sub_id, expected_lease),
+    ).fetchone()
+    if row is None:
+        raise LeaseLost(f"submission {sub_id} lease lost")
+
+
 def event(conn, run: Run, state: str, **detail: Any) -> None:
     conn.execute("INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, %s, %s)",
                  (run.sub["id"], state, Jsonb(detail)))
     run.events.append(state)
 
 
-def update(conn, sub_id: int, **cols: Any) -> None:
+def update(conn, sub_id: int, *, expected_lease: Any, **cols: Any) -> None:
     sets = ", ".join(f"{k} = %s" for k in cols) + ", updated_at = now()"
     vals = [Jsonb(v) if isinstance(v, (dict, list)) else v for v in cols.values()]
-    conn.execute(f"UPDATE submissions SET {sets} WHERE id = %s", (*vals, sub_id))
+    cur = conn.execute(
+        f"UPDATE submissions SET {sets} WHERE id = %s AND state = 'gating' AND lease_until = %s",
+        (*vals, sub_id, expected_lease),
+    )
+    if cur.rowcount == 0:
+        raise LeaseLost(f"submission {sub_id} lease lost")
 
 
-def save_log(conn, sub_id: int, kind: str, body: str) -> None:
+def save_log(conn, sub_id: int, kind: str, body: str, *, expected_lease: Any = None) -> None:
+    if expected_lease is not None:
+        with conn.transaction():
+            _assert_lease(conn, sub_id, expected_lease)
+            conn.execute("""INSERT INTO submission_logs (submission_id, kind, body) VALUES (%s, %s, %s)
+                            ON CONFLICT (submission_id, kind) DO UPDATE SET body = EXCLUDED.body, created_at = now()""",
+                         (sub_id, kind, redact_text(body)[-200_000:]))
+        return
     conn.execute("""INSERT INTO submission_logs (submission_id, kind, body) VALUES (%s, %s, %s)
                     ON CONFLICT (submission_id, kind) DO UPDATE SET body = EXCLUDED.body, created_at = now()""",
                  (sub_id, kind, redact_text(body)[-200_000:]))
@@ -158,7 +184,9 @@ def g0_identity(conn, run: Run) -> None:
                       (sub["campaign_id"], sub["hotkey"])).fetchone()
     if dq:
         raise R.SolutionRejected(R.DISQUALIFIED, dq["reason"])
-    event(conn, run, "identity_ok")
+    with conn.transaction():
+        _assert_lease(conn, run.sub["id"], run.lease_until)
+        event(conn, run, "identity_ok")
 
 
 def g1_integrity(conn, run: Run, deps: Deps) -> None:
@@ -179,7 +207,9 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
                              max_unzipped_mb=limits["max_solution_unzipped_mb"])
         if code_sha256(run.files) != run.sub["code_sha256"]:
             raise R.SolutionRejected(R.CODE_SHA256_MISMATCH, "stripped code_sha256 does not match the commitment")
-        event(conn, run, "fetched", bytes=len(data), resumed=True)
+        with conn.transaction():
+            _assert_lease(conn, run.sub["id"], run.lease_until)
+            event(conn, run, "fetched", bytes=len(data), resumed=True)
         return
     if kept.is_file():
         data = kept.read_bytes()
@@ -198,7 +228,9 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
                          max_unzipped_mb=limits["max_solution_unzipped_mb"])
     if code_sha256(run.files) != run.sub["code_sha256"]:
         raise R.SolutionRejected(R.CODE_SHA256_MISMATCH, "code_sha256 does not match the commitment")
-    event(conn, run, "fetched", bytes=len(data))
+    with conn.transaction():
+        _assert_lease(conn, run.sub["id"], run.lease_until)
+        event(conn, run, "fetched", bytes=len(data))
 
 
 def g2_to_g4(conn, run: Run):
@@ -216,8 +248,9 @@ def g2_to_g4(conn, run: Run):
             env={},
         )
     report = run_static_checks(run.data, run.campaign["manifest"])
-    update(conn, run.sub["id"], gpu=report.descriptor["gpu"])
-    event(conn, run, "static_ok", files=len(report.files))
+    with conn.transaction():
+        update(conn, run.sub["id"], expected_lease=run.lease_until, gpu=report.descriptor["gpu"])
+        event(conn, run, "static_ok", files=len(report.files))
     return report
 
 
@@ -236,30 +269,58 @@ def g5_weights(conn, run: Run, deps: Deps, env: dict) -> Path:
         raise Infra(exc.code, exc.detail) from None
     digest = weights_digest(weights_dir)
     with conn.transaction():
-        update(conn, run.sub["id"], weights_repo=info["repo"], weights_revision=info["revision"], weights_sha256=digest)
+        update(conn, run.sub["id"], expected_lease=run.lease_until,
+               weights_repo=info["repo"], weights_revision=info["revision"], weights_sha256=digest)
         event(conn, run, "weights_ok", repo=info["repo"], revision=info["revision"], bytes=info["bytes"])
     run.sub["weights_sha256"] = digest
     return weights_dir
 
 
-def strip_stored_zip(conn, run: Run, deps: Deps) -> None:
+def _delete_original_zip(run: Run, deps: Deps) -> None:
+    """Remove the original uploaded zip (holding .env) from local scratch and the bucket."""
+    original_key = run.sub["object_key"]
+    kept = run.scratch / "solution.zip"
+    if kept.exists():
+        kept.unlink()
+    try:
+        if deps.head_size(original_key) is not None:
+            deps.delete(original_key)
+    except (LeaseLost, Infra, R.SolutionRejected):
+        raise
+    except Exception as exc:
+        raise Infra(R.STORAGE_UNAVAILABLE, f"could not delete original zip {original_key}: {exc}") from None
+
+
+def strip_stored_zip(conn, run: Run, deps: Deps, *, terminal_state: str | None = None) -> None:
     """Replace the stored zip with one without .env, verified against code_sha256, and scrub local .env zip."""
-    if run.files is None or run.sub.get("stripped_object_key"):
+    if run.sub.get("stripped_object_key"):
+        # Retry/requeue after stripped_object_key was saved: ensure the original zip
+        # (with .env) is actually gone before scoring proceeds.
+        if terminal_state is None:
+            _assert_lease(conn, run.sub["id"], run.lease_until)
+        _delete_original_zip(run, deps)
+        return
+    if run.files is None:
         return
     data = stripped_zip(run.files)
     files = read_zip(data, max_zip_mb=1024, max_unzipped_mb=4096)
     if code_sha256(files) != run.sub["code_sha256"]:
         raise Infra(R.WORKER_ERROR, "stripped zip does not match code_sha256")
     key = run.sub["object_key"][:-len(".zip")] + ".code.zip"
+    if terminal_state is None:
+        _assert_lease(conn, run.sub["id"], run.lease_until)
     deps.put(key, data)
     with conn.transaction():
-        update(conn, run.sub["id"], stripped_object_key=key)
+        if terminal_state is None:
+            update(conn, run.sub["id"], expected_lease=run.lease_until, stripped_object_key=key)
+        else:
+            conn.execute(
+                "UPDATE submissions SET stripped_object_key = %s, updated_at = now() WHERE id = %s AND state = %s",
+                (key, run.sub["id"], terminal_state),
+            )
         event(conn, run, "stripped", key=key)
     run.sub["stripped_object_key"] = key
-    deps.delete(run.sub["object_key"])
-    kept = run.scratch / "solution.zip"
-    if kept.exists():
-        kept.unlink()
+    _delete_original_zip(run, deps)
 
 
 def g6_duplicate(conn, run: Run) -> None:
@@ -281,12 +342,14 @@ def g6_duplicate(conn, run: Run) -> None:
              run.sub["code_sha256"], sub["weights_sha256"])).fetchone()
         if earlier:
             raise Duplicate(f"same code and weights as submission {earlier['id']}")
+        _assert_lease(conn, run.sub["id"], run.lease_until)
         event(conn, run, "unique")
 
 
 def g7_build(conn, run: Run, deps: Deps, weights_dir: Path) -> str:
     if run.sub.get("image_id"):
         return run.sub["image_id"]
+    _assert_lease(conn, run.sub["id"], run.lease_until)
     code_dir = run.scratch / "code"
     shutil.rmtree(code_dir, ignore_errors=True)
     for name, content in run.files.items():
@@ -301,11 +364,11 @@ def g7_build(conn, run: Run, deps: Deps, weights_dir: Path) -> str:
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     except R.SolutionRejected as exc:
-        save_log(conn, run.sub["id"], "build", exc.detail)
+        save_log(conn, run.sub["id"], "build", exc.detail, expected_lease=run.lease_until)
         raise
     with conn.transaction():
+        update(conn, run.sub["id"], expected_lease=run.lease_until, image_id=built.image_id)
         save_log(conn, run.sub["id"], "build", built.log)
-        update(conn, run.sub["id"], image_id=built.image_id)
         event(conn, run, "built", image_id=built.image_id)
     run.sub["image_id"] = built.image_id
     return built.image_id
@@ -318,15 +381,19 @@ def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> N
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     finally:
-        save_log(conn, run.sub["id"], "qualification", "\n".join(sink))
-    update(conn, run.sub["id"], qualification=result)
-    event(conn, run, "qualified", load_s=result.get("load_total_s"), gpu=descriptor["gpu"])
+        save_log(conn, run.sub["id"], "qualification", "\n".join(sink), expected_lease=run.lease_until)
+    with conn.transaction():
+        update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=result)
+        event(conn, run, "qualified", load_s=result.get("load_total_s"), gpu=descriptor["gpu"])
 
 
 def g9_pin(conn, run: Run, deps: Deps, weights_dir: Path) -> None:
+    _assert_lease(conn, run.sub["id"], run.lease_until)
     pinned = deps.pin(weights_dir, run.sub["campaign_id"], run.sub["hotkey"], run.sub["id"])
-    update(conn, run.sub["id"], pin_repo=pinned.repo, pin_revision=pinned.revision, pin_files=pinned.files)
-    event(conn, run, "pinned", repo=pinned.repo, revision=pinned.revision)
+    with conn.transaction():
+        update(conn, run.sub["id"], expected_lease=run.lease_until,
+               pin_repo=pinned.repo, pin_revision=pinned.revision, pin_files=pinned.files)
+        event(conn, run, "pinned", repo=pinned.repo, revision=pinned.revision)
 
 
 # ── one submission ──────────────────────────────────────────────────────────
@@ -338,14 +405,36 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
     limits = campaign["manifest"]["limits"]
     lease_s = max(7200, int(limits["modal_build_timeout_s"] + s.sandbox_gpu_wait_s
                             + limits["model_load_timeout_s"] + limits["eval_timeout_min_s"] + 1800))
-    conn.execute("UPDATE submissions SET lease_until = now() + make_interval(secs => %s) WHERE id = %s",
-                 (lease_s, sub["id"]))
+    if sub.get("lease_until") is not None:
+        lease_row = conn.execute(
+            """UPDATE submissions
+               SET lease_until = now() + make_interval(secs => %s), updated_at = now()
+               WHERE id = %s AND state = 'gating' AND lease_until = %s
+               RETURNING lease_until""",
+            (lease_s, sub["id"], sub["lease_until"]),
+        ).fetchone()
+    else:
+        lease_row = conn.execute(
+            """UPDATE submissions
+               SET state = 'gating', lease_until = now() + make_interval(secs => %s), updated_at = now()
+               WHERE id = %s AND state = %s AND lease_until IS NULL
+               RETURNING lease_until""",
+            (lease_s, sub["id"], sub["state"]),
+        ).fetchone()
+    if lease_row is None:
+        logger.warning("submission %s: lease lost before processing started", sub["id"])
+        return "lease_lost"
+    lease_until = lease_row["lease_until"]
     # One scratch directory per submission, kept across an infra retry / operator
     # requeue so downloaded weights stay available after .env is stripped.
     scratch = Path(_scratch_root(s)) / f"sub-{sub['id']}"
     scratch.mkdir(parents=True, exist_ok=True)
-    run = Run(sub=dict(sub), campaign=campaign, scratch=scratch)
+    sub_copy = dict(sub)
+    sub_copy["state"] = "gating"
+    sub_copy["lease_until"] = lease_until
+    run = Run(sub=sub_copy, campaign=campaign, scratch=scratch, lease_until=lease_until)
     final = "pending"
+    lease_lost = False
     try:
         g0_identity(conn, run)
         g1_integrity(conn, run, deps)
@@ -357,25 +446,49 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
         g8_qualify(conn, run, deps, image_id, report.descriptor)
         g9_pin(conn, run, deps, weights_dir)
         with conn.transaction():
-            update(conn, sub["id"], state="queued", lease_until=None, next_attempt_at=None,
-                   reason_code=None, reason_detail=None)
+            update(conn, sub["id"], expected_lease=run.lease_until, state="queued", lease_until=None,
+                   next_attempt_at=None, reason_code=None, reason_detail=None)
             event(conn, run, "queued")
         final = "queued"
+    except LeaseLost:
+        lease_lost = True
+        logger.warning("submission %s: lease lost; aborting stale attempt", sub["id"])
+        final = "lease_lost"
     except R.SolutionRejected as exc:
-        _settle_rejection(conn, run, deps, "rejected", exc.code, exc.detail)
-        final = "rejected"
+        try:
+            _settle_rejection(conn, run, deps, "rejected", exc.code, exc.detail)
+            final = "rejected"
+        except LeaseLost:
+            lease_lost = True
+            logger.warning("submission %s: lease lost during rejection settle", sub["id"])
+            final = "lease_lost"
     except Duplicate as exc:
-        _settle_rejection(conn, run, deps, "rejected_duplicate", R.DUPLICATE, str(exc))
-        final = "rejected_duplicate"
+        try:
+            _settle_rejection(conn, run, deps, "rejected_duplicate", R.DUPLICATE, str(exc))
+            final = "rejected_duplicate"
+        except LeaseLost:
+            lease_lost = True
+            logger.warning("submission %s: lease lost during duplicate settle", sub["id"])
+            final = "lease_lost"
     except Infra as exc:
-        final = _settle_infra(conn, run, exc.code, exc.detail, s)
+        try:
+            final = _settle_infra(conn, run, exc.code, exc.detail, s)
+        except LeaseLost:
+            lease_lost = True
+            logger.warning("submission %s: lease lost during infra settle", sub["id"])
+            final = "lease_lost"
     except Exception as exc:  # a validator-side failure is never the miner's
         logger.exception("submission %s: unexpected error", sub["id"])
-        final = _settle_infra(conn, run, R.WORKER_ERROR, f"{type(exc).__name__}: {str(exc)[:300]}", s)
+        try:
+            final = _settle_infra(conn, run, R.WORKER_ERROR, f"{type(exc).__name__}: {str(exc)[:300]}", s)
+        except LeaseLost:
+            lease_lost = True
+            logger.warning("submission %s: lease lost during error settle", sub["id"])
+            final = "lease_lost"
     finally:
-        # Clean up scratch on terminal non-requeueable states; keep weights on
-        # pending/infra_failed so automatic retries and operator requeues can resume.
-        if final in ("queued", "rejected", "rejected_duplicate"):
+        # Clean up scratch on terminal non-requeueable states, never when the lease was lost
+        # (a replacement attempt may now own the same sub-<id> scratch directory).
+        if not lease_lost and final in ("queued", "rejected", "rejected_duplicate"):
             shutil.rmtree(scratch, ignore_errors=True)
     return final
 
@@ -383,14 +496,14 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
 def _settle_rejection(conn, run: Run, deps: Deps, state: str, code: str, detail: str) -> None:
     clean = redact_text(detail)
     with conn.transaction():
-        update(conn, run.sub["id"], state=state, reason_code=code, reason_detail=clean[:2000],
-               lease_until=None, next_attempt_at=None)
+        update(conn, run.sub["id"], expected_lease=run.lease_until, state=state,
+               reason_code=code, reason_detail=clean[:2000], lease_until=None, next_attempt_at=None)
         event(conn, run, state, reason_code=code, detail=clean[:500])
     try:  # the miner's HF token must not stay in the bucket
         # A zip whose code does not hash to its commitment cannot be stripped and
         # verified (intake no longer inflates zips, so this lands here): delete it.
         if run.files is not None and code != R.CODE_SHA256_MISMATCH:
-            strip_stored_zip(conn, run, deps)
+            strip_stored_zip(conn, run, deps, terminal_state=state)
         elif deps.head_size(run.sub["object_key"]) is not None:
             deps.delete(run.sub["object_key"])
     except Exception:
@@ -399,21 +512,43 @@ def _settle_rejection(conn, run: Run, deps: Deps, state: str, code: str, detail:
 
 def _settle_infra(conn, run: Run, code: str, detail: str, s: config.Settings | None = None) -> str:
     clean = redact_text(detail)
-    if code == "METAGRAPH_UNSYNCED":  # not a failure of this submission at all: just put it back
-        update(conn, run.sub["id"], state="pending", lease_until=None)
-        return "pending"
     retry_after = s.infra_retry_after_s if s is not None else s_retry_after()
+    if code == "METAGRAPH_UNSYNCED":  # not a failure of this submission at all: just put it back with backoff
+        with conn.transaction():
+            cur = conn.execute(
+                """UPDATE submissions
+                   SET state = 'pending',
+                       lease_until = NULL,
+                       next_attempt_at = now() + make_interval(secs => %s),
+                       updated_at = now()
+                   WHERE id = %s AND state = 'gating' AND lease_until = %s""",
+                (retry_after, run.sub["id"], run.lease_until),
+            )
+            if cur.rowcount == 0:
+                raise LeaseLost(f"submission {run.sub['id']} lease lost")
+        return "pending"
     failures = run.sub["infra_failures"] + 1
     with conn.transaction():
         if failures <= 1:
-            update(conn, run.sub["id"], state="pending", infra_failures=failures, lease_until=None,
-                   reason_code=code, reason_detail=clean[:2000])
-            conn.execute("UPDATE submissions SET next_attempt_at = now() + make_interval(secs => %s) WHERE id = %s",
-                         (retry_after, run.sub["id"]))
+            cur = conn.execute(
+                """UPDATE submissions
+                   SET state = 'pending',
+                       infra_failures = %s,
+                       lease_until = NULL,
+                       next_attempt_at = now() + make_interval(secs => %s),
+                       reason_code = %s,
+                       reason_detail = %s,
+                       updated_at = now()
+                   WHERE id = %s AND state = 'gating' AND lease_until = %s""",
+                (failures, retry_after, code, clean[:2000], run.sub["id"], run.lease_until),
+            )
+            if cur.rowcount == 0:
+                raise LeaseLost(f"submission {run.sub['id']} lease lost")
             event(conn, run, "infra_failed", reason_code=code, detail=clean[:500], requeued=True)
             return "pending"
-        update(conn, run.sub["id"], state="infra_failed", infra_failures=failures, lease_until=None,
-               next_attempt_at=None, reason_code=code, reason_detail=clean[:2000])
+        update(conn, run.sub["id"], expected_lease=run.lease_until, state="infra_failed",
+               infra_failures=failures, lease_until=None, next_attempt_at=None,
+               reason_code=code, reason_detail=clean[:2000])
         event(conn, run, "infra_failed", reason_code=code, detail=clean[:500], requeued=False)
     return "infra_failed"
 

@@ -41,7 +41,7 @@ def validate_visibility(value: Any) -> dict[str, Any]:
     delay = _delay(value.get("reveal_delay_s", DEFAULT_REVEAL_DELAY_S), "reveal_delay_s")
     threshold = value.get("fast_reveal_quality_threshold")
     if threshold is None:
-        if "fast_reveal_delay_s" in value:
+        if value.get("fast_reveal_delay_s") is not None:
             raise ValueError("visibility.fast_reveal_delay_s needs fast_reveal_quality_threshold")
         return {"mode": mode, "reveal_delay_s": delay, "fast_reveal_quality_threshold": None, "fast_reveal_delay_s": None}
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) \

@@ -146,6 +146,67 @@ class Hostile(ChestXRayClassifier):
     assert "hf_supersecret" not in redact_text(res["detail"])
 
 
+@pytest.mark.parametrize("exit_stmt", ["raise SystemExit(0)", "import os; os._exit(0)"])
+@pytest.mark.parametrize("tok", ["", "secret_tok_abc"])
+def test_model_cannot_import_main_proto_writer_to_forge_pass(tmp_path, exit_stmt, tok):
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    exploit = f"""
+from __main__ import _proto_write, LOADED_MARKER, emit
+_proto_write(LOADED_MARKER)
+emit({{"status": "passed", "load_total_s": 0.001}})
+{exit_stmt}
+"""
+    (sol / "model.py").write_text(exploit)
+    cmd = [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
+           "--weights", str(tmp_path), "--labels", "a,b", "--batch-size", "1", "--load-timeout", "30"]
+    if tok:
+        cmd += ["--token", tok]
+    out = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=60)
+    from radiant_sdk.harness import LOADED_MARKER
+    from radiant_sdk.validate import parse_result
+
+    prefix = f"{tok} " if tok else ""
+    res = parse_result(out.stdout, prefix=prefix)
+    assert res["status"] == "failed" and res["reason_code"] in ("IMPORT_FAILED", "LOAD_CRASH")
+    assert f"{prefix}{LOADED_MARKER}" not in out.stdout.splitlines()
+    if tok:
+        assert tok not in out.stderr
+
+
+def test_mutating_model_labels_in_load_model_cannot_bypass_schema_check(tmp_path):
+    r = run_harness(tmp_path, load="self.labels = ()", mapping="return {}")
+    assert r["status"] == "failed" and r["reason_code"] == "BAD_OUTPUT"
+
+
+def test_harness_run_mode_evaluates_npy_inputs_with_token(tmp_path):
+    import numpy as np
+
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "model.py").write_text(NUMPY_MODEL.format(load="pass", mapping="return {l: min(1.0, raw) for l in self.labels}"))
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    np.save(inputs / "img1.npy", np.full((32, 32), 1000, dtype=np.uint16))
+    np.save(inputs / "img2.npy", np.full((32, 32), 2000, dtype=np.uint16))
+    tok = "runtok99"
+    out = subprocess.run(
+        [sys.executable, "-m", "radiant_sdk.harness", "run", "--solution", str(sol), "--weights", str(tmp_path),
+         "--inputs", str(inputs), "--labels", "tuberculosis,pneumonia", "--batch-size", "2",
+         "--load-timeout", "30", "--token", tok],
+        cwd=REPO, capture_output=True, text=True, timeout=60,
+    )
+    from radiant_sdk.harness import LOADED_MARKER, STARTED_MARKER
+    from radiant_sdk.validate import parse_result
+
+    lines = out.stdout.splitlines()
+    assert f"{tok} {STARTED_MARKER}" in lines and f"{tok} {LOADED_MARKER}" in lines
+    res = parse_result(out.stdout, prefix=f"{tok} ")
+    assert res["status"] == "completed" and res["failed_items"] == 0
+    assert set(res["predictions"]) == {"img1", "img2"}
+    assert set(res["predictions"]["img1"]) == {"tuberculosis", "pneumonia"}
+
+
 def test_check_output_rounds_and_rejects():
     assert check_output({"a": 0.12345}, ("a",), 3) == {"a": 0.123}
     for bad in ({"a": True}, {"a": "0.5"}, {"a": 0.5, "b": 0.5}, [0.5]):

@@ -15,6 +15,8 @@ Rules:
 
 from __future__ import annotations
 
+import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -22,6 +24,8 @@ from psycopg.types.json import Jsonb
 
 from campaign import store as campaign_store
 from round.create import current_leader
+
+WEIGHT_SCALE = 1_000_000
 
 
 def linear_decay_share(emission_rule: Mapping[str, Any], blocks_held: int) -> float:
@@ -58,6 +62,48 @@ class WeightVector:
         }
 
 
+def _allocate_weights(raw_weights: Mapping[int, float], *, burn_uid: int) -> dict[int, float]:
+    """Allocate final weights in integer millionths so positive entries sum to 1.0 exactly."""
+    positive = {uid: float(w) for uid, w in sorted(raw_weights.items()) if w > 0}
+    if not positive:
+        return {burn_uid: 1.0}
+
+    total = sum(positive.values())
+    if total >= 1.0:
+        exact = {uid: (w / total) * WEIGHT_SCALE for uid, w in positive.items()}
+        units = {uid: int(math.floor(v)) for uid, v in exact.items()}
+        rem = WEIGHT_SCALE - sum(units.values())
+        if rem > 0:
+            order = sorted(positive, key=lambda u: (-(exact[u] - units[u]), u))
+            for u in order[:rem]:
+                units[u] += 1
+    else:
+        exact = {uid: w * WEIGHT_SCALE for uid, w in positive.items()}
+        units = {uid: int(round(v)) for uid, v in exact.items()}
+        total_units = sum(units.values())
+        if total_units > WEIGHT_SCALE:
+            excess = total_units - WEIGHT_SCALE
+            while excess > 0:
+                candidates = [u for u in sorted(units) if units[u] > 0]
+                if not candidates:
+                    break
+                candidates.sort(key=lambda u: (-(units[u] - exact[u]), u))
+                for u in candidates:
+                    if excess <= 0:
+                        break
+                    if units[u] > 0:
+                        units[u] -= 1
+                        excess -= 1
+        residual_units = WEIGHT_SCALE - sum(units.values())
+        if residual_units > 0:
+            units[burn_uid] = units.get(burn_uid, 0) + residual_units
+
+    final_weights = {uid: round(u / WEIGHT_SCALE, 6) for uid, u in sorted(units.items()) if u > 0}
+    if not final_weights:
+        return {burn_uid: 1.0}
+    return final_weights
+
+
 def build_weight_vector(
     conn,
     *,
@@ -71,115 +117,107 @@ def build_weight_vector(
     if burn_uid < 0:
         raise ValueError("burn_uid must be >= 0")
 
-    open_campaigns = [c for c in campaign_store.list_campaigns(conn) if c["status"] == "open"]
-    reg_rows = conn.execute("SELECT hotkey, uid FROM registered_hotkeys").fetchall()
-    uid_by_hotkey = {str(r["hotkey"]): int(r["uid"]) for r in reg_rows}
+    is_idle_pg = getattr(getattr(conn, "info", None), "transaction_status", None) == 0
+    tx_ctx = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
 
-    raw_weights: dict[int, float] = {}
-    breakdown: list[dict[str, Any]] = []
+    with tx_ctx:
+        if is_idle_pg:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
-    for camp in open_campaigns:
-        cid = str(camp["id"])
-        rule = camp["manifest"]["emission_rule"]
-        leader = current_leader(conn, cid)
-        if leader is None:
-            breakdown.append({"campaign_id": cid, "status": "vacant", "emission_share": 0.0})
-            continue
+        open_campaigns = [c for c in campaign_store.list_campaigns(conn) if c["status"] == "open"]
+        reg_rows = conn.execute("SELECT hotkey, uid FROM registered_hotkeys").fetchall()
+        uid_by_hotkey = {str(r["hotkey"]): int(r["uid"]) for r in reg_rows}
 
-        hotkey = str(leader["hotkey"])
-        won_at = int(leader["won_at_block"])
-        blocks_held = max(0, current_block - won_at)
-        theoretical = linear_decay_share(rule, blocks_held)
+        raw_weights: dict[int, float] = {}
+        breakdown: list[dict[str, Any]] = []
 
-        if leader.get("is_seed_leader"):
+        for camp in open_campaigns:
+            cid = str(camp["id"])
+            rule = camp["manifest"]["emission_rule"]
+            leader = current_leader(conn, cid)
+            # Re-verify campaign is still open at payment time (defends non-snapshot connections too).
+            live_camp = campaign_store.get_campaign(conn, cid)
+            if live_camp is None or live_camp["status"] != "open":
+                continue
+
+            if leader is None:
+                breakdown.append({"campaign_id": cid, "status": "vacant", "emission_share": 0.0})
+                continue
+
+            hotkey = str(leader["hotkey"])
+            won_at = int(leader["won_at_block"])
+            blocks_held = max(0, current_block - won_at)
+            theoretical = linear_decay_share(rule, blocks_held)
+
+            if leader.get("is_seed_leader"):
+                breakdown.append({
+                    "campaign_id": cid,
+                    "status": "burned_seed_leader",
+                    "submission_id": int(leader["submission_id"]),
+                    "hotkey": hotkey,
+                    "won_at_block": won_at,
+                    "blocks_held": blocks_held,
+                    "emission_share": 0.0,
+                })
+                continue
+
+            dq = campaign_store.disqualification_reason(conn, cid, hotkey)
+            if dq is not None:
+                breakdown.append({
+                    "campaign_id": cid,
+                    "status": "burned_disqualified",
+                    "submission_id": int(leader["submission_id"]),
+                    "hotkey": hotkey,
+                    "reason": dq,
+                    "emission_share": 0.0,
+                })
+                continue
+
+            uid = uid_by_hotkey.get(hotkey)
+            if uid is None:
+                breakdown.append({
+                    "campaign_id": cid,
+                    "status": "burned_deregistered",
+                    "submission_id": int(leader["submission_id"]),
+                    "hotkey": hotkey,
+                    "won_at_block": won_at,
+                    "blocks_held": blocks_held,
+                    "emission_share": 0.0,
+                })
+                continue
+
+            share = round(theoretical, 6)
+            if theoretical > 0:
+                raw_weights[uid] = raw_weights.get(uid, 0.0) + theoretical
             breakdown.append({
                 "campaign_id": cid,
-                "status": "burned_seed_leader",
+                "status": "active",
                 "submission_id": int(leader["submission_id"]),
                 "hotkey": hotkey,
+                "uid": uid,
                 "won_at_block": won_at,
                 "blocks_held": blocks_held,
-                "emission_share": 0.0,
+                "emission_share": share,
             })
-            continue
 
-        dq = campaign_store.disqualification_reason(conn, cid, hotkey)
-        if dq is not None:
-            breakdown.append({
-                "campaign_id": cid,
-                "status": "burned_disqualified",
-                "submission_id": int(leader["submission_id"]),
-                "hotkey": hotkey,
-                "reason": dq,
-                "emission_share": 0.0,
-            })
-            continue
+        final_weights = _allocate_weights(raw_weights, burn_uid=burn_uid)
 
-        uid = uid_by_hotkey.get(hotkey)
-        if uid is None:
-            breakdown.append({
-                "campaign_id": cid,
-                "status": "burned_deregistered",
-                "submission_id": int(leader["submission_id"]),
-                "hotkey": hotkey,
-                "won_at_block": won_at,
-                "blocks_held": blocks_held,
-                "emission_share": 0.0,
-            })
-            continue
-
-        share = round(theoretical, 6)
-        raw_weights[uid] = round(raw_weights.get(uid, 0.0) + share, 6)
-        breakdown.append({
-            "campaign_id": cid,
-            "status": "active",
-            "submission_id": int(leader["submission_id"]),
-            "hotkey": hotkey,
-            "uid": uid,
-            "won_at_block": won_at,
-            "blocks_held": blocks_held,
-            "emission_share": share,
-        })
-
-    # Cap total non-burn weights at 1.0 (DB trigger enforces sum(start_weight) <= 1.0).
-    total_leaders = sum(raw_weights.values())
-    if total_leaders > 1.0:
-        scale = 1.0 / total_leaders
-        raw_weights = {uid: round(w * scale, 6) for uid, w in raw_weights.items()}
-        total_leaders = sum(raw_weights.values())
-
-    residual = round(max(0.0, 1.0 - total_leaders), 6)
-    final_weights = dict(raw_weights)
-    if residual > 0 or not final_weights:
-        final_weights[burn_uid] = round(final_weights.get(burn_uid, 0.0) + residual, 6)
-
-    # Absorb any 1e-6 rounding drift into burn_uid so sum == 1.0 exactly.
-    drift = round(1.0 - sum(final_weights.values()), 6)
-    if drift != 0.0:
-        target = burn_uid if burn_uid in final_weights else next(iter(final_weights))
-        final_weights[target] = round(max(0.0, final_weights[target] + drift), 6)
-
-    # Remove zero-weight entries except burn_uid if it is the sole entry.
-    final_weights = {uid: w for uid, w in sorted(final_weights.items()) if w > 0}
-    if not final_weights:
-        final_weights = {burn_uid: 1.0}
-
-    ws_id: int | None = None
-    if persist:
-        row = conn.execute(
-            """
-            INSERT INTO weight_sets (block_number, burn_uid, weights_json, breakdown_json)
-            VALUES (%s, %s, %s, %s)
-            RETURNING id
-            """,
-            (
-                current_block,
-                burn_uid,
-                Jsonb({str(uid): w for uid, w in final_weights.items()}),
-                Jsonb(breakdown),
-            ),
-        ).fetchone()
-        ws_id = int(row["id"])
+        ws_id: int | None = None
+        if persist:
+            row = conn.execute(
+                """
+                INSERT INTO weight_sets (block_number, burn_uid, weights_json, breakdown_json)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    current_block,
+                    burn_uid,
+                    Jsonb({str(uid): w for uid, w in final_weights.items()}),
+                    Jsonb(breakdown),
+                ),
+            ).fetchone()
+            ws_id = int(row["id"])
 
     return WeightVector(
         block_number=current_block,

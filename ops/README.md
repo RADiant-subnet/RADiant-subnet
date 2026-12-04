@@ -69,9 +69,11 @@ Fill in secrets in each `/etc/radiant/*.env` file (single-quote Neon URLs contai
 
 ---
 
-## 4. Optional: RAM-Backed Scratch (`tmpfs`)
+## 4. RAM-Backed Scratch (`tmpfs`)
 
-By default `/var/lib/radiant/scratch` and `/var/lib/radiant/round-scratch` are directories on disk, which works on any regular VM or bare-metal server.
+By default `/var/lib/radiant/scratch` and `/var/lib/radiant/round-scratch` are directories on ordinary disk, which works on any regular VM or bare-metal server.
+
+> **Required for the RAM-only evaluation image guarantee:** `radiant-round-worker.service` writes decoded `.npy` pixel arrays to `RADIANT_WORKER_SCRATCH=/var/lib/radiant/round-scratch` before uploading them to the ephemeral Modal Volume. That scratch directory is RAM-only **only** when you mount `tmpfs` on it as shown below; without the `tmpfs` mount, staged pixel arrays briefly reside on disk until directory cleanup.
 
 On **Confidential CPU VMs (AMD SEV-SNP / Intel TDX)** — or any VM with sufficient RAM where you want zero miner zips, weights, or DataHive evaluation images touching persistent disk — mount `tmpfs` on both scratch directories so transient artifacts stay exclusively in (hardware-encrypted) RAM:
 
@@ -128,7 +130,7 @@ Verify health:
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
-curl -fsS "https://$(grep '^RADIANT_API_SITE=' /etc/radiant/caddy.env | cut -d= -f2)/health"
+curl -fsS "https://$(sudo grep '^RADIANT_API_SITE=' /etc/radiant/caddy.env | cut -d= -f2)/health"
 ```
 
 ---

@@ -58,10 +58,33 @@ def main() -> int:
     print(f"[r5_gate]     loaded {len(store.records)} real X-rays into local DataHive v1 stand-in", flush=True)
     assert len(store.records) >= sample_n, f"need at least {sample_n} demo images, got {len(store.records)}"
 
-    manifest_obj = load_manifest_file(
+    # Load the fixture manifest under R5_CAMPAIGN_ID so lookup, insertion, and
+    # round preparation always use the same configured campaign ID.
+    submission_fee = {
+        "amount_tao": "0.01",
+        "recipient": os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"),
+    }
+    raw_manifest = load_manifest_file(
         Path("campaign/fixtures/testnet-cxr-01.json"),
-        submission_fee={"amount_tao": "0.01", "recipient": os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a")},
+        submission_fee=submission_fee,
     )
+    if campaign_id != raw_manifest.campaign_id:
+        with tempfile.TemporaryDirectory(prefix="radiant-r5manifest-") as mf_dir:
+            tmp_mf = Path(mf_dir) / "manifest.json"
+            tmp_mf.write_text(
+                json.dumps(
+                    {
+                        **raw_manifest.pinned,
+                        "campaign_id": campaign_id,
+                        "title": f"R5 gate {campaign_id}",
+                        "submission_fee": raw_manifest.submission_fee,
+                        "visibility": raw_manifest.visibility,
+                    }
+                )
+            )
+            manifest_obj = load_manifest_file(tmp_mf, submission_fee=submission_fee)
+    else:
+        manifest_obj = raw_manifest
     manifest = manifest_obj.pinned
 
     with connect() as conn:

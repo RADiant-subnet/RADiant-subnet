@@ -20,6 +20,7 @@ import json
 import re
 import stat
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Mapping
@@ -98,8 +99,13 @@ def read_zip(data: bytes, *, max_zip_mb: int, max_unzipped_mb: int) -> dict[str,
             raise R.SolutionRejected(R.SYMLINK, name)
         if name in out:
             raise R.SolutionRejected(R.ZIP_INVALID, f"duplicate entry {name}")
-        with zf.open(info) as f:
-            content = f.read(limit - total + 1)  # never trust the declared size
+        if info.flag_bits & 0x1:
+            raise R.SolutionRejected(R.ZIP_INVALID, f"encrypted entry {name}")
+        try:
+            with zf.open(info) as f:
+                content = f.read(limit - total + 1)  # never trust the declared size
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+            raise R.SolutionRejected(R.ZIP_INVALID, f"{name}: {exc}") from None
         total += len(content)
         if total > limit:
             raise R.SolutionRejected(R.UNZIPPED_TOO_LARGE, f"over {max_unzipped_mb} MB once decompressed")
@@ -314,6 +320,8 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
                 trees[path] = ast.parse(content.decode("utf-8"), filename=path)
             except SyntaxError as exc:
                 raise R.SolutionRejected(R.SYNTAX_ERROR, f"{path}:{exc.lineno}: {exc.msg}") from None
+            except (RecursionError, MemoryError):
+                raise R.SolutionRejected(R.SYNTAX_ERROR, f"{path}: source could not be parsed") from None
     for path, tree in sorted(trees.items()):
         _banned_imports(tree, path)
 

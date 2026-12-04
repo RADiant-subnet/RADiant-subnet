@@ -30,6 +30,7 @@ import uuid
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .validate import _check_url, check_receipt, fetch_campaign
 
@@ -54,6 +55,13 @@ RAO_PER_TAO = Decimal(1_000_000_000)
 
 def say(msg: str) -> None:
     print(f"[radiant-sdk:submit] {msg}", file=sys.stderr, flush=True)
+
+
+def _check_upload_url(url: str) -> str:
+    p = urlparse(url)
+    if p.scheme == "https" or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1", "::1")):
+        return url
+    raise ValueError("refusing plaintext upload_url: https is required for remote uploads")
 
 
 def _http(method: str, url: str, body: dict | None = None) -> dict:
@@ -137,6 +145,8 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None, network: st
 
     data = zip_path.read_bytes()
     sha = "sha256:" + hashlib.sha256(data).hexdigest()
+    if sha != receipt["sha256"]:
+        raise ValueError("the zip changed since it was validated; run `radiant-sdk validate` again")
     limits = campaign["manifest"]["limits"]
     code = code_hash(read_zip(data, max_zip_mb=limits["max_solution_zip_mb"],
                               max_unzipped_mb=limits["max_solution_unzipped_mb"]))
@@ -166,7 +176,9 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None, network: st
     else:
         import requests
 
-        r = requests.put(presigned["upload_url"], data=data, headers=presigned["required_headers"], timeout=120)
+        upload_url = _check_upload_url(presigned["upload_url"])
+        r = requests.put(upload_url, data=data, headers=presigned["required_headers"], timeout=120,
+                         allow_redirects=False)
         if r.status_code not in (200, 201):
             raise ValueError(f"upload failed with HTTP {r.status_code}")  # never print the presigned URL
         say(f"uploaded {len(data)} bytes to {key}")

@@ -187,3 +187,167 @@ def test_resource_exhausted_retries_and_becomes_gpu_unavailable(manifest):
     with pytest.raises(R.InfraUnavailable) as e:
         run_qualification(m2, None, None, DESCRIPTOR, manifest, gpu_wait_s=0.2, echo=False)
     assert e.value.code == R.GPU_UNAVAILABLE
+
+
+def test_fetch_campaign_blocks_insecure_redirects(monkeypatch):
+    import requests
+
+    from radiant_sdk.validate import fetch_campaign, manifest_hash
+
+    m = {"limits": {"model_load_timeout_s": 120}}
+    valid_body = {"campaign_id": "c1", "manifest": m, "manifest_hash": manifest_hash(m)}
+
+    class FakeResp:
+        def __init__(self, status_code, headers=None, body=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._body = body
+            self.is_redirect = status_code in (301, 302, 303, 307, 308)
+            self.is_permanent_redirect = status_code in (301, 308)
+
+        def raise_for_status(self):
+            assert self.status_code < 400
+
+        def json(self):
+            return self._body
+
+    # HTTPS -> remote HTTP redirect must be rejected before following.
+    calls: list[str] = []
+
+    def fake_get_downgrade(url, timeout=20, allow_redirects=True):
+        assert allow_redirects is False
+        calls.append(url)
+        return FakeResp(302, {"location": "http://evil.example/v1/campaigns/c1"})
+
+    monkeypatch.setattr(requests, "get", fake_get_downgrade)
+    with pytest.raises(ValueError, match="https"):
+        fetch_campaign("c1", api_url="https://api.example.org")
+    assert len(calls) == 1
+
+    # HTTPS -> loopback HTTP downgrade must also be rejected.
+    def fake_get_loopback_downgrade(url, timeout=20, allow_redirects=True):
+        return FakeResp(302, {"location": "http://127.0.0.1:8080/v1/campaigns/c1"})
+
+    monkeypatch.setattr(requests, "get", fake_get_loopback_downgrade)
+    with pytest.raises(ValueError, match="non-https"):
+        fetch_campaign("c1", api_url="https://api.example.org")
+
+    # Direct loopback HTTP and HTTPS -> HTTPS redirect both succeed.
+    def fake_get_ok(url, timeout=20, allow_redirects=True):
+        assert allow_redirects is False
+        if url == "https://api.example.org/v1/campaigns/c1":
+            return FakeResp(302, {"location": "https://cdn.example.org/v1/campaigns/c1"})
+        return FakeResp(200, body=valid_body)
+
+    monkeypatch.setattr(requests, "get", fake_get_ok)
+    assert fetch_campaign("c1", api_url="https://api.example.org")["campaign_id"] == "c1"
+    assert fetch_campaign("c1", api_url="http://localhost:8080")["campaign_id"] == "c1"
+
+
+def test_fetch_weights_rejects_extra_or_missing_files_in_revision_dir(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import huggingface_hub
+
+    from radiant_sdk.validate import fetch_weights
+
+    rev = "a" * 40
+    env = {"HF_REPO_ID": "owner/model", "HF_REVISION": rev, "HF_TOKEN": ""}
+    siblings = [SimpleNamespace(rfilename="model.safetensors", size=10, lfs=None)]
+    monkeypatch.setattr(huggingface_hub.HfApi, "model_info",
+                        lambda self, repo, revision=None, files_metadata=True, token=False:
+                            SimpleNamespace(sha=rev, siblings=siblings))
+
+    # Extra unrelated regular file left in target directory -> rejected.
+    target = tmp_path / "owner--model" / rev
+    target.mkdir(parents=True)
+    (target / "model.safetensors").write_bytes(b"0123456789")
+    (target / "stale.txt").write_text("leftover")
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **kw: str(target))
+    with pytest.raises(R.SolutionRejected) as e:
+        fetch_weights(env, max_weights_mb=10, cache=tmp_path)
+    assert e.value.code == R.HF_WEIGHTS_FORMAT and "unexpected" in e.value.detail
+
+    # Removing extra file passes.
+    (target / "stale.txt").unlink()
+    out_dir, meta = fetch_weights(env, max_weights_mb=10, cache=tmp_path)
+    assert out_dir == target and meta["files"] == 1
+
+    # Missing expected file -> rejected.
+    (target / "model.safetensors").unlink()
+    with pytest.raises(R.SolutionRejected) as e:
+        fetch_weights(env, max_weights_mb=10, cache=tmp_path)
+    assert e.value.code == R.HF_WEIGHTS_FORMAT and "missing" in e.value.detail
+
+
+def test_build_with_deadline_kills_subprocess_before_raising(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    from radiant_sdk import validate as val_mod
+
+    pid_file = tmp_path / "child.pid"
+    real_popen = subprocess.Popen
+
+    def slow_popen(cmd, **kw):
+        # Launch a tiny sleeping child in a new session that writes its PID then sleeps.
+        script = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+        return real_popen([sys.executable, "-c", script], **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", slow_popen)
+    with pytest.raises(R.SolutionRejected) as e:
+        val_mod._build_with_deadline(tmp_path, tmp_path, app_name="test", environment=None, seconds=0.3)
+    assert e.value.code == R.BUILD_TIMEOUT
+    if pid_file.exists():
+        pid = int(pid_file.read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_load_timeout_allows_small_marker_skew_but_rejects_overruns_and_lies(manifest, monkeypatch):
+    from radiant_sdk import validate as val_mod
+
+    # Simulate a 120s limit with fake monotonic timestamps (instant test, no real sleeps).
+    lim = {**manifest, "limits": {**manifest["limits"], "model_load_timeout_s": 120}}
+
+    def run_with_span(reported_load_s: float, host_span_s: float):
+        now = [1000.0]
+
+        class StepQueue:
+            def __init__(self, items):
+                self._items = list(items)
+
+            def get(self, timeout=None):
+                item = self._items.pop(0)
+                if item and LOADED_MARKER in item:
+                    now[0] = 1000.0 + host_span_s
+                elif item is None:
+                    now[0] += 0.1
+                return item
+
+        payload = {**PASSED, "load_total_s": reported_load_s}
+        sb = FakeSandbox([])
+        q = StepQueue([f"{LOADED_MARKER}\n", f"{RESULT_PREFIX}{json.dumps(payload)}\n", None])
+        monkeypatch.setattr(val_mod, "start_sandbox", lambda *a, **kw: (sb, q, 1000.0))
+        monkeypatch.setattr(val_mod.time, "monotonic", lambda: now[0])
+        return run_qualification(FakeModal(sb), None, None, DESCRIPTOR, lim, gpu_wait_s=5, echo=False)
+
+    # 1. In-budget 119s model with 1.5s marker skew (host_load_s=120.5 <= 122.0, skew=1.5 <= 2.0) -> PASS.
+    res = run_with_span(reported_load_s=119.0, host_span_s=120.5)
+    assert res["status"] == "passed" and res["host_load_s"] == 120.5
+
+    # 2. Reported overrun (120.1 > 120.0) -> REJECT.
+    with pytest.raises(R.SolutionRejected) as e:
+        run_with_span(reported_load_s=120.1, host_span_s=120.5)
+    assert e.value.code == R.LOAD_TIMEOUT
+
+    # 3. Host overrun beyond 2s grace (122.5 > 122.0) -> REJECT.
+    with pytest.raises(R.SolutionRejected) as e:
+        run_with_span(reported_load_s=119.0, host_span_s=122.5)
+    assert e.value.code == R.LOAD_TIMEOUT
+
+    # 4. Lying sandbox (reported 0.01s, host 121.0s -> skew 120.99s > 2.0s) -> REJECT.
+    with pytest.raises(R.SolutionRejected) as e:
+        run_with_span(reported_load_s=0.01, host_span_s=121.0)
+    assert e.value.code == R.LOAD_TIMEOUT

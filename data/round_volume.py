@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import secrets
 import shutil
@@ -27,11 +28,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+import requests
 from psycopg.types.json import Json
 
 from .adapter import InvalidImageError, decode_strip_uint16, opaque_item_id, random_volume_token
 from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
 from .draw import DrawSelection, compute_draw_seed, select_round_studies
+
+logger = logging.getLogger(__name__)
 
 VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.npy$")
 # Modal Volumes v2 is required for HIPAA-scoped medical workloads (v1 is out of scope
@@ -93,6 +97,12 @@ class ModalVolumeBackend:
     def volume_exists(self, volume_name: str) -> bool:
         import modal
 
+        not_found = getattr(getattr(modal, "exception", None), "NotFoundError", None)
+        if not_found is None:
+            try:
+                from modal.exception import NotFoundError as not_found
+            except ImportError:
+                not_found = None
         try:
             vol = modal.Volume.from_name(
                 volume_name,
@@ -102,8 +112,10 @@ class ModalVolumeBackend:
             )
             vol.listdir("/")
             return True
-        except Exception:
-            return False
+        except Exception as exc:
+            if not_found is not None and isinstance(exc, not_found):
+                return False
+            raise
 
 
 class LocalDirVolumeBackend:
@@ -266,61 +278,67 @@ def prepare_and_upload_round_volume(
     seen_in_round: set[str] = set()
 
     try:
-        # 4. Download images in parallel into RAM tmpfs scratch & decode/strip to bare uint16 .npy.
-        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None]:
+        # 4. Log fetch intents before starting downloads so concurrent or post-abort
+        # breach audits never flag legitimate requests, then stream results into tmpfs.
+        for cand in selection.candidates:
+            fname = str(cand.entry["filename"])
+            if client.mode == "spec":
+                _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id)
+            _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"intent": True})
+
+        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None, int]:
             fname = str(cand.entry["filename"])
             exp_sha = cand.entry.get("sha256") or None
             c = client.clone()
             try:
                 dl = c.download_image(fname, expected_sha256=exp_sha)
-                return cand, dl.data, dl.sha256, None
-            except (ChecksumMismatchError, DataHiveError) as exc:
-                return cand, None, None, str(exc)
+                return cand, dl.data, dl.sha256, None, max(1, getattr(c, "last_download_attempts", 1))
+            except (ChecksumMismatchError, DataHiveError, requests.RequestException, KeyError, ValueError) as exc:
+                return cand, None, None, str(exc), max(1, getattr(c, "last_download_attempts", 1))
 
         with ThreadPoolExecutor(max_workers=min(max(1, concurrency), len(selection.candidates))) as pool:
-            results = list(pool.map(_download_one, selection.candidates))
+            for cand, raw_bytes, actual_sha, err, attempts in pool.map(_download_one, selection.candidates):
+                fname = str(cand.entry["filename"])
+                for _ in range(max(0, attempts - 1)):
+                    if client.mode == "spec":
+                        _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id, detail={"retry": True})
+                    _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"retry": True})
+                if err or raw_bytes is None or actual_sha is None:
+                    invalid_files.append({"filename": fname, "status": "invalid", "reason": (err or "download failed")[:180]})
+                    continue
 
-        for cand, raw_bytes, actual_sha, err in results:
-            fname = str(cand.entry["filename"])
-            if client.mode == "spec":
-                _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id)
-            if err or raw_bytes is None or actual_sha is None:
-                invalid_files.append({"filename": fname, "status": "invalid", "reason": (err or "download failed")[:180]})
-                continue
-            _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"bytes": len(raw_bytes)})
+                # Duplicate hash backstop (even if DataHive served an identical image under a new filename).
+                if actual_sha in seen_hashes or actual_sha in seen_in_round:
+                    invalid_files.append({"filename": fname, "status": "invalid", "reason": "duplicate image sha256"})
+                    continue
 
-            # Duplicate hash backstop (even if DataHive served an identical image under a new filename).
-            if actual_sha in seen_hashes or actual_sha in seen_in_round:
-                invalid_files.append({"filename": fname, "status": "invalid", "reason": "duplicate image sha256"})
-                continue
+                try:
+                    pixels, npy_bytes = decode_strip_uint16(raw_bytes)
+                except InvalidImageError as exc:
+                    invalid_files.append({"filename": fname, "status": "invalid", "reason": str(exc)[:180]})
+                    continue
 
-            try:
-                pixels, npy_bytes = decode_strip_uint16(raw_bytes)
-            except InvalidImageError as exc:
-                invalid_files.append({"filename": fname, "status": "invalid", "reason": str(exc)[:180]})
-                continue
+                seen_in_round.add(actual_sha)
+                token = random_volume_token()
+                remote_name = f"{token}.npy"
+                local_path = round_scratch / remote_name
+                local_path.write_bytes(npy_bytes)
+                staged_files[remote_name] = local_path
 
-            seen_in_round.add(actual_sha)
-            token = random_volume_token()
-            remote_name = f"{token}.npy"
-            local_path = round_scratch / remote_name
-            local_path.write_bytes(npy_bytes)
-            staged_files[remote_name] = local_path
-
-            valid_items.append({
-                "filename": fname,
-                "opaque_item_id": opaque_item_id(fname, hmac_secret),
-                "volume_token": token,
-                "image_sha256": actual_sha,
-                "pixel_sha256": hashlib.sha256(npy_bytes).hexdigest(),
-                "height": int(pixels.shape[0]),
-                "width": int(pixels.shape[1]),
-                "raw_bytes": len(raw_bytes),
-                "country": cand.entry.get("country"),
-                "study_date": cand.entry.get("date"),
-                "findings": cand.entry.get("findings", []),
-                "labels": cand.labels,
-            })
+                valid_items.append({
+                    "filename": fname,
+                    "opaque_item_id": opaque_item_id(fname, hmac_secret),
+                    "volume_token": token,
+                    "image_sha256": actual_sha,
+                    "pixel_sha256": hashlib.sha256(npy_bytes).hexdigest(),
+                    "height": int(pixels.shape[0]),
+                    "width": int(pixels.shape[1]),
+                    "raw_bytes": len(raw_bytes),
+                    "country": cand.entry.get("country"),
+                    "study_date": cand.entry.get("date"),
+                    "findings": cand.entry.get("findings", []),
+                    "labels": cand.labels,
+                })
 
         if not valid_items:
             conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
@@ -384,11 +402,14 @@ def prepare_and_upload_round_volume(
             scratch_dir=round_scratch,
         )
     except Exception:
-        conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
         try:
             backend.delete_volume(volume_name)
         except Exception:
-            pass
+            logger.exception("failed to delete round volume %s", volume_name)
+        try:
+            conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
+        except Exception:
+            logger.exception("failed to mark draw %s failed", draw_id)
         raise
     finally:
         # Always wipe local RAM/tmpfs scratch immediately once uploaded (or on error).

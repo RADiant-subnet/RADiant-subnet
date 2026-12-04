@@ -61,6 +61,8 @@ class _FakeWeightsConn:
     def execute(self, query: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
         q = " ".join(query.split())
         if "FROM campaigns" in q:
+            if "WHERE id = %s" in q:
+                return _FakeCursor([c for c in self.campaigns if c["id"] == params[0]])
             return _FakeCursor(self.campaigns)
         if "FROM leader_history" in q:
             cid = params[0]
@@ -105,6 +107,10 @@ class _FakeRevealConn:
 
     def execute(self, query: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
         q = " ".join(query.split())
+        if "pg_advisory_xact_lock" in q:
+            return _FakeCursor([])
+        if "SELECT id FROM submissions WHERE id = %s FOR UPDATE" in q:
+            return _FakeCursor([{"id": self.sub["id"]}] if params[0] == self.sub["id"] else [])
         if "SELECT s.id, s.campaign_id, s.sha256" in q:
             if params[0] != self.sub["id"]:
                 return _FakeCursor([])
@@ -120,6 +126,10 @@ class _FakeRevealConn:
                 "stripped_object_key": self.sub.get("stripped_object_key"),
                 "manifest": self.campaign["manifest"],
             }])
+        if q.startswith("UPDATE submissions SET public_object_key = %s"):
+            if self.sub.get("revealed_at") is None:
+                self.sub["public_object_key"] = params[0]
+            return _FakeCursor([])
         if q.startswith("UPDATE submissions SET revealed_at ="):
             if self.sub.get("revealed_at") is not None:
                 return _FakeCursor([])
@@ -541,3 +551,306 @@ def test_sdk_fork_revealed_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     payload = json.loads(capsys.readouterr().out)
     assert payload["code_sha256"] == csha
     assert (cli_out / ".env.template").is_file()
+
+
+# ── 4. Regression tests for weight drift, mid-read closure, loop retry, reveal TOCTOU ──
+
+def test_build_weight_vector_negative_rounding_drift_and_zero_uid() -> None:
+    em_zero = {"name": "linear_decay", "start_weight": 0.0, "floor_weight": 0.0, "decay_blocks": 1000}
+    em_sixth = {"name": "linear_decay", "start_weight": 0.1666666, "floor_weight": 0.1666666, "decay_blocks": 1000}
+    campaigns = [{"id": "c0", "status": "open", "manifest": {"emission_rule": em_zero}}] + [
+        {"id": f"c{i}", "status": "open", "manifest": {"emission_rule": em_sixth}} for i in range(1, 7)
+    ]
+    leaders = {
+        f"c{i}": {
+            "id": i + 1, "campaign_id": f"c{i}", "round_id": i + 1, "submission_id": i + 1,
+            "hotkey": f"5HK{i}", "event": "overtaken", "won_at_block": 100,
+            "is_seed_leader": False, "score": 0.9, "quality": 0.9,
+        }
+        for i in range(7)
+    }
+    registered = {f"5HK{i}": i for i in range(7)}
+    conn = _FakeWeightsConn(campaigns=campaigns, leaders=leaders, registered=registered)
+    vec = build_weight_vector(conn, current_block=100, burn_uid=0, persist=False)
+    assert 0 not in vec.weights
+    assert len(vec.weights) == 6
+    assert round(sum(vec.weights.values()), 6) == 1.0
+    assert all(w > 0 for w in vec.weights.values())
+
+    # Empty / all-zero vector still falls back to all-burn.
+    conn_empty = _FakeWeightsConn(
+        campaigns=[{"id": "c0", "status": "open", "manifest": {"emission_rule": em_zero}}],
+        leaders={"c0": leaders["c0"]},
+        registered={"5HK0": 0},
+    )
+    vec_empty = build_weight_vector(conn_empty, current_block=100, burn_uid=0, persist=False)
+    assert vec_empty.weights == {0: 1.0}
+
+
+def test_build_weight_vector_skips_campaign_closed_mid_read() -> None:
+    em = {"name": "linear_decay", "start_weight": 0.10, "floor_weight": 0.02, "decay_blocks": 201600}
+    campaigns = [{"id": "c-race", "status": "open", "manifest": {"emission_rule": em}}]
+    leaders = {
+        "c-race": {
+            "id": 1, "campaign_id": "c-race", "round_id": 1, "submission_id": 1,
+            "hotkey": "5HK_RACE", "event": "overtaken", "won_at_block": 100,
+            "is_seed_leader": False, "score": 0.9, "quality": 0.9,
+        }
+    }
+
+    class _ClosingMidReadConn(_FakeWeightsConn):
+        def execute(self, query: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+            q = " ".join(query.split())
+            if "FROM leader_history" in q:
+                # Campaign closes right as its leader settles!
+                self.campaigns[0]["status"] = "closed"
+            return super().execute(query, params)
+
+    conn = _ClosingMidReadConn(campaigns=campaigns, leaders=leaders, registered={"5HK_RACE": 7})
+    vec = build_weight_vector(conn, current_block=100, burn_uid=0, persist=False)
+    assert vec.weights == {0: 1.0}
+    assert vec.breakdown == []
+
+
+def test_weights_loop_does_not_advance_block_on_rejection(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from weights import loop as wloop
+
+    fake_settings = types.SimpleNamespace(weights_interval_blocks=360, poll_interval_s=1)
+    monkeypatch.setattr(wloop.config, "settings", lambda: fake_settings)
+
+    # 1. --once with rejected submission returns exit code 1.
+    monkeypatch.setattr(
+        wloop,
+        "run_once",
+        lambda _s, block_override=None, dry_run=False: {
+            "weight_set_id": 1,
+            "block_number": block_override,
+            "weights": {"0": 1.0},
+            "set_on_chain": False,
+            "tx_hash": "rejected by chain",
+        },
+    )
+    assert wloop.main(["--once", "--block", "500"]) == 1
+    assert json.loads(capsys.readouterr().out)["set_on_chain"] is False
+
+    # 2. --once --dry-run returns exit code 0 even with set_on_chain=False.
+    assert wloop.main(["--once", "--dry-run", "--block", "500"]) == 0
+    capsys.readouterr()
+
+    # 3. Continuous loop retries immediately when set_on_chain=False, then waits after success.
+    calls: list[int] = []
+    outcomes = [False, True, True]
+
+    def _fake_run(_s, block_override=None, dry_run=False):
+        calls.append(int(block_override))
+        ok = outcomes[len(calls) - 1]
+        return {
+            "weight_set_id": len(calls),
+            "block_number": block_override,
+            "weights": {"0": 1.0},
+            "set_on_chain": ok,
+            "tx_hash": "0xok" if ok else "err",
+        }
+
+    blocks = iter([1000, 1005, 1010])
+    monkeypatch.setattr(wloop, "run_once", _fake_run)
+    monkeypatch.setattr(wloop, "_current_block", lambda _s: next(blocks))
+
+    class _StopLoop(BaseException):
+        pass
+
+    sleeps = {"n": 0}
+
+    def _fake_sleep(_s: float) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] >= 3:
+            raise _StopLoop()
+
+    monkeypatch.setattr(wloop.time, "sleep", _fake_sleep)
+    with pytest.raises(_StopLoop):
+        wloop.main([])
+    # Block 1000 rejected -> retried at 1005 (succeeded) -> 1010 skipped (< 360 blocks later).
+    assert calls == [1000, 1005]
+
+
+def test_publish_reveal_aborts_if_campaign_becomes_private_during_fetch() -> None:
+    raw, zsha, csha = _make_clean_zip()
+    t0 = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    policy = {
+        "mode": "public_after_reveal",
+        "reveal_delay_s": 3600,
+        "fast_reveal_quality_threshold": None,
+        "fast_reveal_delay_s": None,
+    }
+    sub = {
+        "id": 77,
+        "campaign_id": "cxr-01",
+        "sha256": zsha,
+        "code_sha256": csha,
+        "stripped_object_key": "radiant/private/u.code.zip",
+        "public_object_key": None,
+        "revealed_at": None,
+        "pin_repo": "radiant-bittensor/rad-cxr-01-hk-s77",
+        "pin_revision": "a" * 40,
+        "pin_public": False,
+    }
+    conn = _FakeRevealConn(
+        sub=sub,
+        campaign={"visibility": policy, "manifest": {"limits": {"max_solution_zip_mb": 64, "max_solution_unzipped_mb": 256}}},
+        first_round={"round_id": 1, "settled_at": t0, "leader_quality": 0.80, "status": "completed", "entry_status": "scored"},
+    )
+
+    def _fetch_then_flip(_k: str, _cap: int) -> bytes:
+        # Operator switches campaign to private while worker is fetching/verifying the archive!
+        conn.campaign["visibility"] = {"mode": "private"}
+        return raw
+
+    res = publish_reveal(
+        conn,
+        77,
+        fetch_fn=_fetch_then_flip,
+        put_fn=lambda _k, _b: (_ for _ in ()).throw(AssertionError("must not publish to S3")),
+        make_public_fn=lambda _r, _rev: (_ for _ in ()).throw(AssertionError("must not make HF repo public")),
+        public_key_fn=lambda cid, sha: f"radiant/public/{cid}/{sha}",
+        now=t0 + timedelta(hours=2),
+    )
+    assert res.published is False and res.already_revealed is False
+    assert conn.sub["public_object_key"] is None
+    assert conn.sub["revealed_at"] is None
+
+
+def test_publish_reveal_reconciles_after_db_failure_even_if_campaign_later_private() -> None:
+    raw, zsha, csha = _make_clean_zip()
+    t0 = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    policy = {
+        "mode": "public_after_reveal",
+        "reveal_delay_s": 3600,
+        "fast_reveal_quality_threshold": None,
+        "fast_reveal_delay_s": None,
+    }
+    sub = {
+        "id": 78,
+        "campaign_id": "cxr-01",
+        "sha256": zsha,
+        "code_sha256": csha,
+        "stripped_object_key": "radiant/private/u.code.zip",
+        "public_object_key": None,
+        "revealed_at": None,
+        "pin_repo": "radiant-bittensor/rad-cxr-01-hk-s78",
+        "pin_revision": "b" * 40,
+        "pin_public": False,
+    }
+
+    class _FailFinalUpdateOnceConn(_FakeRevealConn):
+        fail_next_final = True
+
+        def execute(self, query: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+            q = " ".join(query.split())
+            if q.startswith("UPDATE submissions SET revealed_at =") and self.fail_next_final:
+                self.fail_next_final = False
+                raise RuntimeError("transient DB disconnect after HF make_public")
+            return super().execute(query, params)
+
+    conn = _FailFinalUpdateOnceConn(
+        sub=sub,
+        campaign={"visibility": policy, "manifest": {"limits": {"max_solution_zip_mb": 64, "max_solution_unzipped_mb": 256}}},
+        first_round={"round_id": 1, "settled_at": t0, "leader_quality": 0.80, "status": "completed", "entry_status": "scored"},
+    )
+    pub_calls: list[str] = []
+    hf_calls: list[tuple[str, str | None]] = []
+
+    with pytest.raises(RuntimeError, match="transient DB disconnect"):
+        publish_reveal(
+            conn,
+            78,
+            fetch_fn=lambda _k, _cap: raw,
+            put_fn=lambda k, _b: pub_calls.append(k),
+            make_public_fn=lambda r, rev: hf_calls.append((r, rev)),
+            public_key_fn=lambda cid, sha: f"radiant/public/{cid}/{sha}",
+            now=t0 + timedelta(hours=2),
+        )
+    # Phase 1 committed public_object_key durably; Phase 2 ran; Phase 3 failed.
+    assert conn.sub["public_object_key"] is not None
+    assert conn.sub["revealed_at"] is None
+    assert len(pub_calls) == 1 and len(hf_calls) == 1
+
+    # Even if campaign switches to private before retry, reconciliation finishes recording the reveal.
+    conn.campaign["visibility"] = {"mode": "private"}
+    res = publish_reveal(
+        conn,
+        78,
+        fetch_fn=lambda _k, _cap: raw,
+        put_fn=lambda k, _b: pub_calls.append(k),
+        make_public_fn=lambda r, rev: hf_calls.append((r, rev)),
+        public_key_fn=lambda cid, sha: f"radiant/public/{cid}/{sha}",
+        now=t0 + timedelta(hours=3),
+    )
+    assert res.published is True and res.pin_public is True
+    assert conn.sub["revealed_at"] is not None
+    assert len(conn.events) == 1
+
+
+def test_sweep_reveals_verifies_hf_revision_before_making_public(monkeypatch: pytest.MonkeyPatch) -> None:
+    from storage.visibility import sweep_reveals
+
+    raw, zsha, csha = _make_clean_zip()
+    t0 = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    policy = {
+        "mode": "public_after_reveal",
+        "reveal_delay_s": 0,
+        "fast_reveal_quality_threshold": None,
+        "fast_reveal_delay_s": None,
+    }
+    sub = {
+        "id": 79,
+        "campaign_id": "cxr-01",
+        "sha256": zsha,
+        "code_sha256": csha,
+        "stripped_object_key": "radiant/private/u.code.zip",
+        "public_object_key": None,
+        "revealed_at": None,
+        "pin_repo": "radiant-bittensor/rad-cxr-01-hk-s79",
+        "pin_revision": "a" * 40,
+        "pin_public": False,
+    }
+
+    class _SweepConn(_FakeRevealConn):
+        def execute(self, query: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+            q = " ".join(query.split())
+            if "SELECT DISTINCT s.id FROM submissions s" in q:
+                return _FakeCursor([{"id": self.sub["id"]}])
+            return super().execute(query, params)
+
+    conn = _SweepConn(
+        sub=sub,
+        campaign={"visibility": policy, "manifest": {"limits": {"max_solution_zip_mb": 64, "max_solution_unzipped_mb": 256}}},
+        first_round={"round_id": 1, "settled_at": t0, "leader_quality": 0.80, "status": "completed", "entry_status": "scored"},
+    )
+
+    flipped: list[tuple[str, bool]] = []
+
+    class _FakeHfApi:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def model_info(self, repo_id: str, revision: str | None = None):
+            return types.SimpleNamespace(private=True, sha="f" * 40)
+
+        def update_repo_settings(self, repo_id: str, private: bool, repo_type: str) -> None:
+            flipped.append((repo_id, private))
+
+    fake_mod = types.ModuleType("huggingface_hub")
+    fake_mod.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+
+    fake_settings = types.SimpleNamespace(hf_pin_token="hf_tok")
+    published = sweep_reveals(
+        conn,
+        fake_settings,  # type: ignore[arg-type]
+        now=t0 + timedelta(seconds=10),
+        fetch_fn=lambda _k, _cap: raw,
+        put_fn=lambda _k, _b: None,
+        public_key_fn=lambda cid, sha: f"radiant/public/{cid}/{sha}",
+    )
+    assert published == []
+    assert flipped == []  # Revision mismatch caught BEFORE flipping repo to public!

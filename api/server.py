@@ -162,7 +162,15 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", sha256):
         raise HTTPException(400, "expected sha256:<64 hex>")
     with connect() as conn:
-        subs = store.find_submissions(conn, sha256)
+        subs = conn.execute(
+            """
+            SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
+                   commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
+                   pin_repo, revealed_at, created_at, updated_at
+            FROM submissions WHERE sha256 = %s ORDER BY id
+            """,
+            (sha256,),
+        ).fetchall()
         out = []
         for r in subs:
             entries = conn.execute(
@@ -179,6 +187,7 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
                 """,
                 (r["id"],),
             ).fetchall()
+            revealed = r.get("revealed_at") is not None
             out.append({
                 "submission_id": r["id"],
                 "campaign_id": r["campaign_id"],
@@ -187,8 +196,8 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
                 "commit_block": r["commit_block"],
                 "reason_code": r.get("reason_code"),
                 "reason_detail": r.get("reason_detail"),
-                "pin_repo": r.get("pin_repo"),
-                "revealed": r.get("revealed_at") is not None,
+                "pin_repo": r.get("pin_repo") if revealed else None,
+                "revealed": revealed,
                 "payment": None if r["payment_block"] is None else f"{r['payment_block']}-{r['payment_tx']}",
                 "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])],
                 "round_entries": [

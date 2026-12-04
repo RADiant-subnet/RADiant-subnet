@@ -13,6 +13,7 @@ the same ``OBFUSCATED`` verdict with the same rule name and line.
 
 from __future__ import annotations
 
+import ast
 import io
 import re
 import tokenize
@@ -97,6 +98,81 @@ def _non_ascii_identifier(src: str) -> tuple[int, str] | None:
     return None
 
 
+_DYNAMIC_CALL_NAMES = frozenset({"exec", "eval", "compile", "__import__"})
+
+
+def _logical_python_lines(src: str) -> list[tuple[str, list[tuple[int, int]]]]:
+    """Reconstruct logical Python statements with comments stripped.
+
+    Returns ``[(logical_line, [(char_offset, phys_lineno), ...])]`` so regex
+    rules see expressions split across backslash or bracket continuations while
+    still reporting the original source line of each match.
+    """
+    raw_lines = src.splitlines()
+    logical: list[tuple[str, list[tuple[int, int]]]] = []
+    parts: list[str] = []
+    offsets: list[tuple[int, int]] = []
+    pos = 0
+    prev_tok: tokenize.TokenInfo | None = None
+
+    def flush() -> None:
+        nonlocal parts, offsets, pos, prev_tok
+        if parts:
+            logical.append(("".join(parts), offsets))
+        parts, offsets, pos, prev_tok = [], [], 0, None
+
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type in (tokenize.ENCODING, tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            if tok.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                flush()
+                continue
+            if prev_tok is not None:
+                if prev_tok.end[0] == tok.start[0]:
+                    gap = raw_lines[tok.start[0] - 1][prev_tok.end[1]:tok.start[1]]
+                elif prev_tok.string == "." or tok.string == ".":
+                    gap = ""
+                else:
+                    gap = " "
+                if gap:
+                    parts.append(gap)
+                    pos += len(gap)
+            offsets.append((pos, tok.start[0]))
+            parts.append(tok.string)
+            pos += len(tok.string)
+            prev_tok = tok
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        code = _strip_python_comments(src)
+        return [(line, [(0, n)]) for n, line in enumerate(code.splitlines(), 1)]
+    flush()
+    return logical
+
+
+def _line_for_offset(offsets: list[tuple[int, int]], pos: int) -> int:
+    lo, hi = 0, len(offsets) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if offsets[mid][0] <= pos:
+            lo = mid
+        else:
+            hi = mid - 1
+    return offsets[lo][1]
+
+
+def _ast_dynamic_calls(src: str) -> list[tuple[int, str]]:
+    """Catch direct calls to dynamic execution builtins (including parenthesized callees)."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, RecursionError, MemoryError):
+        return []
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _DYNAMIC_CALL_NAMES:
+            hits.append((node.lineno, f"{node.func.id}(...)"))
+    return sorted(hits)
+
+
 def scan(files: Mapping[str, bytes], rule_set: str = "radiant-v1") -> list[tuple[str, str, int, str]]:
     """[(rule, path, line, snippet)] for every finding, in file order."""
     if rule_set not in RULE_SETS:
@@ -111,11 +187,18 @@ def scan(files: Mapping[str, bytes], rule_set: str = "radiant-v1") -> list[tuple
                 if rx.search(line):
                     findings.append((name, path, n, line.strip()[:120]))
         if path.endswith(".py"):
-            code = _strip_python_comments(text)
-            for n, line in enumerate(code.splitlines(), 1):
+            seen_py: set[tuple[str, int]] = set()
+            for logical_line, offsets in _logical_python_lines(text):
                 for name, rx in PYTHON:
-                    if rx.search(line):
-                        findings.append((name, path, n, line.strip()[:120]))
+                    for m in rx.finditer(logical_line):
+                        lineno = _line_for_offset(offsets, m.start())
+                        if (name, lineno) not in seen_py:
+                            seen_py.add((name, lineno))
+                            findings.append((name, path, lineno, logical_line.strip()[:120]))
+            for lineno, snippet in _ast_dynamic_calls(text):
+                if ("dynamic_code", lineno) not in seen_py:
+                    seen_py.add(("dynamic_code", lineno))
+                    findings.append(("dynamic_code", path, lineno, snippet))
             bad = _non_ascii_identifier(text)
             if bad is not None:
                 ch = next((c for c in bad[1] if not c.isascii()), bad[1][0])

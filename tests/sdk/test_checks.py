@@ -131,12 +131,115 @@ def test_lock_rejections(lock, code):
     assert code_of(check_lock, lock) == code
 
 
-def test_solution_image_enforces_binary_wheels_and_pth_guard():
+def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
+    import subprocess
+    import sys
+    import zipfile
+
     from radiant_sdk.validate import _PIP_INSTALL_CMD
 
     assert "--only-binary=:all:" in _PIP_INSTALL_CMD
     assert "--require-hashes" in _PIP_INSTALL_CMD
     assert ".pth" in _PIP_INSTALL_CMD
+    assert "pip download" in _PIP_INSTALL_CMD
+    assert "--no-index --find-links" in _PIP_INSTALL_CMD
+    assert "python -S" in _PIP_INSTALL_CMD
+    assert "python -c" not in _PIP_INSTALL_CMD
+
+    # Verify the wheel pre-install .pth check rejects a wheel carrying a .pth hook without running site init.
+    whl = tmp_path / "evil-0.0.1-py3-none-any.whl"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr("evil.pth", "import os; os.write(2, b'PWNED')\n")
+    check_snippet = (
+        "import glob, posixpath, sys, zipfile; "
+        f"bad = [f'{{w}}:{{n}}' for w in sorted(glob.glob({str(tmp_path / '*.whl')!r})) "
+        "for n in zipfile.ZipFile(w).namelist() "
+        "if n.lower().endswith('.pth') or posixpath.basename(n) in ('sitecustomize.py', 'usercustomize.py')]; "
+        "sys.exit(f'refusing wheel startup hooks: {bad}') if bad else None"
+    )
+    res = subprocess.run([sys.executable, "-S", "-c", check_snippet], capture_output=True, text=True)
+    assert res.returncode != 0 and "evil.pth" in res.stderr and "PWNED" not in res.stderr
+
+
+def test_read_zip_maps_encrypted_corrupt_and_unsupported_entries_to_zip_invalid():
+    import io
+    import struct
+    import zipfile
+
+    from radiant_sdk.checks import read_zip
+
+    # 1. Encrypted entry flag (bit 0 in general purpose bit flag)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("model.py", b"x = 1\n")
+    raw = bytearray(buf.getvalue())
+    # Set bit 0 in both local file header (offset 6) and central directory entry
+    raw[6] |= 0x01
+    cd_off = raw.index(b"PK\x01\x02")
+    raw[cd_off + 8] |= 0x01
+    with pytest.raises(R.SolutionRejected) as e:
+        read_zip(bytes(raw), max_zip_mb=10, max_unzipped_mb=50)
+    assert e.value.code == R.ZIP_INVALID and "encrypted" in e.value.detail
+
+    # 2. Unsupported compression method (NotImplementedError from zipfile.open)
+    raw2 = bytearray(buf.getvalue())
+    struct.pack_into("<H", raw2, 8, 99)
+    cd_off2 = raw2.index(b"PK\x01\x02")
+    struct.pack_into("<H", raw2, cd_off2 + 10, 99)
+    with pytest.raises(R.SolutionRejected) as e:
+        read_zip(bytes(raw2), max_zip_mb=10, max_unzipped_mb=50)
+    assert e.value.code == R.ZIP_INVALID
+
+    # 3. Corrupt deflate stream (zlib.error)
+    buf3 = io.BytesIO()
+    with zipfile.ZipFile(buf3, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("model.py", b"hello world " * 50)
+    raw3 = bytearray(buf3.getvalue())
+    # Corrupt compressed payload bytes right after local header (30 + len("model.py"))
+    raw3[38] ^= 0xFF
+    raw3[39] ^= 0xFF
+    with pytest.raises(R.SolutionRejected) as e:
+        read_zip(bytes(raw3), max_zip_mb=10, max_unzipped_mb=50)
+    assert e.value.code == R.ZIP_INVALID
+
+
+def test_check_contract_maps_ast_recursion_and_memory_errors_to_syntax_error(miner_dir, manifest, monkeypatch):
+    import ast
+
+    from radiant_sdk.checks import check_contract
+
+    files = reference_files(miner_dir)
+    for exc_cls in (RecursionError, MemoryError):
+        monkeypatch.setattr(ast, "parse", lambda *a, _exc=exc_cls, **kw: (_ for _ in ()).throw(_exc("too deep")))
+        with pytest.raises(R.SolutionRejected) as e:
+            check_contract(files, manifest["solution"]["base_class"])
+        assert e.value.code == R.SYNTAX_ERROR
+
+
+def test_commitment_parse_rejects_unicode_digits_and_trailing_newlines():
+    from radiant_sdk.commitment import encode, parse
+
+    hotkey = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"
+    key = f"radiant/private/campaigns/testnet-cxr-01/solutions/{hotkey}/00000000-0000-0000-0000-000000000001.zip"
+    sha = "sha256:" + "a" * 64
+    code = "sha256:" + "b" * 64
+    valid = encode(campaign_id="testnet-cxr-01", sha256=sha, code_sha256=code, object_key=key,
+                   payment_block=10, payment_tx=2)
+    assert parse(valid) is not None
+
+    # Unicode superscript digit in payment block / tx must return None, not raise ValueError.
+    assert parse(valid.rsplit("|", 2)[0] + "|1²|2") is None
+    assert parse(valid.rsplit("|", 2)[0] + "|10|²") is None
+    assert parse(valid.rsplit("|", 2)[0] + "|١٠|2") is None  # Arabic-Indic digits
+
+    # Trailing newlines in any field must be rejected.
+    assert parse(valid + "\n") is None
+    parts = valid.split("|")
+    for idx in (1, 2, 3, 4):
+        bad = list(parts)
+        bad[idx] = bad[idx] + "\n"
+        assert parse("|".join(bad)) is None
+        assert parse("|".join(bad[:5])) is None
 
 
 def test_lock_accepts_uv_output_with_markers_and_continuations():

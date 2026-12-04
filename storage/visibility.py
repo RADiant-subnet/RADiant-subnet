@@ -190,7 +190,15 @@ def publish_reveal(
     public_key_fn: Callable[[str, str], str],
     now: datetime | None = None,
 ) -> RevealResult:
-    """Publish one submission if due; idempotent if already revealed."""
+    """Publish one submission if due; idempotent if already revealed.
+
+    Reveal authorization is serialized against campaign visibility updates via
+    ``pg_advisory_xact_lock(hashtext('radiant_visibility:' || campaign_id))``
+    (enforced on visibility writes by ``radiant_campaign_guard``) and a row lock
+    on ``submissions``. Once authorization commits ``public_object_key``, any
+    crash or DB failure during or after external S3/HF publication is reconciled
+    on the next sweep even if campaign visibility later changes to ``private``.
+    """
     ts_now = _as_utc(now) or datetime.now(timezone.utc)
     elig = reveal_eligibility(conn, submission_id, now=ts_now)
     if elig is None:
@@ -203,7 +211,7 @@ def publish_reveal(
             public_object_key=elig.public_object_key,
             pin_public=elig.pin_public,
         )
-    if not elig.is_due:
+    if not elig.is_due and elig.public_object_key is None:
         return RevealResult(
             submission_id=elig.submission_id,
             published=False,
@@ -237,16 +245,58 @@ def publish_reveal(
         max_unzipped_mb=max_unzipped_mb,
     )
 
-    pub_key = public_key_fn(elig.campaign_id, elig.sha256)
+    # Phase 1: serialize authorization with campaign visibility updates and commit durable intent
+    # (public_object_key) before touching external S3/HF state.
+    with conn.transaction():
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
+            (elig.campaign_id,),
+        )
+        conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
+        fresh = reveal_eligibility(conn, submission_id, now=ts_now)
+        if fresh is None:
+            raise ValueError(f"submission {submission_id} not found")
+        if fresh.already_revealed:
+            return RevealResult(
+                submission_id=fresh.submission_id,
+                published=False,
+                already_revealed=True,
+                public_object_key=fresh.public_object_key,
+                pin_public=fresh.pin_public,
+            )
+        if not fresh.is_due and fresh.public_object_key is None:
+            return RevealResult(
+                submission_id=fresh.submission_id,
+                published=False,
+                already_revealed=False,
+                public_object_key=None,
+                pin_public=False,
+            )
+        if fresh.pin_repo and make_public_fn is None:
+            raise RuntimeError(f"submission {submission_id} has pin_repo={fresh.pin_repo} but no make_public_fn")
+        pub_key = fresh.public_object_key or public_key_fn(fresh.campaign_id, fresh.sha256)
+        if fresh.public_object_key is None:
+            conn.execute(
+                """
+                UPDATE submissions
+                SET public_object_key = %s,
+                    updated_at = now()
+                WHERE id = %s AND revealed_at IS NULL
+                """,
+                (pub_key, submission_id),
+            )
+
+    # Phase 2: idempotent external publication (S3 public copy + HF pin public switch).
     put_fn(pub_key, data)
 
-    pin_public = elig.pin_public
-    if elig.pin_repo:
-        if make_public_fn is None:
-            raise RuntimeError(f"submission {submission_id} has pin_repo={elig.pin_repo} but no make_public_fn")
-        make_public_fn(elig.pin_repo, elig.pin_revision)
+    pin_public = fresh.pin_public
+    if fresh.pin_repo:
+        assert make_public_fn is not None
+        make_public_fn(fresh.pin_repo, fresh.pin_revision)
         pin_public = True
 
+    # Phase 3: record permanent reveal completion; if this fails, Phase 1's persisted
+    # public_object_key causes the next sweep to reconcile and complete recording.
     with conn.transaction():
         updated = conn.execute(
             """
@@ -270,11 +320,11 @@ def publish_reveal(
                     submission_id,
                     Jsonb({
                         "public_object_key": pub_key,
-                        "pin_repo": elig.pin_repo,
+                        "pin_repo": fresh.pin_repo,
                         "pin_public": pin_public,
-                        "round_id": elig.first_round_id,
-                        "delay_s": elig.delay_s,
-                        "fast_reveal": elig.fast_reveal,
+                        "round_id": fresh.first_round_id,
+                        "delay_s": fresh.delay_s,
+                        "fast_reveal": fresh.fast_reveal,
                     }),
                 ),
             )
@@ -302,11 +352,25 @@ def sweep_reveals(
     from build.hf_pin import make_public
     from storage import s3
 
+    def _default_make_public(repo: str, rev: str | None) -> Any:
+        # Verify the pinned HF revision BEFORE flipping visibility so a tampered or mismatched
+        # repo is never made public.
+        if rev:
+            from huggingface_hub import HfApi
+
+            if not s.hf_pin_token:
+                raise RuntimeError("HF_PIN_TOKEN must be set to publish a pinned repo")
+            api = HfApi(token=s.hf_pin_token)
+            pre = api.model_info(repo, revision=rev)
+            if pre.sha != rev:
+                raise RevealIntegrityError(
+                    f"{repo} revision mismatch before reveal: expected {rev}, got {pre.sha}"
+                )
+        return make_public(repo, token=s.hf_pin_token, expected_revision=rev)
+
     _fetch = fetch_fn or (lambda key, cap: s3.fetch_bounded(s, key, cap))
     _put = put_fn or (lambda key, data: s3.put_object(s, key, data))
-    _make_public = make_public_fn or (
-        lambda repo, rev: make_public(repo, token=s.hf_pin_token, expected_revision=rev)
-    )
+    _make_public = make_public_fn or _default_make_public
     _pub_key = public_key_fn or (lambda cid, digest: s3.public_object_key_for(s, cid, digest))
 
     candidates = conn.execute(

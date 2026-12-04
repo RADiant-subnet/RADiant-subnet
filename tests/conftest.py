@@ -71,7 +71,7 @@ def db_url(pg_server_url, monkeypatch):
     dbname = f"t_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(pg_server_url, autocommit=True) as c:
         c.execute(f'CREATE DATABASE "{dbname}"')
-    url = pg_server_url.rsplit("/", 1)[0] + f"/{dbname}"
+    url = psycopg.conninfo.make_conninfo(pg_server_url, dbname=dbname)
     monkeypatch.setenv("RADIANT_DATABASE_URL", url)
     monkeypatch.setenv("RADIANT_DB_READONLY_PASSWORD", "ro-test")
     monkeypatch.setenv("RADIANT_DB_READONLY_ROLE", f"ro_{dbname}")

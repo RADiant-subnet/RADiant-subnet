@@ -104,9 +104,18 @@ def main(sha: str) -> int:
         if r.reason != "locator_hotkey_mismatch":
             fail(f"foreign locator: got {r.reason}")
         ok("another hotkey committing the miner's upload is rejected (locator_hotkey_mismatch)")
-        n = conn.execute("SELECT count(*) AS n FROM submissions").fetchone()["n"]
-        if n != 1:
-            fail(f"rejections claimed rows: {n} submissions")
+        n = conn.execute(
+            """
+            SELECT count(*) AS n
+            FROM submissions
+            WHERE campaign_id = %s
+              AND sha256 = %s
+              AND hotkey IN (%s, %s)
+            """,
+            (com.campaign_id, com.sha256, com.hotkey, foreign.hotkey),
+        ).fetchone()["n"]
+        if n != 0:
+            fail(f"rejected synthetic commitments claimed {n} submission row(s)")
         ok("rejected commitments claimed no submission rows")
     return 0
 

@@ -255,4 +255,4 @@ def test_five_challenger_round_reproduces_from_evidence():
     assert sc1 == sc2
     assert dec1 == dec2
     assert dec1.status == "completed" and dec1.overtaken
-    assert dec1.winner_submission_id in (11, 12, 13, 14)
+    assert dec1.winner_submission_id == 13

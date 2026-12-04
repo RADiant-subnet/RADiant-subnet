@@ -13,9 +13,11 @@ Every round entry (leader and each challenger) gets its own fresh Modal Sandbox:
 
 from __future__ import annotations
 
+import logging
 import math
 import queue
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +27,81 @@ from radiant_sdk.harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER
 from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
 
 from .pricing import compute_cost_usd, normalize_observed_gpu
+
+logger = logging.getLogger("radiant.sandbox")
+POST_EOF_WAIT_S = 30.0
+
+
+class _TrackedStdout:
+    """Wrap sandbox stdout iteration to record stream read errors instead of masking them as EOF."""
+
+    def __init__(self, inner: Any, state: dict[str, BaseException | None]) -> None:
+        self._inner = inner
+        self._state = state
+
+    def __iter__(self):
+        try:
+            for chunk in self._inner:
+                yield chunk
+        except Exception as exc:
+            self._state["error"] = exc
+            raise
+
+
+class _TrackedSandbox:
+    """Sandbox proxy carrying per-sandbox stream-error state across ``start_sandbox``."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._stream_state: dict[str, BaseException | None] = {"error": None}
+
+    @property
+    def stdout(self) -> _TrackedStdout:
+        return _TrackedStdout(self._inner.stdout, self._stream_state)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _TrackedSandboxNamespace:
+    def __init__(self, inner_sandbox_cls: Any) -> None:
+        self._inner = inner_sandbox_cls
+
+    def create(self, *args: Any, **kwargs: Any) -> _TrackedSandbox:
+        return _TrackedSandbox(self._inner.create(*args, **kwargs))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _TrackedModal:
+    def __init__(self, inner_modal: Any) -> None:
+        self._inner = inner_modal
+        self.Sandbox = _TrackedSandboxNamespace(inner_modal.Sandbox)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _bounded_wait(sb: Any, timeout_s: float) -> tuple[bool, BaseException | None]:
+    """Wait for ``sb.wait(raise_on_termination=False)`` up to ``timeout_s`` seconds.
+
+    Returns ``(completed, error)`` where ``completed`` is False on timeout.
+    """
+    err_box: list[BaseException] = []
+
+    def _run_wait() -> None:
+        try:
+            sb.wait(raise_on_termination=False)
+        except BaseException as exc:
+            err_box.append(exc)
+
+    th = threading.Thread(target=_run_wait, daemon=True)
+    th.start()
+    th.join(max(0.0, timeout_s))
+    if th.is_alive():
+        return False, None
+    return True, (err_box[0] if err_box else None)
 
 
 @dataclass(frozen=True)
@@ -117,7 +194,7 @@ def run_round_entry(
 
     try:
         sb, q, started = start_sandbox(
-            modal,
+            _TrackedModal(modal),
             cmd,
             kwargs,
             gpu=gpu,
@@ -145,6 +222,8 @@ def run_round_entry(
     load_deadline = started + load_limit + 2.0
     eval_deadline = started + load_limit + eval_timeout_s + 30.0
     timeout_reason: str | None = None
+    stream_error: BaseException | None = None
+    wait_infra_error: str | None = None
 
     try:
         while True:
@@ -159,7 +238,14 @@ def run_round_entry(
             except queue.Empty:
                 timeout_reason = R.LOAD_TIMEOUT if loaded_at is None else R.EVAL_TIMEOUT
                 break
+            if isinstance(chunk, BaseException):
+                stream_error = chunk
+                break
             if chunk is None:
+                stream_state = getattr(sb, "_stream_state", None)
+                if isinstance(stream_state, dict) and stream_state.get("error") is not None:
+                    stream_error = stream_state["error"]
+                    break
                 finished_at = time.monotonic()
                 break
             for text in chunk.splitlines(keepends=True):
@@ -174,14 +260,38 @@ def run_round_entry(
                 # Only retain protocol result lines; round stdout is NEVER shown to miners.
                 if text.startswith(prefix + RESULT_PREFIX):
                     lines.append(text)
-        if timeout_reason is None:
-            sb.wait(raise_on_termination=False)
-        finished_at = finished_at or time.monotonic()
+        if timeout_reason is None and stream_error is None:
+            completed, wait_exc = _bounded_wait(sb, POST_EOF_WAIT_S)
+            if not completed:
+                wait_infra_error = "sandbox wait timed out after stdout EOF"
+            elif wait_exc is not None:
+                wait_infra_error = f"{type(wait_exc).__name__}: {wait_exc}"
+            else:
+                finished_at = finished_at or time.monotonic()
     finally:
         try:
             sb.terminate()
         except Exception:
             pass
+
+    if stream_error is not None or wait_infra_error is not None:
+        logger.warning(
+            "round sandbox infra interruption (gpu=%s): %s",
+            gpu,
+            stream_error if stream_error is not None else wait_infra_error,
+        )
+        return SandboxEvalOutcome(
+            status="infra_failed",
+            reason_code=R.SANDBOX_FAILED,
+            gpu_requested=gpu,
+            gpu_observed=gpu,
+            host_load_s=0.0,
+            host_eval_s=0.0,
+            sandbox_wall_s=0.0,
+            cost_usd=0.0,
+            predictions={},
+            failed_items=0,
+        )
 
     wall_s = max(0.001, (finished_at or time.monotonic()) - started)
     host_load_s = round((loaded_at - started), 4) if loaded_at is not None else round(wall_s, 4)
@@ -218,7 +328,8 @@ def run_round_entry(
         )
 
     observed_gpu = normalize_observed_gpu(result.get("observed_gpu"), gpu)
-    cost_usd = compute_cost_usd(observed_gpu, wall_s, cpus=cpus)
+    # Price from the host-chosen GPU tier; keep sandbox-reported observed_gpu for reporting only.
+    cost_usd = compute_cost_usd(gpu, wall_s, cpus=cpus)
 
     if result.get("status") != "completed":
         return SandboxEvalOutcome(

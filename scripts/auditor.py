@@ -12,12 +12,14 @@ the exact same vector on-chain via ``set_weights`` every 360 blocks.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -27,11 +29,40 @@ from chain.weights import submit_weights_on_chain, validate_weight_vector
 logger = logging.getLogger("radiant.auditor")
 
 
-def fetch_owner_weights(api_url: str, *, timeout_s: float = 30.0) -> dict[str, Any]:
-    """Fetch and validate the latest weight vector from the owner's ``GET /v1/weights``."""
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_api_url(api_url: str, *, allow_loopback_http: bool = False) -> str:
     base = api_url.rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        raise ValueError(f"api_url must start with http:// or https://: {api_url!r}")
+    parsed = urllib.parse.urlsplit(base)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return base
+    if scheme == "http" and allow_loopback_http and host and _is_loopback_host(host):
+        return base
+    if scheme == "http":
+        raise ValueError(
+            f"api_url must use https:// for live submissions "
+            f"(loopback http:// is permitted only for --dry-run): {api_url!r}"
+        )
+    raise ValueError(f"api_url must use https:// (or loopback http:// in --dry-run): {api_url!r}")
+
+
+def fetch_owner_weights(
+    api_url: str,
+    *,
+    timeout_s: float = 30.0,
+    allow_loopback_http: bool = False,
+) -> dict[str, Any]:
+    """Fetch and validate the latest weight vector from the owner's ``GET /v1/weights``."""
+    base = _validate_api_url(api_url, allow_loopback_http=allow_loopback_http)
     url = f"{base}/v1/weights"
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "radiant-auditor/1.0"})
     try:
@@ -66,7 +97,10 @@ def run_once(
     submit_fn: Callable[..., tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     """Fetch the owner's weight vector and set it unchanged on-chain (or dry-run)."""
-    fetched = (fetch_fn or fetch_owner_weights)(api_url)
+    if fetch_fn is not None:
+        fetched = fetch_fn(api_url)
+    else:
+        fetched = fetch_owner_weights(api_url, allow_loopback_http=dry_run)
     clean = validate_weight_vector(fetched["weights"])
     result: dict[str, Any] = {
         "weight_set_id": fetched.get("weight_set_id"),
@@ -114,6 +148,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.api_url:
         print("auditor: --api-url or RADIANT_API_URL is required", file=sys.stderr)
         return 2
+    try:
+        _validate_api_url(args.api_url, allow_loopback_http=args.dry_run)
+    except ValueError as exc:
+        print(f"auditor: {exc}", file=sys.stderr)
+        return 2
 
     last_block: int | None = None
     while True:
@@ -143,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
                 wallet_hotkey=args.wallet_hotkey,
                 dry_run=args.dry_run,
             )
+            if not args.dry_run and not res["set_on_chain"]:
+                raise RuntimeError(f"on-chain set_weights rejected: {res.get('message') or 'unknown error'}")
             if current_block is not None:
                 last_block = current_block
             logger.info(

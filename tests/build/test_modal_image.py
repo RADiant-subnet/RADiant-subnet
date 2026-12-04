@@ -85,3 +85,26 @@ def test_build_image_kills_timed_out_child_and_redacts_failure(tmp_path, monkeyp
     with pytest.raises(R.InfraUnavailable) as exc3:
         build_image(tmp_path, tmp_path, timeout_s=10)
     assert exc3.value.code == R.BUILD_INFRA_ERROR
+
+
+def test_build_image_streams_bounded_output_and_preserves_image_id(tmp_path, monkeypatch):
+    from build.modal_image import MAX_LOG_BYTES
+
+    real_popen = subprocess.Popen
+    script = (
+        f"print('x' * {MAX_LOG_BYTES + 50_000})\n"
+        f"print('{IMAGE_PREFIX}im-streamed123')\n"
+        f"print('y' * {MAX_LOG_BYTES + 10_000})\n"
+    )
+
+    def noisy_popen(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", noisy_popen)
+    built = build_image(tmp_path, tmp_path, timeout_s=10)
+    assert built.image_id == "im-streamed123"
+    assert built.log.startswith("[earlier output trimmed]\n")
+    assert len(built.log) <= MAX_LOG_BYTES + len("[earlier output trimmed]\n")

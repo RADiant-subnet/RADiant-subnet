@@ -76,7 +76,7 @@ def decode_strip_uint16(raw_png: bytes) -> tuple[np.ndarray, bytes]:
         with Image.open(io.BytesIO(raw_png)) as img:
             img.load()
             arr = np.asarray(img)
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
         raise InvalidImageError(f"cannot decode PNG: {exc}") from None
 
     if arr.ndim == 3:

@@ -213,7 +213,8 @@ def fetch_block_payment_view(subtensor: Any, block: int) -> BlockPaymentView | N
     if hasattr(raw_events, "value"):
         raw_events = raw_events.value
     events = list(raw_events or [])
-    return BlockPaymentView(
-        extrinsics=list(getattr(info, "extrinsics", None) or []),
-        events=events,
-    )
+    extrinsics = list(getattr(info, "extrinsics", None) or [])
+    if not extrinsics:
+        logger.warning("block %d decoded with no extrinsics; treating as unreadable", block)
+        return None
+    return BlockPaymentView(extrinsics=extrinsics, events=events)

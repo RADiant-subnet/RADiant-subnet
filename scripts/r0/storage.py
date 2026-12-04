@@ -27,17 +27,79 @@ import argparse
 import base64
 import hashlib
 import os
+import re
+import sys
 import uuid
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from .report import GateResult, GateStatus
 
 PROVIDERS = ("hippius", "backblaze")
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_S3_ERROR_CODE = re.compile(r"<Code>([^<]+)</Code>")
+_AUTH_ERROR_CODES = frozenset({
+    "AccessDenied",
+    "AccountProblem",
+    "AllAccessDisabled",
+    "ExpiredToken",
+    "InvalidAccessKeyId",
+    "InvalidSecurity",
+    "InvalidToken",
+    "NoSuchBucket",
+    "NotSignedUp",
+    "TokenRefreshRequired",
+})
+
+
+def _parse_providers(raw: str) -> list[str]:
+    providers = [x.strip() for x in raw.split(",") if x.strip()]
+    if not providers:
+        raise ValueError("--providers must select at least one provider")
+    return providers
+
+
+def _non_empty_providers(value: str) -> str:
+    try:
+        _parse_providers(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return value
+
+
+def _validate_endpoint(endpoint: str) -> None:
+    parsed = urlparse(endpoint)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        raise ValueError(f"invalid storage endpoint: {endpoint!r}")
+    if scheme == "https":
+        return
+    if scheme == "http" and host in _LOCAL_HOSTS:
+        return
+    raise ValueError(f"remote storage endpoint must use https:// (got {scheme}://{host})")
+
+
+def _s3_error_code(text: str) -> str | None:
+    m = _S3_ERROR_CODE.search(text or "")
+    return m.group(1).strip() if m else None
+
+
+def _is_expected_rejection(status: int, text: str, *, allowed_statuses: tuple[int, ...],
+                           allow_sig_mismatch: bool = False) -> bool:
+    code = _s3_error_code(text)
+    if code in _AUTH_ERROR_CODES:
+        return False
+    if status in allowed_statuses:
+        return True
+    if allow_sig_mismatch and status == 403 and code == "SignatureDoesNotMatch":
+        return True
+    return False
 
 
 def add_arguments(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--providers", default=",".join(PROVIDERS))
+    p.add_argument("--providers", default=",".join(PROVIDERS), type=_non_empty_providers)
     p.add_argument("--expires", type=int, default=300)
     p.add_argument("--keep", action="store_true", help="don't delete the probe objects")
 
@@ -68,6 +130,7 @@ def client_for(t: S3Target):
     import boto3
     from botocore.config import Config
 
+    _validate_endpoint(t.endpoint)
     return boto3.client(
         "s3",
         endpoint_url=t.endpoint,
@@ -121,19 +184,35 @@ def probe_provider(t: S3Target, expires: int = 300, keep: bool = False, put=_put
         url, headers = presign_put(client, t.bucket, key, body, expires)
         status, text = put(url, headers, body)
         head: dict[str, Any] = {}
+        object_exists = False
         if 200 <= status < 300:
             try:
                 h = client.head_object(Bucket=t.bucket, Key=key, ChecksumMode="ENABLED")
                 head = {"content_length": h.get("ContentLength"), "checksum_sha256": h.get("ChecksumSHA256")}
+                object_exists = True
             except Exception as exc:  # some stores don't support ChecksumMode
                 head = {"head_error": f"{type(exc).__name__}: {str(exc)[:200]}"}
-        ok = 200 <= status < 300 and head.get("content_length") == len(body)
+                try:
+                    h = client.head_object(Bucket=t.bucket, Key=key)
+                    head["content_length"] = h.get("ContentLength")
+                    object_exists = True
+                except Exception:
+                    pass
+        expected_checksum = headers["x-amz-checksum-sha256"]
         stored_checksum = head.get("checksum_sha256")
+        checksum_matches = stored_checksum == expected_checksum
+        if stored_checksum is None:
+            checksum_note = "not reported"
+        elif checksum_matches:
+            checksum_note = "matches"
+        else:
+            checksum_note = "mismatched"
+        ok = 200 <= status < 300 and head.get("content_length") == len(body) and checksum_matches
         results.append(GateResult(
             f"storage_{p}_presigned_put", GateStatus.PASSED if ok else GateStatus.FAILED,
-            f"PUT {status}; stored checksum {'matches' if stored_checksum == headers['x-amz-checksum-sha256'] else 'not reported'}",
+            f"PUT {status}; stored checksum {checksum_note}",
             {**common, "put_status": status, "put_body": text if not ok else "", **head,
-             "checksum_round_trips": stored_checksum == headers["x-amz-checksum-sha256"]}))
+             "checksum_round_trips": checksum_matches}))
 
         # 1b. the bucket and the object are private
         import requests
@@ -141,48 +220,83 @@ def probe_provider(t: S3Target, expires: int = 300, keep: bool = False, put=_put
         base = t.endpoint.rstrip("/")
         anon_obj = requests.get(f"{base}/{t.bucket}/{key}", timeout=20).status_code
         anon_list = requests.get(f"{base}/{t.bucket}?list-type=2", timeout=20).status_code
-        private = anon_obj in (401, 403) and anon_list in (401, 403)
+        private = object_exists and anon_obj in (401, 403) and anon_list in (401, 403)
+        priv_summary = (
+            f"anonymous GET of the object returned {anon_obj}, of the listing {anon_list} (want 401/403)"
+            if object_exists
+            else f"probe object not confirmed via authenticated HEAD (PUT {status}); "
+                 f"anonymous GET returned {anon_obj}/{anon_list}"
+        )
         results.append(GateResult(
             f"storage_{p}_private", GateStatus.PASSED if private else GateStatus.FAILED,
-            f"anonymous GET of the object returned {anon_obj}, of the listing {anon_list} (want 401/403)",
-            {**common, "anonymous_object_status": anon_obj, "anonymous_list_status": anon_list}))
+            priv_summary,
+            {**common, "object_exists": object_exists,
+             "anonymous_object_status": anon_obj, "anonymous_list_status": anon_list}))
 
-        # 1c. a larger body than the signed Content-Length
+        # 1c. a larger body than the signed Content-Length (with a matching-length positive control)
+        key5_ctrl = f"r0-probe/{run_id}/content-length-ok.zip"
+        keys.append(key5_ctrl)
+        url5_ctrl, headers5_ctrl = presign_put(client, t.bucket, key5_ctrl, body, expires, content_length=len(body))
+        ctrl5_status, ctrl5_text = put(url5_ctrl, headers5_ctrl, body)
+        ctrl5_ok = 200 <= ctrl5_status < 300
+
         key5 = f"r0-probe/{run_id}/oversize.zip"
         keys.append(key5)
         big = body + os.urandom(1024)
         url5, headers5 = presign_put(client, t.bucket, key5, big, expires, content_length=len(body))
         status5, text5 = put(url5, headers5, big)
+        oversize_rejected = _is_expected_rejection(
+            status5, text5, allowed_statuses=(400, 411, 413), allow_sig_mismatch=True
+        )
+        cl_ok = ctrl5_ok and oversize_rejected
         results.append(GateResult(
-            f"storage_{p}_content_length", GateStatus.PASSED if 400 <= status5 < 500 else GateStatus.FAILED,
-            f"a body 1 KiB over the signed Content-Length returned {status5} (want 4xx)",
-            {**common, "oversize_status": status5, "oversize_body": text5 if status5 < 400 else ""}))
+            f"storage_{p}_content_length", GateStatus.PASSED if cl_ok else GateStatus.FAILED,
+            f"matching Content-Length control returned {ctrl5_status}; "
+            f"1 KiB oversize body returned {status5}"
+            + (f" ({_s3_error_code(text5)})" if _s3_error_code(text5) else ""),
+            {**common, "control_status": ctrl5_status, "control_body": ctrl5_text if not ctrl5_ok else "",
+             "oversize_status": status5, "oversize_error_code": _s3_error_code(text5),
+             "oversize_body": text5 if not cl_ok else ""}))
 
-        # 2. overwrite of the same key
-        status2, text2 = put(url, headers, body)
+        # 2. overwrite of the same key (presign a fresh URL immediately before replay)
+        url2, headers2 = presign_put(client, t.bucket, key, body, expires)
+        status2, text2 = put(url2, headers2, body)
+        inm_ok = object_exists and status2 == 412
         results.append(GateResult(
-            f"storage_{p}_if_none_match", GateStatus.PASSED if status2 == 412 else GateStatus.FAILED,
-            f"second PUT to the same key returned {status2} (want 412)",
-            {**common, "second_put_status": status2, "second_put_body": text2}))
+            f"storage_{p}_if_none_match", GateStatus.PASSED if inm_ok else GateStatus.FAILED,
+            f"second PUT to the same key returned {status2} (want 412)"
+            if object_exists
+            else f"initial object not confirmed via HEAD; second PUT returned {status2}",
+            {**common, "object_exists": object_exists, "second_put_status": status2, "second_put_body": text2}))
 
-        # 3. body that doesn't match the signed checksum
+        # 3. body that doesn't match the signed checksum (using step 1's matching PUT as positive control)
+        put_control_ok = 200 <= status < 300 and object_exists
         key3 = f"r0-probe/{run_id}/bad-digest.zip"
         keys.append(key3)
         url3, headers3 = presign_put(client, t.bucket, key3, body, expires)
         tampered = body[:-1] + bytes([body[-1] ^ 1])
         status3, text3 = put(url3, headers3, tampered)
         # A store that ignores the header but signs it would still reject a
-        # missing header with 403; check that too.
+        # missing header with 403 SignatureDoesNotMatch; check that too.
         key4 = f"r0-probe/{run_id}/no-header.zip"
         keys.append(key4)
         url4, headers4 = presign_put(client, t.bucket, key4, body, expires)
         status4, text4 = put(url4, {k: v for k, v in headers4.items() if k != "x-amz-checksum-sha256"}, body)
-        rejected = 400 <= status3 < 500
+        tampered_rejected = _is_expected_rejection(
+            status3, text3, allowed_statuses=(400, 422), allow_sig_mismatch=False
+        )
+        missing_rejected = _is_expected_rejection(
+            status4, text4, allowed_statuses=(400, 422), allow_sig_mismatch=True
+        )
+        checksum_ok = put_control_ok and tampered_rejected and missing_rejected
         results.append(GateResult(
-            f"storage_{p}_checksum", GateStatus.PASSED if rejected and not (200 <= status4 < 300) else GateStatus.FAILED,
-            f"tampered body returned {status3}; missing checksum header returned {status4} (want 4xx for both)",
-            {**common, "tampered_status": status3, "tampered_body": text3,
-             "missing_header_status": status4, "missing_header_body": text4}))
+            f"storage_{p}_checksum", GateStatus.PASSED if checksum_ok else GateStatus.FAILED,
+            f"control PUT {status}; tampered body returned {status3}; "
+            f"missing checksum header returned {status4} (want 4xx validation error for both)",
+            {**common, "control_ok": put_control_ok,
+             "tampered_status": status3, "tampered_error_code": _s3_error_code(text3), "tampered_body": text3,
+             "missing_header_status": status4, "missing_header_error_code": _s3_error_code(text4),
+             "missing_header_body": text4}))
     except Exception as exc:
         done = {r.gate for r in results}
         for g in ("presigned_put", "private", "content_length", "if_none_match", "checksum"):
@@ -191,22 +305,34 @@ def probe_provider(t: S3Target, expires: int = 300, keep: bool = False, put=_put
                 results.append(GateResult(name, GateStatus.FAILED, f"{type(exc).__name__}: {str(exc)[:200]}", common))
     finally:
         if not keep:
+            cleanup_failures: list[dict[str, str]] = []
             for k in keys:
                 try:
                     client.delete_object(Bucket=t.bucket, Key=k)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    cleanup_failures.append({"bucket": t.bucket, "key": k, "error": type(exc).__name__})
+                    print(f"WARNING: failed to delete s3://{t.bucket}/{k} ({type(exc).__name__})", file=sys.stderr)
+            if cleanup_failures and results:
+                last = results[-1]
+                failed_refs = ", ".join(f"{f['bucket']}/{f['key']}" for f in cleanup_failures)
+                results[-1] = GateResult(
+                    last.gate,
+                    last.status,
+                    f"{last.summary}; cleanup failed for {failed_refs}",
+                    {**last.details, "cleanup_failures": cleanup_failures},
+                )
     return results
 
 
 def run(args: argparse.Namespace) -> list[GateResult]:
+    providers = _parse_providers(args.providers)
     try:
         import boto3  # noqa: F401
         import requests  # noqa: F401
     except ImportError:
         return [GateResult("storage", GateStatus.BLOCKED, "boto3/requests not installed (uv sync --extra r0)")]
     results: list[GateResult] = []
-    for provider in [x.strip() for x in args.providers.split(",") if x.strip()]:
+    for provider in providers:
         t = S3Target.from_env(provider)
         if t is None:
             results += [GateResult(f"storage_{provider}_{g}", GateStatus.BLOCKED,

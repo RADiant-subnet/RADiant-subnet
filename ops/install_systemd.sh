@@ -49,10 +49,20 @@ echo "==> Syncing repository into ${INSTALL_DIR}"
 mkdir -p "$INSTALL_DIR"
 if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete \
+        --include='*.env.example' \
+        --include='*.env.template' \
+        --include='.env.example' \
+        --include='.env.r45.example' \
+        --include='.env.template' \
         --exclude='/.git/' \
         --exclude='/.venv/' \
-        --exclude='/.env' \
-        --exclude='/.env.local' \
+        --exclude='/my-miner/' \
+        --exclude='/.r0_scratch/' \
+        --exclude='.env' \
+        --exclude='.env.*' \
+        --exclude='*.env' \
+        --exclude='solution.zip' \
+        --exclude='receipt.json' \
         --exclude='__pycache__/' \
         --exclude='.pytest_cache/' \
         --exclude='.mypy_cache/' \
@@ -61,10 +71,14 @@ if command -v rsync >/dev/null 2>&1; then
 else
     echo "warning: rsync not found; using tar copy (stale files in ${INSTALL_DIR} will not be pruned)" >&2
     tar -C "$REPO_ROOT" \
-        --exclude='.git' --exclude='.venv' --exclude='./.env' --exclude='./.env.local' \
-        --exclude='__pycache__' --exclude='.pytest_cache' \
+        --exclude='.git' --exclude='.venv' --exclude='./my-miner' --exclude='.r0_scratch' \
+        --exclude='.env' --exclude='.env.local' --exclude='.env.r45' --exclude='*.env' \
+        --exclude='solution.zip' --exclude='receipt.json' \
+        --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' \
         -cf - . | tar -C "$INSTALL_DIR" -xf -
 fi
+# Defense in depth: never leave nested secret env files (e.g. my-miner/.env) in INSTALL_DIR before a+rX.
+find "$INSTALL_DIR" -type f \( -name '.env' -o \( -name '.env.*' ! -name '*.example' ! -name '*.template' \) -o -name '*.env' \) -delete
 
 echo "==> Installing Python dependencies with uv"
 (

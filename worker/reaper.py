@@ -52,7 +52,16 @@ def reap(conn, delete: Callable[[str], None]) -> list[str]:
     reaped_rejections = list(rej_skip)
     for key in sorted(doomed - referenced):
         try:
-            delete(key)
+            with conn.transaction():
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext('radiant_object:' || %s))", (key,))
+                still_ref = conn.execute(
+                    "SELECT 1 FROM submissions WHERE object_key = %s OR stripped_object_key = %s LIMIT 1",
+                    (key, key),
+                ).fetchone()
+                if still_ref is not None:
+                    reaped_rejections.extend(rej_by_key.get(key, ()))
+                    continue
+                delete(key)
             deleted.append(key)
             reaped_rejections.extend(rej_by_key.get(key, ()))
         except Exception:

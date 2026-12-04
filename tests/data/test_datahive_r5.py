@@ -452,3 +452,173 @@ def test_multilabel_packing_and_round_quota_warning():
     assert round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, ["a", "b", "c", "d"]) == []
     warns = round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, labels)
     assert len(warns) == 1 and "exceeds round_sample_size" in warns[0]
+
+
+def test_decode_strip_uint16_rejects_decompression_bomb(monkeypatch):
+    arr = np.full((32, 32), 100, dtype=np.uint16)
+    raw_png = _make_16bit_png(arr)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 16)
+    with pytest.raises(adapter.InvalidImageError, match="cannot decode PNG"):
+        adapter.decode_strip_uint16(raw_png)
+
+
+def test_download_image_retries_presigned_5xx_and_request_exception(monkeypatch):
+    import requests as req_lib
+
+    recs = _sample_records(1)
+    store = standin.StandInStore(recs, api_key="k")
+    monkeypatch.setattr("data.datahive_client.time.sleep", lambda _s: None)
+    with standin.running_standin(store) as base_url:
+        client = DataHiveClient(base_url, "k", mode="spec", max_retries=3)
+        real_get = req_lib.get
+        calls = {"n": 0, "urls": []}
+
+        class _FakeResp:
+            status_code = 503
+            text = "storage overloaded"
+            headers: dict[str, str] = {}
+            content = b""
+
+        def flaky_get(url, **kw):
+            calls["n"] += 1
+            calls["urls"].append(url)
+            if calls["n"] == 1:
+                return _FakeResp()
+            if calls["n"] == 2:
+                raise req_lib.ConnectionError("reset by peer")
+            return real_get(url, **kw)
+
+        monkeypatch.setattr(req_lib, "get", flaky_get)
+        dl = client.download_image(recs[0].filename)
+        assert dl.data == recs[0].png_bytes
+        assert dl.attempts == 3
+        assert len(set(calls["urls"])) == 3  # fresh presigned URL on every retry
+
+
+def test_modal_volume_exists_only_swallows_not_found(monkeypatch):
+    import sys
+    import types
+
+    class _NotFound(Exception):
+        pass
+
+    class _AuthErr(Exception):
+        pass
+
+    exc_to_raise: list[Exception] = [_NotFound("gone")]
+
+    class _FakeVol:
+        def listdir(self, _p):
+            raise exc_to_raise[0]
+
+    class _FakeVolumeCls:
+        @staticmethod
+        def from_name(name, **kw):
+            return _FakeVol()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Volume = _FakeVolumeCls  # type: ignore[attr-defined]
+    fake_modal.exception = types.SimpleNamespace(NotFoundError=_NotFound)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    backend = round_volume.ModalVolumeBackend()
+    assert backend.volume_exists("missing-vol") is False
+
+    exc_to_raise[0] = _AuthErr("invalid token")
+    with pytest.raises(_AuthErr):
+        backend.volume_exists("unreachable-vol")
+
+
+def test_round_volume_handles_per_image_network_error_and_logs_intents_first(tmp_path: Path):
+    import requests as req_lib
+
+    recs = _sample_records(4)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 4, "min_positives_per_label": 1, "min_negatives_per_label": 1},
+    }
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols")
+        intent_counts_seen_during_download: list[int] = []
+
+        class _FlakyClient(DataHiveClient):
+            def clone(self):
+                return _FlakyClient(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+            def download_image(self, filename: str, *, expected_sha256: str | None = None):
+                intent_counts_seen_during_download.append(
+                    sum(1 for e in db.fetch_log if e["event_type"] == "downloaded")
+                )
+                if filename == recs[0].filename:
+                    raise req_lib.Timeout("timed out")
+                return super().download_image(filename, expected_sha256=expected_sha256)
+
+        client = _FlakyClient(base_url, "k", mode="spec", max_retries=0)
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            client,
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=1,
+            seed_block_hash="0x1234",
+            scratch_root=tmp_path / "scratch",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        # Intent rows for all 4 candidates were logged before downloads started.
+        assert intent_counts_seen_during_download and all(c == 4 for c in intent_counts_seen_during_download)
+        # The 1 timed-out image became invalid; the other 3 succeeded.
+        assert prepared.item_count == 3
+        assert len(prepared.invalid_files) == 1
+        assert prepared.invalid_files[0]["filename"] == recs[0].filename
+
+
+def test_round_volume_cleanup_deletes_volume_even_when_db_update_fails(tmp_path: Path):
+    recs = _sample_records(2)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 2, "min_positives_per_label": 0, "min_negatives_per_label": 0},
+    }
+    order: list[str] = []
+
+    class _FailingDB(_FakeDB):
+        def execute(self, sql: str, params=()):
+            q = " ".join(sql.split())
+            if q.startswith("INSERT INTO round_data_items"):
+                raise RuntimeError("db connection dropped")
+            if q.startswith("UPDATE round_data_draws SET volume_state = 'failed'"):
+                order.append("db_failed_update")
+                raise RuntimeError("db still down")
+            return super().execute(sql, params)
+
+    class _TrackingBackend(round_volume.LocalDirVolumeBackend):
+        def delete_volume(self, volume_name: str) -> None:
+            order.append("delete_volume")
+            super().delete_volume(volume_name)
+
+    with standin.running_standin(store) as base_url:
+        client = DataHiveClient(base_url, "k", mode="spec")
+        db = _FailingDB()
+        backend = _TrackingBackend(tmp_path / "vols")
+        with pytest.raises(RuntimeError, match="db connection dropped"):
+            round_volume.prepare_and_upload_round_volume(
+                db,
+                client,
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=1,
+                seed_block=1,
+                seed_block_hash="0x5678",
+                scratch_root=tmp_path / "scratch",
+                hmac_secret="sec",
+                volume_backend=backend,
+            )
+        # delete_volume ran BEFORE the failing DB update and purged the uploaded volume.
+        assert order == ["delete_volume", "db_failed_update"]
+        assert list((tmp_path / "vols").iterdir()) == []

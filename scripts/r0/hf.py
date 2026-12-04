@@ -26,6 +26,7 @@ import hashlib
 import os
 import re
 import shutil
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -63,28 +64,97 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def git_blob_sha1(path: Path) -> str:
+    size = path.stat().st_size
+    h = hashlib.sha1()
+    h.update(f"blob {size}\0".encode("ascii"))
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _format_hf_error(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        return f"ValueError: {str(exc)[:300]}"
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status is not None:
+        return f"{type(exc).__name__} (HTTP {status})"
+    return type(exc).__name__
+
+
 def anonymous_can_read(api, repo_id: str) -> bool:
-    from huggingface_hub.utils import HfHubHTTPError
+    from huggingface_hub.utils import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
 
     try:
         api.model_info(repo_id, token=False)
         return True
-    except HfHubHTTPError:
+    except (RepositoryNotFoundError, GatedRepoError):
         return False
+    except HfHubHTTPError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status in (401, 403, 404):
+            return False
+        raise
 
 
 def token_scope(api, token: str) -> dict[str, Any]:
     who = api.whoami(token=token)
     auth = (who.get("auth") or {}).get("accessToken") or {}
     fine = auth.get("fineGrained") or {}
-    perms = sorted({p for s in fine.get("scoped", []) for p in s.get("permissions", [])})
-    return {"role": auth.get("role"), "permissions": perms,
-            "scoped_entities": [s.get("entity", {}).get("name") for s in fine.get("scoped", [])]}
+    scoped = fine.get("scoped") or []
+    global_perms = sorted(set(fine.get("global") or []))
+    perms = sorted({p for s in scoped for p in (s.get("permissions") or [])} | set(global_perms))
+    grants = [
+        {
+            "name": (s.get("entity") or {}).get("name"),
+            "type": (s.get("entity") or {}).get("type"),
+            "permissions": sorted(set(s.get("permissions") or [])),
+        }
+        for s in scoped
+    ]
+    return {
+        "role": auth.get("role"),
+        "permissions": perms,
+        "global_permissions": global_perms,
+        "scoped_entities": [g["name"] for g in grants],
+        "scoped_grants": grants,
+    }
+
+
+def _scope_restricted_to_repo(scope: dict[str, Any], repo: str) -> tuple[bool, list[str]]:
+    """Return (True, []) only if effective grants are restricted strictly to `repo`."""
+    unexpected: list[str] = []
+    for perm in scope.get("global_permissions") or []:
+        if "repo" in perm.lower() or "org" in perm.lower():
+            unexpected.append(f"global:{perm}")
+
+    grants = scope.get("scoped_grants")
+    if grants is None:
+        entities = scope.get("scoped_entities") or []
+        grants = [{"name": e, "type": None, "permissions": scope.get("permissions") or []} for e in entities]
+    active = [g for g in grants if g.get("permissions", True)]
+    if not active:
+        return False, unexpected
+
+    matched_target = False
+    for g in active:
+        name = g.get("name")
+        etype = g.get("type")
+        if etype in ("org", "user") or not name or "/" not in name:
+            unexpected.append(f"{etype or 'scope'}:{name}")
+        elif etype not in (None, "model"):
+            unexpected.append(f"{etype}:{name}")
+        elif name != repo:
+            unexpected.append(name)
+        else:
+            matched_target = True
+    return matched_target and not unexpected, unexpected
 
 
 def run(args: argparse.Namespace) -> list[GateResult]:
     try:
-        from huggingface_hub import HfApi, snapshot_download
+        from huggingface_hub import HfApi, hf_hub_download, snapshot_download
     except ImportError:
         return [GateResult("hf", GateStatus.BLOCKED, "huggingface_hub not installed (uv sync --extra r0)")]
 
@@ -98,6 +168,7 @@ def run(args: argparse.Namespace) -> list[GateResult]:
     # g5: private download with the miner token
     files: dict[str, str] = {}
     local: Path | None = None
+    download_ok = False
     if not (repo and miner_token):
         results.append(GateResult("hf_private_download", GateStatus.BLOCKED, "HF_MINER_REPO / HF_MINER_TOKEN not set"))
         results.append(GateResult("hf_token_scope", GateStatus.BLOCKED, "HF_MINER_TOKEN not set"))
@@ -106,65 +177,113 @@ def run(args: argparse.Namespace) -> list[GateResult]:
             public = anonymous_can_read(api, repo)
             info = api.model_info(repo, revision=os.getenv("HF_MINER_REVISION") or None,
                                   files_metadata=True, token=miner_token)
+            is_private = bool(getattr(info, "private", False))
             expected = {s.rfilename: s.lfs.sha256 for s in info.siblings if getattr(s, "lfs", None)}
             local = Path(tempfile.mkdtemp(prefix="r0-hf-"))
             snapshot_download(repo, revision=info.sha, token=miner_token, local_dir=local)
             for path in sorted(p for p in local.rglob("*") if p.is_file() and ".cache" not in p.parts):
-                files[str(path.relative_to(local))] = sha256_file(path)
+                files[path.relative_to(local).as_posix()] = sha256_file(path)
             mismatched = [f for f, h in expected.items() if files.get(f) != h]
-            ok = not public and files and not mismatched
+            ok = is_private and not public and bool(files) and not mismatched
+            download_ok = ok
             results.append(GateResult(
                 "hf_private_download", GateStatus.PASSED if ok else GateStatus.FAILED,
-                f"{len(files)} files at {info.sha[:12]}; anonymous read {'allowed' if public else 'refused'}; "
+                f"{len(files)} files at {info.sha[:12]}; private={is_private}; "
+                f"anonymous read {'allowed' if public else 'refused'}; "
                 f"{len(mismatched)} LFS hash mismatches",
-                {"repo": repo, "revision": info.sha, "files": len(files),
-                 "bytes": sum(p.stat().st_size for p in local.rglob('*') if p.is_file()),
+                {"repo": repo, "revision": info.sha, "private": is_private, "files": len(files),
+                 "bytes": sum(p.stat().st_size for p in local.rglob('*') if p.is_file() and ".cache" not in p.parts),
                  "anonymous_read": public, "lfs_mismatches": mismatched}))
         except Exception as exc:
-            results.append(GateResult("hf_private_download", GateStatus.FAILED, f"{type(exc).__name__}: {str(exc)[:300]}"))
+            results.append(GateResult("hf_private_download", GateStatus.FAILED, _format_hf_error(exc)))
         try:
             scope = token_scope(api, miner_token)
-            writes = [p for p in scope["permissions"] if "write" in p]
-            ok = scope["role"] == "fineGrained" and not writes
-            results.append(GateResult("hf_token_scope", GateStatus.PASSED if ok else GateStatus.FAILED,
-                                      f"role {scope['role']}, write permissions: {writes or 'none'}", scope))
+            writes = [p for p in scope["permissions"] if "write" in p.lower()]
+            repo_restricted, unexpected_grants = _scope_restricted_to_repo(scope, repo)
+            ok = scope["role"] == "fineGrained" and not writes and repo_restricted
+            results.append(GateResult(
+                "hf_token_scope", GateStatus.PASSED if ok else GateStatus.FAILED,
+                f"role {scope['role']}, write permissions: {writes or 'none'}, "
+                f"repo-scoped to {repo}: {repo_restricted}"
+                + (f" (unexpected: {', '.join(unexpected_grants)})" if unexpected_grants else ""),
+                {**scope, "target_repo": repo, "repo_restricted": repo_restricted,
+                 "unexpected_grants": unexpected_grants}))
         except Exception as exc:
-            results.append(GateResult("hf_token_scope", GateStatus.FAILED, f"{type(exc).__name__}: {str(exc)[:300]}"))
+            results.append(GateResult("hf_token_scope", GateStatus.FAILED, _format_hf_error(exc)))
 
     # g9: pin into the validator org
     if not (org and pin_token):
         results.append(GateResult("hf_pin_upload", GateStatus.BLOCKED, "HF_PIN_ORG / HF_PIN_TOKEN not set"))
         results.append(GateResult("hf_org_quota", GateStatus.BLOCKED, "HF_PIN_ORG / HF_PIN_TOKEN not set"))
-    elif local is None or not files:
-        results.append(GateResult("hf_pin_upload", GateStatus.BLOCKED, "nothing downloaded to pin"))
+    elif not download_ok or local is None or not files:
+        reason = "nothing downloaded to pin" if (local is None or not files) else "download verification did not pass"
+        results.append(GateResult("hf_pin_upload", GateStatus.BLOCKED, reason))
     else:
         name = pin_repo_name("r0probe", uuid.uuid4().hex, 0)
         pin_id = f"{org}/{name}"
         created = False
+        pin_result: GateResult | None = None
+        cleanup_error: str | None = None
         try:
             api.create_repo(pin_id, private=True, repo_type="model", token=pin_token)
             created = True
             api.upload_folder(repo_id=pin_id, folder_path=str(local), token=pin_token,
-                              ignore_patterns=[".cache/*"], commit_message="R0 pin probe")
+                              ignore_patterns=[".cache/*", "**/.cache/*"], commit_message="R0 pin probe")
             info = api.model_info(pin_id, files_metadata=True, token=pin_token)
-            pinned = {s.rfilename: s.lfs.sha256 for s in info.siblings if getattr(s, "lfs", None)}
-            mismatched = [f for f, h in pinned.items() if files.get(f) != h]
+            siblings = {s.rfilename: s for s in (info.siblings or [])}
+            missing: list[str] = []
+            mismatched: list[str] = []
+            for relpath, expected_sha256 in files.items():
+                sib = siblings.get(relpath)
+                if sib is None:
+                    missing.append(relpath)
+                    continue
+                lfs = getattr(sib, "lfs", None)
+                if lfs is not None and getattr(lfs, "sha256", None):
+                    if lfs.sha256 != expected_sha256:
+                        mismatched.append(relpath)
+                else:
+                    blob_id = getattr(sib, "blob_id", None)
+                    if blob_id:
+                        if git_blob_sha1(local / relpath) != blob_id:
+                            mismatched.append(relpath)
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="r0-hf-verify-") as tmpdir:
+                            dl_path = Path(hf_hub_download(
+                                pin_id, filename=relpath, revision=info.sha,
+                                token=pin_token, local_dir=tmpdir,
+                            ))
+                            if sha256_file(dl_path) != expected_sha256:
+                                mismatched.append(relpath)
             public = anonymous_can_read(api, pin_id)
-            ok = info.private and not public and not mismatched
-            results.append(GateResult(
+            ok = bool(info.private) and not public and not missing and not mismatched
+            pin_result = GateResult(
                 "hf_pin_upload", GateStatus.PASSED if ok else GateStatus.FAILED,
-                f"pinned {len(info.siblings)} files to a private repo; anonymous read "
-                f"{'allowed' if public else 'refused'}; {len(mismatched)} hash mismatches",
+                f"pinned {len(files) - len(missing)}/{len(files)} source files to a private repo; anonymous read "
+                f"{'allowed' if public else 'refused'}; {len(missing)} missing, {len(mismatched)} hash mismatches",
                 {"pin_repo": pin_id, "name_length": len(name), "private": info.private,
-                 "anonymous_read": public, "revision": info.sha}))
+                 "anonymous_read": public, "revision": info.sha,
+                 "verified_files": len(files) - len(missing) - len(mismatched),
+                 "missing_files": missing, "mismatched_files": mismatched})
         except Exception as exc:
-            results.append(GateResult("hf_pin_upload", GateStatus.FAILED, f"{type(exc).__name__}: {str(exc)[:300]}"))
+            pin_result = GateResult("hf_pin_upload", GateStatus.FAILED, _format_hf_error(exc), {"pin_repo": pin_id})
         finally:
             if created and not args.keep:
                 try:
                     api.delete_repo(pin_id, token=pin_token)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    cleanup_error = _format_hf_error(exc)
+                    print(f"WARNING: failed to delete probe pin repo {pin_id} ({cleanup_error})", file=sys.stderr)
+        if pin_result is not None:
+            if cleanup_error is not None:
+                pin_result = GateResult(
+                    pin_result.gate,
+                    pin_result.status,
+                    f"{pin_result.summary}; cleanup failed for {pin_id} ({cleanup_error})",
+                    {**pin_result.details, "cleanup_failed": True, "cleanup_error": cleanup_error,
+                     "leftover_pin_repo": pin_id},
+                )
+            results.append(pin_result)
 
     if org and pin_token:
         results.append(_quota(org, pin_token))
@@ -184,9 +303,15 @@ def _quota(org: str, token: str) -> GateResult:
             tried[path] = r.status_code
             if r.ok:
                 body = r.json()
-                used = body.get("usedStorage") or body.get("storageUsed") or body.get("privateStorageUsed")
-                limit = body.get("storageLimit") or body.get("privateStorageLimit")
-                if used is not None and limit:
+                used = next(
+                    (body[k] for k in ("usedStorage", "storageUsed", "privateStorageUsed") if body.get(k) is not None),
+                    None,
+                )
+                limit = next(
+                    (body[k] for k in ("storageLimit", "privateStorageLimit") if body.get(k) is not None),
+                    None,
+                )
+                if used is not None and limit is not None and limit > 0:
                     return GateResult("hf_org_quota", GateStatus.PASSED,
                                       f"{used / 1e9:.1f} GB of {limit / 1e9:.0f} GB private storage used",
                                       {"org": org, "used_bytes": used, "limit_bytes": limit})

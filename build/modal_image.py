@@ -11,12 +11,14 @@ the build log shown to the miner.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,24 +64,91 @@ def build_image(code_dir: Path, weights_dir: Path, timeout_s: float, *, app_name
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(spec, f)
     t0 = time.monotonic()
+    deadline = t0 + timeout_s
     proc = subprocess.Popen([sys.executable, "-m", "build.modal_image", f.name], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, start_new_session=True,
                             env=_child_env(), cwd=str(Path(__file__).resolve().parents[1]))
+    chunks: deque[str] = deque()
+    buf_len = 0
+    trimmed = False
+    ids: list[str] = []
+
+    def _drain_stdout() -> None:
+        nonlocal buf_len, trimmed
+        assert proc.stdout is not None
+        line_buf = ""
+        skip_line = False
+        try:
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                buf_len += len(chunk)
+                while buf_len > MAX_LOG_BYTES:
+                    excess = buf_len - MAX_LOG_BYTES
+                    if len(chunks[0]) <= excess:
+                        buf_len -= len(chunks.popleft())
+                    else:
+                        chunks[0] = chunks[0][excess:]
+                        buf_len -= excess
+                    trimmed = True
+                pos = 0
+                while pos < len(chunk):
+                    nl = chunk.find("\n", pos)
+                    if skip_line:
+                        if nl == -1:
+                            break
+                        skip_line = False
+                        pos = nl + 1
+                        continue
+                    part = chunk[pos:] if nl == -1 else chunk[pos:nl]
+                    line_buf += part
+                    if nl != -1:
+                        line = line_buf.rstrip("\r")
+                        if line.startswith(IMAGE_PREFIX):
+                            ids.append(line[len(IMAGE_PREFIX):].strip())
+                        line_buf = ""
+                        pos = nl + 1
+                    else:
+                        if len(line_buf) >= len(IMAGE_PREFIX) and not line_buf.startswith(IMAGE_PREFIX):
+                            line_buf = ""
+                            skip_line = True
+                        elif len(line_buf) > 4096:
+                            line_buf = line_buf[:4096]
+                        break
+            if line_buf:
+                line = line_buf.rstrip("\r")
+                if line.startswith(IMAGE_PREFIX):
+                    ids.append(line[len(IMAGE_PREFIX):].strip())
+        finally:
+            proc.stdout.close()
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
     try:
-        out, _ = proc.communicate(timeout=timeout_s)
+        proc.wait(timeout=timeout_s)
+        remaining = max(5.0, deadline - time.monotonic())
+        reader.join(timeout=remaining)
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(proc.args, timeout_s)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        reader.join(timeout=5.0)
         raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded {timeout_s:.0f}s") from None
     finally:
         os.unlink(f.name)
-    log = redact_text(_tail(out or ""))
-    ids = [line[len(IMAGE_PREFIX):].strip() for line in (out or "").splitlines() if line.startswith(IMAGE_PREFIX)]
+    out = "".join(chunks)
+    log = redact_text(("[earlier output trimmed]\n" + out) if trimmed else _tail(out))
     if proc.returncode == INFRA_EXIT_CODE:
-        last = redact_text("\n".join((out or "").strip().splitlines()[-15:]))
+        last = redact_text("\n".join(out.strip().splitlines()[-15:]))
         raise R.InfraUnavailable(R.BUILD_INFRA_ERROR, f"Modal build infrastructure error: {last[-1500:]}")
     if proc.returncode != 0 or not ids:
-        last = redact_text("\n".join((out or "").strip().splitlines()[-15:]))
+        last = redact_text("\n".join(out.strip().splitlines()[-15:]))
         raise R.SolutionRejected(R.BUILD_FAILED, f"exit {proc.returncode}: {last[-1500:]}")
     return Built(ids[-1], log, time.monotonic() - t0)
 

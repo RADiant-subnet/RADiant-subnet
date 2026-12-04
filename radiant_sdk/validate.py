@@ -26,6 +26,8 @@ import os
 import queue
 import secrets
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -34,7 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from . import SDK_VERSION
 from . import reasons as R
@@ -71,15 +73,35 @@ def _check_url(url: str) -> str:
     raise ValueError(f"RADIANT_API_URL must be https (http only for localhost): {url}")
 
 
+def _get_checked(url: str, *, timeout: float = 20, max_redirects: int = 5):
+    import requests
+
+    _check_url(url)
+    initial_scheme = urlparse(url).scheme
+    current = url
+    for _ in range(max_redirects + 1):
+        r = requests.get(current, timeout=timeout, allow_redirects=False)
+        if r.is_redirect or r.is_permanent_redirect:
+            loc = r.headers.get("location")
+            if not loc:
+                return r
+            next_url = urljoin(current, loc)
+            _check_url(next_url)
+            if initial_scheme == "https" and urlparse(next_url).scheme != "https":
+                raise ValueError(f"refusing redirect from https to non-https destination: {next_url}")
+            current = next_url
+            continue
+        return r
+    raise ValueError(f"too many redirects fetching {url}")
+
+
 def fetch_campaign(campaign_id: str, *, api_url: str | None = None, manifest_file: Path | None = None) -> dict:
     """The campaign as /v1/campaigns/{id} returns it, with its hash checked."""
     if manifest_file is not None:
         body = json.loads(Path(manifest_file).read_text())
     else:
-        import requests
-
         url = f"{_check_url(api_url or os.environ.get('RADIANT_API_URL', ''))}/v1/campaigns/{campaign_id}"
-        r = requests.get(url, timeout=20)
+        r = _get_checked(url, timeout=20)
         r.raise_for_status()
         body = r.json()
     if body.get("campaign_id") != campaign_id:
@@ -153,13 +175,25 @@ def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
             raise R.InfraUnavailable(R.HF_INFRA_ERROR, f"Hugging Face download failed: {str(exc).splitlines()[0]}") from None
         raise R.SolutionRejected(R.HF_UNREACHABLE, f"{repo}@{revision}: {str(exc).splitlines()[0]}") from None
     shutil.rmtree(target / ".cache", ignore_errors=True)
-    # Verify actual on-disk size and refuse symlinks (never trust HF metadata alone).
+    # Verify actual on-disk size, exact file set, and refuse symlinks (never trust HF metadata alone).
+    expected_files = {s.rfilename for s in info.siblings}
+    found_files: set[str] = set()
     actual_bytes = 0
     for p in sorted(target.rglob("*")):
         if p.is_symlink():
             raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, f"symlink in weights repo: {p.relative_to(target)}")
         if p.is_file():
+            found_files.add(p.relative_to(target).as_posix())
             actual_bytes += p.stat().st_size
+    extra = sorted(found_files - expected_files)
+    missing = sorted(expected_files - found_files)
+    if extra or missing:
+        parts = []
+        if missing:
+            parts.append(f"missing {missing[:5]}")
+        if extra:
+            parts.append(f"unexpected {extra[:5]}")
+        raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, f"weights directory does not match pinned revision: {', '.join(parts)}")
     if actual_bytes > cap_bytes:
         raise R.SolutionRejected(R.HF_WEIGHTS_TOO_LARGE, f"{actual_bytes / 1e6:.0f} MB on disk, over {max_weights_mb} MB")
     bad = []
@@ -184,16 +218,29 @@ def base_image(modal):
     return modal.Image.debian_slim(python_version="3.12").pip_install_from_requirements(str(BASE_REQUIREMENTS))
 
 
-# Refuse any wheel that installs a new .pth startup hook into site-packages
-# (which would execute before radiant_sdk.harness starts its timer).
+# Refuse any wheel that carries or installs a .pth / sitecustomize startup hook
+# (which would execute before radiant_sdk.harness starts its timer). Download
+# pinned binary wheels first, inspect every wheel archive before installing, and
+# run both the pre-install and post-install checks with `python -S` so site
+# initialization never executes a newly unpacked .pth file.
 _PIP_INSTALL_CMD = (
-    "python -c 'import glob, site; open(\"/tmp/.pth_before\", \"w\").write("
+    "rm -rf /tmp/wheels && mkdir -p /tmp/wheels && "
+    "python -S -c 'import glob, site; open(\"/tmp/.pth_before\", \"w\").write("
     "\"\\n\".join(sorted(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\"))))' && "
-    "pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir -r /tmp/requirements.lock && "
-    "python -c 'import glob, site, sys; before = set(open(\"/tmp/.pth_before\").read().splitlines()); "
+    "pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock && "
+    "python -S -c 'import glob, posixpath, sys, zipfile; "
+    "non_whl = [p for p in sorted(glob.glob(\"/tmp/wheels/*\")) if not p.endswith(\".whl\")]; "
+    "sys.exit(f\"refusing non-wheel artifacts: {non_whl}\") if non_whl else None; "
+    "bad = [f\"{w}:{n}\" for w in sorted(glob.glob(\"/tmp/wheels/*.whl\")) "
+    "for n in zipfile.ZipFile(w).namelist() "
+    "if n.lower().endswith(\".pth\") or posixpath.basename(n) in (\"sitecustomize.py\", \"usercustomize.py\")]; "
+    "sys.exit(f\"refusing wheel startup hooks: {bad}\") if bad else None' && "
+    "pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
+    "python -S -c 'import glob, site, sys; before = set(open(\"/tmp/.pth_before\").read().splitlines()); "
     "after = set(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\")); "
     "extra = sorted(after - before); "
-    "sys.exit(f\"refusing wheel-installed .pth hooks: {extra}\") if extra else None'"
+    "sys.exit(f\"refusing wheel-installed .pth hooks: {extra}\") if extra else None' && "
+    "rm -rf /tmp/wheels /tmp/.pth_before"
 )
 
 
@@ -230,23 +277,77 @@ def require_modal_credentials() -> None:
         raise ValueError(MODAL_SETUP_HINT)
 
 
-def _build_with_deadline(image, app, seconds: float):
-    box: dict[str, Any] = {}
+_BUILD_IMAGE_PREFIX = "RADIANT_IMAGE_ID "
+_BUILD_ERROR_PREFIX = "RADIANT_BUILD_ERROR "
+LOAD_MARKER_SKEW_GRACE_S = 2.0
 
-    def target():
+
+def _build_image_child(spec_path: str) -> int:
+    import modal
+
+    spec = json.loads(Path(spec_path).read_text())
+    code_dir, weights_dir = Path(spec["code_dir"]), Path(spec["weights_dir"])
+    lock_text = (code_dir / "requirements.lock").read_text()
+    try:
+        app = modal.App.lookup(spec["app_name"], create_if_missing=True, environment_name=spec["environment"])
+        image = solution_image(modal, code_dir, weights_dir, lock_text)
+        # Modal's build log goes to stdout; send it to stderr so stdout only carries our marker line.
+        with contextlib.redirect_stdout(sys.stderr), modal.enable_output():
+            built = image.build(app)
+    except Exception as exc:
+        print(f"{_BUILD_ERROR_PREFIX}{type(exc).__name__}: {exc}", flush=True)
+        return 1
+    print(f"{_BUILD_IMAGE_PREFIX}{built.object_id}", flush=True)
+    return 0
+
+
+def _build_with_deadline(code_dir: Path, weights_dir: Path, *, app_name: str, environment: str | None,
+                         seconds: float) -> str:
+    """Build a solution image in a killable subprocess; waits for cleanup before returning or raising."""
+    spec = {
+        "code_dir": str(code_dir),
+        "weights_dir": str(weights_dir),
+        "app_name": app_name,
+        "environment": environment or None,
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(spec, f)
+        spec_path = f.name
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "radiant_sdk.validate", "--_build-image", spec_path],
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
         try:
-            box["image"] = image.build(app)
-        except Exception as exc:  # surfaced below
-            box["error"] = exc
-
-    t = threading.Thread(target=target, daemon=True)
-    t.start()
-    t.join(seconds)
-    if t.is_alive():
-        raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded modal_build_timeout_s={seconds:.0f}")
-    if "error" in box:
-        raise R.SolutionRejected(R.BUILD_FAILED, f"{type(box['error']).__name__}: {box['error']}")
-    return box["image"]
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded modal_build_timeout_s={seconds:.0f}") from None
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+    finally:
+        try:
+            os.unlink(spec_path)
+        except OSError:
+            pass
+    lines = (out or "").splitlines()
+    ids = [ln[len(_BUILD_IMAGE_PREFIX):].strip() for ln in lines if ln.startswith(_BUILD_IMAGE_PREFIX)]
+    if proc.returncode != 0 or not ids:
+        errs = [ln[len(_BUILD_ERROR_PREFIX):].strip() for ln in lines if ln.startswith(_BUILD_ERROR_PREFIX)]
+        detail = errs[-1] if errs else f"exit {proc.returncode}"
+        raise R.SolutionRejected(R.BUILD_FAILED, detail)
+    return ids[-1]
 
 
 def parse_result(output: str, prefix: str = "") -> dict[str, Any]:
@@ -309,7 +410,7 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     lines: list[str] = []
     loaded_at: float | None = None
     load_limit = float(limits["model_load_timeout_s"])
-    load_deadline = started + load_limit + 2.0  # 2s grace for in-sandbox watchdog to emit LOAD_TIMEOUT
+    load_deadline = started + load_limit + LOAD_MARKER_SKEW_GRACE_S  # 2s grace for watchdog & marker transport skew
     eval_deadline = started + load_limit + float(eval_timeout_s) + 30.0
     try:
         while True:
@@ -369,9 +470,18 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     if token and loaded_at is None:
         raise R.SolutionRejected(R.SANDBOX_FAILED, "sandbox ended without completing model load")
     reported_load = result.get("load_total_s")
-    if isinstance(reported_load, bool) or not isinstance(reported_load, (int, float)) or not math.isfinite(reported_load):
+    if (isinstance(reported_load, bool) or not isinstance(reported_load, (int, float))
+            or not math.isfinite(reported_load) or reported_load < 0):
         raise R.SolutionRejected(R.SANDBOX_FAILED, "harness result missing valid load_total_s")
-    if reported_load > load_limit or (host_load_s is not None and host_load_s > load_limit):
+    # Allow up to LOAD_MARKER_SKEW_GRACE_S (capped at 5% of load_limit) for
+    # host-side marker observation skew when the in-sandbox harness reports an
+    # in-budget load, while still rejecting overruns and mismatched claims.
+    skew_grace = min(LOAD_MARKER_SKEW_GRACE_S, load_limit * 0.05)
+    if reported_load > load_limit or (
+        host_load_s is not None
+        and (host_load_s > load_limit + skew_grace
+             or (host_load_s > load_limit and host_load_s - float(reported_load) > skew_grace))
+    ):
         actual = max(float(reported_load), host_load_s or 0.0)
         raise R.SolutionRejected(R.LOAD_TIMEOUT, f"load took {actual:.1f}s (limit {load_limit:.0f}s)")
     return result
@@ -609,14 +719,16 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
                                    environment_name=opts.modal_environment)
         except modal.exception.AuthError:
             raise ValueError("Modal rejected your token. " + MODAL_SETUP_HINT) from None
-        image = solution_image(modal, code_dir, weights_dir, files["requirements.lock"].decode())
         log("build", f"building the image (limit {manifest['limits']['modal_build_timeout_s']}s); "
                      "cached layers are reused")
         t0 = time.monotonic()
-        # Modal's build log goes to stdout; send it to stderr with the rest of
-        # the log so stdout stays one JSON document.
-        with contextlib.redirect_stdout(sys.stderr), modal.enable_output():
-            image = _build_with_deadline(image, app, manifest["limits"]["modal_build_timeout_s"])
+        image_id = _build_with_deadline(
+            code_dir, weights_dir,
+            app_name="radiant-sdk-validate",
+            environment=opts.modal_environment,
+            seconds=manifest["limits"]["modal_build_timeout_s"],
+        )
+        image = modal.Image.from_id(image_id)
         log("build", f"done in {time.monotonic() - t0:.0f}s")
         log("qualify", f"offline sandbox on {descriptor['gpu']}, {descriptor['cpus']} CPUs; harness log follows")
         qual = run_qualification(modal, app, image, descriptor, manifest, gpu_wait_s=opts.gpu_wait_s,
@@ -627,3 +739,9 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
     path = write_receipt(zip_path, report, campaign, weights, qual)
     log("receipt", f"wrote {path} (valid 24 h for this exact zip and campaign)")
     return {"status": "passed", "receipt": str(path), "sha256": report.sha256, "qualification": qual}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--_build-image":
+        sys.exit(_build_image_child(sys.argv[2]))
+    sys.exit(2)

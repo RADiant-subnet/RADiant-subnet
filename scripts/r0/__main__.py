@@ -18,7 +18,7 @@ import argparse
 import importlib
 import sys
 
-from .report import GateResult, exit_gate_met, merge_previous, write_results
+from .report import GateResult, exit_gate_met, merge_previous, redact, write_results
 
 PROBES = {
     "datahive": "scripts.r0.datahive",
@@ -46,10 +46,11 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[GateResult] = modules[args.probe].run(args)
     for r in results:
-        print(f"[{r.status.value:>8}] {r.gate}: {r.summary}")
+        print(f"[{r.status.value:>8}] {r.gate}: {redact(r.summary)}")
+    effective = merge_previous(args.probe, results) if args.merge else results
     if not args.no_write:
-        print(f"wrote {write_results(args.probe, merge_previous(args.probe, results) if args.merge else results)}")
-    return 0 if exit_gate_met(results) else 1
+        print(f"wrote {write_results(args.probe, effective)}")
+    return 0 if exit_gate_met(effective) else 1
 
 
 if __name__ == "__main__":

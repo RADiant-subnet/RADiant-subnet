@@ -202,7 +202,7 @@ def score_densenet(samples: list[tuple[str, bytes, set[str]]], device: str) -> G
     covered = {c: CONDITION_TO_XRV[c] for c in conditions if c in CONDITION_TO_XRV}
     uncovered = [c for c in conditions if c not in CONDITION_TO_XRV]
     y_true = {c: [int(c in pos) for _, _, pos in samples] for c in covered}
-    y_score = {c: [round(float(p[heads.index(h)]), 3) for p in probs] for c, h in covered.items()}
+    y_score = {c: [float(p[heads.index(h)]) for p in probs] for c, h in covered.items()}
     metrics = auroc_by_label(y_true, y_score)
     ok = len(samples) > 0 and probs.shape == (len(samples), len(heads))
     return GateResult(
@@ -223,25 +223,49 @@ def licence_gates() -> list[GateResult]:
 
     out = []
     try:
-        info = requests.get("https://pypi.org/pypi/torchxrayvision/json", timeout=20).json()["info"]
-        classifiers = [c for c in info.get("classifiers", []) if c.startswith("License")]
-        out.append(GateResult(
-            "base_model_densenet_licence", GateStatus.PASSED,
-            f"torchxrayvision {info['version']}: {info.get('license') or classifiers or 'see repo'}; "
-            "weights trained on NIH, CheXpert, MIMIC-CXR, PadChest and others, whose data terms vary "
-            "(CheXpert and MIMIC are research-use)",
-            {"version": info["version"], "license": info.get("license"), "classifiers": classifiers,
-             "head": "18 pathology outputs", "home": info.get("home_page") or info.get("project_url")}))
+        r = requests.get("https://pypi.org/pypi/torchxrayvision/json", timeout=20)
+        if not r.ok:
+            out.append(GateResult(
+                "base_model_densenet_licence", GateStatus.FAILED,
+                f"PyPI returned HTTP {r.status_code}",
+                {"http_status": r.status_code},
+            ))
+        else:
+            info = r.json()["info"]
+            classifiers = [c for c in info.get("classifiers", []) if c.startswith("License")]
+            out.append(GateResult(
+                "base_model_densenet_licence", GateStatus.PASSED,
+                f"torchxrayvision {info['version']}: {info.get('license') or classifiers or 'see repo'}; "
+                "weights trained on NIH, CheXpert, MIMIC-CXR, PadChest and others, whose data terms vary "
+                "(CheXpert and MIMIC are research-use)",
+                {"version": info["version"], "license": info.get("license"), "classifiers": classifiers,
+                 "head": "18 pathology outputs", "home": info.get("home_page") or info.get("project_url")}))
     except Exception as exc:
         out.append(GateResult("base_model_densenet_licence", GateStatus.FAILED, f"{type(exc).__name__}"))
     for gate, repo, head in (("base_model_rad_dino_licence", "microsoft/rad-dino", "none: image encoder only"),
                              ("base_model_cxr_foundation_licence", "google/cxr-foundation",
                               "none: embeddings (plus zero-shot text); needs a probe head")):
         try:
-            d = requests.get(f"https://huggingface.co/api/models/{repo}", timeout=20).json()
+            r = requests.get(f"https://huggingface.co/api/models/{repo}", timeout=20)
+            if not r.ok:
+                out.append(GateResult(
+                    gate, GateStatus.FAILED,
+                    f"{repo}: Hugging Face API returned HTTP {r.status_code}",
+                    {"repo": repo, "http_status": r.status_code, "head": head},
+                ))
+                continue
+            d = r.json()
             card = d.get("cardData") or {}
             lic = card.get("license_name") or card.get("license") or \
                 next((t.split(":", 1)[1] for t in d.get("tags", []) if t.startswith("license:")), None)
+            if not lic:
+                out.append(GateResult(
+                    gate, GateStatus.FAILED,
+                    f"{repo}: licence could not be verified (no licence metadata); classification head: {head}",
+                    {"repo": repo, "license": None, "license_link": card.get("license_link"),
+                     "gated": d.get("gated"), "library": d.get("library_name"), "head": head},
+                ))
+                continue
             out.append(GateResult(
                 gate, GateStatus.PASSED,
                 f"{repo}: licence {lic}, gated={d.get('gated')}; classification head: {head}",
@@ -253,6 +277,8 @@ def licence_gates() -> list[GateResult]:
 
 
 def run(args: argparse.Namespace) -> list[GateResult]:
+    from .datahive import DataHiveError
+
     results: list[GateResult] = []
     try:
         import torchxrayvision  # noqa: F401
@@ -276,9 +302,29 @@ def run(args: argparse.Namespace) -> list[GateResult]:
             if samples is not None:
                 r = score_densenet(samples, args.device)
                 results.append(GateResult(r.gate, r.status, r.summary, {**r.details, "source": args.source}))
+        except DataHiveError as exc:
+            details: dict[str, Any] = {"source": args.source, "error_type": type(exc).__name__, "http_status": exc.status}
+            if exc.retry_after:
+                details["retry_after"] = exc.retry_after
+            results.append(GateResult(
+                "base_model_densenet_scored", GateStatus.FAILED,
+                f"DataHive API error (HTTP {exc.status})",
+                details,
+            ))
+        except ValueError as exc:
+            results.append(GateResult(
+                "base_model_densenet_scored", GateStatus.FAILED,
+                f"ValueError: {str(exc)[:300]}",
+                {"source": args.source, "error_type": "ValueError"},
+            ))
         except Exception as exc:
-            results.append(GateResult("base_model_densenet_scored", GateStatus.FAILED,
-                                      f"{type(exc).__name__}: {str(exc)[:300]}"))
+            resp = getattr(exc, "response", None)
+            status_code = getattr(resp, "status_code", None)
+            summary = f"{type(exc).__name__} (HTTP {status_code})" if status_code is not None else type(exc).__name__
+            details = {"source": args.source, "error_type": type(exc).__name__}
+            if status_code is not None:
+                details["http_status"] = status_code
+            results.append(GateResult("base_model_densenet_scored", GateStatus.FAILED, summary, details))
     if not args.skip_licences:
         results += licence_gates()
     return results

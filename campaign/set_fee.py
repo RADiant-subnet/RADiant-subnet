@@ -25,13 +25,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effective-from-block", type=int, required=True)
     args = p.parse_args(argv)
     with connect() as conn:
-        row = store.get_campaign(conn, args.campaign_id)
+        row = conn.execute(
+            "SELECT submission_fee_history FROM campaigns WHERE id = %s FOR UPDATE",
+            (args.campaign_id,),
+        ).fetchone()
         if row is None:
             print(f"set_fee: no campaign {args.campaign_id}", file=sys.stderr)
             return 2
-        current = fee_at_block(row["submission_fee_history"], args.effective_from_block)
-        fee = {"amount_tao": args.amount_tao, "recipient": args.recipient or current["recipient"]}
         try:
+            current = fee_at_block(row["submission_fee_history"], args.effective_from_block)
+            fee = {"amount_tao": args.amount_tao, "recipient": args.recipient or current["recipient"]}
             row = store.append_fee(conn, args.campaign_id, fee, args.effective_from_block)
         except ValueError as exc:
             print(f"set_fee: {exc}", file=sys.stderr)

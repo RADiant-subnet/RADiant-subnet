@@ -15,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -31,6 +32,14 @@ class ChecksumMismatchError(RuntimeError):
     """Downloaded image bytes did not match the SHA-256 reported by DataHive."""
 
 
+def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after and retry_after.isascii() and retry_after.isdigit():
+        delay = float(retry_after)
+    else:
+        delay = 0.5 * (2**attempt)
+    return min(delay, 30.0)
+
+
 @dataclass(frozen=True)
 class DownloadedImage:
     filename: str
@@ -39,6 +48,7 @@ class DownloadedImage:
     expected_sha256: str | None
     link_s: float
     download_s: float
+    attempts: int = 1
 
 
 class DataHiveClient:
@@ -64,6 +74,7 @@ class DataHiveClient:
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.last_list_pages = 0
+        self.last_download_attempts = 0
         self._session = session or requests.Session()
         self._session.headers["x-api-key"] = api_key
 
@@ -80,16 +91,39 @@ class DataHiveClient:
     def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None,
                  json_body: dict[str, Any] | None = None) -> requests.Response:
         url = f"{self.base_url}{path}"
+        base_parts = urlsplit(self.base_url)
+        base_origin = (base_parts.scheme.lower(), base_parts.netloc.lower())
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
         for attempt in range(self.max_retries + 1):
-            r = self._session.request(
-                method, url, params=clean_params or None, json=json_body, timeout=self.timeout_s
-            )
+            cur_url = url
+            cur_params = clean_params or None
+            for _hop in range(6):
+                r = self._session.request(
+                    method,
+                    cur_url,
+                    params=cur_params,
+                    json=json_body,
+                    timeout=self.timeout_s,
+                    allow_redirects=False,
+                )
+                if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                    next_url = urljoin(cur_url, r.headers["Location"])
+                    next_parts = urlsplit(next_url)
+                    next_origin = (next_parts.scheme.lower(), next_parts.netloc.lower())
+                    if next_origin != base_origin:
+                        raise DataHiveError(
+                            r.status_code,
+                            f"refusing cross-origin redirect from {base_origin[0]}://{base_origin[1]}",
+                        )
+                    cur_url = next_url
+                    cur_params = None
+                    continue
+                break
+            else:
+                raise DataHiveError(310, "too many redirects from DataHive")
             if r.status_code == 429 or r.status_code >= 500:
                 if attempt < self.max_retries:
-                    retry_after = r.headers.get("Retry-After")
-                    delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (0.5 * (2**attempt))
-                    time.sleep(min(delay, 30.0))
+                    time.sleep(_retry_delay(attempt, r.headers.get("Retry-After")))
                     continue
             if r.status_code >= 400:
                 raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
@@ -174,7 +208,9 @@ class DataHiveClient:
 
     def download_image(self, filename: str, *, expected_sha256: str | None = None) -> DownloadedImage:
         """Download raw PNG bytes and verify SHA-256 when known."""
+        self.last_download_attempts = 0
         if self.mode == "demo":
+            self.last_download_attempts = 1
             t0 = time.monotonic()
             r = self._request("GET", f"/files/{filename}")
             dl_s = time.monotonic() - t0
@@ -182,23 +218,54 @@ class DataHiveClient:
             actual = hashlib.sha256(data).hexdigest()
             if expected_sha256 and actual != expected_sha256:
                 raise ChecksumMismatchError(f"{filename}: sha256 {actual} != expected {expected_sha256}")
-            return DownloadedImage(filename, data, actual, expected_sha256, 0.0, dl_s)
+            return DownloadedImage(filename, data, actual, expected_sha256, 0.0, dl_s, attempts=1)
 
-        t0 = time.monotonic()
-        link = self.get_file_url(filename)
-        link_s = time.monotonic() - t0
-        exp = link.get("sha256") or expected_sha256
-        t1 = time.monotonic()
-        # Presigned download links must be fetched without x-api-key (spec p. 3).
-        r = requests.get(link["url"], timeout=self.timeout_s)
-        dl_s = time.monotonic() - t1
-        if r.status_code >= 400:
-            raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
-        data = r.content
+        # DataHive v1 spec allows re-requesting a fresh presigned URL within 1 hour
+        # without counting against the daily limit.
+        retry_window_s = 3600.0
+        t_start = time.monotonic()
+        link_s = 0.0
+        dl_s = 0.0
+        exp = expected_sha256
+        data: bytes | None = None
+        for attempt in range(self.max_retries + 1):
+            self.last_download_attempts += 1
+            t0 = time.monotonic()
+            try:
+                link = self.get_file_url(filename)
+            except requests.RequestException:
+                link_s += time.monotonic() - t0
+                if attempt < self.max_retries and (time.monotonic() - t_start) < retry_window_s:
+                    time.sleep(_retry_delay(attempt))
+                    continue
+                raise
+            link_s += time.monotonic() - t0
+            exp = link.get("sha256") or expected_sha256
+            url = link["url"]
+            t1 = time.monotonic()
+            try:
+                # Presigned download links must be fetched without x-api-key (spec p. 3).
+                r = requests.get(url, timeout=self.timeout_s)
+            except requests.RequestException:
+                dl_s += time.monotonic() - t1
+                if attempt < self.max_retries and (time.monotonic() - t_start) < retry_window_s:
+                    time.sleep(_retry_delay(attempt))
+                    continue
+                raise
+            dl_s += time.monotonic() - t1
+            if r.status_code == 429 or r.status_code >= 500:
+                if attempt < self.max_retries and (time.monotonic() - t_start) < retry_window_s:
+                    time.sleep(_retry_delay(attempt, r.headers.get("Retry-After")))
+                    continue
+            if r.status_code >= 400:
+                raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
+            data = r.content
+            break
+        assert data is not None
         actual = hashlib.sha256(data).hexdigest()
         if exp and actual != exp:
             raise ChecksumMismatchError(f"{filename}: sha256 {actual} != expected {exp}")
-        return DownloadedImage(filename, data, actual, exp, link_s, dl_s)
+        return DownloadedImage(filename, data, actual, exp, link_s, dl_s, attempts=self.last_download_attempts)
 
     def get_metadata(self, filename: str) -> dict[str, Any]:
         return self._request("GET", f"/metadata/{filename}").json()

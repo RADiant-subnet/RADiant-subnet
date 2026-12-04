@@ -98,21 +98,22 @@ def main(argv: list[str] | None = None) -> int:
                 row = requeue_submission(conn, args.submission_id)
                 print(f"requeued submission {row['id']} ({row['campaign_id']}) -> {row['state']}")
             elif args.cmd == "seed-leader":
-                sub_row = conn.execute(
-                    "SELECT id, campaign_id, hotkey, state FROM submissions WHERE id = %s",
-                    (args.submission_id,),
-                ).fetchone()
-                if sub_row is None or sub_row["campaign_id"] != args.campaign_id:
-                    raise ValueError(f"submission {args.submission_id} not found in campaign {args.campaign_id!r}")
-                if sub_row["state"] != "queued":
-                    raise ValueError(f"submission {args.submission_id} must be in 'queued' state, got {sub_row['state']!r}")
-                seed_campaign_leader(
-                    conn,
-                    campaign_id=args.campaign_id,
-                    submission_id=args.submission_id,
-                    hotkey=sub_row["hotkey"],
-                    won_at_block=args.block,
-                )
+                with conn.transaction():
+                    sub_row = conn.execute(
+                        "SELECT id, campaign_id, hotkey, state FROM submissions WHERE id = %s FOR UPDATE",
+                        (args.submission_id,),
+                    ).fetchone()
+                    if sub_row is None or sub_row["campaign_id"] != args.campaign_id:
+                        raise ValueError(f"submission {args.submission_id} not found in campaign {args.campaign_id!r}")
+                    if sub_row["state"] != "queued":
+                        raise ValueError(f"submission {args.submission_id} must be in 'queued' state, got {sub_row['state']!r}")
+                    seed_campaign_leader(
+                        conn,
+                        campaign_id=args.campaign_id,
+                        submission_id=args.submission_id,
+                        hotkey=sub_row["hotkey"],
+                        won_at_block=args.block,
+                    )
                 print(f"seeded submission {args.submission_id} ({sub_row['hotkey']}) as seed leader for {args.campaign_id}")
     except Exception as exc:
         print(f"admin: {exc}", file=sys.stderr)

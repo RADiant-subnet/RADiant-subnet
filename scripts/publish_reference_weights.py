@@ -113,10 +113,27 @@ def main() -> int:
         return 1
 
     if args.repo:
+        from radiant_sdk import reasons as R
+        from radiant_sdk.checks import check_weight_files
+
         api = HfApi(token=os.environ.get("HF_TOKEN"))
         api.create_repo(args.repo, repo_type="model", private=False, exist_ok=True)
-        commit = api.upload_folder(repo_id=args.repo, folder_path=str(args.out),
-                                   commit_message=f"safetensors conversion of {SOURCE_REPO}@{SOURCE_REVISION[:12]}")
+        commit = api.upload_folder(
+            repo_id=args.repo,
+            folder_path=str(args.out),
+            allow_patterns=["model.safetensors", "config.json", "README.md"],
+            commit_message=f"safetensors conversion of {SOURCE_REPO}@{SOURCE_REVISION[:12]}",
+        )
+        remote_files = api.list_repo_files(repo_id=args.repo, revision=commit.oid, repo_type="model")
+        try:
+            check_weight_files(remote_files, ["safetensors"])
+        except R.SolutionRejected as exc:
+            print(
+                f"refusing to publish revision pin {args.repo}@{commit.oid}: remote repository contains "
+                f"files that gate g5 will reject ({exc}). Publish to a clean repository instead.",
+                file=sys.stderr,
+            )
+            return 1
         print(f"published {args.repo} at {commit.oid}")
         print(f"set in radiant_sdk/reference_miner/.env.template:\n  HF_REPO_ID={args.repo}\n  HF_REVISION={commit.oid}")
     return 0

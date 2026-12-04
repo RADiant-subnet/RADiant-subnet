@@ -19,7 +19,7 @@ from data import round_volume
 from data.datahive_client import DataHiveClient
 from db.connection import connect
 from round.create import reap_stale_rounds, trigger_round
-from round.runner import execute_round
+from round.runner import RoundFencedError, execute_round, retry_pending_feedback
 
 logger = logging.getLogger("radiant.round_worker")
 
@@ -65,6 +65,10 @@ def run_once(s: config.Settings) -> list[dict]:
         if voided:
             logger.warning("reaped stale rounds: %s", voided)
 
+        retried_fb = retry_pending_feedback(conn, client)
+        if retried_fb:
+            logger.info("retried pending DataHive feedback for %d draw(s)", retried_fb)
+
         open_campaigns = [
             r["id"] for r in conn.execute("SELECT id FROM campaigns WHERE status = 'open' ORDER BY id").fetchall()
         ]
@@ -88,18 +92,22 @@ def run_once(s: config.Settings) -> list[dict]:
                 created.leader_submission_id,
                 created.challenger_submission_ids,
             )
-            res = execute_round(
-                conn,
-                created,
-                client,
-                scratch_root=Path(s.worker_scratch),
-                hmac_secret=s.audit_hmac_secret,
-                shuffle_secret=s.shuffle_secret,
-                gpu_wait_s=s.sandbox_gpu_wait_s,
-                infra_retry_after_s=s.infra_retry_after_s,
-                fetch_concurrency=s.datahive_fetch_concurrency,
-                modal_environment=s.modal_environment,
-            )
+            try:
+                res = execute_round(
+                    conn,
+                    created,
+                    client,
+                    scratch_root=Path(s.worker_scratch),
+                    hmac_secret=s.audit_hmac_secret,
+                    shuffle_secret=s.shuffle_secret,
+                    gpu_wait_s=s.sandbox_gpu_wait_s,
+                    infra_retry_after_s=s.infra_retry_after_s,
+                    fetch_concurrency=s.datahive_fetch_concurrency,
+                    modal_environment=s.modal_environment,
+                )
+            except RoundFencedError as exc:
+                logger.warning("round %d fenced before settlement: %s", created.round_id, exc)
+                continue
             logger.info(
                 "settled round %d -> status=%s winner=%s overtaken=%s void=%s",
                 res.round_id,

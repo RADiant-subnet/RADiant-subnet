@@ -173,7 +173,6 @@ else
       --name "${HIPPIUS_VM_NAME:-radiant-r45-validator}"
       --flavor "${HIPPIUS_VM_FLAVOR}"
       --region "${HIPPIUS_VM_REGION}"
-      --wait
     )
     if [[ -n "${HIPPIUS_SSH_KEY_ID:-}" ]]; then
       CREATE_ARGS+=(--ssh-key-id "${HIPPIUS_SSH_KEY_ID}")
@@ -188,8 +187,11 @@ else
     VM_JSON="${WORKDIR}/vm.json"
     python3 scripts/hippius_vm.py --json "${CREATE_ARGS[@]}" > "$VM_JSON"
     VM_ID="$(python3 -c 'import json,sys; from scripts.hippius_vm import extract_vm_id; print(extract_vm_id(json.load(open(sys.argv[1]))))' "$VM_JSON")"
-    VM_IP="$(python3 -c 'import json,sys; from scripts.hippius_vm import extract_vm_ip; print(extract_vm_ip(json.load(open(sys.argv[1]))))' "$VM_JSON")"
+    [[ -n "$VM_ID" ]] || fail "Hippius VM creation returned empty vm_id"
     CREATED_VM_ID="$VM_ID"
+    info "Waiting for Hippius CVM vm_id=${VM_ID} to become ready..."
+    python3 scripts/hippius_vm.py --json status "$VM_ID" --wait --timeout 420 > "$VM_JSON"
+    VM_IP="$(python3 -c 'import json,sys; from scripts.hippius_vm import extract_vm_ip; print(extract_vm_ip(json.load(open(sys.argv[1]))))' "$VM_JSON")"
     pass "Created Hippius CVM vm_id=${VM_ID} ip=${VM_IP}"
   else
     [[ -n "$VM_ID" ]] || fail "Set HIPPIUS_VM_ID or R45_VM_HOST when using --skip-vm-create"
@@ -444,7 +446,11 @@ if [[ -n "$RESUME_SHA" ]]; then
 else
   info "Preparing and validating DenseNet base miner ON ${VM_IP} (clean HOME, no ~/.modal.toml, explicit MODAL_TOKEN_*)..."
   VM_MINER_DIR="/tmp/radiant-r45-miner-$$"
-  remote "MODAL_TOKEN_ID=$(printf '%q' "$MODAL_TOKEN_ID") MODAL_TOKEN_SECRET=$(printf '%q' "$MODAL_TOKEN_SECRET") RADIANT_MODAL_ENVIRONMENT=$(printf '%q' "${RADIANT_MODAL_ENVIRONMENT:-}") bash -s" <<REMOTE_VALIDATE
+  {
+    printf 'export MODAL_TOKEN_ID=%q\n' "$MODAL_TOKEN_ID"
+    printf 'export MODAL_TOKEN_SECRET=%q\n' "$MODAL_TOKEN_SECRET"
+    printf 'export RADIANT_MODAL_ENVIRONMENT=%q\n' "${RADIANT_MODAL_ENVIRONMENT:-}"
+    cat <<REMOTE_VALIDATE
 set -euo pipefail
 WORK="${VM_MINER_DIR}"
 rm -rf "\$WORK" && mkdir -p "\$WORK/home"
@@ -466,6 +472,7 @@ echo "[vm] running radiant-sdk validate (real Modal T4 via MODAL_TOKEN_*)..."
 echo "[vm] receipt contents:"
 cat build/receipt.json; echo
 REMOTE_VALIDATE
+  } | remote "bash -s"
 
   mkdir -p "${WORKDIR}/miner/build"
   scp "${SSH_OPTS[@]}" \
@@ -549,9 +556,17 @@ done
 
 cat "$FINAL_JSON"; echo
 SUB_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["submissions"][0]["submission_id"])' "$FINAL_JSON")"
-PIN_REPO="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["submissions"][0].get("pin_repo") or "")' "$FINAL_JSON")"
-[[ "$PIN_REPO" == "${HF_PIN_ORG}/rad-${R45_CAMPAIGN_ID}-"* ]] || fail "Unexpected pin_repo: ${PIN_REPO!r}"
-pass "Submission ${SHA} (id=${SUB_ID}) reached state=queued with private pin ${PIN_REPO}"
+API_PIN_REPO="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["submissions"][0].get("pin_repo") or "")' "$FINAL_JSON")"
+[[ -z "$API_PIN_REPO" ]] || fail "Public API leaked unrevealed pin_repo: ${API_PIN_REPO!r}"
+PIN_REPO="$(uv run --extra validator python -c '
+import sys
+from db.connection import connect
+with connect(sys.argv[1]) as c:
+    r = c.execute("SELECT pin_repo FROM submissions WHERE id = %s", (int(sys.argv[2]),)).fetchone()
+    print((r["pin_repo"] or "") if r else "")
+' "${NEON_READONLY_DATABASE_URL}" "${SUB_ID}")"
+[[ "$PIN_REPO" == "${HF_PIN_ORG}/rad-${R45_CAMPAIGN_ID}-"* ]] || fail "Unexpected pin_repo in DB: ${PIN_REPO!r}"
+pass "Submission ${SHA} (id=${SUB_ID}) reached state=queued with private pin ${PIN_REPO} (withheld from public API)"
 
 info "Checking build & qualification logs via GET /v1/submissions/${SHA}/logs..."
 LOGS_JSON="${WORKDIR}/logs.json"

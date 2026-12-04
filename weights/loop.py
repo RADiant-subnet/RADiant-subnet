@@ -80,17 +80,26 @@ def main(argv: list[str] | None = None) -> int:
             blk = args.block if args.block is not None else _current_block(s)
             if args.once or last_submitted_block is None or (blk - last_submitted_block) >= s.weights_interval_blocks:
                 res = run_once(s, block_override=blk, dry_run=args.dry_run)
-                last_submitted_block = blk
-                logger.info(
-                    "weight_set id=%s block=%d weights=%s set_on_chain=%s",
-                    res["weight_set_id"],
-                    res["block_number"],
-                    res["weights"],
-                    res["set_on_chain"],
-                )
+                succeeded = bool(args.dry_run or res.get("set_on_chain"))
+                if succeeded:
+                    last_submitted_block = blk
+                    logger.info(
+                        "weight_set id=%s block=%d weights=%s set_on_chain=%s",
+                        res["weight_set_id"],
+                        res["block_number"],
+                        res["weights"],
+                        res["set_on_chain"],
+                    )
+                else:
+                    logger.warning(
+                        "weight_set id=%s block=%d rejected on-chain (tx_hash=%s); will retry",
+                        res["weight_set_id"],
+                        res["block_number"],
+                        res.get("tx_hash"),
+                    )
                 if args.once:
                     print(json.dumps(res, indent=2))
-                    return 0
+                    return 0 if succeeded else 1
         except Exception:
             logger.exception("weights loop failed; retrying")
             if args.once:

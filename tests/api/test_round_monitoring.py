@@ -123,6 +123,51 @@ class _FakeApiConn:
             },
         ]
 
+        self.submissions = [
+            {
+                "id": 42,
+                "campaign_id": "testnet-cxr-01",
+                "hotkey": self.entries[0]["hotkey"],
+                "sha256": "sha256:" + "a" * 64,
+                "code_sha256": "sha256:" + "c" * 64,
+                "state": "scored",
+                "gpu": "T4",
+                "commit_block": 8549050,
+                "reason_code": None,
+                "reason_detail": None,
+                "pin_repo": "radiant-bittensor/rad-testnet-cxr-01-hk-s42",
+                "revealed_at": None,
+                "payment_block": 8549049,
+                "payment_tx": 3,
+                "created_at": self.t0,
+                "updated_at": self.t0,
+                "latest_round_id": 12,
+                "latest_score": 0.8812,
+                "latest_quality": 0.8421,
+            },
+            {
+                "id": 43,
+                "campaign_id": "testnet-cxr-01",
+                "hotkey": self.entries[1]["hotkey"],
+                "sha256": "sha256:" + "d" * 64,
+                "code_sha256": "sha256:" + "e" * 64,
+                "state": "queued",
+                "gpu": "L4",
+                "commit_block": 8549060,
+                "reason_code": None,
+                "reason_detail": None,
+                "pin_repo": "radiant-bittensor/rad-testnet-cxr-01-hk-s43",
+                "revealed_at": self.t0,
+                "payment_block": 8549059,
+                "payment_tx": 4,
+                "created_at": self.t0,
+                "updated_at": self.t0,
+                "latest_round_id": None,
+                "latest_score": None,
+                "latest_quality": None,
+            },
+        ]
+
     def execute(self, query: str, params: tuple[Any, ...] = ()) -> _Cursor:
         q = " ".join(query.split())
         if "FROM campaigns WHERE id = %s" in q:
@@ -155,36 +200,20 @@ class _FakeApiConn:
                 "created_at": self.t0,
             }])
         if "FROM submissions s LEFT JOIN LATERAL" in q:
-            return _Cursor([{
-                "id": 42,
-                "hotkey": self.entries[0]["hotkey"],
-                "sha256": "sha256:" + "a" * 64,
-                "code_sha256": "sha256:" + "c" * 64,
-                "state": "scored",
-                "gpu": "T4",
-                "commit_block": 8549050,
-                "reason_code": None,
-                "revealed_at": None,
-                "created_at": self.t0,
-                "updated_at": self.t0,
-                "latest_round_id": 12,
-                "latest_score": 0.8812,
-                "latest_quality": 0.8421,
-            }])
+            rows = [r for r in self.submissions if r["campaign_id"] == params[0]]
+            idx = 1
+            if "s.hotkey = %s" in q:
+                hk = params[idx]
+                idx += 1
+                rows = [r for r in rows if r["hotkey"] == hk]
+            if "s.state = %s" in q:
+                st = params[idx]
+                idx += 1
+                rows = [r for r in rows if r["state"] == st]
+            lim = int(params[idx])
+            return _Cursor(rows[:lim])
         if "FROM submissions WHERE sha256 = %s" in q:
-            return _Cursor([{
-                "id": 42,
-                "campaign_id": "testnet-cxr-01",
-                "hotkey": self.entries[0]["hotkey"],
-                "state": "scored",
-                "commit_block": 8549050,
-                "reason_code": None,
-                "reason_detail": None,
-                "pin_repo": "radiant-bittensor/rad-testnet-cxr-01-hk-s42",
-                "revealed_at": None,
-                "payment_block": 8549049,
-                "payment_tx": 3,
-            }] if params[0] == "sha256:" + "a" * 64 else [])
+            return _Cursor([r for r in self.submissions if r["sha256"] == params[0]])
         if "FROM round_entries re JOIN rounds rd ON rd.id = re.round_id WHERE re.submission_id = %s" in q:
             return _Cursor([e for e in self.entries if e["submission_id"] == params[0]])
         if "FROM submission_events" in q:
@@ -237,15 +266,36 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     r_lh = client.get("/v1/campaigns/testnet-cxr-01/leader-history")
     assert r_lh.status_code == 200 and r_lh.json()["history"][0]["event"] == "overtaken"
 
-    r_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions?state=scored")
-    assert r_subs.status_code == 200 and r_subs.json()["submissions"][0]["latest_score"] == 0.8812
+    r_all_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions")
+    assert r_all_subs.status_code == 200 and len(r_all_subs.json()["submissions"]) == 2
 
-    # 5. Enriched /v1/submissions/{sha256} includes round_entries scores
+    r_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions?state=scored")
+    assert r_subs.status_code == 200
+    scored_subs = r_subs.json()["submissions"]
+    assert len(scored_subs) == 1
+    assert scored_subs[0]["submission_id"] == 42
+    assert scored_subs[0]["state"] == "scored"
+    assert scored_subs[0]["latest_score"] == 0.8812
+
+    r_queued = client.get("/v1/campaigns/testnet-cxr-01/submissions?state=queued")
+    assert r_queued.status_code == 200
+    queued_subs = r_queued.json()["submissions"]
+    assert len(queued_subs) == 1 and queued_subs[0]["submission_id"] == 43
+
+    # 5. Enriched /v1/submissions/{sha256} includes round_entries scores and withholds pin_repo until revealed
     r_sub = client.get(f"/v1/submissions/sha256:{'a' * 64}")
     assert r_sub.status_code == 200
     sub_body = r_sub.json()["submissions"][0]
     assert len(sub_body["round_entries"]) == 1
     assert sub_body["round_entries"][0]["final_score"] == 0.8812
+    assert sub_body["revealed"] is False
+    assert sub_body["pin_repo"] is None
+
+    r_sub_rev = client.get(f"/v1/submissions/sha256:{'d' * 64}")
+    assert r_sub_rev.status_code == 200
+    rev_body = r_sub_rev.json()["submissions"][0]
+    assert rev_body["revealed"] is True
+    assert rev_body["pin_repo"] == "radiant-bittensor/rad-testnet-cxr-01-hk-s43"
 
     # 6. Terminal formatters & `radiant-sdk rounds` CLI
     list_txt = format_rounds_list(list_body)

@@ -34,15 +34,19 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from psycopg import sql
+
 import config
 from build.hf_pin import pin as hf_pin
 from campaign import store as campaign_store
 from campaign.manifest import load_manifest_file
+from db import migrate as db_migrate
 from db.connection import connect
 from radiant_sdk.checks import code_sha256
 from radiant_sdk.packaging import deterministic_zip, fork_revealed
@@ -68,12 +72,94 @@ def _make_solution_zip(tag: str) -> tuple[bytes, str, str]:
     return raw, "sha256:" + hashlib.sha256(raw).hexdigest(), code_sha256(files)
 
 
+_API_ENV_ALLOWLIST = (
+    # Runtime / process environment needed to launch uvicorn + TLS verification
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "PYTHONUNBUFFERED",
+    # API service settings & S3 credentials only (never Neon owner/other-role URLs, HF, Modal, or DataHive)
+    "RADIANT_NETWORK",
+    "RADIANT_NETUID",
+    "RADIANT_S3_ENDPOINT_URL",
+    "RADIANT_S3_PRESIGN_ENDPOINT_URL",
+    "RADIANT_S3_REGION",
+    "RADIANT_S3_BUCKET",
+    "RADIANT_S3_PREFIX",
+    "RADIANT_S3_ACCESS_KEY",
+    "RADIANT_S3_SECRET_KEY",
+    "RADIANT_UPLOAD_AUTH_TTL_S",
+    "RADIANT_PRESIGN_EXPIRES_S",
+    "RADIANT_UPLOADS_PER_HOTKEY_PER_HOUR",
+)
+
+
+def _replace_db_name(url: str, dbname: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, f"/{dbname}", parsed.query, parsed.fragment))
+
+
+def _build_api_env(*, api_db_url: str, port: int) -> dict[str, str]:
+    env = {k: os.environ[k] for k in _API_ENV_ALLOWLIST if k in os.environ}
+    env["RADIANT_DATABASE_URL"] = api_db_url
+    env["RADIANT_API_HOST"] = "127.0.0.1"
+    env["RADIANT_API_PORT"] = str(port)
+    return env
+
+
+def _provision_dedicated_db(
+    *,
+    admin_owner_url: str,
+    weights_url: str,
+    worker_url: str,
+    api_url_db: str,
+    dbname: str,
+) -> tuple[str, str, str, str]:
+    """Create and migrate a dedicated temporary DB so gate writes/sweeps never touch a live DB."""
+    with connect(admin_owner_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
+    ded_owner = _replace_db_name(admin_owner_url, dbname)
+    ded_weights = _replace_db_name(weights_url, dbname)
+    ded_worker = _replace_db_name(worker_url, dbname)
+    ded_api = _replace_db_name(api_url_db, dbname)
+
+    try:
+        db_migrate.migrate(ded_owner)
+        owner_user = urllib.parse.urlsplit(admin_owner_url).username or ""
+        roles_to_grant: dict[str, tuple[str, str]] = {}
+        for service, svc_url in (("weights", weights_url), ("worker", worker_url), ("api", api_url_db)):
+            role_user = urllib.parse.urlsplit(svc_url).username or ""
+            if role_user and role_user != owner_user:
+                roles_to_grant[service] = (role_user, "")
+        if roles_to_grant:
+            db_migrate.ensure_service_roles(ded_owner, roles_to_grant, grants_only=True)
+    except BaseException:
+        try:
+            with connect(admin_owner_url, autocommit=True) as conn:
+                conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(dbname)))
+        except Exception:
+            pass
+        raise
+    return ded_owner, ded_weights, ded_worker, ded_api
+
+
 def main() -> int:
     s = config.settings()
-    owner_url = os.environ.get("NEON_OWNER_DIRECT_URL") or s.require_database()
-    weights_url = os.environ.get("NEON_WEIGHTS_DATABASE_URL") or owner_url
-    worker_url = os.environ.get("NEON_WORKER_DATABASE_URL") or owner_url
-    api_url_db = os.environ.get("NEON_API_DATABASE_URL") or owner_url
+    admin_owner_url = os.environ.get("NEON_OWNER_DIRECT_URL") or s.require_database()
+    base_weights_url = os.environ.get("NEON_WEIGHTS_DATABASE_URL") or admin_owner_url
+    base_worker_url = os.environ.get("NEON_WORKER_DATABASE_URL") or admin_owner_url
+    base_api_url_db = os.environ.get("NEON_API_DATABASE_URL") or admin_owner_url
 
     if not (s.s3_endpoint_url and s.s3_access_key and s.s3_secret_key):
         print("r7_gate: RADIANT_S3_* must be set", file=sys.stderr)
@@ -82,7 +168,9 @@ def main() -> int:
         print("r7_gate: HF_PIN_ORG and HF_PIN_TOKEN must be set for live HF pin reveal", file=sys.stderr)
         return 2
 
-    campaign_id = f"r7-gate-{secrets.token_hex(3)}"
+    run_hex = secrets.token_hex(4)
+    campaign_id = f"r7-gate-{run_hex[:6]}"
+    dedicated_dbname = f"radiant_r7gate_{run_hex}"
     hk_win = "5" + "A" * 47
     hk_lose = "5" + "B" * 47
     uid_win, uid_lose = 9001, 9002
@@ -90,10 +178,23 @@ def main() -> int:
     hf_repos_to_clean: list[str] = []
     scratch = Path(tempfile.mkdtemp(prefix="radiant-r7gate-"))
     api_proc: subprocess.Popen[str] | None = None
+    dedicated_db_created = False
 
     try:
+        # Provision a dedicated temporary database so synthetic weight_sets and sweep_reveals
+        # never touch or expose rows in any database used by a live running API.
+        print(f"[r7_gate] 0/6 provisioning dedicated temporary database {dedicated_dbname}...", flush=True)
+        owner_url, weights_url, worker_url, api_url_db = _provision_dedicated_db(
+            admin_owner_url=admin_owner_url,
+            weights_url=base_weights_url,
+            worker_url=base_worker_url,
+            api_url_db=base_api_url_db,
+            dbname=dedicated_dbname,
+        )
+        dedicated_db_created = True
+
         # 1. Seed isolated open campaign with fast-reveal policy (delay=0 when Q < 0.70).
-        print(f"[r7_gate] 1/6 seeding isolated campaign {campaign_id} on Neon...", flush=True)
+        print(f"[r7_gate] 1/6 seeding isolated campaign {campaign_id} in {dedicated_dbname}...", flush=True)
         fee_rec = os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a")
         base_mf = load_manifest_file(
             Path("campaign/fixtures/testnet-cxr-01.json"),
@@ -120,9 +221,9 @@ def main() -> int:
 
         win_priv_key = f"{s.s3_prefix}/private/campaigns/{campaign_id}/solutions/{hk_win}/{win_sha.removeprefix('sha256:')[:16]}.code.zip"
         lose_priv_key = f"{s.s3_prefix}/private/campaigns/{campaign_id}/solutions/{hk_lose}/{lose_sha.removeprefix('sha256:')[:16]}.code.zip"
+        s3_keys_to_clean.extend([win_priv_key, lose_priv_key])
         s3.put_object(s, win_priv_key, win_zip)
         s3.put_object(s, lose_priv_key, lose_zip)
-        s3_keys_to_clean.extend([win_priv_key, lose_priv_key])
 
         # Pin a real tiny private model repo on HF_PIN_ORG to test live private -> public reveal!
         print(f"[r7_gate] 2/6 pinning real private HF repo under {s.hf_pin_org}...", flush=True)
@@ -224,7 +325,7 @@ def main() -> int:
             flush=True,
         )
 
-        # 4. Run live reveal sweep via least-privilege `radiant_worker` pooled role!
+        # 4. Run live reveal sweep via least-privilege `radiant_worker` pooled role on the dedicated DB!
         print("[r7_gate] 4/6 running live reveal sweep (Hippius S3 public publish + real HF private->public)...", flush=True)
         s3_keys_to_clean.extend([
             s3.public_object_key_for(s, campaign_id, win_sha),
@@ -233,16 +334,16 @@ def main() -> int:
         with connect(worker_url, autocommit=True) as wkconn:
             revealed = sweep_reveals(wkconn, s)
         rev_by_id = {r.submission_id: r for r in revealed}
-        assert sub_win in rev_by_id and sub_lose in rev_by_id, f"expected both submissions revealed, got {rev_by_id}"
+        assert set(rev_by_id) == {sub_win, sub_lose}, f"expected only fixture submissions revealed, got {rev_by_id}"
         assert rev_by_id[sub_win].pin_public is True
         for r in revealed:
-            if r.public_object_key:
+            if r.public_object_key and r.public_object_key not in s3_keys_to_clean:
                 s3_keys_to_clean.append(r.public_object_key)
 
         # Confirm on real Hugging Face (unauthenticated anonymous check!) that the repo is now public!
         from huggingface_hub import HfApi
 
-        pub_info = HfApi().model_info(pinned_hf.repo, revision=pinned_hf.revision)
+        pub_info = HfApi(token=False).model_info(pinned_hf.repo, revision=pinned_hf.revision)
         assert pub_info.private is False, f"{pinned_hf.repo} is still private on HF!"
         assert pub_info.sha == pinned_hf.revision
 
@@ -257,13 +358,10 @@ def main() -> int:
             flush=True,
         )
 
-        # 5. Start live FastAPI with least-privilege `radiant_api` pooled role (and ZERO HF tokens!).
-        print("[r7_gate] 5/6 starting live API (radiant_api role, zero HF tokens) + testing routes & auditor...", flush=True)
+        # 5. Start live FastAPI with least-privilege `radiant_api` pooled role and an explicit allowlisted env!
+        print("[r7_gate] 5/6 starting live API (radiant_api role, allowlisted env) + testing routes & auditor...", flush=True)
         port = _free_port()
-        api_env = {k: v for k, v in os.environ.items() if k not in ("HF_PIN_TOKEN", "HF_PIN_ORG", "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET")}
-        api_env["RADIANT_DATABASE_URL"] = api_url_db
-        api_env["RADIANT_API_HOST"] = "127.0.0.1"
-        api_env["RADIANT_API_PORT"] = str(port)
+        api_env = _build_api_env(api_db_url=api_url_db, port=port)
         api_proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "api.server:app", "--host", "127.0.0.1", "--port", str(port)],
             env=api_env,
@@ -349,12 +447,12 @@ def main() -> int:
                     hf_api.delete_repo(repo, repo_type="model")
             except Exception:
                 pass
-        try:
-            with connect(owner_url, autocommit=True) as conn:
-                conn.execute("UPDATE campaigns SET status = 'closed' WHERE id = %s", (campaign_id,))
-                conn.execute("DELETE FROM registered_hotkeys WHERE hotkey IN (%s, %s)", (hk_win, hk_lose))
-        except Exception:
-            pass
+        if dedicated_db_created:
+            try:
+                with connect(admin_owner_url, autocommit=True) as conn:
+                    conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(dedicated_dbname)))
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

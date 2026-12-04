@@ -46,3 +46,24 @@ def test_check_raises_obfuscated_with_location():
 def test_non_ascii_identifier_names_the_actual_non_ascii_char():
     found = scan({"model.py": "foo_α = 1\n".encode()})
     assert found and found[0][0] == "non_ascii_identifier" and "GREEK SMALL LETTER ALPHA" in found[0][3]
+
+
+@pytest.mark.parametrize("src,rule,expected_line", [
+    ("ok = 1\nexec \\\n('payload')\n", "dynamic_code", 2),
+    ("ok = 1\neval \\\n(s)\n", "dynamic_code", 2),
+    ("import os\nos.\\\nsystem('ls')\n", "process_or_shell", 2),
+    ("import sys\nx = (\n    getattr(\n        sys,\n        name,\n    )\n)\n", "reflection", 3),
+    ("ok = 1\n(exec)('payload')\n", "dynamic_code", 2),
+])
+def test_line_continuations_are_detected_with_original_line_numbers(src, rule, expected_line):
+    found = scan({"model.py": src.encode()})
+    assert any(r == rule and ln == expected_line for r, _path, ln, _snip in found), found
+
+
+@pytest.mark.parametrize("src", [
+    "class M:\n    def f(self):\n        self.model.\\\n            eval()\n",
+    "import importlib\nm = importlib.import_module(\n    'torchvision.models'\n)\n",
+    "def eval(\n    x\n):\n    return x\n",
+])
+def test_multiline_benign_code_still_passes(src):
+    assert scan({"model.py": src.encode()}) == []

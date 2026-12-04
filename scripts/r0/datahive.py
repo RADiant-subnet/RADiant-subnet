@@ -31,12 +31,45 @@ import statistics
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from .report import GateResult, GateStatus
 
 GATES = ("datahive_reachability", "datahive_fetch_time", "datahive_rate_limits")
 PENDING_REASON = "DataHive staging API not available yet; run from the Hetzner validator host once it is"
+
+
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if n <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return n
+
+
+def _resolve_rounds_per_day(rounds_per_day: int | None) -> int:
+    if rounds_per_day is not None:
+        value = rounds_per_day
+    else:
+        raw = os.getenv("MAX_ROUNDS_PER_24H")
+        if raw is None or not raw.strip():
+            value = 3
+        else:
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise ValueError(f"invalid MAX_ROUNDS_PER_24H value: {raw!r}") from exc
+    if value <= 0:
+        raise ValueError("rounds_per_day must be a positive integer")
+    return value
+
+
+def _validate_https_url(url: str, label: str = "URL") -> None:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"{label} must use https:// (got {parsed.scheme or 'missing scheme'})")
 
 
 def add_arguments(p: argparse.ArgumentParser) -> None:
@@ -46,10 +79,11 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--serve", type=int, default=0, help="images to download for timing (consumes daily limit)")
     p.add_argument("--concurrency", type=int, default=8, help="parallel downloads assumed in the round projection")
     p.add_argument("--round-size", type=int, default=100, help="studies per round (round_sample_size)")
-    p.add_argument("--rounds-per-day", type=int, default=int(os.getenv("MAX_ROUNDS_PER_24H", "3")))
+    p.add_argument("--rounds-per-day", type=int, default=None,
+                   help="rounds per 24h (default: MAX_ROUNDS_PER_24H or 3)")
     p.add_argument("--round-fetch-budget-s", type=float, default=900.0,
                    help="max acceptable projected fetch time for one round")
-    p.add_argument("--burst", type=int, default=20, help="listing calls in the throttle burst")
+    p.add_argument("--burst", type=_positive_int, default=20, help="listing calls in the throttle burst")
     p.add_argument("--reset-after", action="store_true", help="POST /reset after serving (staging only)")
     p.add_argument("--i-know-this-is-production", action="store_true")
 
@@ -58,10 +92,11 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
 
 
 class DataHiveError(RuntimeError):
-    def __init__(self, status: int, body: str, retry_after: str | None = None):
+    def __init__(self, status: int, body: str = "", retry_after: str | None = None):
         self.status = status
         self.retry_after = retry_after
-        super().__init__(f"HTTP {status}: {body[:200]}")
+        self.body_length = len(body)
+        super().__init__(f"HTTP {status}")
 
 
 @dataclass
@@ -76,7 +111,9 @@ class DataHiveClient:
     def __init__(self, base: str, key: str, mode: str = "spec", session=None, timeout: float = 30.0):
         import requests
 
-        self.base = base.rstrip("/")
+        cleaned = base.rstrip("/")
+        _validate_https_url(cleaned, "DataHive base URL")
+        self.base = cleaned
         self.mode = mode
         self.timeout = timeout
         self.s = session or requests.Session()
@@ -84,10 +121,29 @@ class DataHiveClient:
 
     def _get(self, path: str, **params) -> Any:
         r = self.s.get(f"{self.base}{path}", params={k: v for k, v in params.items() if v is not None},
-                       timeout=self.timeout)
+                       timeout=self.timeout, allow_redirects=False)
+        if 300 <= r.status_code < 400:
+            raise DataHiveError(r.status_code, "redirect refused")
         if r.status_code >= 400:
             raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
         return r
+
+    def _get_presigned(self, url: str, max_redirects: int = 5) -> Any:
+        current = url
+        for _ in range(max_redirects + 1):
+            _validate_https_url(current, "presigned download URL")
+            r = self.s.get(current, timeout=self.timeout, headers={"x-api-key": None}, allow_redirects=False)
+            if 300 <= r.status_code < 400:
+                location = r.headers.get("Location")
+                if not location:
+                    raise DataHiveError(r.status_code, "redirect without Location")
+                current = urljoin(current, location)
+                _validate_https_url(current, "presigned redirect URL")
+                continue
+            if r.status_code >= 400:
+                raise DataHiveError(r.status_code, r.text)
+            return r
+        raise DataHiveError(310, "too many redirects")
 
     def list_page(self, page: int = 1, page_size: int = 500, date: str | None = None) -> dict:
         if self.mode == "demo":
@@ -115,9 +171,7 @@ class DataHiveClient:
         t0 = time.monotonic()
         link = self._get(f"/files/{filename}/url").json()
         t1 = time.monotonic()
-        r = self.s.get(link["url"], timeout=self.timeout, headers={"x-api-key": None})
-        if r.status_code >= 400:
-            raise DataHiveError(r.status_code, r.text)
+        r = self._get_presigned(link["url"])
         return r.content, link.get("sha256"), t1 - t0, time.monotonic() - t1
 
     def metadata(self, filename: str) -> dict:
@@ -127,7 +181,9 @@ class DataHiveClient:
         return self._get("/usage").json()
 
     def reset(self) -> dict:
-        r = self.s.post(f"{self.base}/reset", timeout=self.timeout)
+        r = self.s.post(f"{self.base}/reset", timeout=self.timeout, allow_redirects=False)
+        if 300 <= r.status_code < 400:
+            raise DataHiveError(r.status_code, "redirect refused")
         if r.status_code >= 400:
             raise DataHiveError(r.status_code, r.text)
         return r.json()
@@ -167,6 +223,10 @@ def _pending(reason: str = PENDING_REASON) -> list[GateResult]:
 
 
 def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] = DataHiveClient) -> list[GateResult]:
+    if args.burst <= 0:
+        raise ValueError("--burst must be a positive integer")
+    rounds_per_day = _resolve_rounds_per_day(args.rounds_per_day)
+
     if not args.base:
         return _pending()
     key = os.getenv("DATAHIVE_API_KEY", "")
@@ -204,7 +264,24 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
 
     # 2. fetch time
     t0 = time.monotonic()
-    listing = client.list_all(date=args.date)
+    try:
+        listing = client.list_all(date=args.date)
+    except DataHiveError as exc:
+        details: dict[str, Any] = {"status": exc.status, "mode": args.mode}
+        if exc.retry_after:
+            details["retry_after"] = exc.retry_after
+        results.append(GateResult("datahive_fetch_time", GateStatus.FAILED,
+                                  f"listing failed: HTTP {exc.status}", details))
+        results.append(GateResult("datahive_rate_limits", GateStatus.BLOCKED,
+                                  "rate-limit check did not run: listing failed", {"ran": False}))
+        return results
+    except Exception as exc:
+        results.append(GateResult("datahive_fetch_time", GateStatus.FAILED,
+                                  f"listing failed: {type(exc).__name__}",
+                                  {"error_type": type(exc).__name__, "mode": args.mode}))
+        results.append(GateResult("datahive_rate_limits", GateStatus.BLOCKED,
+                                  "rate-limit check did not run: listing failed", {"ran": False}))
+        return results
     list_s = time.monotonic() - t0
     fetch: dict[str, Any] = {"listing_s": round(list_s, 3), "listed": len(listing)}
     if args.serve <= 0:
@@ -212,14 +289,44 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
                                   "listing timed; no images served (pass --serve N on staging)", fetch))
     else:
         per_image, sizes, mismatches = [], [], 0
+        attempted = 0
+        fetch_exc: Exception | None = None
+        failed_filename: str | None = None
         for entry in listing[: args.serve]:
-            data, sha, link_s, dl_s = client.fetch_image(entry["filename"])
+            attempted += 1
+            try:
+                data, sha, link_s, dl_s = client.fetch_image(entry["filename"])
+            except Exception as exc:
+                fetch_exc = exc
+                failed_filename = entry["filename"]
+                break
             expected = sha or entry.get("sha256")
             if expected and hashlib.sha256(data).hexdigest() != expected:
                 mismatches += 1
             per_image.append(link_s + dl_s)
             sizes.append(len(data))
-        if not per_image:
+
+        reset_error: str | None = None
+        if args.reset_after and attempted > 0:
+            try:
+                client.reset()
+                fetch["reset_ok"] = True
+            except Exception as r_exc:
+                reset_error = f"HTTP {r_exc.status}" if isinstance(r_exc, DataHiveError) else type(r_exc).__name__
+                fetch["reset_ok"] = False
+                fetch["reset_error"] = reset_error
+
+        if fetch_exc is not None:
+            primary = f"HTTP {fetch_exc.status}" if isinstance(fetch_exc, DataHiveError) else type(fetch_exc).__name__
+            fetch["served"] = len(per_image)
+            fetch["attempted"] = attempted
+            fetch["failed_image"] = failed_filename
+            fetch["error"] = primary
+            summary = f"download failed on {failed_filename}: {primary}"
+            if reset_error is not None:
+                summary += f" (staging reset also failed: {reset_error})"
+            results.append(GateResult("datahive_fetch_time", GateStatus.FAILED, summary, fetch))
+        elif not per_image:
             results.append(GateResult("datahive_fetch_time", GateStatus.FAILED, "no images to serve", fetch))
         else:
             projected = project_round_fetch_s(per_image, list_s, args.round_size, args.concurrency)
@@ -234,17 +341,19 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
                 "concurrency": args.concurrency,
                 "budget_s": args.round_fetch_budget_s,
             })
-            ok = projected <= args.round_fetch_budget_s and mismatches == 0
-            results.append(GateResult(
-                "datahive_fetch_time", GateStatus.PASSED if ok else GateStatus.FAILED,
+            ok = projected <= args.round_fetch_budget_s and mismatches == 0 and reset_error is None
+            summary = (
                 f"projected {projected:.0f}s per {args.round_size}-study round "
-                f"(budget {args.round_fetch_budget_s:.0f}s), {mismatches} hash mismatches", fetch))
-        if args.reset_after:
-            client.reset()
+                f"(budget {args.round_fetch_budget_s:.0f}s), {mismatches} hash mismatches"
+            )
+            if reset_error is not None:
+                summary += f"; staging reset failed: {reset_error}"
+            results.append(GateResult(
+                "datahive_fetch_time", GateStatus.PASSED if ok else GateStatus.FAILED, summary, fetch))
 
     # 3. rate limits
-    need = required_daily_images(args.round_size, args.rounds_per_day)
-    limits: dict[str, Any] = {"required_daily": need}
+    need = required_daily_images(args.round_size, rounds_per_day)
+    limits: dict[str, Any] = {"ran": True, "required_daily": need}
     throttled, retry_after = 0, None
     for _ in range(args.burst):
         try:

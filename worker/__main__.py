@@ -16,6 +16,7 @@ import config
 from db.connection import connect
 
 logger = logging.getLogger("radiant.worker")
+DRAIN_BATCH_LIMIT = 10
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,8 +34,9 @@ def main(argv: list[str] | None = None) -> int:
     last_reap = 0.0
     while True:
         try:
+            batch_limit = None if args.once else DRAIN_BATCH_LIMIT
             with connect(s.require_database(), autocommit=True) as conn:
-                done = drain(conn, deps, s)
+                done = drain(conn, deps, s, limit=batch_limit)
                 revealed = sweep_reveals(conn, s)
                 if time.monotonic() - last_reap > 3600 or args.once:
                     reap(conn, lambda key: s3.delete_object(s, key))
@@ -50,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
                                   "pin_public": r.pin_public} for r in revealed],
                 }, indent=2))
                 return 0
+            if batch_limit is not None and len(done) >= batch_limit:
+                continue
         except Exception:
             logger.exception("worker cycle failed; retrying")
             if args.once:

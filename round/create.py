@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -11,6 +12,8 @@ from psycopg.types.json import Jsonb
 from campaign import store as campaign_store
 
 from .budget import can_start_round
+
+logger = logging.getLogger("radiant.round")
 
 ROUND_LOCK_KEY = 0x5241_4452  # "RADR"
 STALE_HEARTBEAT_S = 1800  # 30 min default
@@ -54,9 +57,24 @@ def seed_campaign_leader(
     won_at_block: int,
 ) -> dict[str, Any]:
     """Seat an optional initial seed leader on a campaign (emission share burns until overtaken)."""
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (ROUND_LOCK_KEY,))
+    sub = conn.execute(
+        "SELECT id, campaign_id, state FROM submissions WHERE id = %s FOR UPDATE",
+        (submission_id,),
+    ).fetchone()
+    if sub is None or sub["campaign_id"] != campaign_id:
+        raise ValueError(f"submission {submission_id} not found in campaign {campaign_id!r}")
+    if sub["state"] != "queued":
+        raise ValueError(f"submission {submission_id} must be in 'queued' state, got {sub['state']!r}")
     existing = current_leader(conn, campaign_id)
     if existing is not None:
         raise ValueError(f"campaign {campaign_id!r} already has a leader (submission {existing['submission_id']})")
+    updated = conn.execute(
+        "UPDATE submissions SET state = 'scored', updated_at = now() WHERE id = %s AND state = 'queued'",
+        (submission_id,),
+    ).rowcount
+    if updated != 1:
+        raise ValueError(f"submission {submission_id} could not be claimed from 'queued' state for seeding")
     row = conn.execute(
         """
         INSERT INTO leader_history
@@ -66,10 +84,6 @@ def seed_campaign_leader(
         """,
         (campaign_id, submission_id, hotkey, won_at_block),
     ).fetchone()
-    conn.execute(
-        "UPDATE submissions SET state = 'scored', updated_at = now() WHERE id = %s AND state = 'queued'",
-        (submission_id,),
-    )
     conn.execute(
         "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'seeded_leader', %s)",
         (submission_id, Jsonb({"campaign_id": campaign_id, "won_at_block": won_at_block})),
@@ -87,37 +101,96 @@ def reap_stale_rounds(
     """Void live rounds whose heartbeat went stale and requeue their challengers without penalty."""
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=stale_after_s)
     stale = conn.execute(
-        "SELECT id, draw_id FROM rounds WHERE status = 'running' AND heartbeat_at < %s ORDER BY id",
+        """
+        SELECT id, campaign_id, round_ordinal, draw_id
+        FROM rounds
+        WHERE status = 'running' AND heartbeat_at < %s
+        ORDER BY id
+        """,
         (cutoff,),
     ).fetchall()
     voided: list[int] = []
+    torn_down_draws: set[int] = set()
     for r in stale:
         rid = int(r["id"])
-        conn.execute(
-            """
-            UPDATE rounds
-            SET status = 'void', void_reason = 'void_stale_heartbeat', settled_at = now()
-            WHERE id = %s AND status = 'running'
-            """,
-            (rid,),
-        )
-        # Requeue challengers back to queued without spending their infra retry.
-        conn.execute(
-            """
-            UPDATE submissions s
-            SET state = 'queued', updated_at = now()
-            FROM round_entries re
-            WHERE re.round_id = %s AND re.role = 'challenger'
-              AND s.id = re.submission_id AND s.state = 'in_round'
-            """,
-            (rid,),
-        )
-        if r["draw_id"] is not None and teardown_draw_fn is not None:
+        draw_id: int | None = None
+        with conn.transaction():
+            claimed = conn.execute(
+                """
+                UPDATE rounds
+                SET status = 'void', void_reason = 'void_stale_heartbeat', settled_at = now()
+                WHERE id = %s AND status = 'running' AND heartbeat_at < %s
+                RETURNING draw_id
+                """,
+                (rid, cutoff),
+            ).fetchone()
+            if claimed is None:
+                continue  # Another reaper voided this round first or its heartbeat refreshed.
+            # Requeue challengers back to queued without spending their infra retry.
+            conn.execute(
+                """
+                UPDATE submissions s
+                SET state = 'queued', updated_at = now()
+                FROM round_entries re
+                WHERE re.round_id = %s AND re.role = 'challenger'
+                  AND s.id = re.submission_id AND s.state = 'in_round'
+                """,
+                (rid,),
+            )
+            draw_id = int(claimed["draw_id"]) if claimed["draw_id"] is not None else None
+            if draw_id is None:
+                # Discover a prepared draw even if connection was lost before rounds.draw_id was attached.
+                d_row = conn.execute(
+                    """
+                    SELECT id FROM round_data_draws
+                    WHERE campaign_id = %s AND round_ordinal = %s
+                    """,
+                    (r["campaign_id"], r["round_ordinal"]),
+                ).fetchone()
+                if d_row is not None:
+                    draw_id = int(d_row["id"])
+            if draw_id is not None:
+                conn.execute(
+                    """
+                    UPDATE round_data_draws
+                    SET feedback_status = 'unused'
+                    WHERE id = %s AND feedback_status IS NULL AND feedback_sent_at IS NULL
+                    """,
+                    (draw_id,),
+                )
+        if draw_id is not None and teardown_draw_fn is not None:
             try:
-                teardown_draw_fn(conn, int(r["draw_id"]))
+                teardown_draw_fn(conn, draw_id)
+                torn_down_draws.add(draw_id)
             except Exception:
-                pass
+                logger.exception("failed to tear down Modal Volume for stale round %d draw_id=%d", rid, draw_id)
         voided.append(rid)
+
+    # Also clean up any uploaded draw volumes whose round is no longer running (e.g., lost connection
+    # after upload before draw_id was attached or after a previous teardown error).
+    if teardown_draw_fn is not None:
+        orphans = conn.execute(
+            """
+            SELECT d.id
+            FROM round_data_draws d
+            WHERE d.volume_state = 'uploaded'
+              AND NOT EXISTS (
+                  SELECT 1 FROM rounds r
+                  WHERE r.campaign_id = d.campaign_id
+                    AND r.round_ordinal = d.round_ordinal
+                    AND r.status = 'running'
+              )
+            ORDER BY d.id
+            """
+        ).fetchall()
+        for o in orphans:
+            did = int(o["id"])
+            if did in torn_down_draws:
+                continue
+            try:
+                teardown_draw_fn(conn, did)
+            except Exception:
+                logger.exception("failed to tear down orphaned round volume draw_id=%d", did)
     return voided
 
 
@@ -166,6 +239,7 @@ def trigger_round(
           AND (%s::bigint IS NULL OR id <> %s::bigint)
         ORDER BY commit_block ASC, id ASC
         LIMIT %s
+        FOR UPDATE
         """,
         (campaign_id, ts_now, leader_sub_id, leader_sub_id, round_size),
     ).fetchall()
@@ -219,10 +293,12 @@ def trigger_round(
             """,
             (round_id, sid, sub["gpu"] or "T4"),
         )
-        conn.execute(
-            "UPDATE submissions SET state = 'in_round', updated_at = now() WHERE id = %s",
+        claimed_sub = conn.execute(
+            "UPDATE submissions SET state = 'in_round', updated_at = now() WHERE id = %s AND state = 'queued'",
             (sid,),
-        )
+        ).rowcount
+        if claimed_sub != 1:
+            raise RuntimeError(f"submission {sid} is no longer in 'queued' state while creating round {round_id}")
         conn.execute(
             "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'in_round', %s)",
             (sid, Jsonb({"round_id": round_id, "round_ordinal": round_ordinal})),

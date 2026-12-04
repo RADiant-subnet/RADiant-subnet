@@ -117,6 +117,10 @@ BEGIN
        WHERE NEW.submission_fee_history -> (idx::int - 1) IS DISTINCT FROM o.value) THEN
     RAISE EXCEPTION 'campaign % fee history is append-only', OLD.id;
   END IF;
+  IF NEW.visibility IS DISTINCT FROM OLD.visibility THEN
+    -- Serialise campaign visibility changes with reveal authorization in storage.visibility.
+    PERFORM pg_advisory_xact_lock(hashtext('radiant_visibility:' || OLD.id));
+  END IF;
   NEW.updated_at := now();
   RETURN NEW;
 END;
@@ -296,11 +300,17 @@ CREATE TABLE round_data_draws (
     CHECK (volume_state IN ('pending', 'uploaded', 'deleted', 'failed')),
   eligible_labels JSONB NOT NULL DEFAULT '[]'::jsonb,
   skipped_labels JSONB NOT NULL DEFAULT '[]'::jsonb,
+  feedback_status TEXT CHECK (feedback_status IN ('used', 'unused')),
+  feedback_invalid_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  feedback_sent_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   torn_down_at TIMESTAMPTZ,
   UNIQUE (campaign_id, round_ordinal)
 );
 CREATE INDEX round_data_draws_campaign_idx ON round_data_draws (campaign_id, created_at DESC);
+CREATE INDEX round_data_draws_pending_feedback_idx
+  ON round_data_draws (id)
+  WHERE feedback_status IS NOT NULL AND feedback_sent_at IS NULL;
 
 CREATE TABLE round_data_items (
   draw_id BIGINT NOT NULL REFERENCES round_data_draws(id) ON DELETE CASCADE,

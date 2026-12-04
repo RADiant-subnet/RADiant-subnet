@@ -26,6 +26,9 @@ sdk() { uv run --extra sdk python -m radiant_sdk "$@"; }
 
 if [[ -n "$API" ]]; then
   SRC=(--api-url "$API")
+  curl -fsS "${API%/}/v1/campaigns/testnet-cxr-01" > "$W/campaign.json" \
+    || fail "could not fetch campaign from $API"
+  OFFLINE_SRC=(--manifest "$W/campaign.json")
 else
   RADIANT_FEE_RECIPIENT=${RADIANT_FEE_RECIPIENT:-5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a} \
   uv run --extra validator python - "$W/campaign.json" <<'PY'
@@ -36,6 +39,7 @@ json.dump({"campaign_id": m.campaign_id, "status": "fixture", "manifest": m.pinn
            "manifest_hash": m.manifest_hash}, open(sys.argv[1], "w"))
 PY
   SRC=(--manifest "$W/campaign.json")
+  OFFLINE_SRC=(--manifest "$W/campaign.json")
 fi
 
 echo "1. reference miner: prepare, validate${STATIC:+ (static only)}"
@@ -50,7 +54,7 @@ pass "reference miner: $STATUS"
 
 if [[ -z "$STATIC" ]]; then
   echo "2. submit with the fresh receipt"
-  set +e; sdk submit "$W/build/solution.zip" --campaign testnet-cxr-01 "${SRC[@]}" 2> "$W/submit.log"; CODE=$?; set -e
+  set +e; sdk submit "$W/build/solution.zip" --campaign testnet-cxr-01 "${OFFLINE_SRC[@]}" 2> "$W/submit.log"; CODE=$?; set -e
   [[ $CODE -eq 3 ]] && grep -q "receipt OK" "$W/submit.log" || { cat "$W/submit.log"; fail "submit did not accept the receipt"; }
   pass "submit accepts the receipt and stops before sending anything (upload is R3)"
 fi
@@ -82,7 +86,7 @@ PY
 pass "SDK and validator both reject it with $SDK_CODE"
 
 echo "4. no receipt, no submit"
-set +e; sdk submit "$W/broken-build/solution.zip" --campaign testnet-cxr-01 "${SRC[@]}" 2> "$W/submit2.log"; CODE=$?; set -e
+set +e; sdk submit "$W/broken-build/solution.zip" --campaign testnet-cxr-01 "${OFFLINE_SRC[@]}" 2> "$W/submit2.log"; CODE=$?; set -e
 [[ $CODE -eq 2 ]] && grep -q refused "$W/submit2.log" || fail "submit without a receipt returned $CODE"
 pass "submit refuses a zip without a receipt"
 echo "R2 exit gate passed."

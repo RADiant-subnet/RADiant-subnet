@@ -38,11 +38,13 @@ from .report import GateResult, GateStatus
 APPROX_USD_PER_S = {"L4": 0.000222, "L40S": 0.000542, "CPU": 0.0000131}
 
 REMOTE_PROBE = r'''
-import json, os, socket, subprocess, time, urllib.request
+import json, os, socket, subprocess, time, urllib.error, urllib.request
 out = {}
 def blocked(fn):
     try:
         fn(); return False
+    except urllib.error.HTTPError:
+        return False
     except Exception as exc:
         return type(exc).__name__
 out["direct_ip_blocked"] = blocked(lambda: socket.create_connection(("1.1.1.1", 443), timeout=3).close())
@@ -82,8 +84,23 @@ print("R0RESULT " + json.dumps(out), flush=True)
 GPUS = ("L4", "L40S")
 
 
+def _parse_gpus(raw: str) -> list[str]:
+    gpus = [g.strip() for g in raw.split(",") if g.strip()]
+    if not gpus:
+        raise ValueError("--gpus must select at least one GPU")
+    return gpus
+
+
+def _non_empty_gpus(value: str) -> str:
+    try:
+        _parse_gpus(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return value
+
+
 def add_arguments(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--gpus", default=",".join(GPUS))
+    p.add_argument("--gpus", default=",".join(GPUS), type=_non_empty_gpus)
     p.add_argument("--app-name", default="radiant-r0-probe")
     p.add_argument("--environment", default=os.getenv("MODAL_ENVIRONMENT") or None)
     p.add_argument("--model-load-timeout", type=float, default=120.0)
@@ -147,9 +164,10 @@ def _run_sandbox(modal, app, image, *, gpu: str | None, timeout: int,
             tags={"purpose": "r0-feasibility"},
         )
         try:
-            sb.wait(raise_on_termination=False)
+            sb.wait(raise_on_termination=True)
         except Exception as exc:
-            if type(exc).__name__ == "SandboxTimeoutError":
+            timeout_cls = getattr(getattr(modal, "exception", None), "SandboxTimeoutError", None)
+            if (timeout_cls is not None and isinstance(exc, timeout_cls)) or type(exc).__name__ == "SandboxTimeoutError":
                 return "", None, time.monotonic() - t0, True
             raise
         stdout = sb.stdout.read()
@@ -168,6 +186,7 @@ def _run_sandbox(modal, app, image, *, gpu: str | None, timeout: int,
 
 
 def run(args: argparse.Namespace) -> list[GateResult]:
+    gpus = _parse_gpus(args.gpus)
     try:
         import modal
     except ImportError:
@@ -175,12 +194,25 @@ def run(args: argparse.Namespace) -> list[GateResult]:
     if not (os.getenv("MODAL_TOKEN_ID") or os.path.isfile(os.path.expanduser("~/.modal.toml"))):
         return [GateResult("modal", GateStatus.BLOCKED, "no Modal credentials")]
 
-    app = modal.App.lookup(args.app_name, create_if_missing=True, environment_name=args.environment)
-    image = build_image(modal)
-    if hasattr(image, "build"):  # build up front so sandbox wall time excludes the build
-        image = image.build(app)
+    try:
+        app = modal.App.lookup(args.app_name, create_if_missing=True, environment_name=args.environment)
+        image = build_image(modal)
+        if hasattr(image, "build"):  # build up front so sandbox wall time excludes the build
+            image = image.build(app)
+    except Exception as exc:
+        msg = f"Modal setup failed: {type(exc).__name__}"
+        details = {"error_type": type(exc).__name__, "error": str(exc)[:300]}
+        results = [
+            GateResult(f"modal_{gpu.lower()}_{k}", GateStatus.FAILED, msg, details)
+            for gpu in gpus
+            for k in ("offline", "gpu_observed", "model_load")
+        ]
+        if not args.skip_timeout_check:
+            results.append(GateResult("modal_timeout_enforced", GateStatus.FAILED, msg, details))
+        return results
+
     results: list[GateResult] = []
-    for gpu in [g.strip() for g in args.gpus.split(",") if g.strip()]:
+    for gpu in gpus:
         try:
             out, code, wall, _ = _run_sandbox(modal, app, image, gpu=gpu, timeout=args.sandbox_timeout,
                                            command=["python", "-c", REMOTE_PROBE])
@@ -197,11 +229,11 @@ def run(args: argparse.Namespace) -> list[GateResult]:
         try:
             out, code, wall, timed_out = _run_sandbox(modal, app, cpu_image, gpu=None, timeout=limit,
                                                       command=["sleep", "120"])
-            killed = wall < 60 and (timed_out or code not in (0, None))
+            killed = timed_out and wall < 60
+            outcome = "SandboxTimeoutError" if timed_out else f"exit {code} (not a timeout)"
             results.append(GateResult(
                 "modal_timeout_enforced", GateStatus.PASSED if killed else GateStatus.FAILED,
-                f"sandbox with a {limit}s timeout running sleep 120 was stopped after {wall:.0f}s "
-                f"({'SandboxTimeoutError' if timed_out else f'exit {code}'})",
+                f"sandbox with a {limit}s timeout running sleep 120 was stopped after {wall:.0f}s ({outcome})",
                 {"timeout_s": limit, "wall_s": round(wall, 1), "returncode": code, "timed_out": timed_out}))
         except Exception as exc:
             results.append(GateResult("modal_timeout_enforced", GateStatus.FAILED,

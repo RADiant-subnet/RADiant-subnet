@@ -1,7 +1,7 @@
 # Post-Mainnet Exploration: MedGemma 2 & VLM-Capable Campaigns
 
 **Status:** Future design note (post-mainnet launch / SDK 2.0.0+).
-**Context:** Evaluates Google's [MedGemma 2](https://blog.google/innovation-and-ai/technology/health/medgemma-2/) (Gemma 4 architecture) for RADiant chest X-ray campaigns (`tuberculosis`, `pneumonia`, `bronchitis`, `silicosis`) and documents what works today under SDK `1.0.0` vs. what would need to change to support full 4B+ VLMs and vLLM/SGLang inference engines in future campaigns.
+**Context:** Evaluates Google's [MedGemma 2](https://blog.google/innovation-and-ai/technology/health/medgemma-2/) (Gemma 4 architecture) for RADiant chest X-ray campaigns (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`) and documents what works today under SDK `1.0.0` vs. what would need to change to support full 4B+ VLMs and vLLM/SGLang inference engines in future campaigns.
 
 ---
 
@@ -18,7 +18,7 @@
   - MedGemma 2 4B (E4B): **86.3** *(vs. Gemma 4 E4B base: 74.2, MedGemma 1.5 4B: 89.5)*
   - MedGemma 2 26B MoE: **89.8** *(vs. Gemma 4 26B base: 84.9)*
 - **Comparison with TorchXRayVision (`densenet121-res224-all`):**
-  - Strong baseline on Western-cohort findings trained in its multi-dataset pool (cardiomegaly, effusion, edema, pneumonia), **but has no native output heads for `tuberculosis`, `silicosis`, or `bronchitis`**.
+  - Strong baseline on Western-cohort findings trained in its multi-dataset pool (cardiomegaly, effusion, edema, pneumonia, fibrosis), **but has no native output heads for `tuberculosis` or `silicosis`**.
   - As noted in [docs/implementation/R0.md](../implementation/R0.md), the DenseNet-121 reference miner is only a starter skeleton; competitive miners fine-tune or replace the backbone for RADiant's target labels.
 
 ---
@@ -36,7 +36,7 @@ Even before considering platform limits, running an autoregressive 4B VLM with g
 
 Miners are already allowed to use any architecture inside their `radiant_sdk.models.v1:ChestXRayClassifier` subclass ([radiant_sdk/checks.py](../../radiant_sdk/checks.py)). Two MedGemma-based strategies fit v1 campaigns immediately:
 
-1. **Vision-tower classifier:** Extract MedGemma 2's ~150M vision encoder (stripped of text/audio decoders) and attach a fine-tuned multi-label classification head for `tuberculosis`, `pneumonia`, `bronchitis`, and `silicosis`. Fits easily under `max_weights_mb: 2048`, loads in seconds on `T4` / `L40S`, and produces true continuous logits for AUROC.
+1. **Vision-tower classifier:** Extract MedGemma 2's ~150M vision encoder (stripped of text/audio decoders) and attach a fine-tuned multi-label classification head for `tuberculosis`, `silicosis`, `pneumonia`, and `fibrosis`. Fits easily under `max_weights_mb: 2048`, loads in seconds on `T4` / `L40S`, and produces true continuous logits for AUROC.
 2. **Offline distillation:** Use MedGemma 2 4B or 26B MoE offline as a teacher to generate soft targets / pseudo-labels over public chest X-ray corpora, and distill into a fast ConvNeXt / DenseNet / ViT / RAD-DINO student submitted to RADiant.
 
 ---

@@ -140,3 +140,177 @@ def test_round_projection_uses_p90_and_waves():
 ])
 def test_production_detection(base, prod):
     assert datahive.looks_like_production(base) is prod
+
+
+def test_client_rejects_plain_http_before_attaching_key():
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+    sess = FakeSession()
+    with pytest.raises(ValueError, match="https://"):
+        datahive.DataHiveClient("http://staging.datahive.example/api", "secret-key", session=sess)
+    assert "x-api-key" not in sess.headers
+
+
+def test_client_disables_redirects_for_authenticated_calls():
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status_code, headers=None):
+            self.status_code = status_code
+            self.text = ""
+            self.headers = headers or {}
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, url, **kw):
+            calls.append(("GET", url, kw))
+            return FakeResp(302, {"Location": "https://evil.example/steal"})
+
+        def post(self, url, **kw):
+            calls.append(("POST", url, kw))
+            return FakeResp(302, {"Location": "https://evil.example/steal"})
+
+    client = datahive.DataHiveClient("https://staging.datahive.example/api", "secret", session=FakeSession())
+    with pytest.raises(DataHiveError) as exc_info:
+        client.list_page()
+    assert exc_info.value.status == 302
+    assert calls[-1][2]["allow_redirects"] is False
+
+    with pytest.raises(DataHiveError) as exc_info2:
+        client.reset()
+    assert exc_info2.value.status == 302
+    assert calls[-1][2]["allow_redirects"] is False
+
+
+def test_presigned_download_requires_https_and_rejects_http_downgrade():
+    class FakeResp:
+        def __init__(self, status_code, *, body=None, content=b"", headers=None):
+            self.status_code = status_code
+            self._body = body
+            self.content = content
+            self.text = ""
+            self.headers = headers or {}
+
+        def json(self):
+            return self._body
+
+    # 1. Plain HTTP presigned URL is rejected before sending
+    sent = []
+
+    class HttpUrlSession:
+        headers = {}
+
+        def get(self, url, **kw):
+            sent.append(url)
+            if url.endswith("/url"):
+                return FakeResp(200, body={"url": "http://storage.example/signed?sig=abc", "sha256": SHA})
+            raise AssertionError("should not request http presigned url")
+
+    c1 = datahive.DataHiveClient("https://staging.datahive.example/api", "k", session=HttpUrlSession())
+    with pytest.raises(ValueError, match="https://"):
+        c1.fetch_image("a.png")
+    assert len(sent) == 1
+
+    # 2. HTTPS -> HTTP redirect downgrade is rejected
+    class DowngradeSession:
+        headers = {}
+
+        def get(self, url, **kw):
+            if url.endswith("/url"):
+                return FakeResp(200, body={"url": "https://storage.example/signed?sig=abc", "sha256": SHA})
+            assert kw["allow_redirects"] is False
+            assert kw["headers"] == {"x-api-key": None}
+            return FakeResp(302, headers={"Location": "http://storage.example/downgraded"})
+
+    c2 = datahive.DataHiveClient("https://staging.datahive.example/api", "k", session=DowngradeSession())
+    with pytest.raises(ValueError, match="https://"):
+        c2.fetch_image("a.png")
+
+
+def test_burst_must_be_positive():
+    p = argparse.ArgumentParser()
+    datahive.add_arguments(p)
+    with pytest.raises(SystemExit):
+        p.parse_args(["--burst", "0"])
+    with pytest.raises(SystemExit):
+        p.parse_args(["--burst", "-3"])
+
+    make, holder = factory()
+    with pytest.raises(ValueError, match="--burst"):
+        datahive.run(make_args(base="https://staging.datahive.example/api", burst=0), client_factory=make)
+    assert "c" not in holder
+
+
+def test_rounds_per_day_defers_env_parsing_and_allows_cli_override(monkeypatch):
+    monkeypatch.setenv("MAX_ROUNDS_PER_24H", "bad")
+    p = argparse.ArgumentParser()
+    datahive.add_arguments(p)  # must not raise during registration
+    args = p.parse_args(["--base", "https://staging.datahive.example/api"])
+    make, _ = factory()
+    with pytest.raises(ValueError, match="MAX_ROUNDS_PER_24H"):
+        datahive.run(args, client_factory=make)
+
+    # Explicit --rounds-per-day overrides malformed env var
+    args_override = p.parse_args(["--base", "https://staging.datahive.example/api", "--rounds-per-day", "2"])
+    res = by_gate(datahive.run(args_override, client_factory=make))
+    assert res["datahive_rate_limits"].details["required_daily"] == 200
+
+
+def test_listing_failure_after_reachability_records_failed_gate():
+    class FailListAllClient(FakeClient):
+        def list_all(self, date=None, page_size=1000):
+            raise DataHiveError(429, "rate limited", "10")
+
+    res = by_gate(datahive.run(
+        make_args(base="https://staging.datahive.example/api"),
+        client_factory=lambda b, k, m: FailListAllClient(b, k, m),
+    ))
+    assert res["datahive_reachability"].status is GateStatus.PASSED
+    assert res["datahive_fetch_time"].status is GateStatus.FAILED
+    assert "429" in res["datahive_fetch_time"].summary
+    assert res["datahive_rate_limits"].status is GateStatus.BLOCKED
+    assert res["datahive_rate_limits"].details["ran"] is False
+
+
+def test_reset_after_runs_on_partial_fetch_failure_and_reports_reset_error():
+    class PartialFailClient(FakeClient):
+        def __init__(self, *args, fail_reset=False, **kw):
+            super().__init__(*args, **kw)
+            self.fail_reset = fail_reset
+
+        def fetch_image(self, filename):
+            if len(self.served) == 1:
+                raise DataHiveError(502, "upstream failed")
+            return super().fetch_image(filename)
+
+        def reset(self):
+            self.was_reset = True
+            if self.fail_reset:
+                raise DataHiveError(500, "reset broken")
+            return {"reset": True}
+
+    c1 = PartialFailClient("https://staging.datahive.example/api", "k", "spec", fail_reset=False)
+    res1 = by_gate(datahive.run(
+        make_args(base="https://staging.datahive.example/api", serve=3, reset_after=True),
+        client_factory=lambda b, k, m: c1,
+    ))
+    assert c1.was_reset is True
+    assert res1["datahive_fetch_time"].status is GateStatus.FAILED
+    assert "502" in res1["datahive_fetch_time"].summary
+    assert res1["datahive_fetch_time"].details["reset_ok"] is True
+
+    c2 = PartialFailClient("https://staging.datahive.example/api", "k", "spec", fail_reset=True)
+    res2 = by_gate(datahive.run(
+        make_args(base="https://staging.datahive.example/api", serve=3, reset_after=True),
+        client_factory=lambda b, k, m: c2,
+    ))
+    assert c2.was_reset is True
+    assert res2["datahive_fetch_time"].status is GateStatus.FAILED
+    assert "502" in res2["datahive_fetch_time"].summary
+    assert "500" in res2["datahive_fetch_time"].summary
+    assert res2["datahive_fetch_time"].details["error"] == "HTTP 502"
+    assert res2["datahive_fetch_time"].details["reset_error"] == "HTTP 500"
