@@ -31,14 +31,14 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     s = config.settings()
     deps = real_deps(s)
-    last_reap = 0.0
+    last_reap: float | None = None
     while True:
         try:
             batch_limit = None if args.once else DRAIN_BATCH_LIMIT
             with connect(s.require_database(), autocommit=True) as conn:
                 done = drain(conn, deps, s, limit=batch_limit)
                 revealed = sweep_reveals(conn, s)
-                if time.monotonic() - last_reap > 3600 or args.once:
+                if last_reap is None or time.monotonic() - last_reap > 3600 or args.once:
                     reap(conn, lambda key: s3.delete_object(s, key))
                     last_reap = time.monotonic()
             for sid, state in done:
