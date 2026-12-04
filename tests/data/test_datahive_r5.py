@@ -228,13 +228,28 @@ class _FakeDB:
             self.seen.add(params[0])
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
-            self.draws[params[0]]["volume_state"] = "uploaded"
+            if len(params) == 3:
+                self.draws[params[2]]["volume_state"] = "uploaded"
+                self.draws[params[2]]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[params[2]]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+            else:
+                self.draws[params[0]]["volume_state"] = "uploaded"
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'deleted'"):
             self.draws[params[0]]["volume_state"] = "deleted"
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'failed'"):
-            self.draws[params[0]]["volume_state"] = "failed"
+            did = params[-1]
+            self.draws[did]["volume_state"] = "failed"
+            if "feedback_invalid_json" in q:
+                if len(params) == 3:
+                    self.draws[did]["eligible_labels"] = []
+                    self.draws[did]["skipped_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                    self.draws[did]["feedback_status"] = "unused"
+                    self.draws[did]["feedback_invalid_json"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+                elif len(params) == 4 and params[0]:
+                    self.draws[did]["feedback_status"] = "unused"
+                    self.draws[did]["feedback_invalid_json"] = params[2].obj if hasattr(params[2], "obj") else params[2]
             return _FakeCur([])
         if q.startswith("SELECT volume_name FROM round_data_draws"):
             row = self.draws.get(params[0])
@@ -622,3 +637,137 @@ def test_round_volume_cleanup_deletes_volume_even_when_db_update_fails(tmp_path:
         # delete_volume ran BEFORE the failing DB update and purged the uploaded volume.
         assert order == ["delete_volume", "db_failed_update"]
         assert list((tmp_path / "vols").iterdir()) == []
+
+
+def test_decode_strip_rejects_decompression_bomb_warning(monkeypatch):
+    import warnings
+    from PIL import Image
+
+    raw_png = _make_16bit_png(np.full((16, 16), 99, dtype=np.uint16))
+
+    def _warn_open(*_a, **_kw):
+        warnings.warn("Image size exceeds limit", Image.DecompressionBombWarning)
+        raise AssertionError("warning should have been turned into an error")
+
+    monkeypatch.setattr("data.adapter.Image.open", _warn_open)
+    with pytest.raises(adapter.InvalidImageError, match="cannot decode PNG"):
+        adapter.decode_strip_uint16(raw_png)
+
+
+def test_datahive_client_enforces_https_on_base_and_presigned_hops(monkeypatch):
+    import requests as req_lib
+
+    with pytest.raises(ValueError, match="https://"):
+        DataHiveClient("http://api.datahive.example/api", "secret-key")
+
+    client = DataHiveClient("https://api.datahive.example/api", "secret-key", max_retries=0)
+    monkeypatch.setattr(
+        client,
+        "get_file_url",
+        lambda _fname: {"url": "http://storage.datahive.example/img.png", "sha256": None},
+    )
+    with pytest.raises(ValueError, match="https://"):
+        client.download_image("img.png")
+
+    # HTTPS presigned URL redirecting to HTTP is also rejected before following.
+    class _RedirectResp:
+        status_code = 302
+        headers = {"Location": "http://storage.datahive.example/downgraded.png"}
+        text = ""
+        content = b""
+
+    monkeypatch.setattr(
+        client,
+        "get_file_url",
+        lambda _fname: {"url": "https://storage.datahive.example/img.png", "sha256": None},
+    )
+    monkeypatch.setattr(req_lib, "get", lambda _url, **_kw: _RedirectResp())
+    with pytest.raises(ValueError, match="https://"):
+        client.download_image("img.png")
+
+
+def test_datahive_client_rejects_conflicting_listing_and_url_sha256(monkeypatch):
+    client = DataHiveClient("https://api.datahive.example/api", "secret-key", max_retries=0)
+    monkeypatch.setattr(
+        client,
+        "get_file_url",
+        lambda _fname: {"url": "https://storage.datahive.example/img.png", "sha256": "b" * 64},
+    )
+    with pytest.raises(ChecksumMismatchError, match="conflicts with listing sha256"):
+        client.download_image("img.png", expected_sha256="a" * 64)
+
+
+def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedback(tmp_path: Path):
+    # 4 images: 2 TB positives + 2 negatives; min_positives=2 -> if 1 TB positive fails download,
+    # TB drops to 1 positive (< 2) and must move from eligible_labels to skipped_labels!
+    recs = [
+        standin.StandInRecord("pos0.png", _make_16bit_png(np.full((16, 16), 10, dtype=np.uint16)), [{"condition": "tuberculosis", "certainty": "definite"}]),
+        standin.StandInRecord("pos1.png", _make_16bit_png(np.full((16, 16), 20, dtype=np.uint16)), [{"condition": "tuberculosis", "certainty": "definite"}]),
+        standin.StandInRecord("neg0.png", _make_16bit_png(np.full((16, 16), 30, dtype=np.uint16)), [{"condition": "normal", "certainty": "definite"}]),
+        standin.StandInRecord("neg1.png", _make_16bit_png(np.full((16, 16), 40, dtype=np.uint16)), [{"condition": "normal", "certainty": "definite"}]),
+    ]
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 4, "min_positives_per_label": 2, "min_negatives_per_label": 1},
+    }
+
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols1")
+
+        class _DropOnePos(DataHiveClient):
+            def clone(self):
+                return _DropOnePos(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+            def download_image(self, filename: str, *, expected_sha256: str | None = None):
+                if filename == "pos0.png":
+                    raise DataHiveError(500, "corrupt upstream")
+                return super().download_image(filename, expected_sha256=expected_sha256)
+
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            _DropOnePos(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=1,
+            seed_block_hash="0xaaaa",
+            scratch_root=tmp_path / "scratch1",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prepared.eligible_labels == ()
+        assert prepared.skipped_labels == ("tuberculosis",)
+        assert db.draws[prepared.draw_id]["eligible_labels"] == []
+        assert db.draws[prepared.draw_id]["skipped_labels"] == ["tuberculosis"]
+
+        # When ALL images fail download/decode, invalid_files are persisted on round_data_draws for retry!
+        store.reset()
+        db2 = _FakeDB()
+        backend2 = round_volume.LocalDirVolumeBackend(tmp_path / "vols2")
+
+        class _DropAll(DataHiveClient):
+            def clone(self):
+                return _DropAll(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+            def download_image(self, filename: str, *, expected_sha256: str | None = None):
+                raise DataHiveError(500, "broken png")
+
+        with pytest.raises(RuntimeError, match="downloaded images were invalid"):
+            round_volume.prepare_and_upload_round_volume(
+                db2,
+                _DropAll(base_url, "k", mode="spec", max_retries=0),
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=2,
+                seed_block=2,
+                seed_block_hash="0xbbbb",
+                scratch_root=tmp_path / "scratch2",
+                hmac_secret="sec",
+                volume_backend=backend2,
+            )
+        assert db2.draws[1]["volume_state"] == "failed"
+        assert db2.draws[1]["feedback_status"] == "unused"
+        assert len(db2.draws[1]["feedback_invalid_json"]) == 4

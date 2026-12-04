@@ -359,6 +359,9 @@ def _worker_main(argv: list[str]) -> int:
         if not isinstance(cmd, dict) or cmd.get("cmd") != "load":
             return 1
 
+        # Probe CUDA device info before importing untrusted solution code so miner code
+        # cannot monkeypatch torch.cuda.get_device_name before observed_gpu is recorded.
+        device, observed_gpu = _device_info()
         t0 = time.monotonic()
         try:
             cls = import_solution(Path(args.solution))
@@ -372,7 +375,6 @@ def _worker_main(argv: list[str]) -> int:
             _ipc_send(res_fd, {"event": "error", "code": R.INIT_FAILED, "detail": traceback.format_exc()})
             return 1
         t_import = time.monotonic() - t0
-        device, observed_gpu = _device_info()
         try:
             model.load_model(Path(args.weights), device)
         except BaseException:

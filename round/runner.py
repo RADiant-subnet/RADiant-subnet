@@ -124,7 +124,7 @@ def _deliver_pending_feedback(conn, client: DataHiveClient, draw_id: int) -> int
     """Send a persisted pending feedback report to DataHive and mark it sent only upon acceptance."""
     row = conn.execute(
         """
-        SELECT feedback_status, feedback_invalid_json
+        SELECT feedback_status, feedback_invalid_json, volume_state
         FROM round_data_draws
         WHERE id = %s AND feedback_status IS NOT NULL AND feedback_sent_at IS NULL
         """,
@@ -132,16 +132,35 @@ def _deliver_pending_feedback(conn, client: DataHiveClient, draw_id: int) -> int
     ).fetchone()
     if row is None:
         return 0
+    # Do not report feedback while the draw is still downloading/staging: item rows and
+    # invalid_files are not finalized yet, so sending early would report an empty payload.
+    if row.get("volume_state") == "pending":
+        return 0
     fb_status = str(row["feedback_status"])
     invalid_files = list(row["feedback_invalid_json"] or [])
+    item_rows = conn.execute(
+        "SELECT filename FROM round_data_items WHERE draw_id = %s ORDER BY item_index",
+        (draw_id,),
+    ).fetchall()
+    if not item_rows and not invalid_files:
+        # Never treat an empty report as a remote acknowledgment.
+        return 0
     resp = round_volume.report_round_feedback(
         conn, client, draw_id, status=fb_status, invalid_files=invalid_files
     )
+    accepted = int(resp.get("accepted", 0))
+    if accepted <= 0:
+        logger.warning(
+            "DataHive feedback returned accepted=%d for non-empty draw_id=%d; keeping pending for retry",
+            accepted,
+            draw_id,
+        )
+        return 0
     conn.execute(
         "UPDATE round_data_draws SET feedback_sent_at = now() WHERE id = %s AND feedback_sent_at IS NULL",
         (draw_id,),
     )
-    return int(resp.get("accepted", 0))
+    return accepted
 
 
 def retry_pending_feedback(conn, client: DataHiveClient) -> int:
@@ -150,7 +169,9 @@ def retry_pending_feedback(conn, client: DataHiveClient) -> int:
         """
         SELECT id
         FROM round_data_draws
-        WHERE feedback_status IS NOT NULL AND feedback_sent_at IS NULL
+        WHERE feedback_status IS NOT NULL
+          AND feedback_sent_at IS NULL
+          AND volume_state <> 'pending'
         ORDER BY id ASC
         """
     ).fetchall()
@@ -158,11 +179,37 @@ def retry_pending_feedback(conn, client: DataHiveClient) -> int:
     for r in rows:
         did = int(r["id"])
         try:
-            _deliver_pending_feedback(conn, client, did)
-            delivered += 1
+            if _deliver_pending_feedback(conn, client, did) > 0:
+                delivered += 1
         except Exception:
             logger.warning("retry DataHive feedback failed for draw_id=%d; will retry later", did, exc_info=True)
     return delivered
+
+
+def _write_entry_fenced(
+    conn,
+    *,
+    round_id: int,
+    draw_id: int,
+    invalid_files: tuple[dict[str, str], ...],
+    update_sql: str,
+    params: tuple[Any, ...],
+) -> None:
+    """Update a round_entries row only while the owning round is still running (fenced against reaping)."""
+    fenced = False
+    with conn.transaction():
+        live = conn.execute(
+            "SELECT 1 FROM rounds WHERE id = %s AND status = 'running' FOR SHARE",
+            (round_id,),
+        ).fetchone()
+        if live is None:
+            fenced = True
+        else:
+            conn.execute(update_sql, params)
+    if fenced:
+        with conn.transaction():
+            _record_pending_feedback(conn, draw_id, status="unused", invalid_files=invalid_files)
+        raise RoundFencedError(f"round {round_id} is no longer running after entry evaluation")
 
 
 def execute_round(
@@ -342,13 +389,17 @@ def execute_round(
             )
 
             if outcome.status == "infra_failed":
-                conn.execute(
-                    """
+                _write_entry_fenced(
+                    conn,
+                    round_id=created.round_id,
+                    draw_id=prepared.draw_id,
+                    invalid_files=prepared.invalid_files,
+                    update_sql="""
                     UPDATE round_entries
                     SET status = 'infra_failed', reason_code = %s, gpu_observed = %s, completed_at = now()
                     WHERE id = %s
                     """,
-                    (outcome.reason_code, outcome.gpu_observed, er["id"]),
+                    params=(outcome.reason_code, outcome.gpu_observed, er["id"]),
                 )
                 metrics_list.append(
                     EntryMetrics(
@@ -366,8 +417,12 @@ def execute_round(
                 continue
 
             if outcome.status != "scored":
-                conn.execute(
-                    """
+                _write_entry_fenced(
+                    conn,
+                    round_id=created.round_id,
+                    draw_id=prepared.draw_id,
+                    invalid_files=prepared.invalid_files,
+                    update_sql="""
                     UPDATE round_entries
                     SET status = 'failed', reason_code = %s, gpu_observed = %s,
                         host_load_s = %s, host_eval_s = %s, sandbox_wall_s = %s, cost_usd = %s,
@@ -375,7 +430,7 @@ def execute_round(
                         completed_at = now()
                     WHERE id = %s
                     """,
-                    (
+                    params=(
                         outcome.reason_code,
                         outcome.gpu_observed,
                         outcome.host_load_s,
@@ -419,8 +474,12 @@ def execute_round(
                 else:
                     evidence_preds[oid] = None
 
-            conn.execute(
-                """
+            _write_entry_fenced(
+                conn,
+                round_id=created.round_id,
+                draw_id=prepared.draw_id,
+                invalid_files=prepared.invalid_files,
+                update_sql="""
                 UPDATE round_entries
                 SET status = 'scored', reason_code = NULL, gpu_observed = %s,
                     host_load_s = %s, host_eval_s = %s, sandbox_wall_s = %s, cost_usd = %s,
@@ -428,7 +487,7 @@ def execute_round(
                     predictions_json = %s, completed_at = now()
                 WHERE id = %s
                 """,
-                (
+                params=(
                     outcome.gpu_observed,
                     outcome.host_load_s,
                     outcome.host_eval_s,

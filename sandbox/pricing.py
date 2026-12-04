@@ -1,9 +1,9 @@
 """Locked Modal GPU/CPU pricing for deterministic round cost accounting.
 
-Cost uses the GPU actually observed inside the sandbox (normalised from
-``torch.cuda.get_device_name(0)``) whenever available, falling back to the
-requested Modal GPU tier. Rates are locked in code so every rerun reproduces
-the exact same cost score.
+Cost is computed from the host-requested Modal GPU tier (matching actual Modal
+billing and preventing sandbox code from spoofing a cheaper GPU tier). The
+sandbox-reported ``observed_gpu`` is normalized and recorded for reporting only.
+Rates are locked in code so every rerun reproduces the exact same cost score.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def normalize_observed_gpu(observed_name: str | None, fallback_gpu: str) -> str:
 
 
 def compute_cost_usd(gpu_tier: str, wall_s: float, *, cpus: float = 0.0) -> float:
-    """Compute locked USD cost for a round entry from external wall time and observed hardware."""
+    """Compute locked USD cost for a round entry from external wall time and host-requested GPU tier."""
     if wall_s <= 0:
         return 0.0
     gpu_rate = LOCKED_GPU_USD_PER_S.get(gpu_tier)

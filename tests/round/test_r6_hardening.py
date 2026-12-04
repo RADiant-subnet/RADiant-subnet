@@ -364,10 +364,10 @@ class _FakeRoundDB:
         if "SELECT id FROM round_data_draws WHERE campaign_id = %s AND round_ordinal = %s" in q:
             rows = [d for d in self.draws.values() if d["campaign_id"] == params[0] and d["round_ordinal"] == params[1]]
             return _FakeCur([{"id": rows[0]["id"]}] if rows else [])
-        if "SELECT d.id FROM round_data_draws d WHERE d.volume_state = 'uploaded'" in q:
+        if "SELECT d.id FROM round_data_draws d WHERE d.volume_state IN ('pending', 'uploaded', 'failed')" in q:
             out = []
             for d in sorted(self.draws.values(), key=lambda x: x["id"]):
-                if d["volume_state"] != "uploaded":
+                if d["volume_state"] not in ("pending", "uploaded", "failed") or d.get("torn_down_at") is not None:
                     continue
                 live = any(
                     r["campaign_id"] == d["campaign_id"]
@@ -391,7 +391,7 @@ class _FakeRoundDB:
                 d["feedback_invalid_json"] = params[1].obj if hasattr(params[1], "obj") else params[1]
                 return _FakeCur([], rowcount=1)
             return _FakeCur([], rowcount=0)
-        if "SELECT feedback_status, feedback_invalid_json FROM round_data_draws WHERE id = %s" in q:
+        if "SELECT feedback_status, feedback_invalid_json, volume_state FROM round_data_draws WHERE id = %s" in q:
             d = self.draws.get(int(params[0]))
             if d and d.get("feedback_status") is not None and d.get("feedback_sent_at") is None:
                 return _FakeCur([d])
@@ -400,7 +400,9 @@ class _FakeRoundDB:
             rows = [
                 {"id": d["id"]}
                 for d in sorted(self.draws.values(), key=lambda x: x["id"])
-                if d.get("feedback_status") is not None and d.get("feedback_sent_at") is None
+                if d.get("feedback_status") is not None
+                and d.get("feedback_sent_at") is None
+                and d.get("volume_state") != "pending"
             ]
             return _FakeCur(rows)
         if q.startswith("UPDATE round_data_draws SET feedback_sent_at = now()"):
@@ -416,7 +418,11 @@ class _FakeRoundDB:
             d = self.draws.get(int(params[0]))
             if d:
                 d["volume_state"] = "deleted"
+                d["torn_down_at"] = datetime.now(timezone.utc)
             return _FakeCur([], rowcount=1)
+        if q == "SELECT 1 FROM rounds WHERE id = %s AND status = 'running' FOR SHARE":
+            r = self.rounds.get(int(params[0]))
+            return _FakeCur([{"?column?": 1}] if (r and r["status"] == "running") else [])
         if q.startswith("UPDATE rounds SET draw_id = %s"):
             if self.fail_attach_once:
                 self.fail_attach_once = False
@@ -773,3 +779,120 @@ def test_execute_round_persists_feedback_and_retries_after_transient_post_failur
     }
     # Second sweep is a no-op.
     assert retry_pending_feedback(db, client) == 0  # type: ignore[arg-type]
+
+
+def test_seed_campaign_leader_rejected_while_round_running() -> None:
+    db = _FakeRoundDB()
+    db.submissions[10] = {"id": 10, "campaign_id": "cxr-01", "hotkey": "5HK10", "state": "queued", "infra_failures": 0}
+    db.rounds[1] = {"id": 1, "campaign_id": "cxr-01", "round_ordinal": 1, "draw_id": None, "status": "running", "heartbeat_at": db.t0}
+
+    with pytest.raises(ValueError, match="while round 1 is running"):
+        seed_campaign_leader(db, campaign_id="cxr-01", submission_id=10, hotkey="5HK10", won_at_block=100)
+    assert db.submissions[10]["state"] == "queued"
+    assert db.leader_history == []
+
+
+def test_reap_stale_rounds_cleans_abandoned_pending_and_failed_draws() -> None:
+    db = _FakeRoundDB()
+    db.rounds[1] = {"id": 1, "campaign_id": "cxr-01", "round_ordinal": 1, "draw_id": 11, "status": "void", "heartbeat_at": db.t0}
+    db.rounds[2] = {"id": 2, "campaign_id": "cxr-01", "round_ordinal": 2, "draw_id": 12, "status": "void", "heartbeat_at": db.t0}
+    db.draws[11] = {"id": 11, "campaign_id": "cxr-01", "round_ordinal": 1, "volume_name": "v-11", "volume_state": "pending", "torn_down_at": None}
+    db.draws[12] = {"id": 12, "campaign_id": "cxr-01", "round_ordinal": 2, "volume_name": "v-12", "volume_state": "failed", "torn_down_at": None}
+
+    torn: list[int] = []
+    reap_stale_rounds(db, now=db.t0 + timedelta(hours=2), teardown_draw_fn=lambda _c, did: torn.append(did))
+    assert torn == [11, 12]
+
+
+def test_retry_pending_feedback_skips_pending_draw_and_unacknowledged_empty() -> None:
+    db = _FakeRoundDB()
+    # Draw still downloading (volume_state='pending') -> must NOT be marked sent!
+    db.draws[70] = {
+        "id": 70, "campaign_id": "cxr-01", "round_ordinal": 1, "volume_name": "v-70",
+        "volume_state": "pending", "feedback_status": "unused", "feedback_invalid_json": [], "feedback_sent_at": None,
+    }
+    # Finalized draw whose remote POST returns accepted=0 -> must NOT be marked sent!
+    db.draws[71] = {
+        "id": 71, "campaign_id": "cxr-01", "round_ordinal": 2, "volume_name": "v-71",
+        "volume_state": "failed", "feedback_status": "unused",
+        "feedback_invalid_json": [{"filename": "bad.png", "status": "invalid", "reason": "corrupt"}],
+        "feedback_sent_at": None,
+    }
+
+    class _ZeroClient:
+        calls = 0
+
+        def post_feedback(self, _payload):
+            self.calls += 1
+            return {"accepted": 0}
+
+    cli = _ZeroClient()
+    assert retry_pending_feedback(db, cli) == 0  # type: ignore[arg-type]
+    assert cli.calls == 1  # only draw 71 was attempted; draw 70 was skipped
+    assert db.draws[70]["feedback_sent_at"] is None
+    assert db.draws[71]["feedback_sent_at"] is None
+
+
+def test_execute_round_fences_entry_write_when_voided_mid_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, backend, created, prepared = _setup_round_db_and_prep(tmp_path)
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    def _eval_and_void_mid_run(**_kw) -> SandboxEvalOutcome:
+        # Simulate stale-round reaper voiding the round while the sandbox was running.
+        db.rounds[created.round_id]["status"] = "void"
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=1.0, host_eval_s=1.0, sandbox_wall_s=2.0, cost_usd=0.001,
+            predictions={
+                "00000000000000000000000000000001": {"tuberculosis": 0.9},
+                "00000000000000000000000000000002": {"tuberculosis": 0.1},
+            },
+            failed_items=0,
+        )
+
+    with pytest.raises(RoundFencedError, match="after entry evaluation"):
+        execute_round(
+            db, created, client=object(), scratch_root=tmp_path,  # type: ignore[arg-type]
+            hmac_secret="h", shuffle_secret="s", volume_backend=backend, eval_entry_fn=_eval_and_void_mid_run,
+        )
+    # The voided round's entry MUST NOT have been overwritten with status='scored'!
+    assert db.round_entries[1]["status"] == "running"
+
+
+def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _stdout(tok: str):
+        yield f"{tok} {STARTED_MARKER}\n"
+        yield f"{tok} {LOADED_MARKER}\n"
+        payload = json.dumps({
+            "status": "completed",
+            "observed_gpu": "T4",
+            "predictions": {"tok1": {"tuberculosis": 0.9}},
+            "failed_items": 0,
+        })
+        yield f"{tok} {RESULT_PREFIX}{payload}\n"
+
+    for rc, expected_reason in ((1, R.EVAL_CRASH), (None, R.SANDBOX_FAILED)):
+        fac = _FakeModalFactory(_stdout)
+        mod = fac.build_module()
+        orig_create = mod.Sandbox.create
+
+        def _create_with_rc(*cmd, _orig=orig_create, _rc=rc, **kw):
+            sb = _orig(*cmd, **kw)
+            sb.returncode = _rc
+            return sb
+
+        mod.Sandbox.create = staticmethod(_create_with_rc)  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "modal", mod)
+        outcome = run_round_entry(
+            image_id="im-test",
+            volume_name="vol-test",
+            gpu="T4",
+            cpus=4,
+            batch_size=16,
+            manifest=TEST_MANIFEST,
+            total_megapixels=4.0,
+            order_seed="seed",
+            gpu_wait_s=5.0,
+        )
+        assert outcome.status == "failed"
+        assert outcome.reason_code == expected_reason

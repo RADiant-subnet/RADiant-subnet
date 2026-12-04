@@ -11,6 +11,7 @@ Never import or instantiate this module inside a Modal miner sandbox.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,6 +19,30 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import requests
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_url(url: str, *, label: str = "URL", allow_loopback_http: bool = True) -> None:
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return
+    if scheme == "http" and allow_loopback_http and host and _is_loopback_host(host):
+        return
+    raise ValueError(
+        f"{label} must use https://"
+        + (" (http:// is allowed only for loopback)" if allow_loopback_http else "")
+        + f": {url!r}"
+    )
 
 
 class DataHiveError(RuntimeError):
@@ -68,7 +93,10 @@ class DataHiveClient:
             raise ValueError("DataHive base_url is required")
         if mode not in ("spec", "demo"):
             raise ValueError(f"mode must be 'spec' or 'demo', got {mode!r}")
-        self.base_url = base_url.rstrip("/")
+        cleaned_base = base_url.rstrip("/")
+        _validate_url(cleaned_base, label="DataHive base_url", allow_loopback_http=True)
+        self.base_url = cleaned_base
+        self._allow_loopback_http = urlsplit(cleaned_base).scheme.lower() == "http"
         self.api_key = api_key
         self.mode = mode
         self.timeout_s = timeout_s
@@ -206,6 +234,25 @@ class DataHiveClient:
             raise NotImplementedError("demo mode serves PNG bytes directly on GET /files/{filename}")
         return self._request("GET", f"/files/{filename}/url").json()
 
+    def _fetch_presigned(self, url: str, *, max_redirects: int = 5) -> requests.Response:
+        """Fetch a presigned image URL without x-api-key, enforcing HTTPS on every hop."""
+        cur_url = url
+        for _hop in range(max_redirects + 1):
+            _validate_url(
+                cur_url,
+                label="presigned download URL",
+                allow_loopback_http=self._allow_loopback_http,
+            )
+            r = requests.get(cur_url, timeout=self.timeout_s, allow_redirects=False)
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = r.headers.get("Location")
+                if not loc:
+                    raise DataHiveError(r.status_code, "presigned download redirect without Location")
+                cur_url = urljoin(cur_url, loc)
+                continue
+            return r
+        raise DataHiveError(310, "too many redirects downloading presigned image")
+
     def download_image(self, filename: str, *, expected_sha256: str | None = None) -> DownloadedImage:
         """Download raw PNG bytes and verify SHA-256 when known."""
         self.last_download_attempts = 0
@@ -240,12 +287,17 @@ class DataHiveClient:
                     continue
                 raise
             link_s += time.monotonic() - t0
-            exp = link.get("sha256") or expected_sha256
+            url_sha = link.get("sha256") or None
+            if expected_sha256 and url_sha and url_sha != expected_sha256:
+                raise ChecksumMismatchError(
+                    f"{filename}: URL sha256 {url_sha} conflicts with listing sha256 {expected_sha256}"
+                )
+            exp = expected_sha256 or url_sha
             url = link["url"]
             t1 = time.monotonic()
             try:
                 # Presigned download links must be fetched without x-api-key (spec p. 3).
-                r = requests.get(url, timeout=self.timeout_s)
+                r = self._fetch_presigned(url)
             except requests.RequestException:
                 dl_s += time.monotonic() - t1
                 if attempt < self.max_retries and (time.monotonic() - t_start) < retry_window_s:

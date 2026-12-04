@@ -55,6 +55,7 @@ else
   docker run -d --rm --name "$PG_CONTAINER" -e POSTGRES_PASSWORD=gate -p "127.0.0.1:${PORT}:5432" postgres:17.12-alpine >/dev/null
   for i in $(seq 1 40); do docker exec "$PG_CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break; sleep 0.5; done
   sleep 1
+  unset NEON_OWNER_DIRECT_URL NEON_OWNER_POOLED_URL NEON_WEIGHTS_DATABASE_URL NEON_WORKER_DATABASE_URL NEON_API_DATABASE_URL NEON_WATCHER_DATABASE_URL NEON_ROUND_WORKER_DATABASE_URL NEON_READONLY_DATABASE_URL
   export RADIANT_DATABASE_URL="postgresql://postgres:gate@127.0.0.1:${PORT}/postgres"
   export RADIANT_DB_READONLY_PASSWORD=gate-ro
   uv run --extra validator python -m db.migrate

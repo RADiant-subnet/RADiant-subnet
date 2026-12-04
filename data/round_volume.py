@@ -341,8 +341,31 @@ def prepare_and_upload_round_volume(
                 })
 
         if not valid_items:
-            conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
+            conn.execute(
+                """
+                UPDATE round_data_draws
+                SET volume_state = 'failed',
+                    eligible_labels = '[]'::jsonb,
+                    skipped_labels = %s,
+                    feedback_status = CASE WHEN feedback_sent_at IS NULL THEN 'unused' ELSE feedback_status END,
+                    feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL THEN %s ELSE feedback_invalid_json END
+                WHERE id = %s
+                """,
+                (Json(list(labels)), Json(invalid_files), draw_id),
+            )
             raise RuntimeError(f"all {len(selection.candidates)} downloaded images were invalid for draw {draw_id}")
+
+        # Recompute per-label eligibility from the successfully staged items so download,
+        # duplicate, or decode rejections cannot drop a label below its quota silently.
+        eligible_labels: list[str] = []
+        skipped_labels: list[str] = []
+        for lbl in labels:
+            pos_cnt = sum(1 for it in valid_items if int(it["labels"].get(lbl, 0)) == 1)
+            neg_cnt = len(valid_items) - pos_cnt
+            if pos_cnt >= min_pos and neg_cnt >= min_neg:
+                eligible_labels.append(lbl)
+            else:
+                skipped_labels.append(lbl)
 
         # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
         expected_tokens = {it["volume_token"] for it in valid_items}
@@ -385,7 +408,16 @@ def prepare_and_upload_round_volume(
                 (it["image_sha256"], it["filename"], draw_id),
             )
 
-        conn.execute("UPDATE round_data_draws SET volume_state = 'uploaded' WHERE id = %s", (draw_id,))
+        conn.execute(
+            """
+            UPDATE round_data_draws
+            SET volume_state = 'uploaded',
+                eligible_labels = %s,
+                skipped_labels = %s
+            WHERE id = %s
+            """,
+            (Json(eligible_labels), Json(skipped_labels), draw_id),
+        )
 
         return PreparedRoundData(
             draw_id=draw_id,
@@ -397,8 +429,8 @@ def prepare_and_upload_round_volume(
             volume_files=tuple(remote_listing),
             item_count=len(valid_items),
             invalid_files=tuple(invalid_files),
-            eligible_labels=selection.eligible_labels,
-            skipped_labels=selection.skipped_labels,
+            eligible_labels=tuple(eligible_labels),
+            skipped_labels=tuple(skipped_labels),
             scratch_dir=round_scratch,
         )
     except Exception:
@@ -407,7 +439,16 @@ def prepare_and_upload_round_volume(
         except Exception:
             logger.exception("failed to delete round volume %s", volume_name)
         try:
-            conn.execute("UPDATE round_data_draws SET volume_state = 'failed' WHERE id = %s", (draw_id,))
+            conn.execute(
+                """
+                UPDATE round_data_draws
+                SET volume_state = 'failed',
+                    feedback_status = CASE WHEN feedback_sent_at IS NULL AND %s THEN 'unused' ELSE feedback_status END,
+                    feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
+                WHERE id = %s
+                """,
+                (bool(invalid_files), bool(invalid_files), Json(invalid_files), draw_id),
+            )
         except Exception:
             logger.exception("failed to mark draw %s failed", draw_id)
         raise

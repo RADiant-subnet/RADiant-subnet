@@ -696,8 +696,18 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
     if opts.static_only:
         return {"status": "static_passed", "sha256": report.sha256, "code_sha256": report.code_sha256}
 
-    weights_dir, weights = fetch_weights(report.env, manifest["limits"]["max_weights_mb"], opts.cache_dir / "hf",
-                                         manifest["gates"].get("weights_formats", ["safetensors"]))
+    hf_cache = opts.cache_dir / "hf"
+    cached_target = hf_cache / report.env["HF_REPO_ID"].replace("/", "--") / report.env["HF_REVISION"]
+    had_cached_target = cached_target.exists()
+    formats = manifest["gates"].get("weights_formats", ["safetensors"])
+    try:
+        weights_dir, weights = fetch_weights(report.env, manifest["limits"]["max_weights_mb"], hf_cache, formats)
+    except R.SolutionRejected as exc:
+        if had_cached_target and exc.code == R.HF_WEIGHTS_FORMAT and "does not match pinned revision" in exc.detail:
+            shutil.rmtree(cached_target, ignore_errors=True)
+            weights_dir, weights = fetch_weights(report.env, manifest["limits"]["max_weights_mb"], hf_cache, formats)
+        else:
+            raise
     log("weights", f"{weights['repo']}@{weights['revision'][:12]}: {weights['files']} files, "
                    f"{weights['bytes'] / 1e6:.1f} MB, hashes match")
 

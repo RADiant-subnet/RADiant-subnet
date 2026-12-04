@@ -58,6 +58,12 @@ def seed_campaign_leader(
 ) -> dict[str, Any]:
     """Seat an optional initial seed leader on a campaign (emission share burns until overtaken)."""
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (ROUND_LOCK_KEY,))
+    running = conn.execute(
+        "SELECT id FROM rounds WHERE campaign_id = %s AND status = 'running' LIMIT 1",
+        (campaign_id,),
+    ).fetchone()
+    if running is not None:
+        raise ValueError(f"cannot seed leader for {campaign_id!r} while round {running['id']} is running")
     sub = conn.execute(
         "SELECT id, campaign_id, state FROM submissions WHERE id = %s FOR UPDATE",
         (submission_id,),
@@ -166,14 +172,15 @@ def reap_stale_rounds(
                 logger.exception("failed to tear down Modal Volume for stale round %d draw_id=%d", rid, draw_id)
         voided.append(rid)
 
-    # Also clean up any uploaded draw volumes whose round is no longer running (e.g., lost connection
-    # after upload before draw_id was attached or after a previous teardown error).
+    # Also clean up any non-deleted draw volumes (pending, uploaded, or failed) whose round is no
+    # longer running (e.g., crash mid-upload, lost connection before draw_id attach, or prior delete error).
     if teardown_draw_fn is not None:
         orphans = conn.execute(
             """
             SELECT d.id
             FROM round_data_draws d
-            WHERE d.volume_state = 'uploaded'
+            WHERE d.volume_state IN ('pending', 'uploaded', 'failed')
+              AND d.torn_down_at IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM rounds r
                   WHERE r.campaign_id = d.campaign_id

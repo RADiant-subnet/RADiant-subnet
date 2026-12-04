@@ -375,6 +375,8 @@ def g7_build(conn, run: Run, deps: Deps, weights_dir: Path) -> str:
 
 
 def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> None:
+    if run.sub.get("qualification"):
+        return
     sink: list[str] = []
     try:
         result = deps.qualify(image_id, descriptor, run.campaign["manifest"], sink)

@@ -854,3 +854,100 @@ def test_sweep_reveals_verifies_hf_revision_before_making_public(monkeypatch: py
     )
     assert published == []
     assert flipped == []  # Revision mismatch caught BEFORE flipping repo to public!
+
+
+def test_hf_make_public_rejects_extra_branches_or_tags_before_flip(monkeypatch: pytest.MonkeyPatch) -> None:
+    flipped: list[tuple[str, bool]] = []
+    rev = "a" * 40
+
+    class _FakeHfApi:
+        branches = [types.SimpleNamespace(name="main", target_commit=rev)]
+        tags: list[Any] = []
+
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def model_info(self, repo_id: str, revision: str | None = None):
+            assert revision is None, "must verify default branch HEAD, not revision=rev"
+            return types.SimpleNamespace(private=False, sha=rev)
+
+        def list_repo_refs(self, repo_id: str, repo_type: str = "model"):
+            return types.SimpleNamespace(branches=self.branches, tags=self.tags, converts=[])
+
+        def update_repo_settings(self, repo_id: str, private: bool, repo_type: str) -> None:
+            flipped.append((repo_id, private))
+
+    fake_mod = types.ModuleType("huggingface_hub")
+    fake_mod.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+
+    # Extra branch -> refused BEFORE flipping visibility.
+    _FakeHfApi.branches = [
+        types.SimpleNamespace(name="main", target_commit=rev),
+        types.SimpleNamespace(name="sneaky", target_commit="b" * 40),
+    ]
+    with pytest.raises(RuntimeError, match="only the 'main' branch"):
+        make_public("radiant-bittensor/rad-test", token="hf_tok", expected_revision=rev)
+    assert flipped == []
+
+    # Unexpected tag -> refused BEFORE flipping visibility.
+    _FakeHfApi.branches = [types.SimpleNamespace(name="main", target_commit=rev)]
+    _FakeHfApi.tags = [types.SimpleNamespace(name="v1", target_commit="c" * 40)]
+    with pytest.raises(RuntimeError, match="unexpected tags"):
+        make_public("radiant-bittensor/rad-test", token="hf_tok", expected_revision=rev)
+    assert flipped == []
+
+    # Clean single main branch at rev -> allowed.
+    _FakeHfApi.tags = []
+    out = make_public("radiant-bittensor/rad-test", token="hf_tok", expected_revision=rev)
+    assert out["private"] is False and out["sha"] == rev
+    assert flipped == [("radiant-bittensor/rad-test", False)]
+
+
+def test_weights_loop_does_not_resubmit_on_chain_after_db_status_write_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from weights import loop as wloop
+
+    chain_calls: list[int] = []
+    db_sync_calls: list[tuple[int, str]] = []
+
+    class _FakeSettings:
+        poll_interval_s = 1
+        weights_interval_blocks = 100
+        burn_uid = 0
+
+    monkeypatch.setattr(wloop.config, "settings", lambda: _FakeSettings())
+    blocks = iter([1000, 1005])
+    monkeypatch.setattr(wloop, "_current_block", lambda _s: next(blocks))
+
+    def _fake_run_once(_s, *, block_override: int | None = None, dry_run: bool = False):
+        chain_calls.append(int(block_override or 0))
+        return {
+            "weight_set_id": 77,
+            "block_number": block_override,
+            "weights": {"0": 1.0},
+            "set_on_chain": True,
+            "tx_hash": "0xaccepted",
+            "db_sync_pending": True,
+        }
+
+    def _fake_mark(_s, ws_id: int, tx_hash: str) -> None:
+        db_sync_calls.append((ws_id, tx_hash))
+
+    monkeypatch.setattr(wloop, "run_once", _fake_run_once)
+    monkeypatch.setattr(wloop, "_mark_weight_set_on_chain", _fake_mark)
+
+    sleeps = {"n": 0}
+
+    def _stop_after_second(_sec: float) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] >= 2:
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(wloop.time, "sleep", _stop_after_second)
+
+    with pytest.raises(KeyboardInterrupt):
+        wloop.main([])
+
+    # Chain was called ONCE at block 1000; tick 2 at block 1005 retried ONLY the DB status update!
+    assert chain_calls == [1000]
+    assert db_sync_calls == [(77, "0xaccepted")]

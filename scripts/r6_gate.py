@@ -33,11 +33,15 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import psycopg
+from psycopg import sql
+
 import config
 from campaign import store as campaign_store
 from campaign.manifest import load_manifest_file
 from data import round_volume, standin
 from data.datahive_client import DataHiveClient
+from db import migrate as db_migrate
 from db.connection import connect
 from radiant_sdk import reasons as R
 from radiant_sdk.packaging import prepare as sdk_prepare
@@ -139,6 +143,23 @@ def _reset_demo_seen_images(conn, db_url: str, demo_hashes: list[str], *, check_
     conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", (demo_hashes,))
 
 
+def _provision_dedicated_db(admin_owner_url: str, dbname: str) -> str:
+    """Create and migrate a dedicated temporary DB so R6 gate resets never touch any live DB."""
+    with connect(admin_owner_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(dbname)))
+    ded_url = psycopg.conninfo.make_conninfo(admin_owner_url, dbname=dbname)
+    try:
+        db_migrate.migrate(ded_url)
+    except BaseException:
+        try:
+            with connect(admin_owner_url, autocommit=True) as conn:
+                conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(dbname)))
+        except Exception:
+            pass
+        raise
+    return ded_url
+
+
 def main() -> int:
     demo_base = os.environ.get("DATAHIVE_DEMO_API_BASE", "https://demo-radiology-api-12345.azurewebsites.net/api")
     if not demo_base.startswith("https://"):
@@ -148,13 +169,16 @@ def main() -> int:
     if not demo_key:
         print("r6_gate: DATAHIVE_DEMO_API_KEY is not set", file=sys.stderr)
         return 2
-    db_url = config.settings().require_database()
+    admin_owner_url = config.settings().require_database()
     modal_env = os.environ.get("RADIANT_MODAL_ENVIRONMENT", "").strip()
     hmac_secret = os.environ.get("RADIANT_AUDIT_HMAC_SECRET", "") or secrets.token_hex(32)
     shuffle_secret = os.environ.get("RADIANT_SHUFFLE_SECRET", "") or secrets.token_hex(32)
 
-    # Fresh isolated campaign ID per gate run.
-    campaign_id = f"r6-gate-{secrets.token_hex(3)}"
+    # Fresh isolated campaign ID + temporary database per gate run (mirrors r7_gate.py).
+    run_hex = secrets.token_hex(4)
+    campaign_id = f"r6-gate-{run_hex[:6]}"
+    dedicated_dbname = f"radiant_r6gate_{run_hex}"
+    use_current_db = os.environ.get("R6_USE_CURRENT_DB", "").strip() == "1"
     raw_manifest = load_manifest_file(
         Path("campaign/fixtures/testnet-cxr-01.json"),
         submission_fee={"amount_tao": "0.01", "recipient": os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a")},
@@ -208,24 +232,32 @@ def main() -> int:
     manifest = manifest_obj.pinned
     demo_hashes = [r.sha256 for r in store.records.values()]
 
-    # Validate isolated DB and clean 24h round baseline before building or mutating anything.
-    with connect(db_url, autocommit=True) as conn:
-        _validate_isolated_db(conn, db_url, demo_hashes, check_shared_registry=True)
-        allowed0, used0 = can_start_round(conn, max_rounds_per_24h=3)
-        assert allowed0 and used0 == 0, (
-            f"r6_gate requires a clean isolated DB with 0 rounds in the last 24h, found {used0}"
-        )
-
-    print("[r6_gate] 2/6 building real DenseNet reference miner Modal image (cached layers reused)...", flush=True)
-    ref_image_id = _build_reference_image(manifest, modal_env)
-    print(f"[r6_gate]     image_id={ref_image_id}", flush=True)
-
+    dedicated_db_created = False
     scratch: Path | None = None
     campaign_created = False
+    db_url = admin_owner_url
     try:
+        if use_current_db:
+            with connect(db_url, autocommit=True) as conn:
+                _validate_isolated_db(conn, db_url, demo_hashes, check_shared_registry=True)
+                allowed0, used0 = can_start_round(conn, max_rounds_per_24h=3)
+                assert allowed0 and used0 == 0, (
+                    f"r6_gate requires a clean isolated DB with 0 rounds in the last 24h, found {used0}"
+                )
+        else:
+            print(f"[r6_gate] 0/6 provisioning dedicated temporary database {dedicated_dbname}...", flush=True)
+            db_url = _provision_dedicated_db(admin_owner_url, dedicated_dbname)
+            dedicated_db_created = True
+
+        print("[r6_gate] 2/6 building real DenseNet reference miner Modal image (cached layers reused)...", flush=True)
+        ref_image_id = _build_reference_image(manifest, modal_env)
+        print(f"[r6_gate]     image_id={ref_image_id}", flush=True)
+
         with connect(db_url, autocommit=True) as conn:
-            # Clean previous demo image hashes on this isolated DB so Demo API images can be drawn.
-            _reset_demo_seen_images(conn, db_url, demo_hashes, check_shared_registry=True)
+            if use_current_db:
+                _reset_demo_seen_images(conn, db_url, demo_hashes, check_shared_registry=True)
+            else:
+                conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", (demo_hashes,))
             campaign_store.insert_campaign(conn, manifest_obj, status="open")
             campaign_created = True
             sub_real = _insert_queued_submission(conn, campaign_id, "5HK_REAL_DENSENET", "real", 8545001, ref_image_id)
@@ -362,7 +394,10 @@ def main() -> int:
 
                 print("[r6_gate] 5/6 verifying leader infra failure voids round (unused feedback, challenger retries preserved)...", flush=True)
                 client.reset()
-                _reset_demo_seen_images(conn, db_url, demo_hashes)
+                if use_current_db:
+                    _reset_demo_seen_images(conn, db_url, demo_hashes)
+                else:
+                    conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", (demo_hashes,))
                 # sub_infra is queued (infra_failures=1); make it old enough to trigger alone via round_max_wait_s.
                 conn.execute("UPDATE submissions SET updated_at = now() - interval '7 hours' WHERE id = %s", (sub_infra,))
                 with conn.transaction():
@@ -395,7 +430,10 @@ def main() -> int:
 
                 print("[r6_gate] 6/6 verifying 2nd challenger infra failure -> terminal + MAX_ROUNDS_PER_24H=3 cap...", flush=True)
                 client.reset()
-                _reset_demo_seen_images(conn, db_url, demo_hashes)
+                if use_current_db:
+                    _reset_demo_seen_images(conn, db_url, demo_hashes)
+                else:
+                    conn.execute("DELETE FROM seen_eval_images WHERE image_sha256 = ANY(%s)", (demo_hashes,))
                 conn.execute("UPDATE submissions SET updated_at = now() - interval '7 hours' WHERE id = %s", (sub_infra,))
                 with conn.transaction():
                     r3 = trigger_round(
@@ -451,10 +489,16 @@ def main() -> int:
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
-        if campaign_created:
+        if campaign_created and use_current_db:
             try:
                 with connect(db_url, autocommit=True) as c_end:
                     campaign_store.set_status(c_end, campaign_id, "closed")
+            except Exception:
+                pass
+        if dedicated_db_created:
+            try:
+                with connect(admin_owner_url, autocommit=True) as c_drop:
+                    c_drop.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(dedicated_dbname)))
             except Exception:
                 pass
 

@@ -219,3 +219,19 @@ def test_worker_main_bounds_drain_in_loop_and_full_drains_for_once(monkeypatch):
     # Batch 2 returned empty -> ran maintenance and hit sleep.
     assert limits_seen == [wmain.DRAIN_BATCH_LIMIT, wmain.DRAIN_BATCH_LIMIT]
     assert sweeps == 2 and reaps == 1
+
+
+def test_g8_qualify_skips_when_already_qualified_on_resume(tmp_path: Path) -> None:
+    from worker import pipeline
+
+    called = []
+    base = _dummy_deps({})
+    deps = Deps(**{**base.__dict__, "qualify": lambda *a: called.append(a)})
+    run = Run(
+        sub={"id": 42, "qualification": {"status": "passed", "load_total_s": 1.2}},
+        campaign={"manifest": {}},
+        scratch=tmp_path,
+        lease_until="t1",
+    )
+    pipeline.g8_qualify(object(), run, deps, "im-1", {"gpu": "T4"})
+    assert called == []

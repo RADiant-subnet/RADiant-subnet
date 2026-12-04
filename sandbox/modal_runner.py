@@ -224,6 +224,7 @@ def run_round_entry(
     timeout_reason: str | None = None
     stream_error: BaseException | None = None
     wait_infra_error: str | None = None
+    exit_code: int | None = 0
 
     try:
         while True:
@@ -268,6 +269,8 @@ def run_round_entry(
                 wait_infra_error = f"{type(wait_exc).__name__}: {wait_exc}"
             else:
                 finished_at = finished_at or time.monotonic()
+                if hasattr(sb, "returncode"):
+                    exit_code = sb.returncode
     finally:
         try:
             sb.terminate()
@@ -335,6 +338,25 @@ def run_round_entry(
         return SandboxEvalOutcome(
             status="failed",
             reason_code=str(result.get("reason_code") or R.EVAL_CRASH),
+            gpu_requested=gpu,
+            gpu_observed=observed_gpu,
+            host_load_s=host_load_s,
+            host_eval_s=host_eval_s,
+            sandbox_wall_s=round(wall_s, 4),
+            cost_usd=cost_usd,
+            predictions={},
+            failed_items=0,
+        )
+
+    if exit_code != 0:
+        logger.warning(
+            "round sandbox exited with non-zero/unavailable returncode=%r after completed marker (gpu=%s)",
+            exit_code,
+            gpu,
+        )
+        return SandboxEvalOutcome(
+            status="failed",
+            reason_code=R.SANDBOX_FAILED if exit_code is None else R.EVAL_CRASH,
             gpu_requested=gpu,
             gpu_observed=observed_gpu,
             host_load_s=host_load_s,

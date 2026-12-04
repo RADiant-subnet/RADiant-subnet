@@ -11,6 +11,7 @@ import hmac
 import io
 import random
 import secrets
+import warnings
 from typing import Any, Iterable, Sequence
 
 import numpy as np
@@ -73,10 +74,18 @@ def decode_strip_uint16(raw_png: bytes) -> tuple[np.ndarray, bytes]:
     if not raw_png:
         raise InvalidImageError("empty image payload")
     try:
-        with Image.open(io.BytesIO(raw_png)) as img:
-            img.load()
-            arr = np.asarray(img)
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw_png)) as img:
+                img.load()
+                arr = np.asarray(img)
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
         raise InvalidImageError(f"cannot decode PNG: {exc}") from None
 
     if arr.ndim == 3:

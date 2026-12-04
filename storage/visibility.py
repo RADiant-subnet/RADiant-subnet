@@ -349,23 +349,22 @@ def sweep_reveals(
     public_key_fn: Callable[[str, str], str] | None = None,
 ) -> list[RevealResult]:
     """Publish every evaluated submission whose reveal delay has elapsed."""
-    from build.hf_pin import make_public
+    from build.hf_pin import make_public, verify_pin_refs
     from storage import s3
 
     def _default_make_public(repo: str, rev: str | None) -> Any:
-        # Verify the pinned HF revision BEFORE flipping visibility so a tampered or mismatched
-        # repo is never made public.
+        # Verify the entire repo's default branch and refs BEFORE flipping visibility so a
+        # tampered commit, extra branch, or tag is never exposed publicly.
         if rev:
             from huggingface_hub import HfApi
 
             if not s.hf_pin_token:
                 raise RuntimeError("HF_PIN_TOKEN must be set to publish a pinned repo")
             api = HfApi(token=s.hf_pin_token)
-            pre = api.model_info(repo, revision=rev)
-            if pre.sha != rev:
-                raise RevealIntegrityError(
-                    f"{repo} revision mismatch before reveal: expected {rev}, got {pre.sha}"
-                )
+            try:
+                verify_pin_refs(api, repo, rev)
+            except RuntimeError as exc:
+                raise RevealIntegrityError(str(exc)) from None
         return make_public(repo, token=s.hf_pin_token, expected_revision=rev)
 
     _fetch = fetch_fn or (lambda key, cap: s3.fetch_bounded(s, key, cap))
