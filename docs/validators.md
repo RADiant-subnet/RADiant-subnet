@@ -110,7 +110,7 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 # Submission & hotkey administration
 .venv/bin/python -m worker.admin disqualify <campaign_id> <hotkey> --reason "..."
 .venv/bin/python -m worker.admin undisqualify <campaign_id> <hotkey>
-.venv/bin/python -m worker.admin requeue <submission_id>       # returns post-gate failures to queued, pre-build to pending
+.venv/bin/python -m worker.admin requeue <submission_id>       # returns post-gate failures to queued, gating failures to pending
 .venv/bin/python -m worker.admin seed-leader <campaign_id> <submission_id> --block <block>
 
 # One-shot dry runs for debugging

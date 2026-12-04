@@ -33,13 +33,22 @@ def undisqualify(conn, campaign_id: str, hotkey: str) -> bool:
 def requeue_submission(conn, submission_id: int) -> dict:
     """Requeue a terminal infra_failed submission and reset its infra_failures counter.
 
-    Submissions that already passed gating (``image_id IS NOT NULL``) return to
-    ``queued`` so the round worker picks them up without re-running g5 (their
-    ``.env`` has already been stripped). Pre-build failures return to ``pending``.
+    Submissions that already completed all gates (``image_id``, ``qualification``,
+    and ``pin_repo`` all populated — i.e., round-level infra failures) return to
+    ``queued`` so the round worker picks them up without re-running gating (their
+    local scratch has already been cleaned up). Incomplete-gate failures (including
+    g8 qualification or g9 pinning failures after g7 build) return to ``pending``
+    so the gate pipeline resumes and finishes gating without re-fetching HF weights.
     """
     row = conn.execute(
         """UPDATE submissions
-           SET state = CASE WHEN image_id IS NOT NULL THEN 'queued' ELSE 'pending' END,
+           SET state = CASE
+                   WHEN image_id IS NOT NULL
+                    AND qualification IS NOT NULL
+                    AND pin_repo IS NOT NULL
+                   THEN 'queued'
+                   ELSE 'pending'
+               END,
                infra_failures = 0, lease_until = NULL, next_attempt_at = NULL,
                reason_code = NULL, reason_detail = NULL, updated_at = now()
            WHERE id = %s AND state = 'infra_failed'

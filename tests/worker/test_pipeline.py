@@ -335,11 +335,30 @@ def test_operator_requeue_after_terminal_infra_failure_resumes_without_refetchin
 
         assert process(conn, claim(conn), deps, s) == "pending"
         assert process(conn, claim(conn), deps, s) == "infra_failed"
-        requeue_submission(conn, sid)
+        requeued = requeue_submission(conn, sid)
+        assert requeued["state"] == "pending"
         fakes.qualify_error = None
         assert process(conn, claim(conn), deps, s) == "queued"
     assert hf_calls == 1 and build_calls == 1  # HF token and image build used once across all retries
     assert not any(Path(s.worker_scratch).iterdir())  # scratch removed once settled to queued
+
+
+def test_operator_requeue_after_round_infra_failure_returns_to_queued(env, tmp_path):
+    s, fakes = env
+    sid = submit(s, fakes, reference_files(tmp_path))
+    assert run_all(s, fakes) == {sid: "queued"}
+    with connect(s.database_url, autocommit=True) as conn:
+        from worker.admin import requeue_submission
+
+        # Simulate a terminal round-level infra failure after all gates (g0..g9) completed.
+        conn.execute(
+            "UPDATE submissions SET state = 'infra_failed', infra_failures = 2, reason_code = %s WHERE id = %s",
+            (R.GPU_UNAVAILABLE, sid),
+        )
+        requeued = requeue_submission(conn, sid)
+        assert requeued["state"] == "queued"
+    r = row(s, sid)
+    assert r["state"] == "queued" and r["infra_failures"] == 0 and r["reason_code"] is None
 
 
 def test_duplicate_prefers_earlier_commit_block_even_with_higher_id(env, tmp_path):
