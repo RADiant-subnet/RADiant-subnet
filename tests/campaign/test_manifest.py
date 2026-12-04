@@ -11,9 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 27 Nov 2026. If this changes, every stored campaign of this shape
-# would recompute to a different hash: change it only on purpose.
-FIXTURE_HASH = "sha256:2dfaa560b35b4e45acebd998ea12b22dafb4d3e3c9a68f41838eeeaafa4803ef"
+# Pinned on 04 Dec 2026 (min_positives_per_label default 15). If this changes,
+# every stored campaign of this shape would recompute to a different hash:
+# change it only on purpose.
+FIXTURE_HASH = "sha256:4820701588fdbc535f240b03b4128d5e0fc79b13163bb348b353ef32b4fbdfc6"
 
 
 def raw():

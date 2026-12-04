@@ -399,7 +399,7 @@ With w\_q = 0.7, every label at the leader's AUROC, and speed and cost tied at 0
 - AUROC is computed per label and doesn't depend on how common the label is, unlike accuracy or a pooled F1. With F-beta, each label's F-beta is likewise computed on its own.
 - Labels are averaged with equal weights (w\_l = 1) by default, so a rare label counts as much as a common one. A campaign can set `label_weights` for clinical priority, signed into `manifest_hash`.
 - The curve is applied per label before averaging, so lifting a weak label from 0.65 to 0.75 earns five times more than lifting a strong one from 0.90 to 1.0.
-- The draw fills per-label quotas first (`min_positives_per_label` and `min_negatives_per_label`, default 20 each), then the rest at random. A label that can't meet its quota in a round is left out of that round's Q, and the round report says so.
+- The draw fills per-label quotas first (`min_positives_per_label`, default 15, and `min_negatives_per_label`, default 20, preferring multi-label co-occurring studies), then the rest at random. A label that can't meet its quota in a round is left out of that round's Q, and the round report says so.
 
 A failed or invalid item is scored as maximally wrong: probability 0 for its positive labels and 1 for its negative ones. Speed and cost are relative within the round, as in vidaio's cost efficiency:
 

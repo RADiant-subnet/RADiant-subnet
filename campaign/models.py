@@ -210,7 +210,7 @@ ROUND_DEFAULTS = {
     "round_size": 5,
     "round_max_wait_s": 21_600,
     "round_sample_size": 100,
-    "min_positives_per_label": 20,
+    "min_positives_per_label": 15,
     "min_negatives_per_label": 20,
 }
 
