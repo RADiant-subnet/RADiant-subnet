@@ -408,3 +408,47 @@ def test_modal_volume_backend_enforces_v2(monkeypatch, tmp_path: Path):
     assert backend.volume_exists("v-test") is True
     assert len(calls) == 3
     assert all(c.get("version") == 2 for c in calls)
+
+
+def test_multilabel_packing_and_round_quota_warning():
+    from campaign.models import round_warnings
+
+    # 6 labels, min_positives=2, min_negatives=2, sample_size=6:
+    # Disjoint single-label images alone could satisfy at most 3 labels (3*2=6),
+    # whereas preferring co-occurring multi-label studies satisfies all 6 inside 6 images!
+    labels = ["a", "b", "c", "d", "e", "f"]
+    listing = []
+    # 12 single-label decoy images (2 per label)
+    for idx, lbl in enumerate(labels):
+        for j in range(2):
+            listing.append({
+                "filename": f"single_{idx}_{j}.png",
+                "sha256": f"{idx:02x}{j:02x}" + "0" * 60,
+                "country": "ZA",
+                "findings": [{"condition": lbl, "certainty": "definite"}],
+            })
+    # 6 co-occurring multi-label images (2x {a,b,c}, 2x {d,e,f}) + 2 normal negatives -> total 4 pos images cover all 6!
+    combos = [("a", "b", "c"), ("a", "b", "c"), ("d", "e", "f"), ("d", "e", "f"), (), ()]
+    for k, conds in enumerate(combos):
+        listing.append({
+            "filename": f"multi_{k}.png",
+            "sha256": f"ff{k:02x}" + "1" * 60,
+            "country": "ZA",
+            "findings": [{"condition": c, "certainty": "definite"} for c in conds] or [{"condition": "normal", "certainty": "definite"}],
+        })
+
+    seed = draw.compute_draw_seed("0xdeadbeef", "multi-test", 1)
+    sel1 = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed=seed, sample_size=6, min_positives=2, min_negatives=2
+    )
+    sel2 = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed=seed, sample_size=6, min_positives=2, min_negatives=2
+    )
+    assert sel1.candidates == sel2.candidates  # 100% deterministic
+    assert set(sel1.eligible_labels) == set(labels)
+    assert sel1.skipped_labels == ()
+
+    # Manifest quota warning check
+    assert round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, ["a", "b", "c", "d"]) == []
+    warns = round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, labels)
+    assert len(warns) == 1 and "exceeds round_sample_size" in warns[0]

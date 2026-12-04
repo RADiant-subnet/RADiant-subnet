@@ -115,19 +115,24 @@ def select_round_studies(
     avail_pos = {lbl: sum(1 for c in pool if c.labels[lbl] == 1) for lbl in labels}
     ordered_labels = sorted(labels, key=lambda lbl: (avail_pos[lbl], lbl))
 
-    # 1. Fill positive quotas rarest-label-first.
+    # 1. Fill positive quotas rarest-label-first, preferring multi-label positives
+    #    that cover the most still-unmet label quotas (ties broken deterministically by rng).
+    pos_counts = {lbl: 0 for lbl in labels}
     for lbl in ordered_labels:
-        if len(selected_idx) >= target:
-            break
-        cur = sum(1 for idx in selected_idx if pool[idx].labels[lbl] == 1)
-        need = max(0, min_positives - cur)
-        if need == 0:
-            continue
-        avail = [i for i, c in enumerate(pool) if i not in chosen and c.labels[lbl] == 1]
-        rng.shuffle(avail)
-        for i in avail[: min(need, target - len(selected_idx))]:
-            chosen.add(i)
-            selected_idx.append(i)
+        while len(selected_idx) < target and pos_counts[lbl] < min_positives:
+            avail = [i for i, c in enumerate(pool) if i not in chosen and c.labels[lbl] == 1]
+            if not avail:
+                break
+            rng.shuffle(avail)
+            best = max(
+                avail,
+                key=lambda i: sum(1 for other in labels if pos_counts[other] < min_positives and pool[i].labels[other] == 1),
+            )
+            chosen.add(best)
+            selected_idx.append(best)
+            for other in labels:
+                if pool[best].labels[other] == 1:
+                    pos_counts[other] += 1
 
     # 2. Fill negative quotas rarest-negative-first.
     avail_neg = {lbl: sum(1 for c in pool if c.labels[lbl] == 0) for lbl in labels}

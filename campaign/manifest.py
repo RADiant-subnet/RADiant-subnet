@@ -103,7 +103,7 @@ def build_manifest(raw: Mapping[str, Any]) -> CampaignManifest:
         title=title.strip(),
         submission_fee=validate_submission_fee(raw["submission_fee"]),
         visibility=validate_visibility(raw.get("visibility")),
-        warnings=m.scoring_warnings(pinned["scoring_rule"]),
+        warnings=m.scoring_warnings(pinned["scoring_rule"]) + m.round_warnings(pinned["rounds"], pinned["labels"]),
     )
 
 

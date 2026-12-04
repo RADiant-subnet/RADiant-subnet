@@ -328,6 +328,19 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     return out
 
 
+def round_warnings(rounds: Mapping[str, Any], labels: list[str]) -> list[str]:
+    """Non-fatal warnings when positive quotas exceed round_sample_size without co-occurrence."""
+    worst_case_pos = len(labels) * int(rounds["min_positives_per_label"])
+    sample_size = int(rounds["round_sample_size"])
+    if worst_case_pos > sample_size:
+        return [
+            f"len(labels) * min_positives_per_label ({len(labels)} * {rounds['min_positives_per_label']} = "
+            f"{worst_case_pos}) exceeds round_sample_size ({sample_size}): labels will be skipped unless "
+            "DataHive studies carry co-occurring findings; lower min_positives_per_label or raise round_sample_size"
+        ]
+    return []
+
+
 def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     """Non-fatal warnings the seed CLI prints.
 
