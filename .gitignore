@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+!.env.example
+!.env.r45.example
+!.env.template
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+# Probe scratch (downloads, images); results JSON under docs/ is kept
+.r0_scratch/
+# Local miner working copies (R4 adds a top-level build/ package, so don't ignore build/)
+/my-miner/
+# radiant-sdk prepare/validate output, wherever it lands
+solution.zip
+prepare.json
+receipt.json

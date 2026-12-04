@@ -1,0 +1,107 @@
+# Launch checklist
+
+Every phase keeps this current. Anything deferred to launch goes here.
+
+## Before mainnet launch
+
+- [ ] **CRITICAL — Set `RADIANT_BURN_UID` to the actual owner validator UID:** `RADIANT_BURN_UID` currently defaults to `0` as a placeholder. Once the mainnet subnet slot is registered and the owner validator's actual UID is known, set `RADIANT_BURN_UID=<owner_uid>` in `/etc/radiant/weights.env` (and verify on `/v1/weights` before starting live emissions).
+- [ ] **Payment address for mainnet:** set `RADIANT_FEE_RECIPIENT` in the mainnet validator's `.env` to the mainnet owner coldkey, and add that address to `TRUSTED_FEE_RECIPIENTS["finney"]` in `radiant_sdk/submit.py` (empty today, so `submit` refuses to pay on finney). Release the SDK with it before the first mainnet campaign opens.
+- [ ] Point `DATAHIVE_API_BASE` from DataHive's staging API to its production API.
+- [ ] Make the production API domain the SDK's default `RADIANT_API_URL`.
+- [x] The fee recipient is the owner coldkey in `.env` (`RADIANT_FEE_RECIPIENT`); seeding refuses without it.
+- [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
+- [ ] **Refresh locked Modal GPU/CPU pricing:** verify and update `LOCKED_GPU_USD_PER_S` / `LOCKED_CPU_USD_PER_S` in `sandbox/pricing.py` and `APPROX_USD_PER_S` in `radiant_sdk/validate.py` against the latest published Modal pricing page before opening mainnet campaigns.
+- [ ] **Modal medical-data privacy / compliance sign-off:** code now enforces **Modal Volumes v2 (`version=2`)** (HIPAA-scoped with guaranteed purge-on-delete), zero medical data in Images/Snapshots/User code, and bare metadata-stripped `uint16` arrays under random tokens. Before running real clinical DataHive studies on Modal, confirm with DataHive & legal whether Modal's **Enterprise plan + signed HIPAA BAA** (`security@modal.com`) and/or GDPR DPA is required for the de-identified study tier (and do the same check for Neon Postgres).
+- [ ] Re-pin the Chainguard MinIO digest (`docker-compose.yml`, local dev only) as needed.
+
+## Future phases (post-R8)
+
+- [ ] **Compliance-backed static-IP Docker GPU sandbox backend (optional alternative to Modal):** if GPU selection or pricing ever requires moving beyond Modal (`radiant-subnet` org + Volumes v2), add a pluggable offline Docker GPU sandbox runner on a **first-party, compliance-backed / hardware-attested GPU host** (e.g. GCP/AWS Confidential GPU VM, SOC 2 / BAA-capable bare-metal GPU host, or attested Confidential GPU CVM) — **never** an untrusted P2P GPU marketplace (such as Lium) where third-party operators hold host root access over sensitive medical data.
+- [ ] **Post-mainnet VLM / MedGemma 2 campaigns (SDK `2.0.0`):** see `docs/future/medgemma2-and-vlm-campaigns.md` for MedGemma 2 E4B benchmarks vs. TorchXRayVision, current SDK 1.0.0 / manifest blockers (2 GB weight cap, `torch==2.5.1`, T4 BF16, HAI-DEF gated reveal), adapter-only/LoRA reveal design, and the SDK 2.0.0 roadmap.
+
+## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
+
+- [ ] Provision a fresh production Hippius CVM (the R4.5 test CVM `hipc-1580-314e1fd3` / `5.135.232.93` was deleted after verification to avoid idle billing) and share its new static IP with DataHive for `x-api-key` and presigned-link allowlisting.
+- [ ] Run the DataHive reachability probe from the production validator host once staging exists (`python -m scripts.r0 datahive`), with `DATAHIVE_API_MODE=spec`.
+- [ ] Run the DataHive fetch-time and rate-limit probe against staging, sized for 3 rounds of 100 studies a day, then run full 100-study stratified rounds on staging.
+- [ ] Re-run the DataHive probe against production before launch.
+
+## R5 Live data fetch (Demo API + v1 stand-in)
+
+- [x] `scripts/r5_exit_gate.sh` passed on 29 Nov against live Demo API + v1 OpenAPI stand-in + real Neon Postgres (`0006_round_data`) + real ephemeral Modal Volume (verified label-free `uint16` `.npy` inventory & read-back, immediate scratch wipe, Volume teardown, `/feedback`, and `/usage` breach alert on planted rogue download/foreign IP).
+- [x] R6: install `radiant-usage-audit.service` / `radiant-usage-audit.timer` alongside `radiant-round-worker.service` in `ops/install_systemd.sh` and wire `round-worker.env` with `DATAHIVE_API_*`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, and `RADIANT_VALIDATOR_EGRESS_IP`.
+
+## R4.5 Production VM (Hippius CVM), Neon DB & systemd E2E
+
+- [x] Provision a Hippius AMD SEV-SNP Confidential VM via the Hippius Compute API (`https://api.hippius.com/api`) and verify hardware attestation (`GET /api/compute/vms/{id}/attestation/` — `hipc-1580-314e1fd3`, `verdict: "attested"`), keeping `ops/install_systemd.sh` and `ops/systemd/` portable to regular VMs and bare-metal.
+- [x] Create Neon Postgres SQL roles (`radiant_api`, `radiant_watcher`, `radiant_worker`, `radiant_readonly`) via `db.migrate` (avoiding Neon API `neon_superuser`) and pass real-credential Neon integration checks (pooled-URL rejection in `db.migrate`, `-pooler.` runtime queries & `pg_advisory_xact_lock`, and negative least-privilege RBAC checks).
+- [x] Bootstrap the validator stack on the Hippius CVM with `ops/install_systemd.sh`, `4G` `tmpfs` on `/var/lib/radiant/scratch`, `/etc/radiant/*.env`, and Caddy; verify `radiant-{api,watcher,worker}` and `caddy` under `systemd`.
+- [x] Run the DenseNet base miner end-to-end on/against the Hippius CVM using explicit `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` (clean `HOME`, no `~/.modal.toml`): `radiant-sdk validate` -> `submit` (`8543847-8`) -> `radiant-watcher.service` -> `radiant-worker.service` -> `queued` with private pin in `radiant-bittensor`, `/logs` served, `.env` stripped on Hippius S3, and clean VM `tmpfs` scratch.
+
+## Storage checks (moved from R0 to R3)
+
+- [x] Run `python -m scripts.r0 storage` against Hippius (passed on 27 Nov: checksum, `If-None-Match`, privacy and `Content-Length` all enforced).
+- [ ] Optional backup provider: run `python -m scripts.r0 storage --providers backblaze` if Backblaze credentials are provisioned.
+
+## Hugging Face checks (moved from R0 to R4)
+
+- [ ] Run `python -m scripts.r0 hf` with a private test repo, a fine-grained read token scoped to it, the pin org and its write token.
+- [ ] Record the pin org's private storage quota.
+
+## Carried from R1
+
+- [ ] R3: put MinIO's S3 API behind Caddy on its own domain so miners can PUT to presigned URLs, and give the API a scoped MinIO user instead of the root credentials.
+- [x] R3/R4: per-service Postgres roles (`radiant_api`, `radiant_watcher`, `radiant_worker` provisioned by `db.migrate` and wired in `docker-compose.yml`).
+
+## Carried from R2
+
+- [x] R3: `radiant-sdk submit` presign, PUT, fee payment and commitment, and `status` against the intake API.
+- [x] R4: g7 builds in a killable child process.
+- [x] R6: time evaluation from outside the round sandbox (the harness's own timings are for reports only).
+- [x] R4: a qualification sandbox that never starts is `infra_failed`, requeued once after a back-off; stuck requests are replaced every 2 min.
+- [x] R6: the same rule for round sandboxes, and a leader infra failure voids the round.
+- [ ] Before launch: decide whether to swap the synthetic warmup set for licensed public X-rays.
+
+## Found in the 27 Nov review of R0 to R2
+
+- [x] Safetensors reference weights published under the RADiant org at `radiant-bittensor/densenet121-res224-all-safetensors@22f17963` and pinned in the reference miner.
+- [ ] R3: a public API domain behind Caddy for miners on other machines.
+- [ ] R3: point the app's `RADIANT_S3_*` at whichever store the storage probe passes (Hippius or MinIO); the R0 probe uses `R0_HIPPIUS_S3_*`.
+- [x] R7: `radiant-sdk prepare --from <hash>` to fork a revealed solution (`scripts/r7_exit_gate.sh` passed on 29 Nov against Neon 6-role RBAC, Hippius S3, real `radiant-bittensor` HF private→public reveal, live API, and `scripts/auditor.py`).
+- [ ] R8: verify Neon PITR retention plus scheduled off-Neon `pg_dump` backups to object storage and a restore drill in `ops/README.md`; the database holds fee history, leader history and round evidence.
+- [x] Production deployment runbook (`ops/README.md`, `ops/systemd/`, `ops/install_systemd.sh`) using Neon Postgres + Hippius S3 + portable `systemd` units (regular VM, bare-metal, or Confidential CPU VM); keep `docker-compose.yml` for local dev/CI.
+- [ ] R8: extend `ops/README.md` with DataHive, weights/wallet, and alerting sections as R5–R8 land, alongside `docs/miners.md`.
+- [ ] Push the repo and confirm `.github/workflows/ci.yml` runs green (not yet run on GitHub).
+
+## Carried from R3
+
+- [x] `scripts/r3_exit_gate.sh` passed on testnet on 27 Nov (payment 8537891-6).
+- [x] Hippius storage probe passed on 27 Nov (checksum and If-None-Match enforced).
+- [x] The app's `RADIANT_S3_*` in the local `.env` point at the Hippius bucket.
+
+## Found in the 27 Nov review of R0 to R3
+
+- [x] Presigned PUTs sign Content-Length (a miner could otherwise PUT far more than it declared, at our storage cost).
+- [x] Presigns only for hotkeys registered on the netuid, capped per hotkey per hour.
+- [x] The storage probe checks the bucket refuses anonymous reads (Hippius: 403) and oversize bodies (403).
+- [x] `submit` re-checks the fee at the payment's block before committing; `--wait` follows intake.
+- [ ] **Before outside miners join testnet:** a public API domain behind Caddy (`RADIANT_API_SITE`, ports 80/443 on the VPS) and that URL as `RADIANT_API_URL` in the reference `miner.env.template`. Today the API is only reachable on the validator host.
+- [x] R4: orphan reaper (worker/reaper.py): never-committed uploads after 48 h, and permanently refused ones, never another miner's.
+- [x] R4: the stored zip is stripped of `.env` after g5 and on any rejection; zips refused at intake are reaped.
+- [x] R4: per-campaign disqualified hotkeys (g0, `campaign_disqualifications`).
+- [x] R4 follow-up: the upload API refuses disqualified hotkeys (`campaign_disqualifications`), and `worker.admin` provides operator CLIs to disqualify/undisqualify and requeue.
+- [ ] R8: rate limiting at Caddy for the public API, and alerts on watcher scan failures and spikes in intake rejections.
+
+## Found in R4
+
+- [ ] Later milestone (decided 27 Nov to defer): g6 only flags a copy when code and weights both match; copied weights with changed code pass. Not foolproof whatever we do; revisit with weights-only or similarity matching.
+- [ ] Run the HF private-download path against a private test repo with a fine-grained read token (the reference weights are public).
+- [x] `radiant-bittensor` has 100 GB of private storage on the free plan (0 used on 27 Nov). Pins move to public storage on reveal, so only unrevealed pins count. Watch it if campaigns allow large weights (cap 2 GB each).
+- [x] `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET` set in `.env` (token "radiant", workspace tripathiarpan20).
+
+## Found in the 27 Nov review of the C1–C5 / H1–H7 hardening commits
+
+- [x] A zip whose code does not hash to its commitment is deleted on rejection (intake no longer inflates zips, so these reach g1 with `.env` still inside).
+- [x] R6: compute round scores on the validator from the raw predictions. The harness's protocol token is readable by in-process miner code (`/proc/self/cmdline`, module globals), so a verdict or marker printed inside the sandbox is a hint, never evidence. g8 qualification is a smoke test and accepts this.
+- [ ] R8: clean up worker scratch for submissions left in terminal `infra_failed` (kept so `worker.admin requeue` can resume without the miner's HF token; it can hold the original zip and weights) after a retention window.
+- [x] docs/miners.md says extras install from wheels only (`--only-binary=:all:`), so sdist-only dependencies are refused.

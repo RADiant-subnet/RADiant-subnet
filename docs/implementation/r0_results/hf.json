@@ -1,0 +1,42 @@
+{
+  "probe": "hf",
+  "ran_at": "2026-11-27T17:33:47+00:00",
+  "host": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "python": "3.12.6"
+  },
+  "exit_gate_met": false,
+  "gates": [
+    {
+      "gate": "hf_private_download",
+      "status": "blocked",
+      "summary": "HF_MINER_REPO / HF_MINER_TOKEN not set",
+      "details": {}
+    },
+    {
+      "gate": "hf_token_scope",
+      "status": "blocked",
+      "summary": "HF_MINER_TOKEN not set",
+      "details": {}
+    },
+    {
+      "gate": "hf_pin_upload",
+      "status": "blocked",
+      "summary": "nothing downloaded to pin",
+      "details": {}
+    },
+    {
+      "gate": "hf_org_quota",
+      "status": "pending",
+      "summary": "no quota API answered; read it at https://huggingface.co/organizations/radiant-bittensor/settings/billing",
+      "details": {
+        "org": "radiant-bittensor",
+        "tried": {
+          "/api/organizations/radiant-bittensor/storage": 404,
+          "/api/organizations/radiant-bittensor/overview": 200
+        }
+      }
+    }
+  ]
+}
