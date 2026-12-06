@@ -104,6 +104,49 @@ def _bounded_wait(sb: Any, timeout_s: float) -> tuple[bool, BaseException | None
     return True, (err_box[0] if err_box else None)
 
 
+def _sanitize_predictions(
+    raw_preds: dict[Any, Any],
+    *,
+    labels: tuple[str, ...],
+    decimals: int,
+    max_entries: int,
+) -> dict[str, dict[str, float] | None] | None:
+    """Validate and bound sandbox-returned predictions on the host before returning or storing.
+
+    Returns ``None`` if the outer map exceeds ``max_entries`` (forged/bloated payload).
+    Each entry is narrowed strictly to ``labels`` with finite floats in ``[0, 1]`` or ``None``.
+    """
+    if len(raw_preds) > max_entries:
+        return None
+    cleaned: dict[str, dict[str, float] | None] = {}
+    for k, v in raw_preds.items():
+        if not isinstance(k, str) or not (1 <= len(k) <= 128):
+            continue
+        if v is None:
+            cleaned[k] = None
+            continue
+        if not isinstance(v, dict):
+            cleaned[k] = None
+            continue
+        item: dict[str, float] = {}
+        ok = True
+        for lbl in labels:
+            if lbl not in v:
+                ok = False
+                break
+            val = v[lbl]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                ok = False
+                break
+            fv = float(val)
+            if not math.isfinite(fv) or not 0.0 <= fv <= 1.0:
+                ok = False
+                break
+            item[lbl] = round(fv, decimals)
+        cleaned[k] = item if ok else None
+    return cleaned
+
+
 @dataclass(frozen=True)
 class SandboxEvalOutcome:
     status: str  # 'scored' | 'failed' | 'infra_failed'
@@ -382,7 +425,16 @@ def run_round_entry(
         )
 
     raw_preds = result.get("predictions")
-    if not isinstance(raw_preds, dict):
+    labels = tuple(manifest["labels"])
+    decimals = int(harness_cfg["prediction_decimals"])
+    sample_size = int((manifest.get("sampling") or {}).get("sample_size") or 100)
+    max_entries = max(256, sample_size * 4)
+    clean_preds = (
+        _sanitize_predictions(raw_preds, labels=labels, decimals=decimals, max_entries=max_entries)
+        if isinstance(raw_preds, dict)
+        else None
+    )
+    if clean_preds is None:
         return SandboxEvalOutcome(
             status="failed",
             reason_code=R.BAD_OUTPUT,
@@ -400,6 +452,10 @@ def run_round_entry(
     if not math.isfinite(host_eval_s) or host_eval_s <= 0:
         host_eval_s = max(0.001, wall_s)
 
+    raw_failed = result.get("failed_items")
+    failed_items = raw_failed if isinstance(raw_failed, int) and not isinstance(raw_failed, bool) else 0
+    failed_items = max(0, min(failed_items, max_entries))
+
     return SandboxEvalOutcome(
         status="scored",
         reason_code=None,
@@ -409,6 +465,6 @@ def run_round_entry(
         host_eval_s=host_eval_s,
         sandbox_wall_s=round(wall_s, 4),
         cost_usd=cost_usd,
-        predictions=raw_preds,
-        failed_items=int(result.get("failed_items") or 0),
+        predictions=clean_preds,
+        failed_items=failed_items,
     )

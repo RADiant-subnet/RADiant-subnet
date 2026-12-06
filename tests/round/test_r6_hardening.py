@@ -180,6 +180,68 @@ def test_modal_runner_sanitizes_forged_reason_code_exfiltration(monkeypatch: pyt
     assert "EXFIL" not in (outcome.reason_code or "")
 
 
+def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _stdout_extra(tok: str):
+        yield f"{tok} {STARTED_MARKER}\n"
+        yield f"{tok} {LOADED_MARKER}\n"
+        payload = json.dumps({
+            "status": "completed",
+            "observed_gpu": "T4",
+            "predictions": {
+                "tok1": {"tuberculosis": 0.81234, "exfil_blob": "A" * 10_000},
+                "tok2": {"tuberculosis": True},  # bool rejected -> None
+                "K" * 200: {"tuberculosis": 0.5},  # oversized key stripped
+            },
+            "failed_items": 999_999,
+        })
+        yield f"{tok} {RESULT_PREFIX}{payload}\n"
+
+    fac = _FakeModalFactory(_stdout_extra)
+    monkeypatch.setitem(sys.modules, "modal", fac.build_module())
+    outcome = run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=2,
+        batch_size=8,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "scored"
+    assert outcome.predictions == {"tok1": {"tuberculosis": 0.812}, "tok2": None}
+    assert outcome.failed_items <= 400
+
+    # Oversized predictions dict (> max_entries) is rejected as BAD_OUTPUT.
+    def _stdout_bloat(tok: str):
+        yield f"{tok} {STARTED_MARKER}\n"
+        yield f"{tok} {LOADED_MARKER}\n"
+        payload = json.dumps({
+            "status": "completed",
+            "observed_gpu": "T4",
+            "predictions": {f"k{i}": {"tuberculosis": 0.5} for i in range(500)},
+            "failed_items": 0,
+        })
+        yield f"{tok} {RESULT_PREFIX}{payload}\n"
+
+    fac2 = _FakeModalFactory(_stdout_bloat)
+    monkeypatch.setitem(sys.modules, "modal", fac2.build_module())
+    outcome2 = run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=2,
+        batch_size=8,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        gpu_wait_s=5.0,
+    )
+    assert outcome2.status == "failed"
+    assert outcome2.reason_code == R.BAD_OUTPUT
+
+
 def test_modal_runner_stream_read_error_is_infra_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     def _stdout(tok: str):
         yield f"{tok} {STARTED_MARKER}\n"
