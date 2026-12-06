@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -323,6 +324,7 @@ def prepare_and_upload_round_volume(
                 remote_name = f"{token}.npy"
                 local_path = round_scratch / remote_name
                 local_path.write_bytes(npy_bytes)
+                os.chmod(local_path, 0o644)
                 staged_files[remote_name] = local_path
 
                 valid_items.append({

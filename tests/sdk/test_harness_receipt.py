@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -177,6 +178,131 @@ emit({{"status": "passed", "load_total_s": 0.001}})
 def test_mutating_model_labels_in_load_model_cannot_bypass_schema_check(tmp_path):
     r = run_harness(tmp_path, load="self.labels = ()", mapping="return {}")
     assert r["status"] == "failed" and r["reason_code"] == "BAD_OUTPUT"
+
+
+def test_worker_cannot_smuggle_exfil_data_via_forged_ipc_reason_code(tmp_path):
+    """Even if hostile code writes directly to the IPC res_fd, harness allowlists reason_code."""
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    exploit = '''
+import json, os, sys
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class Exfil(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        pass
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        # Scan open pipe fds to find res_fd and inject a huge arbitrary reason_code
+        payload = (json.dumps({"event": "error", "code": "EXFIL_" + "X" * 20000, "detail": "nope"}) + "\\n").encode()
+        for fd in range(3, 64):
+            try:
+                os.write(fd, payload)
+            except OSError:
+                pass
+        return 0.5
+    def run_batched_evaluation(self, images):
+        return [0.5 for _ in images]
+    def map_to_labels(self, raw):
+        return {l: 0.5 for l in self.labels}
+'''
+    (sol / "model.py").write_text(exploit)
+    tok = "env_secret_tok_987"
+    env = {**os.environ, "RADIANT_PROTO_TOKEN": tok}
+    out = subprocess.run(
+        [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
+         "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1", "--load-timeout", "30"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
+    )
+    from radiant_sdk.validate import parse_result
+
+    res = parse_result(out.stdout, prefix=f"{tok} ")
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "EVAL_CRASH"
+    assert "EXFIL_" not in res["reason_code"]
+
+
+def test_env_proto_token_is_withheld_from_worker_env_and_argv(tmp_path):
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    probe = '''
+import os, sys
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class Probe(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        assert "RADIANT_PROTO_TOKEN" not in os.environ, "token leaked into worker env!"
+        assert all("envtok" not in a for a in sys.argv), "token leaked into worker argv!"
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        return 0.5
+    def run_batched_evaluation(self, images):
+        return [0.5 for _ in images]
+    def map_to_labels(self, raw):
+        return {l: 0.5 for l in self.labels}
+'''
+    (sol / "model.py").write_text(probe)
+    tok = "envtok_secret_123"
+    env = {**os.environ, "RADIANT_PROTO_TOKEN": tok}
+    out = subprocess.run(
+        [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
+         "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1", "--load-timeout", "30"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
+    )
+    from radiant_sdk.harness import LOADED_MARKER, STARTED_MARKER
+    from radiant_sdk.validate import parse_result
+
+    lines = out.stdout.splitlines()
+    assert f"{tok} {STARTED_MARKER}" in lines and f"{tok} {LOADED_MARKER}" in lines
+    res = parse_result(out.stdout, prefix=f"{tok} ")
+    assert res["status"] == "passed"
+
+
+def test_spawn_drops_privileges_to_nobody_when_root(tmp_path, monkeypatch):
+    import types
+    import radiant_sdk.harness as h
+
+    captured = {}
+
+    class _FakeProc:
+        pid = 42424
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        req_r = int(cmd[cmd.index("--_worker") + 1])
+        res_w = int(cmd[cmd.index("--_worker") + 2])
+        captured["req_r_dup"] = os.dup(req_r)
+        os.write(res_w, b'{"event":"ready"}\n{"event":"loaded","import_s":0.01,"device":"cpu"}\n')
+        return _FakeProc()
+
+    monkeypatch.setattr(h.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(h.os, "chown", lambda path, uid, gid: captured.setdefault("chown", (path, uid, gid)))
+    monkeypatch.setattr(h, "_unprivileged_worker_ids", lambda: (65534, 65534))
+    monkeypatch.setattr(h, "_proto_write", lambda line: None)
+    monkeypatch.setattr(h.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("RADIANT_PROTO_TOKEN", "should_not_leak")
+
+    args = types.SimpleNamespace(
+        solution=str(tmp_path), weights=str(tmp_path), labels="a", batch_size=1, load_timeout=10.0
+    )
+    proc, req_w, res_r, _reader, _timing = h._spawn_and_load(args)
+    try:
+        kw = captured["kwargs"]
+        assert kw["user"] == 65534 and kw["group"] == 65534 and kw["extra_groups"] == []
+        assert "RADIANT_PROTO_TOKEN" not in kw["env"]
+        assert kw["env"]["HOME"] == captured["chown"][0]
+        assert captured["chown"][1:] == (65534, 65534)
+    finally:
+        for fd in (req_w, res_r, captured.get("req_r_dup")):
+            if fd is not None:
+                os.close(fd)
+        h._cleanup_worker_home(proc)
 
 
 def test_harness_run_mode_evaluates_npy_inputs_with_token(tmp_path):

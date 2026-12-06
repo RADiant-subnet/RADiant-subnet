@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -468,7 +469,16 @@ def execute_round(
                 raw_p = outcome.predictions.get(tok)
                 if isinstance(raw_p, dict):
                     try:
-                        evidence_preds[oid] = {lbl: round(float(raw_p[lbl]), decimals) for lbl in manifest["labels"]}
+                        cleaned: dict[str, float] = {}
+                        for lbl in manifest["labels"]:
+                            v = raw_p[lbl]
+                            if isinstance(v, bool):
+                                raise ValueError("bool prediction")
+                            fv = float(v)
+                            if not math.isfinite(fv) or not 0.0 <= fv <= 1.0:
+                                raise ValueError("out-of-range prediction")
+                            cleaned[lbl] = round(fv, decimals)
+                        evidence_preds[oid] = cleaned
                     except Exception:
                         evidence_preds[oid] = None
                 else:

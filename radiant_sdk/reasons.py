@@ -104,3 +104,22 @@ EVAL_CRASH = "EVAL_CRASH"
 EVAL_TIMEOUT = "EVAL_TIMEOUT"
 BAD_OUTPUT = "BAD_OUTPUT"
 SANDBOX_FAILED = "SANDBOX_FAILED"
+
+# Only these fixed reason codes may ever be accepted from a sandbox harness.
+# Enforcing this allowlist on the host prevents a malicious sandbox from
+# smuggling evaluation data out through round_entries.reason_code.
+SANDBOX_REASON_CODES = frozenset({
+    IMPORT_FAILED,
+    INIT_FAILED,
+    LOAD_TIMEOUT,
+    LOAD_CRASH,
+    EVAL_CRASH,
+    EVAL_TIMEOUT,
+    BAD_OUTPUT,
+    SANDBOX_FAILED,
+})
+
+
+def sanitize_sandbox_reason(code: object, default: str = EVAL_CRASH) -> str:
+    """Return ``code`` only if it is in ``SANDBOX_REASON_CODES``; otherwise ``default``."""
+    return code if isinstance(code, str) and code in SANDBOX_REASON_CODES else default

@@ -92,8 +92,9 @@ class _FakeModalFactory:
 
         class _FakeSandbox:
             @staticmethod
-            def create(*cmd, **_kwargs):
-                tok = cmd[cmd.index("--token") + 1]
+            def create(*cmd, **kwargs):
+                assert "--token" not in cmd, "protocol token must not be passed in argv"
+                tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
                 return _FakeSb(tok)
 
         class _FakeVol:
@@ -144,6 +145,39 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
     expected_t4 = compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=4)
     assert outcome.cost_usd == pytest.approx(expected_l40s, rel=1e-2)
     assert outcome.cost_usd > expected_t4
+
+
+def test_modal_runner_sanitizes_forged_reason_code_exfiltration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Host must never persist or expose arbitrary sandbox-supplied reason_code strings."""
+    exfil_blob = "EXFIL_BASE64_" + ("A" * 50_000)
+
+    def _stdout(tok: str):
+        yield f"{tok} {STARTED_MARKER}\n"
+        yield f"{tok} {LOADED_MARKER}\n"
+        payload = json.dumps({
+            "status": "failed",
+            "reason_code": exfil_blob,
+            "detail": "exfil attempt",
+        })
+        yield f"{tok} {RESULT_PREFIX}{payload}\n"
+
+    fac = _FakeModalFactory(_stdout)
+    monkeypatch.setitem(sys.modules, "modal", fac.build_module())
+
+    outcome = run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=2,
+        batch_size=8,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "failed"
+    assert outcome.reason_code == R.EVAL_CRASH
+    assert "EXFIL" not in (outcome.reason_code or "")
 
 
 def test_modal_runner_stream_read_error_is_infra_failed(monkeypatch: pytest.MonkeyPatch) -> None:

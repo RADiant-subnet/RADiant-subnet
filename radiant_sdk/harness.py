@@ -22,13 +22,17 @@ are for the miner's report.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib.util
 import inspect
 import json
 import math
 import os
+import pwd
 import select
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,6 +55,7 @@ LOADED_MARKER = "RADIANT_HARNESS_LOADED"
 
 _PROTO_OUT = None
 _PROTO_PREFIX = ""
+_PROTO_TOKEN_ENV = "RADIANT_PROTO_TOKEN"
 _FORBIDDEN_ENV = (
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_IDENTITY_TOKEN",
     "HF_TOKEN", "HF_PIN_TOKEN", "AWS_SECRET_ACCESS_KEY",
@@ -111,13 +116,18 @@ def _check_isolation() -> None:
     if leaked:
         print(f"isolation probe failed: credentials present in env ({', '.join(leaked)})", file=sys.stderr, flush=True)
         os._exit(2)
-    try:
-        conn = socket.create_connection(("1.1.1.1", 443), timeout=2)
-        conn.close()
-        print("isolation probe failed: direct IP egress reachable", file=sys.stderr, flush=True)
-        os._exit(2)
-    except OSError:
-        pass
+    for host, port, timeout, label in (
+        ("1.1.1.1", 443, 2, "direct IPv4 egress"),
+        ("2606:4700:4700::1111", 443, 2, "direct IPv6 egress"),
+        ("169.254.169.254", 80, 1, "cloud metadata endpoint"),
+    ):
+        try:
+            conn = socket.create_connection((host, port), timeout=timeout)
+            conn.close()
+            print(f"isolation probe failed: {label} reachable", file=sys.stderr, flush=True)
+            os._exit(2)
+        except OSError:
+            pass
     try:
         socket.getaddrinfo("huggingface.co", 443)
         print("isolation probe failed: DNS egress reachable", file=sys.stderr, flush=True)
@@ -133,7 +143,8 @@ def emit(result: dict[str, Any]) -> None:
 
 
 def fail(code: str, detail: str, **extra: Any) -> None:
-    emit({"status": "failed", "reason_code": code, "detail": detail[-2000:], **extra})
+    safe_code = R.sanitize_sandbox_reason(code, default=R.SANDBOX_FAILED)
+    emit({"status": "failed", "reason_code": safe_code, "detail": detail[-2000:], **extra})
     os._exit(1)
 
 
@@ -325,6 +336,13 @@ def _validate_envelope(envelope: Any, expected_labels: tuple[str, ...], decimals
     return check_output(envelope.get("value"), expected_labels, decimals)
 
 
+def _cleanup_worker_home(proc: subprocess.Popen) -> None:
+    worker_home = getattr(proc, "_radiant_worker_home", None)
+    if worker_home:
+        setattr(proc, "_radiant_worker_home", None)
+        shutil.rmtree(worker_home, ignore_errors=True)
+
+
 def _kill_worker(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -334,6 +352,7 @@ def _kill_worker(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
     except Exception:
         pass
+    _cleanup_worker_home(proc)
 
 
 def _worker_main(argv: list[str]) -> int:
@@ -434,6 +453,59 @@ def _worker_main(argv: list[str]) -> int:
                 pass
 
 
+def _harden_parent_process() -> None:
+    """Disable ptrace/dumpability on the trusted parent harness process (Linux)."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4 -> SUID_DUMP_DISABLE = 0
+    except Exception:
+        pass
+
+
+def _unprivileged_worker_ids() -> tuple[int, int] | None:
+    """When running as root (Modal container), return (uid, gid) for ``nobody``."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        pw = pwd.getpwnam("nobody")
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return 65534, 65534
+
+
+def _ensure_world_readable(root: Path) -> None:
+    """Ensure ``nobody`` can traverse and read staged solution/weights/SDK directories."""
+    if not root.exists():
+        return
+    try:
+        st = root.stat()
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(root, st.st_mode | 0o555)
+        elif stat.S_ISREG(st.st_mode):
+            os.chmod(root, st.st_mode | 0o444)
+    except OSError:
+        return
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, os.stat(p).st_mode | 0o555)
+                except OSError:
+                    pass
+        for f in filenames:
+            p = os.path.join(dirpath, f)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, os.stat(p).st_mode | 0o444)
+                except OSError:
+                    pass
+
+
 def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[str, Any]]:
     """Spawn the isolated worker, emit STARTED_MARKER, and supervise import + load_model."""
     req_r, req_w = os.pipe()
@@ -446,15 +518,39 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "--labels", str(args.labels),
         "--batch-size", str(args.batch_size),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=sys.stderr,
-        stderr=sys.stderr,
-        close_fds=True,
-        pass_fds=(req_r, res_w),
-        start_new_session=True,
-    )
+    child_env = {
+        k: v for k, v in os.environ.items()
+        if k != _PROTO_TOKEN_ENV and k not in _FORBIDDEN_ENV
+    }
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": sys.stderr,
+        "stderr": sys.stderr,
+        "close_fds": True,
+        "pass_fds": (req_r, res_w),
+        "start_new_session": True,
+        "env": child_env,
+    }
+    worker_home: str | None = None
+    unpriv = _unprivileged_worker_ids()
+    if unpriv is not None:
+        uid, gid = unpriv
+        _harden_parent_process()
+        _ensure_world_readable(Path(args.solution))
+        _ensure_world_readable(Path(args.weights))
+        _ensure_world_readable(Path(__file__).resolve().parent)
+        worker_home = tempfile.mkdtemp(prefix="radiant-worker-home-")
+        os.chown(worker_home, uid, gid)
+        os.chmod(worker_home, 0o700)
+        child_env["HOME"] = worker_home
+        child_env["TMPDIR"] = worker_home
+        child_env["XDG_CACHE_HOME"] = worker_home
+        child_env["TORCH_HOME"] = worker_home
+        popen_kwargs["user"] = uid
+        popen_kwargs["group"] = gid
+        popen_kwargs["extra_groups"] = []
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    setattr(proc, "_radiant_worker_home", worker_home)
     os.close(req_r)
     os.close(res_w)
     reader = _IpcReader(res_r)
@@ -484,7 +580,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         fail(R.LOAD_CRASH, "solution process exited unexpectedly during load")
     if msg.get("event") == "error":
         _kill_worker(proc)
-        fail(str(msg.get("code") or R.LOAD_CRASH), str(msg.get("detail") or ""))
+        fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.LOAD_CRASH), str(msg.get("detail") or ""))
     if msg.get("event") != "loaded":
         _kill_worker(proc)
         fail(R.SANDBOX_FAILED, "unexpected worker event during load")
@@ -533,7 +629,7 @@ def _eval_batch_via_worker(
         fail(R.EVAL_CRASH, "solution process exited unexpectedly during evaluation")
     if msg.get("event") == "error":
         _kill_worker(proc)
-        fail(str(msg.get("code") or R.EVAL_CRASH), str(msg.get("detail") or ""))
+        fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH), str(msg.get("detail") or ""))
     if msg.get("event") != "batch_done" or not isinstance(msg.get("items"), list):
         _kill_worker(proc)
         fail(R.SANDBOX_FAILED, "unexpected worker event during evaluation")
@@ -566,6 +662,7 @@ def _close_worker(proc: subprocess.Popen, req_w: int, res_r: int) -> None:
         proc.wait(timeout=2)
     except Exception:
         _kill_worker(proc)
+    _cleanup_worker_home(proc)
 
 
 def qualify(args) -> None:
@@ -574,10 +671,12 @@ def qualify(args) -> None:
     try:
         images = warmup_images()
         with tempfile.TemporaryDirectory(prefix="radiant-warmup-") as tmp:
+            os.chmod(tmp, 0o755)
             paths = []
             for idx, img in enumerate(images):
                 p = Path(tmp) / f"warmup_{idx:02d}.npy"
                 np.save(p, img)
+                os.chmod(p, 0o644)
                 paths.append(p)
 
             t0 = time.monotonic()
@@ -595,7 +694,7 @@ def qualify(args) -> None:
                 fail(R.EVAL_CRASH, "solution process exited unexpectedly during single evaluation")
             if msg.get("event") == "error":
                 _kill_worker(proc)
-                fail(str(msg.get("code") or R.EVAL_CRASH), str(msg.get("detail") or ""))
+                fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH), str(msg.get("detail") or ""))
             if msg.get("event") != "single_done":
                 _kill_worker(proc)
                 fail(R.SANDBOX_FAILED, "unexpected worker event during single evaluation")
@@ -670,8 +769,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--token", default="")
     p.add_argument("--check-isolation", action="store_true")
     args = p.parse_args(argv)
-    # Strip the protocol token from sys.argv before spawning any worker.
-    token = args.token
+    # Prefer protocol token from env (removed before spawning worker) so /proc/<ppid>/cmdline
+    # never contains it; keep --token as a legacy fallback for direct local CLI tests.
+    env_token = os.environ.pop(_PROTO_TOKEN_ENV, "")
+    token = args.token or env_token
     args.token = ""
     if argv is None:
         cleaned: list[str] = []

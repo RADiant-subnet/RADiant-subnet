@@ -391,8 +391,6 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--labels", ",".join(manifest["labels"]), "--batch-size", str(descriptor["batch_size"]),
            "--decimals", str(harness["prediction_decimals"]),
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
-    if token:
-        cmd += ["--token", token]
     if check_isolation:
         cmd += ["--check-isolation"]
     kwargs = dict(
@@ -404,6 +402,9 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
         secrets=[], include_oidc_identity_token=False, workdir="/solution",
         tags={"purpose": "radiant-qualification"},
     )
+    if token:
+        # Pass via env (never argv) so /proc/<ppid>/cmdline is never readable by the unprivileged worker.
+        kwargs["env"] = {"RADIANT_PROTO_TOKEN": token}
     t0 = time.monotonic()
     sb, q, started = start_sandbox(modal, cmd, kwargs, gpu=descriptor["gpu"], wait_s=gpu_wait_s,
                                    restart_after_s=restart_after_s, started_marker=started_marker)
@@ -466,7 +467,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
         result["host_load_s"] = host_load_s
     result["approx_cost_usd"] = round(wall * APPROX_USD_PER_S.get(descriptor["gpu"], 0.0), 4)
     if result.get("status") != "passed":
-        raise R.SolutionRejected(str(result.get("reason_code", R.SANDBOX_FAILED)), str(result.get("detail", "")))
+        code = R.sanitize_sandbox_reason(result.get("reason_code"), default=R.SANDBOX_FAILED)
+        raise R.SolutionRejected(code, str(result.get("detail", ""))[:2000])
     if token and loaded_at is None:
         raise R.SolutionRejected(R.SANDBOX_FAILED, "sandbox ended without completing model load")
     reported_load = result.get("load_total_s")

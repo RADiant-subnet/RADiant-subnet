@@ -154,7 +154,6 @@ def run_round_entry(
         "--load-timeout", str(load_limit),
         "--eval-timeout", str(eval_timeout_s),
         "--order-seed", order_seed,
-        "--token", token,
         "--check-isolation",
     ]
 
@@ -186,6 +185,7 @@ def run_round_entry(
         volumes={"/inputs": vol.read_only()},
         block_network=True,
         timeout=int(load_limit + eval_timeout_s + 120),
+        env={"RADIANT_PROTO_TOKEN": token},
         secrets=[],
         include_oidc_identity_token=False,
         workdir="/solution",
@@ -337,7 +337,7 @@ def run_round_entry(
     if result.get("status") != "completed":
         return SandboxEvalOutcome(
             status="failed",
-            reason_code=str(result.get("reason_code") or R.EVAL_CRASH),
+            reason_code=R.sanitize_sandbox_reason(result.get("reason_code"), default=R.EVAL_CRASH),
             gpu_requested=gpu,
             gpu_observed=observed_gpu,
             host_load_s=host_load_s,
