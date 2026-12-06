@@ -139,11 +139,14 @@ class _FakeRevealConn:
                 self.sub["lease_until"] = params[0]
             return _FakeCursor([])
         if q.startswith("UPDATE submissions SET public_object_key = NULL"):
+            cur = _FakeCursor([])
+            cur.rowcount = 0
             if self.sub.get("revealed_at") is None:
                 if "lease_until = %s" not in q or self.sub.get("lease_until") == params[1]:
                     self.sub["public_object_key"] = None
                     self.sub["lease_until"] = None
-            return _FakeCursor([])
+                    cur.rowcount = 1
+            return cur
         if q.startswith("UPDATE submissions SET public_object_key = %s"):
             if self.sub.get("revealed_at") is None:
                 self.sub["public_object_key"] = params[0]
@@ -152,6 +155,8 @@ class _FakeRevealConn:
             return _FakeCursor([])
         if q.startswith("UPDATE submissions SET revealed_at ="):
             if self.sub.get("revealed_at") is not None:
+                return _FakeCursor([])
+            if "lease_until = %s" in q and self.sub.get("lease_until") != params[4]:
                 return _FakeCursor([])
             self.sub["revealed_at"] = params[0]
             self.sub["public_object_key"] = params[1]
@@ -1166,3 +1171,86 @@ def test_publish_reveal_prechecks_hf_before_s3_and_clears_unpublished_private_in
     assert res_reconcile.published is True
     assert conn3.sub["revealed_at"] is not None
     assert conn3.sub["lease_until"] is None
+
+    # 4. Retry starts while still due with retained public_object_key; campaign switches to
+    #    private DURING fetch -> Phase 1 probes remote before publishing and cancels cleanly.
+    conn4 = _FakeRevealConn(
+        sub={
+            "id": 53,
+            "campaign_id": "cxr-01",
+            "sha256": sha,
+            "code_sha256": c_sha,
+            "stripped_object_key": "private/stripped.zip",
+            "public_object_key": "public/cxr-01/prev.zip",
+            "revealed_at": None,
+            "pin_repo": "org/rad-53",
+            "pin_revision": "a" * 40,
+            "pin_public": False,
+        },
+        campaign={
+            "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 3600},
+            "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+        },
+        first_round={"round_id": 1, "settled_at": now - timedelta(hours=2), "leader_quality": 0.9,
+                     "status": "completed", "entry_status": "scored"},
+    )
+
+    def _fetch_flip_private(_k: str, _c: int) -> bytes:
+        conn4.campaign["visibility"] = {"mode": "private"}
+        return stripped_zip
+
+    res4 = publish_reveal(
+        conn4,
+        53,
+        fetch_fn=_fetch_flip_private,
+        put_fn=lambda _k, _d: (_ for _ in ()).throw(AssertionError("must not publish unpublished private intent")),
+        make_public_fn=lambda _r, _v: (_ for _ in ()).throw(AssertionError("must not flip HF pin")),
+        public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+        now=now,
+        is_published_fn=lambda _k, _r: False,
+    )
+    assert res4.published is False and res4.already_revealed is False
+    assert conn4.sub["public_object_key"] is None
+    assert conn4.sub["lease_until"] is None
+
+    # 5. Stale publisher A loses its lease to replacement publisher B before Phase 3 ->
+    #    Phase 3 does NOT clear B's lease, does NOT record completion, and returns already_revealed=False.
+    conn5 = _FakeRevealConn(
+        sub={
+            "id": 54,
+            "campaign_id": "cxr-01",
+            "sha256": sha,
+            "code_sha256": c_sha,
+            "stripped_object_key": "private/stripped.zip",
+            "public_object_key": None,
+            "revealed_at": None,
+            "pin_repo": "org/rad-54",
+            "pin_revision": "a" * 40,
+            "pin_public": False,
+        },
+        campaign={
+            "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 3600},
+            "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+        },
+        first_round={"round_id": 1, "settled_at": now - timedelta(hours=2), "leader_quality": 0.9,
+                     "status": "completed", "entry_status": "scored"},
+    )
+    replacement_lease = now + timedelta(minutes=15)
+
+    def _steal_lease_during_hf(_r: str, _v: str | None) -> None:
+        # Simulate A pausing past lease expiry and B taking over with a newer lease.
+        conn5.sub["lease_until"] = replacement_lease
+
+    res5 = publish_reveal(
+        conn5,
+        54,
+        fetch_fn=lambda _k, _c: stripped_zip,
+        put_fn=lambda _k, _d: None,
+        make_public_fn=_steal_lease_during_hf,
+        public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+        now=now,
+    )
+    assert res5.published is False and res5.already_revealed is False
+    assert conn5.sub["revealed_at"] is None
+    assert conn5.sub["lease_until"] == replacement_lease
+    assert conn5.events == []

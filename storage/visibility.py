@@ -246,6 +246,47 @@ def publish_reveal(
         )
 
     held_lease: datetime | None = None
+    checked_remote = False
+
+    def _try_cancel_unpublished(pub_key: str, pin_repo: str | None, lease: datetime) -> RevealResult | None:
+        nonlocal checked_remote, held_lease
+        assert is_published_fn is not None
+        if is_published_fn(pub_key, pin_repo):
+            checked_remote = True
+            return None
+        with conn.transaction():
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
+                (elig.campaign_id,),
+            )
+            conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
+            fresh_chk = reveal_eligibility(conn, submission_id, now=ts_now)
+            if (
+                fresh_chk is not None
+                and not fresh_chk.already_revealed
+                and not fresh_chk.is_due
+                and fresh_chk.public_object_key is not None
+            ):
+                cur = conn.execute(
+                    """
+                    UPDATE submissions
+                    SET public_object_key = NULL,
+                        lease_until = NULL,
+                        updated_at = now()
+                    WHERE id = %s AND revealed_at IS NULL AND lease_until = %s
+                    """,
+                    (submission_id, lease),
+                )
+                cleared = getattr(cur, "rowcount", 1) > 0
+                return RevealResult(
+                    submission_id=submission_id,
+                    published=False,
+                    already_revealed=False,
+                    public_object_key=None if cleared else fresh_chk.public_object_key,
+                    pin_public=False if cleared else fresh_chk.pin_public,
+                )
+        return None
+
     if not elig.is_due and elig.public_object_key is not None and is_published_fn is not None:
         pending_cancel_lease: datetime | None = None
         cancel_pub_key: str | None = None
@@ -303,41 +344,13 @@ def publish_reveal(
 
         if held_lease is not None and cancel_pub_key is not None:
             try:
-                published_remotely = is_published_fn(cancel_pub_key, cancel_pin_repo)
+                cancelled = _try_cancel_unpublished(cancel_pub_key, cancel_pin_repo, held_lease)
             except BaseException:
                 _release_reveal_lease(conn, submission_id, held_lease)
                 raise
-            if not published_remotely:
-                with conn.transaction():
-                    conn.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
-                        (elig.campaign_id,),
-                    )
-                    conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
-                    fresh_chk = reveal_eligibility(conn, submission_id, now=ts_now)
-                    if (
-                        fresh_chk is not None
-                        and not fresh_chk.already_revealed
-                        and not fresh_chk.is_due
-                        and fresh_chk.public_object_key is not None
-                    ):
-                        conn.execute(
-                            """
-                            UPDATE submissions
-                            SET public_object_key = NULL,
-                                lease_until = NULL,
-                                updated_at = now()
-                            WHERE id = %s AND revealed_at IS NULL AND lease_until = %s
-                            """,
-                            (submission_id, held_lease),
-                        )
-                        return RevealResult(
-                            submission_id=submission_id,
-                            published=False,
-                            already_revealed=False,
-                            public_object_key=None,
-                            pin_public=False,
-                        )
+            if cancelled is not None:
+                held_lease = None
+                return cancelled
 
     try:
         row = conn.execute(
@@ -420,6 +433,12 @@ def publish_reveal(
                 raise RuntimeError(f"submission {submission_id} has pin_repo={fresh.pin_repo} but no make_public_fn")
             pub_key = fresh.public_object_key or public_key_fn(fresh.campaign_id, fresh.sha256)
             my_lease = ts_now + timedelta(seconds=lease_s)
+            need_remote_check = (
+                not fresh.is_due
+                and fresh.public_object_key is not None
+                and not checked_remote
+                and is_published_fn is not None
+            )
             conn.execute(
                 """
                 UPDATE submissions
@@ -432,6 +451,12 @@ def publish_reveal(
             )
         held_lease = my_lease
 
+        if need_remote_check:
+            cancelled = _try_cancel_unpublished(pub_key, fresh.pin_repo, held_lease)
+            if cancelled is not None:
+                held_lease = None
+                return cancelled
+
         # Phase 2: idempotent external publication (S3 public copy + HF pin public switch).
         put_fn(pub_key, data)
 
@@ -441,7 +466,7 @@ def publish_reveal(
             make_public_fn(fresh.pin_repo, fresh.pin_revision)
             pin_public = True
 
-        # Phase 3: record permanent reveal completion and clear the reveal lease.
+        # Phase 3: record permanent reveal completion only if we still own the lease.
         with conn.transaction():
             updated = conn.execute(
                 """
@@ -451,10 +476,10 @@ def publish_reveal(
                     pin_public = %s,
                     lease_until = NULL,
                     updated_at = now()
-                WHERE id = %s AND revealed_at IS NULL
+                WHERE id = %s AND revealed_at IS NULL AND lease_until = %s
                 RETURNING id
                 """,
-                (ts_now, pub_key, pin_public, submission_id),
+                (ts_now, pub_key, pin_public, submission_id, held_lease),
             ).fetchone()
             if updated:
                 conn.execute(
@@ -480,12 +505,23 @@ def publish_reveal(
             _release_reveal_lease(conn, submission_id, held_lease)
         raise
 
+    if updated:
+        return RevealResult(
+            submission_id=submission_id,
+            published=True,
+            already_revealed=False,
+            public_object_key=pub_key,
+            pin_public=pin_public,
+        )
+    # Lease ownership was lost (or another publisher already finished): report actual DB state,
+    # never falsely claiming a lost-ownership update completed the reveal.
+    post = reveal_eligibility(conn, submission_id, now=ts_now)
     return RevealResult(
         submission_id=submission_id,
-        published=bool(updated),
-        already_revealed=not bool(updated),
-        public_object_key=pub_key,
-        pin_public=pin_public,
+        published=False,
+        already_revealed=bool(post and post.already_revealed),
+        public_object_key=post.public_object_key if post else None,
+        pin_public=post.pin_public if post else False,
     )
 
 
