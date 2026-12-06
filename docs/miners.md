@@ -6,6 +6,10 @@ builds it, runs it offline on fresh DataHive studies against the current
 leader, and pays the crown holder. This page covers preparing a solution,
 checking it exactly as the validator will, and submitting it on testnet.
 
+For modeling approaches, vision-language embedding techniques (e.g. MAVL),
+Project MONAI / 16-bit preprocessing notes, and public CXR datasets, see
+[`radiant_sdk/docs/miner-resources.md`](../radiant_sdk/docs/miner-resources.md).
+
 ## What you need
 
 | Need | Why | Set up |

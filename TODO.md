@@ -17,7 +17,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 ## Future phases (post-R8)
 
 - [ ] **Compliance-backed static-IP Docker GPU sandbox backend (optional alternative to Modal):** if GPU selection or pricing ever requires moving beyond Modal (`radiant-subnet` org + Volumes v2), add a pluggable offline Docker GPU sandbox runner on a **first-party, compliance-backed / hardware-attested GPU host** (e.g. GCP/AWS Confidential GPU VM, SOC 2 / BAA-capable bare-metal GPU host, or attested Confidential GPU CVM) — **never** an untrusted P2P GPU marketplace (such as Lium) where third-party operators hold host root access over sensitive medical data.
-- [ ] **Post-mainnet VLM / MedGemma 2 campaigns (SDK `2.0.0`):** see `docs/future/medgemma2-and-vlm-campaigns.md` for MedGemma 2 E4B benchmarks vs. TorchXRayVision, current SDK 1.0.0 / manifest blockers (2 GB weight cap, `torch==2.5.1`, T4 BF16, HAI-DEF gated reveal), adapter-only/LoRA reveal design, and the SDK 2.0.0 roadmap.
+- [ ] **Post-mainnet VLM / MedGemma 2 campaigns (SDK `2.0.0`):** see `radiant_sdk/docs/medgemma2-and-vlm-campaigns.md` for MedGemma 2 E4B benchmarks vs. TorchXRayVision, current SDK 1.0.0 / manifest blockers (2 GB weight cap, `torch==2.5.1`, T4 BF16, HAI-DEF gated reveal), adapter-only/LoRA reveal design, and the SDK 2.0.0 roadmap.
 
 ## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
 

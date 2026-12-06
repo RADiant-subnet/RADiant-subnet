@@ -8,8 +8,9 @@
 ## 1. MedGemma 2 Overview & Benchmarks vs. TorchXRayVision
 
 ### Model variants (Gemma 4 architecture)
-- **MedGemma 2 4B (E4B):** ~4B effective dense multimodal backbone (~150M vision encoder, 128K context, also audio encoder; ~15–16 GB BF16 on disk including per-layer embeddings, ~4–6 GB quantized).
-- **MedGemma 2 26B MoE (A4B):** 26B total / ~4B active parameters per token (8 active / 128 total + 1 shared expert, ~550M vision encoder, 256K context).
+- **MedGemma 2 4B (E4B):** ~4B effective dense multimodal backbone (~150M native Gemma 4 vision encoder, 128K context, also audio encoder; ~15–16 GB BF16 on disk including per-layer embeddings, ~4–6 GB quantized).
+- **MedGemma 2 26B MoE (A4B):** 26B total / ~4B active parameters per token (8 active / 128 total + 1 shared expert, ~550M native Gemma 4 vision encoder, 256K context).
+- **Encoder shift vs. MedGemma 1 / 1.5:** Earlier MedGemma versions used a **MedSigLIP**-derived vision encoder, whereas **MedGemma 2 decoupled MedSigLIP** and uses Gemma 4's native vision encoders aligned directly into the causal LLM decoder (without standalone medical contrastive pre-training or a joint contrastive text encoder). For standalone image–text embedding classification, Google offers **MedSigLIP** (`google/medsiglip-448`, 400M vision + 400M text dual-tower) separately.
 - **Access & license:** Distributed via gated Hugging Face repositories under Google's **Health AI Developer Foundations (HAI-DEF)** Terms of Use.
 
 ### Published chest X-ray benchmarks (metric caveat)
@@ -19,7 +20,7 @@
   - MedGemma 2 26B MoE: **89.8** *(vs. Gemma 4 26B base: 84.9)*
 - **Comparison with TorchXRayVision (`densenet121-res224-all`):**
   - Strong baseline on Western-cohort findings trained in its multi-dataset pool (cardiomegaly, effusion, edema, pneumonia, fibrosis), **but has no native output heads for `tuberculosis` or `silicosis`**.
-  - As noted in [docs/implementation/R0.md](../implementation/R0.md), the DenseNet-121 reference miner is only a starter skeleton; competitive miners fine-tune or replace the backbone for RADiant's target labels.
+  - As noted in [docs/implementation/R0.md](../../docs/implementation/R0.md), the DenseNet-121 reference miner is only a starter skeleton; competitive miners fine-tune or replace the backbone for RADiant's target labels.
 
 ---
 
@@ -34,10 +35,11 @@ Even before considering platform limits, running an autoregressive 4B VLM with g
 
 ## 3. What Works *Today* Under SDK 1.0.0 (No Platform Changes)
 
-Miners are already allowed to use any architecture inside their `radiant_sdk.models.v1:ChestXRayClassifier` subclass ([radiant_sdk/checks.py](../../radiant_sdk/checks.py)). Two MedGemma-based strategies fit v1 campaigns immediately:
+Miners are already allowed to use any architecture inside their `radiant_sdk.models.v1:ChestXRayClassifier` subclass ([radiant_sdk/checks.py](../checks.py)). Three MedGemma / HAI-DEF strategies fit v1 campaigns immediately *(subject to verifying HAI-DEF public-redistribution terms before R7 weight reveal)*:
 
-1. **Vision-tower classifier:** Extract MedGemma 2's ~150M vision encoder (stripped of text/audio decoders) and attach a fine-tuned multi-label classification head for `tuberculosis`, `silicosis`, `pneumonia`, and `fibrosis`. Fits easily under `max_weights_mb: 2048`, loads in seconds on `T4` / `L40S`, and produces true continuous logits for AUROC.
-2. **Offline distillation:** Use MedGemma 2 4B or 26B MoE offline as a teacher to generate soft targets / pseudo-labels over public chest X-ray corpora, and distill into a fast ConvNeXt / DenseNet / ViT / RAD-DINO student submitted to RADiant.
+1. **MedSigLIP + MAVL-style multi-label classifier (cleanest fit for contrastive/aspect matching):** Because MedGemma 2 has no joint contrastive text encoder, standalone **MedSigLIP** (`google/medsiglip-448`) is the direct match for vision-language classification. Pre-compute visual-aspect text embeddings (and optional visual prototypes) offline into `.safetensors`, drop the 400M text tower, and ship only the ~400M vision encoder (~800 MB FP16) + lightweight multi-label MAVL cross-attention head. See [`miner-resources.md`](./miner-resources.md#2-vision-language-embedding--multi-aspect-prompt-similarity-mavl).
+2. **MedGemma 2 vision-tower classifier:** Extract MedGemma 2's native ~150M (E4B) vision encoder (stripped of text/audio decoders) and attach a fine-tuned multi-label classification or MAVL cross-attention head (paired offline with an external biomedical text encoder such as `ClinicalBERT` / `PubMedBERT` for aspect queries). Note that because Gemma 4's native vision tower was not separately contrastively pre-trained on medical data, expect to fine-tune it on CXR corpora rather than relying on frozen features.
+3. **Offline distillation:** Use MedGemma 2 4B or 26B MoE offline as a teacher to generate soft targets / pseudo-labels over public chest X-ray corpora, and distill into a fast ConvNeXt / DenseNet / ViT / RAD-DINO student submitted to RADiant — this also avoids redistributing gated HAI-DEF weights on reveal.
 
 ---
 
@@ -48,8 +50,8 @@ Under the current `testnet-cxr-01` manifest and SDK `1.0.0` rules, a full MedGem
 | Layer | Current Limit / Rule | Why Full E4B + vLLM / SGLang Fails |
 | :--- | :--- | :--- |
 | **Weight cap** | `max_weights_mb: 2048` ([testnet-cxr-01.json](../../campaign/fixtures/testnet-cxr-01.json)) | Full MedGemma 2 E4B is ~15–16 GB BF16 (~4–6 GB quantized), over the 2 GB cap. |
-| **Image size & PyTorch pin** | `image_cap_gb: 10`; SDK base image pins `torch==2.5.1` ([radiant_sdk/base_image/requirements.in](../../radiant_sdk/base_image/requirements.in)) with `--only-binary=:all:` + `.pth` hook ban ([radiant_sdk/validate.py](../../radiant_sdk/validate.py)) | Gemma 4 / MedGemma 2 support in vLLM & SGLang requires newer PyTorch (`>=2.6`/`2.7+`), newer `transformers`, and heavy CUDA wheels that ABI-conflict with `torch==2.5.1` and push past 10 GB. |
-| **Static import bans** | `BANNED_MODULES` forbids `subprocess`, `multiprocessing`, `asyncio`, `socket`, `http`, `requests`, `httpx`, `grpc`, `ctypes` ([radiant_sdk/checks.py](../../radiant_sdk/checks.py)) | Miner code cannot launch `vllm serve` / `sglang.launch_server` or talk over localhost HTTP; even in-process `vllm.LLM` spawns multiprocessing workers and adds heavy cold-load latency against `model_load_timeout_s: 120`. |
+| **Image size & PyTorch pin** | `image_cap_gb: 10`; SDK base image pins `torch==2.5.1` ([radiant_sdk/base_image/requirements.in](../base_image/requirements.in)) with `--only-binary=:all:` + `.pth` hook ban ([radiant_sdk/validate.py](../validate.py)) | Gemma 4 / MedGemma 2 support in vLLM & SGLang requires newer PyTorch (`>=2.6`/`2.7+`), newer `transformers`, and heavy CUDA wheels that ABI-conflict with `torch==2.5.1` and push past 10 GB. |
+| **Static import bans** | `BANNED_MODULES` forbids `subprocess`, `multiprocessing`, `asyncio`, `socket`, `http`, `requests`, `httpx`, `grpc`, `ctypes` ([radiant_sdk/checks.py](../checks.py)) | Miner code cannot launch `vllm serve` / `sglang.launch_server` or talk over localhost HTTP; even in-process `vllm.LLM` spawns multiprocessing workers and adds heavy cold-load latency against `model_load_timeout_s: 120`. |
 | **Lower-end GPU (`T4`)** | `T4` is 16 GB VRAM, Turing SM75 | No native BF16 and no FlashAttention-2; Gemma models commonly overflow in FP16, and modern vLLM/SGLang kernels target Ada/Hopper (`L4` 24 GB / `L40S` 48 GB). |
 | **Gated HF license vs. public reveal** | R7 switches every pinned HF repo to **public** on reveal ([storage/visibility.py](../../storage/visibility.py)) | Redistributing gated MedGemma weights publicly without an HAI-DEF gate requires legal review against Google's HAI-DEF Terms of Use. |
 

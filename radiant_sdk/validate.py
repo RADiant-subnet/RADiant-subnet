@@ -258,7 +258,7 @@ def solution_image(modal, code_dir: Path, weights_dir: Path, lock_text: str):
     return (
         image.env({"PYTHONPATH": "/opt/radiant", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(str(SDK_DIR), "/opt/radiant/radiant_sdk", copy=True,
-                       ignore=["**/__pycache__", "reference_miner", "**/*.pyc"])
+                       ignore=["**/__pycache__", "reference_miner", "docs", "**/*.pyc", "**/*.md"])
         .add_local_dir(str(code_dir), "/solution", copy=True)
         .add_local_dir(str(weights_dir), "/weights", copy=True)
     )

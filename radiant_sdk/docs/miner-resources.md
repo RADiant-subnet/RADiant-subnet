@@ -1,0 +1,116 @@
+# RADiant Miner Resources & Modeling Guide (SDK 1.0.0)
+
+This guide collects architecture patterns, medical-imaging toolkits, foundation-model research, and practical tips for building competitive chest X-ray submissions under [`radiant_sdk.models.v1:ChestXRayClassifier`](../models/v1.py).
+
+For submission mechanics, receipts, fees, and CLI commands, see [`docs/miners.md`](../../docs/miners.md). For future SDK `2.0.0` VLM / MedGemma 2 plans, see [`medgemma2-and-vlm-campaigns.md`](./medgemma2-and-vlm-campaigns.md).
+
+---
+
+## 1. What `ChestXRayClassifier` Supports Today (SDK 1.0.0)
+
+The v1 base class ([`radiant_sdk/models/v1.py`](../models/v1.py)) imposes **no restriction on model architecture** — only on the input/output contract and sandbox rules:
+
+- **Input:** Raw 2-D `numpy.uint16` arrays (`MONOCHROME2`, upright, no windowing or resizing).
+- **Output:** `map_to_labels(raw)` returns `{label: float}` with finite probabilities in `[0, 1]` for exactly `self.labels` (e.g. `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), rounded to 3 decimals before scoring.
+- **Scoring:** `0.70 * quality (per-label AUROC knee curve) + 0.15 * speed + 0.15 * cost`. Because AUROC depends on **continuous ranking across all studies in a round**, smooth calibrated logits/probabilities beat quantized or discrete outputs.
+
+Under SDK `1.0.0`, miners can freely implement:
+1. **Supervised multi-label vision backbones** (`timm` ConvNeXt / Swin / EVA-02 / EfficientNet, DenseNet, ResNet, ViT, multi-scale ensembles).
+2. **Image-embedding + preset text/aspect similarity models** (vision-language pre-training such as MAVL, CheXzero, BioViL-T, MedKLIP, RAD-DINO, CXR Foundation, OpenCLIP) — **supported natively with zero platform changes** (see Section 2).
+3. **Vision-tower extractions & distilled students** from larger medical foundation models (e.g., MedGemma 2 vision encoder or offline teacher distillation; see [`medgemma2-and-vlm-campaigns.md`](./medgemma2-and-vlm-campaigns.md)).
+
+---
+
+## 2. Vision-Language Embedding & Multi-Aspect Prompt Similarity (MAVL)
+
+### Why this approach matters for RADiant
+Standard public chest X-ray datasets (MIMIC-CXR, CheXpert, NIH ChestX-ray14) heavily represent Western hospital findings (`pneumonia`, `cardiomegaly`, `edema`, `effusion`, `fibrosis`), while **`tuberculosis`** and especially **`silicosis`** are rare or absent in common pre-training sets. Standard single-label or naive disease-name CLIP matching often misaligns rare/unseen findings with more common lung opacities.
+
+### Key papers: MedKLIP (ICCV 2023) → MAVL ([arXiv:2403.07636](https://arxiv.org/pdf/2403.07636), CVPR 2024)
+- **MedKLIP** (*Medical Knowledge Enhanced Language-Image Pre-Training for X-ray Diagnosis*, Wu et al., [ICCV 2023 PDF](https://openaccess.thecvf.com/content/ICCV2023/papers/Wu_MedKLIP_Medical_Knowledge_Enhanced_Language-Image_Pre-Training_for_X-ray_Diagnosis_ICCV_2023_paper.pdf), code: [`MediaBrain-SJTU/MedKLIP`](https://github.com/MediaBrain-SJTU/MedKLIP)):
+  - Extracts `(entity, location, exist)` triplets from MIMIC-CXR reports via RadGraph, encodes clinical disease definitions from UMLS with a frozen ClinicalBERT text encoder, and uses a Transformer cross-attention decoder (`Query = disease text embeddings`, `Key/Value = spatial image features`) trained with a supervised multi-label + location loss.
+  - Strong on **seen** base diseases (`pneumonia`, `fibrosis`, CheXpert, ChestX-ray14) and a clean lightweight ResNet-50 + Transformer architecture, but because it relies on a single UMLS clinical definition and drops contrastive alignment, its zero-shot accuracy drops on **unseen/rare** pathologies.
+- **MAVL** (*Decomposing Disease Descriptions for Enhanced Pathology Detection: A Multi-Aspect Vision-Language Pre-training Framework*, Phan et al., [arXiv:2403.07636](https://arxiv.org/pdf/2403.07636), code: [`HieuPhan33/MAVL`](https://github.com/HieuPhan33/MAVL)) — **direct successor to MedKLIP:**
+  - **Visual aspect decomposition:** Instead of a single clinical definition or raw disease name (e.g. `"silicosis"`), decomposes each pathology into **7–8 visual aspects** curated by radiologists + LLMs — **pattern, texture, opacity, border, typical location, shape, and fluid presence** (plus a UMLS definition) — and consolidates matches across all aspects.
+  - **Dual-head architecture:** Pairs MedKLIP-style **supervised aspect-query cross-attention** (sharp discrimination on seen classes) with a **fine-grained contrastive head** (strong zero-shot transfer to unseen/rare classes — up to **+17.26% AUC** over MedKLIP on rare/unseen PadChest classes and **+14.67% AUC** over CheXzero on unseen COVID-19).
+
+### How to run embedding-similarity models inside `ChestXRayClassifier`
+RADiant's v1 base class already supports this cleanly — and you can make it **fast, tiny, and 100% offline**:
+
+1. **Pre-compute prompt/aspect & visual prototype embeddings offline (recommended):**
+   - Because a campaign's target conditions (`self.labels`) are fixed in advance, you do **not** need to load a text encoder (`ClinicalBERT` / BERT / CLIP / SigLIP text tower) inside the evaluation sandbox.
+   - Offline, encode your preset positive visual-aspect sentences (e.g., for `tuberculosis`: upper-lobe cavitary lesions, fibronodular opacities, miliary nodules; for `silicosis`: bilateral upper/mid-zone small rounded nodules, eggshell hilar lymphadenopathy, progressive massive fibrosis) **and** matched negative/normal contrast sentences using your VLP text encoder.
+   - Optionally pair those text-aspect vectors with **pre-computed visual prototype vectors** (Tip-Adapter / $k$-means centroids of confirmed positive and hard-negative training embeddings). Visual prototypes capture real radiographic pixel/scanner texture on well-labeled classes (`pneumonia`, `fibrosis`, `tuberculosis`), while text-aspect vectors preserve zero-/few-shot generalization on scarce classes (`silicosis`).
+   - Save all pre-computed tensors directly into a `.safetensors` file (e.g. `prototypes.safetensors`) alongside your visual encoder weights (`model.safetensors`).
+2. **Load in `load_model(weights_dir, device)`:**
+   - Load the visual encoder checkpoint via `safetensors.torch.load_file(weights_dir / "model.safetensors")` and your preset aspect/prototype tensors via `safetensors.torch.load_file(weights_dir / "prototypes.safetensors")`.
+   - Keep any prompt metadata or aggregation hyperparameters in a `.json` or `.yaml` file in `/weights` or `src/`.
+3. **Design for co-occurring (multi-label) conditions — key AUROC pitfalls to avoid:**
+   - **Keep spatial patch tokens (don't collapse to one global vector too early):** Chest X-ray findings frequently co-occur (e.g. silicotuberculosis, post-TB `fibrosis`, or large lower-lobe `pneumonia` alongside subtle upper-lobe `silicosis` nodules). Comparing a single globally pooled image vector against class centroids lets the largest opacity dominate and washes out subtler co-occurring findings. Instead, preserve the vision encoder's spatial feature grid ($F \in \mathbb{R}^{N \times D}$) and let each disease's aspect/prototype queries attend to its **own anatomical region** via a lightweight MAVL cross-attention block (or patch-level `LogSumExp` / top-$k$ pooling).
+   - **Score every disease independently (never cross-class softmax):** Applying `softmax` across `[tuberculosis, silicosis, pneumonia, fibrosis]` forces co-occurring conditions to compete. Use **independent per-disease sigmoids** (e.g. SigLIP's native pairwise sigmoid geometry or per-disease binary contrast `pos_aspect - neg_aspect` → sigmoid).
+   - **Train with a dual objective for top AUROC:** Pure zero-shot cosine similarity is a strong starting point for rare labels, but fine-tuning the cross-attention/aggregation head (and optional LoRA adapters on upper vision blocks) with **multi-label BCE / Asymmetric Loss (ASL) + a pairwise AUROC surrogate loss** while keeping the contrastive aspect alignment loss active pushes AUROC highest on both common and scarce conditions.
+   - **Keep `T4` FP16 numerics stable:** On `T4` GPUs (no native BF16), keep LayerNorm, cosine-similarity scaling, and cross-attention softmax in `float32` so logits never overflow to `NaN`.
+4. **Why this works well under RADiant's gates:**
+   - Dropping the text encoder at inference time cuts `model_load_timeout_s` usage, keeps total weights well below `max_weights_mb: 2048` (typically ~100–350 MB for ResNet-50 / ViT-B, or ~800 MB FP16 for a 400M ViT like MedSigLIP's vision tower + a few MB of prototype tensors), and keeps GPU wall time low for the `0.15 S + 0.15 C` speed/cost terms.
+   - Storing aspect/prototype tensors in `.safetensors` satisfies gate g5 (`weights_formats: ["safetensors"]` — never commit `.pt`, `.pth`, `.npy`, or `.pkl` files to your HF weights repo).
+
+Other strong vision-language / embedding foundations compatible with this exact pattern:
+- **MedSigLIP** (`google/medsiglip-448`, 400M vision @ 448×448 + 400M text dual-tower trained with pairwise **sigmoid** contrastive loss on 33M+ medical image–text pairs — natural fit for multi-label MAVL aspect queries once the text tower is run offline and dropped; note gated HAI-DEF license terms before R7 public reveal, and see [`medgemma2-and-vlm-campaigns.md`](./medgemma2-and-vlm-campaigns.md) for how it differs from MedGemma 2)
+- **CheXzero** (CLIP-style CXR image-text contrastive model)
+- **BioViL / BioViL-T** (Microsoft biomedical CXR VLP, MIT license)
+- **RAD-DINO** (`microsoft/rad-dino`, DINOv2 self-supervised CXR vision encoder — ~170 MB FP16, strong spatial patch tokens for a lightweight fine-tuned MAVL cross-attention or attention-pooling head)
+- **CXR Foundation** (`google/cxr-foundation`, note license/gated terms before public reveal)
+
+---
+
+## 3. Frameworks & 16-Bit Preprocessing: Project MONAI vs. `timm`
+
+### Project MONAI ([`project-monai/monai`](https://github.com/project-monai/monai))
+- **Best used for offline training (and future 3D campaigns):**
+  - MONAI's transforms (`ScaleIntensityRangePercentiles`, `HistogramNormalize`, `RandAdjustContrast`, `RandGaussianNoise`, `RandAffine`, `RandCoarseDropout`) natively handle **16-bit (`uint16`) medical pixel ranges** without silently crushing dynamic range to 8-bit `uint8`.
+  - Strong training ergonomics (`CacheDataset`, medical augmentation pipelines, Model Zoo chest X-ray bundles) and the standard PyTorch framework if RADiant later launches **3D CT/MRI** campaigns (`SwinUNETR`, `SegResNet`, `SlidingWindowInferer`).
+- **Inference trade-off in v1 2D campaigns:**
+  - Bare `monai` is a pure-Python wheel depending only on `torch` and `numpy` (both already in [`base_image/requirements.txt`](../base_image/requirements.txt)) and passes `BANNED_MODULES` ([`checks.py`](../checks.py)).
+  - However, `import monai` imports a large module tree, adding cold-start overhead toward `model_load_timeout_s` and `sandbox_wall_s`. For 2D chest X-ray inference, **`timm` + lightweight PyTorch/NumPy 16-bit preprocessing** is usually faster and leaner.
+  - **Recommended pattern:** Use MONAI during offline training if you like its 16-bit transforms/pipelines, convert weights to `.safetensors`, and keep `model.py` inference minimal.
+- **MONAI gate gotchas:**
+  1. **Never pin `monai[all]` in `requirements.lock`:** It drags in dozens of heavy 3D/pathology packages (`itk`, `nibabel`, `openslide`, `tensorboard`, etc.), bloating image build time and risking `modal_build_timeout_s` or wheel `.pth` hook rejections. Pin bare `monai==...` only if `model.py` actually imports it.
+  2. **Convert checkpoints to `.safetensors`:** MONAI checkpoints and Model Zoo bundles ship `.pt`/`.pth`/`.ts` files, which gate g5 rejects.
+  3. **Never pass `pretrained=True` in `model.py`:** Sandboxes run offline (`block_network=True`); all weights must load strictly from `/weights`.
+
+### Practical 16-bit (`uint16`) CXR preprocessing tips
+- RADiant delivers raw 2-D `uint16` arrays (commonly 12-bit `[0, 4095]` or 16-bit `[0, 65535]`, variable non-square resolutions like `2500×2048` or `3000×2500`).
+- Prefer **per-image percentile clipping / robust min-max normalization** (e.g. clipping `[p0.5, p99.5]` or `[p1, p99]` in `float32`, then normalizing to the range your backbone expects) over dividing blindly by `65535.0`, because 12-bit CR/DX images span `[0, 4095]` and dividing by `65535` compresses all contrast into `[0, 0.06]`.
+- Keep preprocessing vectorized in PyTorch (on GPU once resized/batched) where possible — preprocessing time counts toward evaluation speed (`0.15 S`) and sandbox wall time (`0.15 C`).
+
+---
+
+## 4. Public Chest X-Ray Datasets for Offline Training
+
+Miners never see validator evaluation images (which come fresh from DataHive on every round). Useful public corpora for offline training, fine-tuning, and calibration include:
+
+| Dataset | Highlights & Label Relevance |
+| :--- | :--- |
+| **NIH ChestX-ray14** | 112k frontal CXRs across 14 findings (`pneumonia`, `fibrosis`, `infiltration`, `nodule`, `effusion`, etc.). |
+| **CheXpert** | 224k CXRs with radiologist-validated test set (strong for general cardiopulmonary pre-training). |
+| **MIMIC-CXR v2** | 377k CXRs paired with free-text radiology reports (standard corpus for VLP / MAVL / report-derived pseudo-labels; requires PhysioNet credentialed access). |
+| **PadChest** | 160k CXRs with 150+ fine-grained radiographic findings (valuable long-tail coverage, including TB/fibrotic patterns and non-US distribution shift). |
+| **Shenzhen & Montgomery County CXR** | Dedicated **tuberculosis** chest X-ray datasets (essential since Western datasets under-represent TB). |
+| **TBX11K / NIAID TB Portals** | Larger **tuberculosis** classification & localization corpora. |
+| **RSNA Pneumonia** | 26k+ CXRs with radiologist-annotated **pneumonia** labels and bounding boxes. |
+| **VinDr-CXR** | 18k CXRs annotated by multiple radiologists across 22 local + 6 global findings (includes `tuberculosis`, `pneumonia`, `pulmonary fibrosis`). |
+
+> **Note on `silicosis`:** Dedicated public silicosis datasets are small compared to general CXR pools (e.g., ILO pneumoconiosis / coal workers' pneumoconiosis subsets). Multi-aspect vision-language models (Section 2, e.g. MAVL) and teacher distillation (see [`medgemma2-and-vlm-campaigns.md`](./medgemma2-and-vlm-campaigns.md)) are particularly effective for bridging scarce `silicosis` labels using visual descriptors (*bilateral upper/mid-zone small rounded opacities, hilar/eggshell calcification, progressive massive fibrosis*).
+
+---
+
+## 5. Gate & Sandbox Quick-Reference
+
+| Constraint | v1 Rule (see `testnet-cxr-01.json` & `radiant_sdk/checks.py`) |
+| :--- | :--- |
+| **Weight format (g5)** | `.safetensors` only (plus `.json`, `.txt`, `.md`, `.yaml`, `.yml`, `LICENSE`, `README`, `.gitattributes`). No `.pt`, `.pth`, `.bin`, `.ckpt`, `.pkl`, or `.npy` in the HF weights repo. |
+| **Weight cap (g5)** | `max_weights_mb: 2048` (measured on disk after download). |
+| **Dependencies (`requirements.lock`)** | Base image already ships Python 3.12, `torch==2.5.1`, `torchvision==0.20.1`, `numpy==2.2.6`, `pillow==11.3.0`, `safetensors==0.8.0`. Extras must install with `--only-binary=:all:` + `--require-hashes`, and cannot install `.pth` / `sitecustomize.py` hooks. |
+| **Network & process bans (g3/g8)** | Offline sandbox (`block_network=True`). `BANNED_MODULES` blocks `socket`, `requests`, `urllib`, `httpx`, `subprocess`, `multiprocessing`, `asyncio`, `ctypes`, `cffi`, `huggingface_hub`, `boto3`, `modal`, etc. |
+| **Load & eval timing (g8/R6)** | `model_load_timeout_s: 120` (measured from importing `model.py` until `load_model` returns). |
+| **Reveals & licenses (R7)** | Every evaluated submission's code (`.env` stripped) and validator-pinned HF weights repo become **public** after the reveal delay. Verify upstream model licenses (e.g., gated HAI-DEF or non-commercial weights) before submitting weights you cannot redistribute publicly. |
