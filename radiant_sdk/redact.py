@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import re
 
+_ASSIGN_VAL = r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s'\",;)}\]]+)"
+
 _SECRET_PATTERNS = re.compile(
     r"(?:"
     r"hf_[A-Za-z0-9]{10,}"
     r"|hip_[A-Za-z0-9]{8,}"
-    r"|['\"]?MODAL_(?:TOKEN_(?:ID|SECRET)|OAUTH_(?:REFRESH_TOKEN|CLIENT_SECRET|JWT_KEY))['\"]?[ \t]*[:=][ \t]*['\"]?[^\s'\",;)}\]]+['\"]?"
-    r"|(?<![A-Za-z0-9_])['\"]?token_secret['\"]?[ \t]*[:=][ \t]*['\"]?[^\s'\",;)}\]]+['\"]?"
-    r"|(?<![A-Za-z0-9_])['\"]?token_id['\"]?[ \t]*=[ \t]*['\"][^\s'\"]+['\"]"
-    r"|ak-[A-Za-z0-9_]{8,}"
+    + rf"|['\"]?MODAL_(?:TOKEN_(?:ID|SECRET)|OAUTH_(?:REFRESH_TOKEN|CLIENT_SECRET|JWT_KEY))['\"]?[ \t]*[:=][ \t]*{_ASSIGN_VAL}"
+    + rf"|(?<![A-Za-z0-9_])['\"]?token_secret['\"]?[ \t]*[:=][ \t]*{_ASSIGN_VAL}"
+    + r"|(?<![A-Za-z0-9_])['\"]?token_id['\"]?[ \t]*=[ \t]*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    + r"|ak-[A-Za-z0-9_]{8,}"
     r"|as-[A-Za-z0-9_]{8,}"
     r"|wk-[A-Za-z0-9_]{8,}"
     r"|AKIA[A-Z0-9]{12,}"

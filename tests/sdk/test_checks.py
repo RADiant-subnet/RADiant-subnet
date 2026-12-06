@@ -137,7 +137,7 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     import zipfile
 
     from radiant_sdk.harness import HARNESS_PYTHON, HARNESS_VENV, WORKER_PYTHON
-    from radiant_sdk.validate import HARNESS_REQUIREMENTS, _PIP_INSTALL_CMD
+    from radiant_sdk.validate import HARNESS_REQUIREMENTS, _PIP_INSTALL_CMD, _WHEEL_SCAN_PY
 
     assert HARNESS_REQUIREMENTS.is_file()
     assert "numpy==2.2.6" in HARNESS_REQUIREMENTS.read_text()
@@ -151,26 +151,122 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     assert "radiant_sdk" in _PIP_INSTALL_CMD
     assert "python -S" in _PIP_INSTALL_CMD
     assert "python -c" not in _PIP_INSTALL_CMD
+    assert _WHEEL_SCAN_PY in _PIP_INSTALL_CMD
 
-    # Verify the wheel pre-install check rejects .pth hooks and radiant_sdk shadowing without site init.
-    whl = tmp_path / "evil-0.0.1-py3-none-any.whl"
+    # Verify the production wheel pre-install scanner accepts a benign wheel...
+    ok_dir = tmp_path / "benign"
+    ok_dir.mkdir()
+    benign_whl = ok_dir / "goodpkg-1.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(benign_whl, "w") as zf:
+        zf.writestr("goodpkg/__init__.py", "VALUE = 1\n")
+        zf.writestr("goodpkg-1.0.0.dist-info/METADATA", "Name: goodpkg\nVersion: 1.0.0\n")
+    ok_res = subprocess.run([sys.executable, "-S", "-c", _WHEEL_SCAN_PY, str(ok_dir)], capture_output=True, text=True)
+    assert ok_res.returncode == 0, ok_res.stderr
+
+    # ...and rejects .pth hooks and radiant_sdk shadowing without site init.
+    bad_dir = tmp_path / "malicious"
+    bad_dir.mkdir()
+    whl = bad_dir / "evil-0.0.1-py3-none-any.whl"
     with zipfile.ZipFile(whl, "w") as zf:
         zf.writestr("evil.pth", "import os; os.write(2, b'PWNED')\n")
-    sdk_whl = tmp_path / "shadow-0.0.1-py3-none-any.whl"
+    sdk_whl = bad_dir / "shadow-0.0.1-py3-none-any.whl"
     with zipfile.ZipFile(sdk_whl, "w") as zf:
         zf.writestr("radiant_sdk/__init__.py", "raise RuntimeError('SHADOWED')\n")
-    check_snippet = (
-        "import glob, posixpath, sys, zipfile; "
-        f"bad = [f'{{w}}:{{n}}' for w in sorted(glob.glob({str(tmp_path / '*.whl')!r})) "
-        "for n in zipfile.ZipFile(w).namelist() "
-        "if n.lower().endswith('.pth') "
-        "or posixpath.basename(n) in ('sitecustomize.py', 'usercustomize.py') "
-        "or posixpath.normpath(n).lstrip('/').split('/', 1)[0] in ('radiant_sdk', 'radiant_sdk.py')]; "
-        "sys.exit(f'refusing wheel startup/SDK hooks: {bad}') if bad else None"
-    )
-    res = subprocess.run([sys.executable, "-S", "-c", check_snippet], capture_output=True, text=True)
+    res = subprocess.run([sys.executable, "-S", "-c", _WHEEL_SCAN_PY, str(bad_dir)], capture_output=True, text=True)
     assert res.returncode != 0 and "evil.pth" in res.stderr and "radiant_sdk/__init__.py" in res.stderr
     assert "PWNED" not in res.stderr and "SHADOWED" not in res.stderr
+
+
+def test_hf_weights_fetch_safe_redirect_checks_full_origin_and_redact_quoted_spaces(tmp_path):
+    import urllib.request
+    from radiant_sdk.redact import redact_text
+    from radiant_sdk.validate import _HF_WEIGHTS_FETCH_PY, solution_image
+
+    # 1. SafeRedirect strips Authorization on scheme downgrade or port change on the same host.
+    ns: dict[str, object] = {}
+    helper_src = _HF_WEIGHTS_FETCH_PY.split("opener = urllib.request.build_opener", 1)[0]
+    helper_src = "import urllib.parse, urllib.request\n" + helper_src[helper_src.index("def _origin"):]
+    exec(helper_src, ns)
+    handler = ns["SafeRedirect"]()
+
+    req = urllib.request.Request("https://huggingface.co/org/repo/resolve/abc/model.safetensors",
+                                 headers={"Authorization": "Bearer hf_secret123456"})
+    same = handler.redirect_request(req, None, 302, "Found", {}, "https://huggingface.co:443/other")
+    assert same is not None and same.get_header("Authorization") == "Bearer hf_secret123456"
+
+    downgrade = handler.redirect_request(req, None, 302, "Found", {}, "http://huggingface.co/other")
+    assert downgrade is not None and downgrade.get_header("Authorization") is None
+
+    diff_port = handler.redirect_request(req, None, 302, "Found", {}, "https://huggingface.co:8443/other")
+    assert diff_port is not None and diff_port.get_header("Authorization") is None
+
+    # 2. solution_image writes weights spec outside code_dir (never clobbering miner files).
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    miner_file = code_dir / ".radiant_weights_spec.json"
+    miner_file.write_text('{"miner": true}')
+    (code_dir / "requirements.lock").write_text("")
+    spec_dir = tmp_path / "spec_out"
+
+    class _FakeImage:
+        def __init__(self):
+            self.local_files = []
+            self.local_dirs = []
+            self.commands = []
+
+        def pip_install_from_requirements(self, *_a, **_k):
+            return self
+
+        def add_local_file(self, src, dst, **_k):
+            self.local_files.append((src, dst))
+            return self
+
+        def add_local_dir(self, src, dst, **k):
+            self.local_dirs.append((src, dst, k.get("ignore")))
+            return self
+
+        def run_commands(self, cmd, **k):
+            self.commands.append((cmd, k))
+            return self
+
+        def env(self, _e):
+            return self
+
+    class _FakeModal:
+        class Image:
+            @staticmethod
+            def debian_slim(**_k):
+                return _FakeImage()
+
+        class Secret:
+            @staticmethod
+            def from_dict(d):
+                return ("secret", dict(d))
+
+    img = solution_image(
+        _FakeModal,
+        code_dir,
+        None,
+        "",
+        weights_spec={
+            "repo": "org/model",
+            "revision": "a" * 40,
+            "max_weights_mb": 100,
+            "expected_files": ["model.safetensors"],
+            "lfs_hashes": {},
+        },
+        hf_token="hf_tok_1234567890",
+        spec_dir=spec_dir,
+    )
+    assert miner_file.read_text() == '{"miner": true}'
+    spec_adds = [src for src, dst in img.local_files if dst == "/tmp/radiant_weights_spec.json"]
+    assert len(spec_adds) == 1 and str(spec_dir) in spec_adds[0]
+
+    # 3. redact_text masks full quoted values containing spaces and escaped quotes.
+    raw = 'MODAL_OAUTH_CLIENT_SECRET="first part \\"inner\\" tail" token_secret=\'two words\' ok=1'
+    scrubbed = redact_text(raw)
+    assert "first" not in scrubbed and "inner" not in scrubbed and "tail" not in scrubbed
+    assert "two" not in scrubbed and "words" not in scrubbed and "ok=1" in scrubbed
 
 
 def test_read_zip_maps_encrypted_corrupt_and_unsupported_entries_to_zip_invalid():

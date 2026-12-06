@@ -11,6 +11,7 @@ import json
 import logging
 import sys
 import time
+from pathlib import Path
 
 import config
 from db.connection import connect
@@ -23,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     from storage import s3
     from storage.visibility import sweep_reveals
     from worker.pipeline import drain, real_deps
-    from worker.reaper import reap
+    from worker.reaper import reap, reap_infra_failed_archives
 
     p = argparse.ArgumentParser(prog="python -m worker")
     p.add_argument("--once", action="store_true")
@@ -40,6 +41,12 @@ def main(argv: list[str] | None = None) -> int:
                 revealed = sweep_reveals(conn, s)
                 if last_reap is None or time.monotonic() - last_reap > 3600 or args.once:
                     reap(conn, lambda key: s3.delete_object(s, key))
+                    reap_infra_failed_archives(
+                        conn,
+                        lambda key: s3.delete_object(s, key),
+                        scratch_root=Path(s.worker_scratch),
+                        retention_s=s.infra_failed_retention_s,
+                    )
                     last_reap = time.monotonic()
             for sid, state in done:
                 logger.info("submission %d -> %s", sid, state)

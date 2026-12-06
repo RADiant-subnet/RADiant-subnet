@@ -238,6 +238,7 @@ def test_worker_main_bounds_drain_in_loop_and_full_drains_for_once(monkeypatch):
     monkeypatch.setattr("worker.pipeline.drain", fake_drain)
     monkeypatch.setattr("storage.visibility.sweep_reveals", fake_sweep)
     monkeypatch.setattr("worker.reaper.reap", fake_reap)
+    monkeypatch.setattr("worker.reaper.reap_infra_failed_archives", lambda *_a, **_k: [])
 
     # --once preserves full-drain (limit=None)
     assert wmain.main(["--once"]) == 0

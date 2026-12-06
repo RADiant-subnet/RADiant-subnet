@@ -189,15 +189,20 @@ def publish_reveal(
     make_public_fn: Callable[[str, str | None], Any] | None,
     public_key_fn: Callable[[str, str], str],
     now: datetime | None = None,
+    verify_pin_fn: Callable[[str, str | None], None] | None = None,
+    is_published_fn: Callable[[str, str | None], bool] | None = None,
 ) -> RevealResult:
     """Publish one submission if due; idempotent if already revealed.
 
     Reveal authorization is serialized against campaign visibility updates via
     ``pg_advisory_xact_lock(hashtext('radiant_visibility:' || campaign_id))``
     (enforced on visibility writes by ``radiant_campaign_guard``) and a row lock
-    on ``submissions``. Once authorization commits ``public_object_key``, any
-    crash or DB failure during or after external S3/HF publication is reconciled
-    on the next sweep even if campaign visibility later changes to ``private``.
+    on ``submissions``. Read-only HF pin-ref verification runs BEFORE durable
+    intent (``public_object_key``) or S3 writes so a ref mismatch never leaves
+    an orphan copy in public storage or bypasses a later switch to ``private``.
+    If a campaign switches to ``private`` after Phase 1 recorded intent but
+    before any external S3/HF write occurred, ``is_published_fn`` clears the
+    unused intent and honors ``private``.
     """
     ts_now = _as_utc(now) or datetime.now(timezone.utc)
     elig = reveal_eligibility(conn, submission_id, now=ts_now)
@@ -219,6 +224,37 @@ def publish_reveal(
             public_object_key=None,
             pin_public=False,
         )
+    if not elig.is_due and elig.public_object_key is not None and is_published_fn is not None:
+        if not is_published_fn(elig.public_object_key, elig.pin_repo):
+            with conn.transaction():
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
+                    (elig.campaign_id,),
+                )
+                conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
+                fresh_chk = reveal_eligibility(conn, submission_id, now=ts_now)
+                if (
+                    fresh_chk is not None
+                    and not fresh_chk.already_revealed
+                    and not fresh_chk.is_due
+                    and fresh_chk.public_object_key is not None
+                ):
+                    conn.execute(
+                        """
+                        UPDATE submissions
+                        SET public_object_key = NULL,
+                            updated_at = now()
+                        WHERE id = %s AND revealed_at IS NULL
+                        """,
+                        (submission_id,),
+                    )
+                    return RevealResult(
+                        submission_id=submission_id,
+                        published=False,
+                        already_revealed=False,
+                        public_object_key=None,
+                        pin_public=False,
+                    )
 
     row = conn.execute(
         """
@@ -244,6 +280,10 @@ def publish_reveal(
         max_zip_mb=max_zip_mb,
         max_unzipped_mb=max_unzipped_mb,
     )
+
+    # Pre-verify HF pin refs read-only BEFORE committing durable intent or writing S3.
+    if elig.pin_repo and verify_pin_fn is not None:
+        verify_pin_fn(elig.pin_repo, elig.pin_revision)
 
     # Phase 1: serialize authorization with campaign visibility updates and commit durable intent
     # (public_object_key) before touching external S3/HF state.
@@ -352,9 +392,7 @@ def sweep_reveals(
     from build.hf_pin import make_public, verify_pin_refs
     from storage import s3
 
-    def _default_make_public(repo: str, rev: str | None) -> Any:
-        # Verify the entire repo's default branch and refs BEFORE flipping visibility so a
-        # tampered commit, extra branch, or tag is never exposed publicly.
+    def _default_verify_pin(repo: str, rev: str | None) -> None:
         if rev:
             from huggingface_hub import HfApi
 
@@ -365,11 +403,29 @@ def sweep_reveals(
                 verify_pin_refs(api, repo, rev)
             except RuntimeError as exc:
                 raise RevealIntegrityError(str(exc)) from None
+
+    def _default_make_public(repo: str, rev: str | None) -> Any:
+        # Verify the entire repo's default branch and refs BEFORE flipping visibility so a
+        # tampered commit, extra branch, or tag is never exposed publicly.
+        _default_verify_pin(repo, rev)
         return make_public(repo, token=s.hf_pin_token, expected_revision=rev)
+
+    def _default_is_published(pub_key: str, pin_repo: str | None) -> bool:
+        if s3.head_size(s, pub_key) is not None:
+            return True
+        if pin_repo and s.hf_pin_token:
+            from huggingface_hub import HfApi
+
+            info = HfApi(token=s.hf_pin_token).model_info(pin_repo)
+            if not getattr(info, "private", True):
+                return True
+        return False
 
     _fetch = fetch_fn or (lambda key, cap: s3.fetch_bounded(s, key, cap))
     _put = put_fn or (lambda key, data: s3.put_object(s, key, data))
     _make_public = make_public_fn or _default_make_public
+    _verify_pin = _default_verify_pin if make_public_fn is None else None
+    _is_published = _default_is_published if (put_fn is None and make_public_fn is None) else None
     _pub_key = public_key_fn or (lambda cid, digest: s3.public_object_key_for(s, cid, digest))
 
     candidates = conn.execute(
@@ -398,6 +454,8 @@ def sweep_reveals(
                 make_public_fn=_make_public,
                 public_key_fn=_pub_key,
                 now=now,
+                verify_pin_fn=_verify_pin,
+                is_published_fn=_is_published,
             )
             if res.published:
                 logger.info(

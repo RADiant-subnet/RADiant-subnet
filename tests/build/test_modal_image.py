@@ -378,3 +378,105 @@ def test_build_image_passes_remote_weights_spec_and_hf_token_in_mode_0600_spec_o
     assert seen["spec"]["weights_dir"] is None
     assert seen["spec"]["weights_spec"] == wspec
     assert seen["spec"]["hf_token"] == "hf_ephemeral_token_12345"
+    assert str(seen["spec"]["hf_infra_marker"]).startswith("RADIANT_HF_INFRA_")
+
+
+def test_build_image_maps_transient_hf_marker_to_infra_error_but_keeps_miner_failures_rejected(tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+    wspec = {
+        "repo": "org/model",
+        "revision": "a" * 40,
+        "max_weights_mb": 2048,
+        "expected_files": ["model.safetensors"],
+        "lfs_hashes": {},
+    }
+
+    # 1. Transient HF outage inside Modal's remote image build emits the per-build marker -> BUILD_INFRA_ERROR.
+    def hf_outage_popen(cmd, **kwargs):
+        spec = json.loads(open(cmd[-1]).read())
+        marker = spec["hf_infra_marker"]
+        return real_popen(
+            [sys.executable, "-c", f"import sys; print('{marker} hf http 503: Service Unavailable'); sys.exit(1)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", hf_outage_popen)
+    with pytest.raises(R.InfraUnavailable) as ei:
+        build_image(tmp_path, None, timeout_s=10, weights_spec=wspec, hf_token="hf_ephemeral_token_12345")
+    assert ei.value.code == R.BUILD_INFRA_ERROR
+    assert "RADIANT_HF_INFRA_" not in ei.value.detail
+    assert "503" in ei.value.detail
+
+    # 2. Genuine miner build failure (no marker, non-75 exit) stays BUILD_FAILED (rejected).
+    def miner_fail_popen(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-c", "import sys; print('ERROR: Invalid requirement hash'); sys.exit(1)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", miner_fail_popen)
+    with pytest.raises(R.SolutionRejected) as er:
+        build_image(tmp_path, None, timeout_s=10, weights_spec=wspec, hf_token="hf_ephemeral_token_12345")
+    assert er.value.code == R.BUILD_FAILED
+
+
+def test_child_forwards_remote_weights_spec_and_maps_marker_exception_to_infra_exit(tmp_path, monkeypatch):
+    import types
+    import radiant_sdk.validate as validate_mod
+    from build.modal_image import INFRA_EXIT_CODE, _child
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "requirements.lock").write_text("")
+    wspec = {
+        "repo": "org/model",
+        "revision": "b" * 40,
+        "max_weights_mb": 512,
+        "expected_files": ["model.safetensors"],
+        "lfs_hashes": {"model.safetensors": "2" * 64},
+    }
+    captured: dict[str, object] = {}
+
+    class _FakeBuilt:
+        object_id = "im-child-remote"
+
+    class _FakeImage:
+        def build(self, _app):
+            if captured.get("raise_marker"):
+                raise RuntimeError(f"ImageBuildError: {captured['hf_infra_marker']} hf http 429")
+            return _FakeBuilt()
+
+    def _fake_solution_image(_modal, cdir, wdir, lock, *, weights_spec=None, hf_token="", hf_infra_marker="", spec_dir=None):
+        captured["code_dir"] = cdir
+        captured["weights_dir"] = wdir
+        captured["weights_spec"] = weights_spec
+        captured["hf_token"] = hf_token
+        captured["hf_infra_marker"] = hf_infra_marker
+        captured["spec_dir"] = spec_dir
+        assert spec_dir is not None and spec_dir != cdir
+        return _FakeImage()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = types.SimpleNamespace(lookup=lambda *a, **k: object())  # type: ignore[attr-defined]
+    fake_modal.enable_output = lambda: contextlib.nullcontext()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setattr(validate_mod, "solution_image", _fake_solution_image)
+
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps({
+        "code_dir": str(code_dir),
+        "weights_dir": None,
+        "weights_spec": wspec,
+        "hf_token": "hf_tok_remote_child",
+        "hf_infra_marker": "RADIANT_HF_INFRA_deadbeef",
+        "app_name": "radiant-validator",
+        "environment": None,
+    }))
+    assert _child(str(spec_file)) == 0
+    assert captured["weights_dir"] is None
+    assert captured["weights_spec"] == wspec
+    assert captured["hf_token"] == "hf_tok_remote_child"
+    assert captured["hf_infra_marker"] == "RADIANT_HF_INFRA_deadbeef"
+
+    captured["raise_marker"] = True
+    assert _child(str(spec_file)) == INFRA_EXIT_CODE

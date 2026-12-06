@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from dataclasses import dataclass
@@ -376,7 +377,7 @@ def execute_round(
             gpu, cpus, batch_size = _descriptor_for_submission(er, manifest)
             order_seed = sandbox_order_seed(shuffle_secret, prepared.draw_id, sub_id)
 
-            outcome = eval_entry_fn(
+            eval_kwargs: dict[str, Any] = dict(
                 image_id=str(er["image_id"] or ""),
                 volume_name=prepared.volume_name,
                 gpu=gpu,
@@ -388,6 +389,9 @@ def execute_round(
                 gpu_wait_s=gpu_wait_s,
                 modal_environment=modal_environment,
             )
+            if eval_entry_fn is run_round_entry or "expected_item_count" in inspect.signature(eval_entry_fn).parameters:
+                eval_kwargs["expected_item_count"] = prepared.item_count
+            outcome = eval_entry_fn(**eval_kwargs)
 
             if outcome.status == "infra_failed":
                 _write_entry_fenced(

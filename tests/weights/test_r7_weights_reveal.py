@@ -126,6 +126,10 @@ class _FakeRevealConn:
                 "stripped_object_key": self.sub.get("stripped_object_key"),
                 "manifest": self.campaign["manifest"],
             }])
+        if q.startswith("UPDATE submissions SET public_object_key = NULL"):
+            if self.sub.get("revealed_at") is None:
+                self.sub["public_object_key"] = None
+            return _FakeCursor([])
         if q.startswith("UPDATE submissions SET public_object_key = %s"):
             if self.sub.get("revealed_at") is None:
                 self.sub["public_object_key"] = params[0]
@@ -951,3 +955,110 @@ def test_weights_loop_does_not_resubmit_on_chain_after_db_status_write_error(mon
     # Chain was called ONCE at block 1000; tick 2 at block 1005 retried ONLY the DB status update!
     assert chain_calls == [1000]
     assert db_sync_calls == [(77, "0xaccepted")]
+
+
+def test_verify_burn_uid_owner_enforces_subnet_owner_and_optional_hotkey() -> None:
+    from chain.weights import verify_burn_uid_owner
+
+    meta = types.SimpleNamespace(
+        owner_hotkey="5OWNER_HK",
+        owner_coldkey="5OWNER_CK",
+        hotkeys=["5OWNER_HK", "5MINER_HK"],
+        coldkeys=["5OWNER_CK", "5MINER_CK"],
+    )
+    assert verify_burn_uid_owner(network="finney", netuid=1, burn_uid=0, metagraph=meta) == ("5OWNER_HK", "5OWNER_CK")
+    assert verify_burn_uid_owner(
+        network="finney", netuid=1, burn_uid=0, expected_hotkey="5OWNER_HK", metagraph=meta
+    ) == ("5OWNER_HK", "5OWNER_CK")
+
+    with pytest.raises(RuntimeError, match="does not belong to subnet 1 owner"):
+        verify_burn_uid_owner(network="finney", netuid=1, burn_uid=1, metagraph=meta)
+
+    with pytest.raises(RuntimeError, match="RADIANT_BURN_HOTKEY"):
+        verify_burn_uid_owner(network="finney", netuid=1, burn_uid=0, expected_hotkey="5OTHER", metagraph=meta)
+
+    with pytest.raises(RuntimeError, match="out of range"):
+        verify_burn_uid_owner(network="finney", netuid=1, burn_uid=99, metagraph=meta)
+
+
+def test_publish_reveal_prechecks_hf_before_s3_and_clears_unpublished_private_intent() -> None:
+    files = {"model.py": b"class M: pass\n", "radiant_solution.json": b"{}\n"}
+    stripped_zip = deterministic_zip(files)
+    c_sha = code_sha256(files)
+    sha = "sha256:" + hashlib.sha256(stripped_zip).hexdigest()
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+
+    # 1. HF pin ref mismatch caught by verify_pin_fn BEFORE committing public_object_key or writing S3.
+    conn1 = _FakeRevealConn(
+        sub={
+            "id": 50,
+            "campaign_id": "cxr-01",
+            "sha256": sha,
+            "code_sha256": c_sha,
+            "stripped_object_key": "private/stripped.zip",
+            "public_object_key": None,
+            "revealed_at": None,
+            "pin_repo": "org/rad-50",
+            "pin_revision": "a" * 40,
+            "pin_public": False,
+        },
+        campaign={
+            "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 3600},
+            "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+        },
+        first_round={"round_id": 1, "settled_at": now - timedelta(hours=2), "leader_quality": 0.9,
+                     "status": "completed", "entry_status": "scored"},
+    )
+    puts: list[str] = []
+
+    def _bad_verify(_repo: str, _rev: str | None) -> None:
+        raise RevealIntegrityError("extra branch detected")
+
+    with pytest.raises(RevealIntegrityError, match="extra branch"):
+        publish_reveal(
+            conn1,
+            50,
+            fetch_fn=lambda _k, _c: stripped_zip,
+            put_fn=lambda k, _d: puts.append(k),
+            make_public_fn=lambda _r, _v: None,
+            public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+            now=now,
+            verify_pin_fn=_bad_verify,
+        )
+    assert puts == []
+    assert conn1.sub["public_object_key"] is None
+
+    # 2. Campaign switched to private after Phase 1 intent but before any external write -> clears intent.
+    conn2 = _FakeRevealConn(
+        sub={
+            "id": 51,
+            "campaign_id": "cxr-01",
+            "sha256": sha,
+            "code_sha256": c_sha,
+            "stripped_object_key": "private/stripped.zip",
+            "public_object_key": "public/cxr-01/prev.zip",
+            "revealed_at": None,
+            "pin_repo": "org/rad-51",
+            "pin_revision": "a" * 40,
+            "pin_public": False,
+        },
+        campaign={
+            "visibility": {"mode": "private"},
+            "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+        },
+        first_round={"round_id": 1, "settled_at": now - timedelta(hours=2), "leader_quality": 0.9,
+                     "status": "completed", "entry_status": "scored"},
+    )
+    res2 = publish_reveal(
+        conn2,
+        51,
+        fetch_fn=lambda _k, _c: stripped_zip,
+        put_fn=lambda k, _d: puts.append(k),
+        make_public_fn=lambda _r, _v: None,
+        public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+        now=now,
+        is_published_fn=lambda _k, _r: False,
+    )
+    assert res2.published is False
+    assert conn2.sub["public_object_key"] is None
+    assert puts == []

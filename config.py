@@ -71,6 +71,7 @@ class Settings:
     # gate worker (R4)
     sandbox_gpu_wait_s: int
     infra_retry_after_s: int
+    infra_failed_retention_s: int
     worker_scratch: str
     modal_environment: str
     # Hugging Face pins (R4; worker only)
@@ -78,6 +79,7 @@ class Settings:
     hf_pin_token: str
     # Emissions & weights (R7; weights service only)
     burn_uid: int
+    burn_hotkey: str
     weights_interval_blocks: int
     validator_wallet_name: str
     validator_wallet_hotkey: str
@@ -130,11 +132,13 @@ class Settings:
             max_rounds_per_24h=_int(e, "MAX_ROUNDS_PER_24H", 3),
             sandbox_gpu_wait_s=_int(e, "SANDBOX_GPU_WAIT_S", 900),
             infra_retry_after_s=_int(e, "RADIANT_INFRA_RETRY_AFTER_S", 900),
+            infra_failed_retention_s=_int(e, "RADIANT_INFRA_FAILED_RETENTION_S", 7 * 86400),
             worker_scratch=e.get("RADIANT_WORKER_SCRATCH", "/tmp/radiant-worker"),
             modal_environment=e.get("RADIANT_MODAL_ENVIRONMENT", ""),
             hf_pin_org=e.get("HF_PIN_ORG", ""),
             hf_pin_token=e.get("HF_PIN_TOKEN", ""),
             burn_uid=_int(e, "RADIANT_BURN_UID", 0),
+            burn_hotkey=e.get("RADIANT_BURN_HOTKEY", "").strip(),
             weights_interval_blocks=_int(e, "RADIANT_WEIGHTS_INTERVAL_BLOCKS", 360),
             validator_wallet_name=e.get("RADIANT_VALIDATOR_WALLET", ""),
             validator_wallet_hotkey=e.get("RADIANT_VALIDATOR_HOTKEY", ""),
@@ -153,6 +157,8 @@ class Settings:
             raise ValueError("DATAHIVE_FETCH_CONCURRENCY must be at least 1")
         if s.max_payment_age_blocks < 0:
             raise ValueError("RADIANT_MAX_PAYMENT_AGE_BLOCKS must be non-negative")
+        if s.infra_failed_retention_s < 0:
+            raise ValueError("RADIANT_INFRA_FAILED_RETENTION_S must be non-negative")
         return s
 
     def require_database(self) -> str:

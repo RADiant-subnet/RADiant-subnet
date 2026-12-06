@@ -35,12 +35,13 @@ def local_file_hashes(weights_dir: Path) -> dict[str, str]:
     }
 
 
-def pin_repo_name(campaign_id: str, hotkey: str, submission_id: int) -> str:
+def pin_repo_name(campaign_id: str, hotkey: str, submission_id: int, *, attempt: str | None = None) -> str:
     if isinstance(submission_id, bool) or not isinstance(submission_id, int) or submission_id < 0:
         raise ValueError("submission_id must be a non-negative int")
     if len(campaign_id) > 24:
         raise ValueError("campaign_id is capped at 24 characters")
-    name = f"rad-{campaign_id}-{hotkey}-s{submission_id}"
+    suffix = f"-{attempt}" if attempt else ""
+    name = f"rad-{campaign_id}-{hotkey}-s{submission_id}{suffix}"
     if len(name) > HF_REPO_NAME_MAX:
         raise ValueError(f"pin name is {len(name)} characters, over {HF_REPO_NAME_MAX}")
     if "--" in name or ".." in name or not _NAME_OK.match(name):
@@ -55,16 +56,25 @@ class Pinned:
     files: dict[str, str]  # path -> sha256 (LFS) or "" for small files
 
 
-def pin(weights_dir: Path, *, org: str, token: str, campaign_id: str, hotkey: str, submission_id: int) -> Pinned:
+def pin(
+    weights_dir: Path,
+    *,
+    org: str,
+    token: str,
+    campaign_id: str,
+    hotkey: str,
+    submission_id: int,
+    attempt: str | None = None,
+) -> Pinned:
     from huggingface_hub import HfApi
 
     if not (org and token):
         raise RuntimeError("HF_PIN_ORG and HF_PIN_TOKEN must be set for gate g9")
     local_hashes = local_file_hashes(weights_dir)
     api = HfApi(token=token)
-    repo = f"{org}/{pin_repo_name(campaign_id, hotkey, submission_id)}"
+    repo = f"{org}/{pin_repo_name(campaign_id, hotkey, submission_id, attempt=attempt)}"
     existed = bool(api.repo_exists(repo, repo_type="model")) if hasattr(api, "repo_exists") else False
-    api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
+    api.create_repo(repo, repo_type="model", private=True, exist_ok=(attempt is None))
     try:
         commit = api.upload_folder(repo_id=repo, folder_path=str(weights_dir),
                                    commit_message=f"pin submission {submission_id}",
@@ -118,7 +128,7 @@ local_hashes = {
 api = HfApi(token=token)
 repo = f"{org}/{repo_name}"
 existed = bool(api.repo_exists(repo, repo_type="model"))
-api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
+api.create_repo(repo, repo_type="model", private=True, exist_ok=(os.environ.get("RADIANT_PIN_UNIQUE") != "1"))
 try:
     commit = api.upload_folder(
         repo_id=repo,
@@ -160,6 +170,7 @@ def pin_from_image(
     submission_id: int,
     environment: str | None = None,
     timeout_s: int = 600,
+    attempt: str | None = None,
 ) -> Pinned:
     """Pin ``/weights`` directly from a built Modal image to the validator's private HF org.
 
@@ -173,7 +184,7 @@ def pin_from_image(
 
     if not (org and token):
         raise RuntimeError("HF_PIN_ORG and HF_PIN_TOKEN must be set for gate g9")
-    repo_name = pin_repo_name(campaign_id, hotkey, submission_id)
+    repo_name = pin_repo_name(campaign_id, hotkey, submission_id, attempt=attempt)
     app = modal.App.lookup("radiant-validator", create_if_missing=True, environment_name=environment or None)
     pin_img = modal.Image.from_id(image_id).run_commands(
         f"{HARNESS_PYTHON} -m venv {_PIN_VENV} && "
@@ -191,6 +202,7 @@ def pin_from_image(
             "RADIANT_PIN_ORG": org,
             "RADIANT_PIN_REPO_NAME": repo_name,
             "RADIANT_PIN_SUB_ID": str(submission_id),
+            "RADIANT_PIN_UNIQUE": "1" if attempt else "0",
         },
         include_oidc_identity_token=False,
         tags={"purpose": "radiant-hf-pin"},

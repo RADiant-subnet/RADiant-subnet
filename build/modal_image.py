@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -124,11 +125,13 @@ def build_image(
     weights_spec: dict | None = None,
     hf_token: str = "",
 ) -> Built:
+    hf_infra_marker = f"RADIANT_HF_INFRA_{secrets.token_hex(12)}" if weights_spec is not None else ""
     spec = {
         "code_dir": str(code_dir),
         "weights_dir": str(weights_dir) if weights_dir is not None else None,
         "weights_spec": weights_spec,
         "hf_token": hf_token or "",
+        "hf_infra_marker": hf_infra_marker,
         "app_name": app_name,
         "environment": environment or None,
     }
@@ -150,17 +153,23 @@ def build_image(
         buf_len = 0
         trimmed = False
         ids: list[str] = []
+        hf_infra_hit = False
 
         def _drain_stdout() -> None:
-            nonlocal buf_len, trimmed
+            nonlocal buf_len, trimmed, hf_infra_hit
             assert proc.stdout is not None
             line_buf = ""
             skip_line = False
+            prev_tail = ""
             try:
                 while True:
                     chunk = proc.stdout.read(8192)
                     if not chunk:
                         break
+                    if hf_infra_marker and not hf_infra_hit:
+                        if hf_infra_marker in (prev_tail + chunk):
+                            hf_infra_hit = True
+                        prev_tail = (prev_tail + chunk)[-len(hf_infra_marker):]
                     chunks.append(chunk)
                     buf_len += len(chunk)
                     while buf_len > MAX_LOG_BYTES:
@@ -226,8 +235,10 @@ def build_image(
                 except FileNotFoundError:
                     pass
     out = "".join(chunks)
+    if hf_infra_marker:
+        out = out.replace(hf_infra_marker, "[HF_INFRA]")
     log = redact_text(("[earlier output trimmed]\n" + out) if trimmed else _tail(out))
-    if proc.returncode == INFRA_EXIT_CODE:
+    if proc.returncode == INFRA_EXIT_CODE or (proc.returncode != 0 and hf_infra_hit):
         last = redact_text("\n".join(out.strip().splitlines()[-15:]))
         raise R.InfraUnavailable(R.BUILD_INFRA_ERROR, f"Modal build infrastructure error: {last[-1500:]}")
     if proc.returncode != 0 or not ids:
@@ -246,12 +257,13 @@ def _child(spec_path: str) -> int:
     weights_dir = Path(spec["weights_dir"]) if spec.get("weights_dir") else None
     weights_spec = spec.get("weights_spec")
     hf_token = spec.get("hf_token") or ""
+    hf_infra_marker = spec.get("hf_infra_marker") or ""
     lock = (code_dir / "requirements.lock").read_text()
     config_path = os.environ.get("MODAL_CONFIG_PATH")
     try:
         creds = _read_modal_credentials(config_path, os.environ.get("MODAL_PROFILE")) if config_path else None
         client_ctx = modal.Client.from_credentials(*creds) if creds else contextlib.nullcontext(None)
-        with client_ctx as client:
+        with client_ctx as client, tempfile.TemporaryDirectory(prefix="radiant-wspec-") as wspec_dir:
             app = modal.App.lookup(
                 spec["app_name"],
                 client=client,
@@ -266,13 +278,19 @@ def _child(spec_path: str) -> int:
                     lock,
                     weights_spec=weights_spec,
                     hf_token=hf_token,
+                    hf_infra_marker=hf_infra_marker,
+                    spec_dir=Path(wspec_dir),
                 )
             else:
                 image = solution_image(modal, code_dir, weights_dir, lock)
             with modal.enable_output():
                 built = image.build(app)
     except Exception as exc:
-        if type(exc).__name__ in _MODAL_INFRA_EXC or isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        if (
+            type(exc).__name__ in _MODAL_INFRA_EXC
+            or isinstance(exc, (ConnectionError, TimeoutError, OSError))
+            or (hf_infra_marker and hf_infra_marker in str(exc))
+        ):
             print(f"modal infra error: {type(exc).__name__}: {exc}", flush=True)
             return INFRA_EXIT_CODE
         raise

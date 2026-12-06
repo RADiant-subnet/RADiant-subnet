@@ -15,7 +15,11 @@ points at someone else's key (locator_hotkey_mismatch) never deletes it.
 from __future__ import annotations
 
 import logging
+import shutil
+from pathlib import Path
 from typing import Callable
+
+from psycopg.types.json import Jsonb
 
 from chain.commitment import parse, parse_object_key
 from chain.watcher import TRANSIENT
@@ -23,6 +27,7 @@ from chain.watcher import TRANSIENT
 logger = logging.getLogger("radiant.reaper")
 
 ORPHAN_AFTER = "48 hours"
+DEFAULT_INFRA_FAILED_RETENTION_S = 7 * 86400
 
 
 def reap(conn, delete: Callable[[str], None]) -> list[str]:
@@ -83,3 +88,78 @@ def reap(conn, delete: Callable[[str], None]) -> list[str]:
     if deleted:
         logger.info("reaped %d unreferenced uploads", len(deleted))
     return deleted
+
+
+def reap_infra_failed_archives(
+    conn,
+    delete: Callable[[str], None],
+    *,
+    scratch_root: Path | None = None,
+    retention_s: int = DEFAULT_INFRA_FAILED_RETENTION_S,
+) -> list[int]:
+    """Delete unstripped credential-bearing archives for ``infra_failed`` rows older than ``retention_s``.
+
+    Preserves the ``worker.admin requeue`` recovery window for ``retention_s`` seconds
+    (default 7 days), then removes both the S3 ``object_key`` (holding the miner's
+    ``.env`` / ``HF_TOKEN``) and the local scratch directory so credentials are never
+    retained indefinitely.
+    """
+    candidates = conn.execute(
+        """
+        SELECT s.id, s.object_key
+        FROM submissions s
+        WHERE s.state = 'infra_failed'
+          AND s.stripped_object_key IS NULL
+          AND s.updated_at < now() - make_interval(secs => %s)
+          AND NOT EXISTS (
+              SELECT 1 FROM submission_events e
+              WHERE e.submission_id = s.id AND e.state = 'infra_archive_expired'
+          )
+        ORDER BY s.id
+        """,
+        (retention_s,),
+    ).fetchall()
+
+    expired_ids: list[int] = []
+    for row in candidates:
+        sid = int(row["id"])
+        key = str(row["object_key"])
+        try:
+            with conn.transaction():
+                locked = conn.execute(
+                    """
+                    SELECT id, object_key
+                    FROM submissions
+                    WHERE id = %s AND state = 'infra_failed' AND stripped_object_key IS NULL
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (sid,),
+                ).fetchone()
+                if locked is None:
+                    continue
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext('radiant_object:' || %s))", (key,))
+                other_ref = conn.execute(
+                    """
+                    SELECT 1 FROM submissions
+                    WHERE id <> %s AND (object_key = %s OR stripped_object_key = %s)
+                    LIMIT 1
+                    """,
+                    (sid, key, key),
+                ).fetchone()
+                if other_ref is None:
+                    delete(key)
+                conn.execute(
+                    """
+                    INSERT INTO submission_events (submission_id, state, detail)
+                    VALUES (%s, 'infra_archive_expired', %s)
+                    """,
+                    (sid, Jsonb({"retention_s": retention_s, "object_key": key})),
+                )
+            if scratch_root is not None:
+                shutil.rmtree(scratch_root / f"sub-{sid}", ignore_errors=True)
+            expired_ids.append(sid)
+        except Exception:
+            logger.exception("could not expire infra_failed archive for submission %d (%s)", sid, key)
+    if expired_ids:
+        logger.info("expired %d stale infra_failed archives (retention_s=%d)", len(expired_ids), retention_s)
+    return expired_ids

@@ -13,7 +13,7 @@ import sys
 import time
 
 import config
-from chain.weights import submit_weights_on_chain
+from chain.weights import submit_weights_on_chain, verify_burn_uid_owner
 from db.connection import connect
 
 from .build import build_weight_vector
@@ -56,6 +56,13 @@ def run_once(s: config.Settings, *, block_override: int | None = None, dry_run: 
         if not dry_run:
             if not s.validator_wallet_name or not s.validator_wallet_hotkey:
                 raise RuntimeError("RADIANT_VALIDATOR_WALLET and RADIANT_VALIDATOR_HOTKEY must be set")
+            if s.network != "local":
+                verify_burn_uid_owner(
+                    network=s.network,
+                    netuid=s.netuid,
+                    burn_uid=s.burn_uid,
+                    expected_hotkey=s.burn_hotkey,
+                )
             set_ok, tx_msg = submit_weights_on_chain(
                 network=s.network,
                 netuid=s.netuid,

@@ -25,6 +25,7 @@ import re
 import secrets
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -380,50 +381,57 @@ def prepare_and_upload_round_volume(
         assert_volume_is_label_free(remote_listing, expected_tokens)
 
         # 6. Persist true labels, findings, opaque IDs, and hashes ONLY in Postgres.
-        for idx, it in enumerate(valid_items):
-            conn.execute(
-                """
-                INSERT INTO round_data_items
-                  (draw_id, item_index, filename, opaque_item_id, volume_token, image_sha256,
-                   pixel_sha256, width, height, raw_bytes, country, study_date, findings_json, labels_json)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    draw_id,
-                    idx,
-                    it["filename"],
-                    it["opaque_item_id"],
-                    it["volume_token"],
-                    it["image_sha256"],
-                    it["pixel_sha256"],
-                    it["width"],
-                    it["height"],
-                    it["raw_bytes"],
-                    it["country"],
-                    it["study_date"],
-                    Json(it["findings"]),
-                    Json(it["labels"]),
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (image_sha256) DO NOTHING
-                """,
-                (it["image_sha256"], it["filename"], draw_id),
-            )
+        # Wrap all item inserts + the volume_state -> 'uploaded' transition in one atomic
+        # transaction fenced on volume_state = 'pending' so a concurrent reaper never sees
+        # a partial item subset and a stale preparer never resurrects a torn-down draw.
+        tx_ctx = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
+        with tx_ctx:
+            for idx, it in enumerate(valid_items):
+                conn.execute(
+                    """
+                    INSERT INTO round_data_items
+                      (draw_id, item_index, filename, opaque_item_id, volume_token, image_sha256,
+                       pixel_sha256, width, height, raw_bytes, country, study_date, findings_json, labels_json)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        draw_id,
+                        idx,
+                        it["filename"],
+                        it["opaque_item_id"],
+                        it["volume_token"],
+                        it["image_sha256"],
+                        it["pixel_sha256"],
+                        it["width"],
+                        it["height"],
+                        it["raw_bytes"],
+                        it["country"],
+                        it["study_date"],
+                        Json(it["findings"]),
+                        Json(it["labels"]),
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (image_sha256) DO NOTHING
+                    """,
+                    (it["image_sha256"], it["filename"], draw_id),
+                )
 
-        conn.execute(
-            """
-            UPDATE round_data_draws
-            SET volume_state = 'uploaded',
-                eligible_labels = %s,
-                skipped_labels = %s
-            WHERE id = %s
-            """,
-            (Json(eligible_labels), Json(skipped_labels), draw_id),
-        )
+            cur = conn.execute(
+                """
+                UPDATE round_data_draws
+                SET volume_state = 'uploaded',
+                    eligible_labels = %s,
+                    skipped_labels = %s
+                WHERE id = %s AND volume_state = 'pending'
+                """,
+                (Json(eligible_labels), Json(skipped_labels), draw_id),
+            )
+            if getattr(cur, "rowcount", 1) == 0:
+                raise RuntimeError(f"draw {draw_id} was torn down before volume upload committed")
 
         return PreparedRoundData(
             draw_id=draw_id,
@@ -451,7 +459,7 @@ def prepare_and_upload_round_volume(
                 SET volume_state = 'failed',
                     feedback_status = CASE WHEN feedback_sent_at IS NULL AND %s THEN 'unused' ELSE feedback_status END,
                     feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
-                WHERE id = %s
+                WHERE id = %s AND volume_state = 'pending'
                 """,
                 (bool(invalid_files), bool(invalid_files), Json(invalid_files), draw_id),
             )

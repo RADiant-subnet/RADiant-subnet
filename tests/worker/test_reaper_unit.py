@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 
 from chain.commitment import encode
-from worker.reaper import reap
+from worker.reaper import reap, reap_infra_failed_archives
 
 HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"
 OTHER = "5DhV69RTR4yN6onp8cwNu3Mtgr41jXQDy4wjKxEWkhwvTUS6"
@@ -83,3 +83,50 @@ def test_reaper_skips_delete_when_intake_references_key_concurrently():
     assert reap(conn, deleted.append) == []
     assert deleted == []
     assert conn.rejections[0].get("reaped") is True
+
+
+def test_reap_infra_failed_archives_expires_s3_and_scratch_after_ttl(tmp_path):
+    key1 = f"radiant/private/campaigns/testnet-cxr-01/solutions/{HOTKEY}/expired-1.zip"
+    key2 = f"radiant/private/campaigns/testnet-cxr-01/solutions/{HOTKEY}/shared-2.zip"
+    sub1_scratch = tmp_path / "sub-10"
+    sub1_scratch.mkdir()
+    (sub1_scratch / "solution.zip").write_bytes(b"zip-with-env")
+
+    class _InfraConn:
+        def __init__(self):
+            self.rows = [
+                {"id": 10, "object_key": key1, "other_ref": False},
+                {"id": 11, "object_key": key2, "other_ref": True},
+            ]
+            self.expired_events: list[int] = []
+
+        @contextlib.contextmanager
+        def transaction(self):
+            yield
+
+        def execute(self, sql, params=()):
+            q = " ".join(sql.split())
+            if "SELECT s.id, s.object_key FROM submissions s" in q:
+                return FakeResult([r for r in self.rows if r["id"] not in self.expired_events])
+            if "FOR UPDATE SKIP LOCKED" in q:
+                sid = params[0]
+                return FakeResult([r for r in self.rows if r["id"] == sid])
+            if "pg_advisory_xact_lock" in q:
+                return FakeResult([])
+            if "SELECT 1 FROM submissions WHERE id <> %s" in q:
+                sid = params[0]
+                row = next(r for r in self.rows if r["id"] == sid)
+                return FakeResult([{"?column?": 1}] if row["other_ref"] else [])
+            if "INSERT INTO submission_events" in q:
+                self.expired_events.append(params[0])
+                return FakeResult([])
+            raise AssertionError(f"Unexpected SQL: {q}")
+
+    conn = _InfraConn()
+    deleted: list[str] = []
+    expired = reap_infra_failed_archives(conn, deleted.append, scratch_root=tmp_path, retention_s=3600)
+    assert expired == [10, 11]
+    assert deleted == [key1]  # key2 kept because another submission shares it
+    assert not sub1_scratch.exists()
+    # Second run is a no-op because infra_archive_expired events were recorded.
+    assert reap_infra_failed_archives(conn, deleted.append, scratch_root=tmp_path, retention_s=3600) == []

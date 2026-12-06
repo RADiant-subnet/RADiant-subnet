@@ -89,3 +89,39 @@ def test_pin_deletes_newly_created_orphan_on_upload_or_hash_failure(tmp_path, mo
         pin(tmp_path, org="radiant-bittensor", token="hf_write",
             campaign_id="testnet-cxr-01", hotkey=HOTKEY, submission_id=8)
     assert len(deleted) == 1 and deleted[0].endswith("-s8")
+
+
+def test_pin_with_attempt_suffix_creates_unique_repo_with_exist_ok_false(tmp_path, monkeypatch):
+    (tmp_path / "model.safetensors").write_bytes(b"weights-bytes")
+    w_hash = hashlib.sha256(b"weights-bytes").hexdigest()
+    seen_create: list[tuple[str, bool]] = []
+
+    class FakeHfApi:
+        def __init__(self, token=None):
+            pass
+
+        def repo_exists(self, repo, repo_type="model"):
+            return False
+
+        def create_repo(self, repo, **kw):
+            seen_create.append((repo, kw["exist_ok"]))
+
+        def upload_folder(self, **kw):
+            return SimpleNamespace(oid="c" * 40)
+
+        def model_info(self, repo, **kw):
+            return SimpleNamespace(
+                private=True,
+                siblings=[FakeSibling("model.safetensors", SimpleNamespace(sha256=w_hash))],
+            )
+
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeHfApi)
+    r1 = pin(tmp_path, org="radiant-bittensor", token="hf_write",
+             campaign_id="testnet-cxr-01", hotkey=HOTKEY, submission_id=9, attempt="a1b2c3")
+    r2 = pin(tmp_path, org="radiant-bittensor", token="hf_write",
+             campaign_id="testnet-cxr-01", hotkey=HOTKEY, submission_id=9, attempt="d4e5f6")
+    assert r1.repo != r2.repo
+    assert r1.repo.endswith("-s9-a1b2c3") and r2.repo.endswith("-s9-d4e5f6")
+    assert seen_create == [(r1.repo, False), (r2.repo, False)]

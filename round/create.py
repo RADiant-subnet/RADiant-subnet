@@ -180,7 +180,6 @@ def reap_stale_rounds(
             SELECT d.id
             FROM round_data_draws d
             WHERE d.volume_state IN ('pending', 'uploaded', 'failed')
-              AND d.torn_down_at IS NULL
               AND NOT EXISTS (
                   SELECT 1 FROM rounds r
                   WHERE r.campaign_id = d.campaign_id

@@ -18,6 +18,7 @@ shows it to the miner. On success a receipt is written next to the zip;
 
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -277,20 +278,25 @@ def base_image(modal):
 # pinned binary wheels first, inspect every wheel archive before installing into
 # the default miner Python environment, and run pre/post checks with `python -S`
 # so site initialization never executes a newly unpacked .pth file.
+_WHEEL_SCAN_PY = (
+    'import glob, posixpath, sys, zipfile; '
+    'd = sys.argv[1]; '
+    'non_whl = [p for p in sorted(glob.glob(d + "/*")) if not p.endswith(".whl")]; '
+    'sys.exit(f"refusing non-wheel artifacts: {non_whl}") if non_whl else None; '
+    'bad = [f"{w}:{n}" for w in sorted(glob.glob(d + "/*.whl")) '
+    'for n in zipfile.ZipFile(w).namelist() '
+    'if n.lower().endswith(".pth") '
+    'or posixpath.basename(n) in ("sitecustomize.py", "usercustomize.py") '
+    'or posixpath.normpath(n).lstrip("/").split("/", 1)[0] in ("radiant_sdk", "radiant_sdk.py")]; '
+    'sys.exit(f"refusing wheel startup/SDK hooks: {bad}") if bad else None'
+)
+
 _PIP_INSTALL_CMD = (
     "rm -rf /tmp/wheels && mkdir -p /tmp/wheels && "
     "python -S -c 'import glob, site; open(\"/tmp/.pth_before\", \"w\").write("
     "\"\\n\".join(sorted(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\"))))' && "
     "pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock && "
-    "python -S -c 'import glob, posixpath, sys, zipfile; "
-    "non_whl = [p for p in sorted(glob.glob(\"/tmp/wheels/*\")) if not p.endswith(\".whl\")]; "
-    "sys.exit(f\"refusing non-wheel artifacts: {non_whl}\") if non_whl else None; "
-    "bad = [f\"{w}:{n}\" for w in sorted(glob.glob(\"/tmp/wheels/*.whl\")) "
-    "for n in zipfile.ZipFile(w).namelist() "
-    "if n.lower().endswith(\".pth\") "
-    "or posixpath.basename(n) in (\"sitecustomize.py\", \"usercustomize.py\") "
-    "or posixpath.normpath(n).lstrip(\"/\").split(\"/\", 1)[0] in (\"radiant_sdk\", \"radiant_sdk.py\")]; "
-    "sys.exit(f\"refusing wheel startup/SDK hooks: {bad}\") if bad else None' && "
+    f"python -S -c '{_WHEEL_SCAN_PY}' /tmp/wheels && "
     "pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
     "python -S -c 'import glob, site, sys; before = set(open(\"/tmp/.pth_before\").read().splitlines()); "
     "after = set(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\")); "
@@ -304,7 +310,7 @@ _PIP_INSTALL_CMD = (
 # builder (using the hermetic harness Python), verifying total size cap and LFS
 # SHA-256 hashes while streaming so zero weight bytes ever touch the validator CVM.
 _HF_WEIGHTS_FETCH_PY = """\
-import hashlib, json, os, pathlib, shutil, sys, urllib.parse, urllib.request
+import hashlib, json, os, pathlib, shutil, sys, urllib.error, urllib.parse, urllib.request
 spec_path = pathlib.Path("/tmp/radiant_weights_spec.json")
 spec = json.loads(spec_path.read_text())
 spec_path.unlink(missing_ok=True)
@@ -314,11 +320,18 @@ cap = int(spec["max_weights_mb"]) * 1_000_000
 expected = list(spec["expected_files"])
 lfs = dict(spec.get("lfs_hashes") or {})
 token = os.environ.get("HF_TOKEN", "")
+infra_marker = os.environ.get("RADIANT_HF_INFRA_MARKER", "")
+
+def _origin(u):
+    p = urllib.parse.urlparse(u)
+    scheme = (p.scheme or "").lower()
+    port = p.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    return (scheme, (p.hostname or "").lower(), port)
 
 class SafeRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         nreq = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if nreq is not None and urllib.parse.urlparse(newurl).hostname != urllib.parse.urlparse(req.full_url).hostname:
+        if nreq is not None and _origin(newurl) != _origin(req.full_url):
             nreq.remove_header("Authorization")
         return nreq
 
@@ -339,17 +352,28 @@ for rel in expected:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
     h = hashlib.sha256()
-    with opener.open(req, timeout=120) as resp, dest.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > cap:
-                sys.exit(f"weights exceeded {spec['max_weights_mb']} MB while streaming")
-            out.write(chunk)
-            if rel in lfs:
-                h.update(chunk)
+    try:
+        with opener.open(req, timeout=120) as resp, dest.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    sys.exit(f"weights exceeded {spec['max_weights_mb']} MB while streaming")
+                out.write(chunk)
+                if rel in lfs:
+                    h.update(chunk)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (408, 429, 500, 502, 503, 504):
+            if infra_marker:
+                print(f"{infra_marker} hf http {exc.code}: {exc.reason}", flush=True)
+            sys.exit(75)
+        sys.exit(f"hf http {exc.code} fetching {rel}: {exc.reason}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if infra_marker:
+            print(f"{infra_marker} hf network error: {exc}", flush=True)
+        sys.exit(75)
     if rel in lfs and h.hexdigest() != lfs[rel]:
         sys.exit(f"LFS sha256 mismatch for {rel}")
 """
@@ -364,6 +388,8 @@ def solution_image(
     *,
     weights_spec: dict[str, Any] | None = None,
     hf_token: str = "",
+    hf_infra_marker: str = "",
+    spec_dir: Path | None = None,
 ):
     """Base, then hash-locked wheels, then weights (local or streamed on Modal), then SDK and code.
 
@@ -391,9 +417,23 @@ def solution_image(
             },
             sort_keys=True,
         )
-        spec_file = code_dir / ".radiant_weights_spec.json"
-        spec_file.write_text(spec_payload)
-        build_secrets = [modal.Secret.from_dict({"HF_TOKEN": hf_token})] if hf_token else []
+        if spec_dir is not None:
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            spec_file = spec_dir / "radiant_weights_spec.json"
+            spec_file.write_text(spec_payload)
+        else:
+            fd, tmp_name = tempfile.mkstemp(prefix="radiant-wspec-", suffix=".json")
+            os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(spec_payload)
+            spec_file = Path(tmp_name)
+            atexit.register(spec_file.unlink, missing_ok=True)
+        secret_dict: dict[str, str] = {}
+        if hf_token:
+            secret_dict["HF_TOKEN"] = hf_token
+        if hf_infra_marker:
+            secret_dict["RADIANT_HF_INFRA_MARKER"] = hf_infra_marker
+        build_secrets = [modal.Secret.from_dict(secret_dict)] if secret_dict else []
         image = (
             image.add_local_file(str(spec_file), "/tmp/radiant_weights_spec.json", copy=True)
             .run_commands(
@@ -401,16 +441,14 @@ def solution_image(
                 secrets=build_secrets,
             )
         )
-        code_ignore = [".radiant_weights_spec.json"]
     else:
         if weights_dir is None:
             raise ValueError("solution_image requires either weights_dir or weights_spec")
-        code_ignore = []
     image = (
         image.env({"PYTHONPATH": "/opt/radiant", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(str(SDK_DIR), "/opt/radiant/radiant_sdk", copy=True,
                        ignore=["**/__pycache__", "reference_miner", "docs", "**/*.pyc", "**/*.md"])
-        .add_local_dir(str(code_dir), "/solution", copy=True, ignore=code_ignore)
+        .add_local_dir(str(code_dir), "/solution", copy=True)
     )
     if weights_spec is None:
         image = image.add_local_dir(str(weights_dir), "/weights", copy=True)

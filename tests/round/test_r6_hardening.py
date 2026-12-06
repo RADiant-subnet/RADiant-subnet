@@ -190,6 +190,7 @@ def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(mo
             "predictions": {
                 "tok1": {"tuberculosis": 0.81234, "exfil_blob": "A" * 10_000},
                 "tok2": {"tuberculosis": True},  # bool rejected -> None
+                "tok3": {"tuberculosis": 10**400},  # oversized int OverflowError -> None
                 "K" * 200: {"tuberculosis": 0.5},  # oversized key stripped
             },
             "failed_items": 999_999,
@@ -210,10 +211,10 @@ def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(mo
         gpu_wait_s=5.0,
     )
     assert outcome.status == "scored"
-    assert outcome.predictions == {"tok1": {"tuberculosis": 0.812}, "tok2": None}
+    assert outcome.predictions == {"tok1": {"tuberculosis": 0.812}, "tok2": None, "tok3": None}
     assert outcome.failed_items <= 400
 
-    # Oversized predictions dict (> max_entries) is rejected as BAD_OUTPUT.
+    # Oversized predictions dict (> max_entries) is rejected as BAD_OUTPUT for small draws...
     def _stdout_bloat(tok: str):
         yield f"{tok} {STARTED_MARKER}\n"
         yield f"{tok} {LOADED_MARKER}\n"
@@ -240,6 +241,24 @@ def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(mo
     )
     assert outcome2.status == "failed"
     assert outcome2.reason_code == R.BAD_OUTPUT
+
+    # ...while a 500-item draw passes expected_item_count=500 and accepts all 500 predictions.
+    fac3 = _FakeModalFactory(_stdout_bloat)
+    monkeypatch.setitem(sys.modules, "modal", fac3.build_module())
+    outcome3 = run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=2,
+        batch_size=8,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        expected_item_count=500,
+        gpu_wait_s=5.0,
+    )
+    assert outcome3.status == "scored"
+    assert len(outcome3.predictions) == 500
 
 
 def test_modal_runner_stream_read_error_is_infra_failed(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -138,7 +138,11 @@ def _sanitize_predictions(
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 ok = False
                 break
-            fv = float(val)
+            try:
+                fv = float(val)
+            except OverflowError:
+                ok = False
+                break
             if not math.isfinite(fv) or not 0.0 <= fv <= 1.0:
                 ok = False
                 break
@@ -171,6 +175,7 @@ def run_round_entry(
     manifest: dict[str, Any],
     total_megapixels: float,
     order_seed: str,
+    expected_item_count: int | None = None,
     gpu_wait_s: float = 900.0,
     restart_after_s: float = 120.0,
     modal_environment: str = "",
@@ -429,7 +434,12 @@ def run_round_entry(
     raw_preds = result.get("predictions")
     labels = tuple(manifest["labels"])
     decimals = int(harness_cfg["prediction_decimals"])
-    sample_size = int((manifest.get("sampling") or {}).get("sample_size") or 100)
+    if expected_item_count is not None and expected_item_count > 0:
+        sample_size = int(expected_item_count)
+    else:
+        rounds_cfg = manifest.get("rounds") or {}
+        sampling_cfg = manifest.get("sampling") or {}
+        sample_size = int(rounds_cfg.get("round_sample_size") or sampling_cfg.get("sample_size") or 100)
     max_entries = max(256, sample_size * 4)
     clean_preds = (
         _sanitize_predictions(raw_preds, labels=labels, decimals=decimals, max_entries=max_entries)

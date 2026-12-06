@@ -218,7 +218,7 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
     if "sha256:" + hashlib.sha256(data).hexdigest() != run.sub["sha256"]:
         raise R.SolutionRejected(R.SHA256_MISMATCH, "the stored zip does not hash to the commitment")
     run.data = data
-    kept.write_bytes(data)  # deleted as soon as g5 strips .env or the submission settles
+    kept.write_bytes(data)  # deleted as soon as g7 strips .env or the submission settles
     run.files = read_zip(data, max_zip_mb=limits["max_solution_zip_mb"],
                          max_unzipped_mb=limits["max_solution_unzipped_mb"])
     if code_sha256(run.files) != run.sub["code_sha256"]:
@@ -231,7 +231,7 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
 def g2_to_g4(conn, run: Run):
     """Archive safety, descriptor, .env and lockfile, contract, obfuscation: the SDK's own checks."""
     if run.sub.get("stripped_object_key"):
-        # Resuming after g5: .env is already stripped; validate descriptor only.
+        # Resuming after g7: .env is already stripped; validate descriptor only.
         from radiant_sdk.checks import StaticReport, check_descriptor
 
         descriptor = check_descriptor(run.files["radiant_solution.json"].decode(), run.campaign["manifest"])
@@ -442,7 +442,8 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
         return "lease_lost"
     lease_until = lease_row["lease_until"]
     # One scratch directory per submission, kept across an infra retry / operator
-    # requeue so downloaded weights stay available after .env is stripped.
+    # Persistent per-submission scratch directory; kept across infra_failed retries
+    # so the cached code zip stays available until g7 builds and strips .env.
     scratch = Path(_scratch_root(s)) / f"sub-{sub['id']}"
     scratch.mkdir(parents=True, exist_ok=True)
     sub_copy = dict(sub)
@@ -612,6 +613,9 @@ def real_deps(s: config.Settings) -> Deps:
         return build_image(code, weights_ref, timeout, environment=s.modal_environment or None)
 
     def _pin(weights_or_image: Path | str, campaign: str, hotkey: str, sid: int):
+        import secrets
+
+        attempt = secrets.token_hex(3)
         if isinstance(weights_or_image, str):
             return pin_from_image(
                 weights_or_image,
@@ -621,9 +625,17 @@ def real_deps(s: config.Settings) -> Deps:
                 hotkey=hotkey,
                 submission_id=sid,
                 environment=s.modal_environment or None,
+                attempt=attempt,
             )
-        return pin(weights_or_image, org=s.hf_pin_org, token=s.hf_pin_token,
-                   campaign_id=campaign, hotkey=hotkey, submission_id=sid)
+        return pin(
+            weights_or_image,
+            org=s.hf_pin_org,
+            token=s.hf_pin_token,
+            campaign_id=campaign,
+            hotkey=hotkey,
+            submission_id=sid,
+            attempt=attempt,
+        )
 
     return Deps(
         head_size=lambda key: s3.head_size(s, key),
