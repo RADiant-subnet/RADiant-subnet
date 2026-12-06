@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import stat
 import subprocess
 import sys
+import types
 
 import pytest
 
-from build.modal_image import IMAGE_PREFIX, _child_env, _tail, build_image
+from build.modal_image import (
+    IMAGE_PREFIX,
+    _child,
+    _child_env,
+    _read_modal_credentials,
+    _tail,
+    _write_modal_config,
+    build_image,
+)
 from radiant_sdk import reasons as R
 from radiant_sdk.redact import redact_text
 
@@ -17,26 +30,62 @@ def test_child_env_strips_worker_secrets():
         "PATH": "/usr/bin",
         "MODAL_TOKEN_ID": "ak-1234567890",
         "MODAL_TOKEN_SECRET": "as-1234567890",
+        "MODAL_CONFIG_PATH": "/tmp/modal.toml",
+        "MODAL_PROFILE": "prod",
         "HF_PIN_TOKEN": "hf_secretsecretsecret",
         "RADIANT_S3_SECRET_KEY": "s3secret",
         "RADIANT_DATABASE_URL": "postgresql://radiant:pw@postgres:5432/radiant",
         "DATAHIVE_API_KEY": "dh-key",
     })
-    assert env == {"PATH": "/usr/bin", "MODAL_TOKEN_ID": "ak-1234567890", "MODAL_TOKEN_SECRET": "as-1234567890"}
+    assert env == {"PATH": "/usr/bin", "MODAL_CONFIG_PATH": "/tmp/modal.toml", "MODAL_PROFILE": "prod"}
+    assert "MODAL_TOKEN_ID" not in env
+    assert "MODAL_TOKEN_SECRET" not in env
+
+    overridden = _child_env(
+        {"PATH": "/usr/bin", "MODAL_CONFIG_PATH": "/old/modal.toml"},
+        modal_config_path="/new/modal.toml",
+    )
+    assert overridden == {"PATH": "/usr/bin", "MODAL_CONFIG_PATH": "/new/modal.toml"}
 
 
 def test_redact_text_scrubs_credentials():
     raw = (
         "db=postgresql://radiant:s3cr3t@postgres:5432/radiant "
         "hf=hf_abcdefghijklmnopqrstuvwxyz "
-        "modal=ak-1234567890ab as-1234567890ab "
+        "modal=ak-1234567890ab as-1234567890ab wk-1234567890ab "
+        "MODAL_TOKEN_ID=custom_modal_id_val "
+        "MODAL_TOKEN_SECRET=\"custom_modal_secret_val==\" "
+        "{'MODAL_TOKEN_ID': 'dict_modal_id', 'MODAL_TOKEN_SECRET': 'dict_modal_secret'} "
+        "MODAL_OAUTH_REFRESH_TOKEN=oauth_refresh_xyz "
+        "token_id = \"toml_token_id_val\" "
+        "token_secret = \"toml_token_secret_val\" "
         "hip=hip_1234567890 "
         "hdr=Bearer eyJhbGciOiJIUzI1NiJ9.payload "
         "sig=X-Amz-Signature=deadbeef0123"
     )
     out = redact_text(raw)
-    for leaked in ("s3cr3t", "hf_abcdef", "ak-123456", "as-123456", "hip_123456", "eyJhbG", "deadbeef0123"):
+    for leaked in (
+        "s3cr3t",
+        "hf_abcdef",
+        "ak-123456",
+        "as-123456",
+        "wk-123456",
+        "custom_modal_id_val",
+        "custom_modal_secret_val",
+        "dict_modal_id",
+        "dict_modal_secret",
+        "oauth_refresh_xyz",
+        "toml_token_id_val",
+        "toml_token_secret_val",
+        "hip_123456",
+        "eyJhbG",
+        "deadbeef0123",
+    ):
         assert leaked not in out
+
+    # Non-secret lines must not be corrupted across newlines or tokenizer IDs.
+    safe = "MODAL_TOKEN_ID=\nNEXT_LINE=keep_me\npad_token_id = 0\neos_token_id = \"2\""
+    assert redact_text(safe) == safe
 
 
 def test_build_image_kills_timed_out_child_and_redacts_failure(tmp_path, monkeypatch):
@@ -108,3 +157,193 @@ def test_build_image_streams_bounded_output_and_preserves_image_id(tmp_path, mon
     assert built.image_id == "im-streamed123"
     assert built.log.startswith("[earlier output trimmed]\n")
     assert len(built.log) <= MAX_LOG_BYTES + len("[earlier output trimmed]\n")
+
+
+def test_build_image_passes_modal_creds_via_temp_config_and_cleans_up(tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-parenttoken1234")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-parentsecret5678")
+    monkeypatch.setenv("MODAL_PROFILE", "validator-prof")
+
+    seen: dict[str, object] = {}
+
+    def ok_popen(cmd, **kwargs):
+        env = kwargs["env"]
+        assert "MODAL_TOKEN_ID" not in env
+        assert "MODAL_TOKEN_SECRET" not in env
+        cfg_path = env["MODAL_CONFIG_PATH"]
+        seen["cfg_path"] = cfg_path
+        seen["mode"] = stat.S_IMODE(os.stat(cfg_path).st_mode)
+        seen["creds"] = _read_modal_credentials(cfg_path, env.get("MODAL_PROFILE"))
+        return real_popen(
+            [sys.executable, "-c", f"print('{IMAGE_PREFIX}im-cfg123')"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", ok_popen)
+    built = build_image(tmp_path, tmp_path, timeout_s=10)
+    assert built.image_id == "im-cfg123"
+    assert seen["mode"] == 0o600
+    assert seen["creds"] == ("ak-parenttoken1234", "as-parentsecret5678")
+    assert not os.path.exists(str(seen["cfg_path"]))
+
+    # Temp config file is also deleted on timeout and on Popen errors.
+    timeout_cfg: list[str] = []
+
+    def timeout_popen(cmd, **kwargs):
+        timeout_cfg.append(kwargs["env"]["MODAL_CONFIG_PATH"])
+        return real_popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", timeout_popen)
+    with pytest.raises(R.SolutionRejected) as exc:
+        build_image(tmp_path, tmp_path, timeout_s=0.3)
+    assert exc.value.code == R.BUILD_TIMEOUT
+    assert timeout_cfg and not os.path.exists(timeout_cfg[0])
+
+    err_cfg: list[str] = []
+
+    def boom_popen(cmd, **kwargs):
+        err_cfg.append(kwargs["env"]["MODAL_CONFIG_PATH"])
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", boom_popen)
+    with pytest.raises(OSError, match="spawn failed"):
+        build_image(tmp_path, tmp_path, timeout_s=10)
+    assert err_cfg and not os.path.exists(err_cfg[0])
+
+
+def test_build_image_preserves_existing_modal_config_path_when_tokens_unset(tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+    existing_cfg = tmp_path / "existing.toml"
+    existing_cfg.write_text('[default]\nactive = true\ntoken_id = "ak-existing1234"\ntoken_secret = "as-existing5678"\n')
+    monkeypatch.setenv("MODAL_CONFIG_PATH", str(existing_cfg))
+
+    seen_cfg: list[str] = []
+
+    def ok_popen(cmd, **kwargs):
+        seen_cfg.append(kwargs["env"]["MODAL_CONFIG_PATH"])
+        return real_popen(
+            [sys.executable, "-c", f"print('{IMAGE_PREFIX}im-existing123')"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", ok_popen)
+    built = build_image(tmp_path, tmp_path, timeout_s=10)
+    assert built.image_id == "im-existing123"
+    assert seen_cfg == [str(existing_cfg)]
+    assert existing_cfg.exists()
+
+
+def test_child_reads_credentials_from_modal_config_path(tmp_path, monkeypatch, capsys):
+    code_dir = tmp_path / "code"
+    weights_dir = tmp_path / "weights"
+    code_dir.mkdir()
+    weights_dir.mkdir()
+    (code_dir / "requirements.lock").write_text("")
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps({
+        "code_dir": str(code_dir),
+        "weights_dir": str(weights_dir),
+        "app_name": "radiant-validator",
+        "environment": "test-env",
+    }))
+
+    cfg_path = _write_modal_config({
+        "MODAL_TOKEN_ID": "ak-childtoken1234",
+        "MODAL_TOKEN_SECRET": "as-childsecret5678",
+        "MODAL_PROFILE": "custom-prof",
+    })
+    assert cfg_path is not None
+    try:
+        monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+        monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+        monkeypatch.setenv("MODAL_CONFIG_PATH", cfg_path)
+        monkeypatch.setenv("MODAL_PROFILE", "custom-prof")
+
+        calls: dict[str, object] = {}
+
+        class FakeClient:
+            def __enter__(self):
+                calls["entered"] = True
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                calls["closed"] = True
+
+        fake_client = FakeClient()
+
+        class FakeClientCls:
+            @staticmethod
+            def from_credentials(token_id, token_secret):
+                calls["creds"] = (token_id, token_secret)
+                return fake_client
+
+        class FakeAppCls:
+            @staticmethod
+            def lookup(name, *, client=None, create_if_missing=False, environment_name=None):
+                calls["lookup"] = (name, client, create_if_missing, environment_name)
+                return "fake-app"
+
+        class FakeBuilt:
+            object_id = "im-from-cfg-999"
+
+        class FakeImage:
+            def build(self, app):
+                calls["build_app"] = app
+                return FakeBuilt()
+
+        fake_modal = types.ModuleType("modal")
+        fake_modal.Client = FakeClientCls
+        fake_modal.App = FakeAppCls
+        fake_modal.enable_output = contextlib.nullcontext
+
+        import radiant_sdk.validate as validate_mod
+
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+        monkeypatch.setattr(validate_mod, "solution_image", lambda m, c, w, l: FakeImage())
+
+        rc = _child(str(spec_path))
+        assert rc == 0
+        assert calls["creds"] == ("ak-childtoken1234", "as-childsecret5678")
+        assert calls["entered"] is True
+        assert calls["closed"] is True
+        assert calls["lookup"] == ("radiant-validator", fake_client, True, "test-env")
+        assert calls["build_app"] == "fake-app"
+        assert f"{IMAGE_PREFIX}im-from-cfg-999" in capsys.readouterr().out
+        assert "MODAL_TOKEN_ID" not in os.environ
+        assert "MODAL_TOKEN_SECRET" not in os.environ
+    finally:
+        os.unlink(cfg_path)
+
+
+def test_modal_sdk_reads_written_config_file_without_token_env():
+    cfg_path = _write_modal_config({
+        "MODAL_TOKEN_ID": "ak-sdkverify1234",
+        "MODAL_TOKEN_SECRET": "as-sdkverify5678",
+        "MODAL_PROFILE": "ci-profile",
+    })
+    assert cfg_path is not None
+    try:
+        env = _child_env(
+            {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent-home", "MODAL_PROFILE": "ci-profile"},
+            modal_config_path=cfg_path,
+        )
+        assert "MODAL_TOKEN_ID" not in env
+        assert "MODAL_TOKEN_SECRET" not in env
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "from modal.config import config; print(config['token_id'], config['token_secret'])",
+            ],
+            env=env,
+            text=True,
+        )
+        assert out.strip() == "ak-sdkverify1234 as-sdkverify5678"
+    finally:
+        os.unlink(cfg_path)

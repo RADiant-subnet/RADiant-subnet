@@ -12,14 +12,17 @@ the build log shown to the miner.
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,15 +38,69 @@ _MODAL_INFRA_EXC = frozenset({
 })
 _CHILD_ENV_ALLOW = frozenset({
     "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH",
-    "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_PROFILE", "MODAL_ENVIRONMENT", "MODAL_CONFIG_PATH",
+    "MODAL_PROFILE", "MODAL_ENVIRONMENT", "MODAL_CONFIG_PATH",
     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
 })
+_TOML_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def _child_env(environ: dict[str, str] | None = None) -> dict[str, str]:
-    """Minimal environment for the build child: Modal + system vars only, no DB/S3/HF secrets."""
+def _child_env(environ: dict[str, str] | None = None, *, modal_config_path: str | None = None) -> dict[str, str]:
+    """Minimal environment for the build child: system vars + MODAL_CONFIG_PATH, no raw tokens or worker secrets."""
     src = os.environ if environ is None else environ
-    return {k: v for k, v in src.items() if k in _CHILD_ENV_ALLOW}
+    env = {k: v for k, v in src.items() if k in _CHILD_ENV_ALLOW}
+    if modal_config_path is not None:
+        env["MODAL_CONFIG_PATH"] = modal_config_path
+    return env
+
+
+def _write_modal_config(environ: dict[str, str] | None = None) -> str | None:
+    """Write Modal token credentials from environ to a mode-0600 TOML file, or None if unset."""
+    src = os.environ if environ is None else environ
+    token_id = src.get("MODAL_TOKEN_ID", "")
+    token_secret = src.get("MODAL_TOKEN_SECRET", "")
+    if not token_id and not token_secret:
+        return None
+    profile = src.get("MODAL_PROFILE") or "default"
+    section_key = profile if _TOML_BARE_KEY.fullmatch(profile) else json.dumps(profile)
+    lines = [f"[{section_key}]", "active = true"]
+    if token_id:
+        lines.append(f"token_id = {json.dumps(token_id)}")
+    if token_secret:
+        lines.append(f"token_secret = {json.dumps(token_secret)}")
+    with tempfile.NamedTemporaryFile("w", prefix="radiant-modal-", suffix=".toml", delete=False) as f:
+        os.chmod(f.name, 0o600)
+        f.write("\n".join(lines) + "\n")
+        return f.name
+
+
+def _read_modal_credentials(config_path: str, profile: str | None = None) -> tuple[str, str] | None:
+    """Read (token_id, token_secret) from a Modal TOML config file."""
+    path = Path(config_path)
+    if not path.is_file():
+        return None
+    with path.open("rb") as f:
+        data = tomllib.load(f)
+    section: dict | None = None
+    if profile:
+        cand = data.get(profile)
+        if isinstance(cand, dict):
+            section = cand
+    else:
+        for val in data.values():
+            if isinstance(val, dict) and val.get("active") is True:
+                section = val
+                break
+        if section is None:
+            cand = data.get("default")
+            if isinstance(cand, dict):
+                section = cand
+    if not section:
+        return None
+    token_id = section.get("token_id")
+    token_secret = section.get("token_secret")
+    if isinstance(token_id, str) and token_id and isinstance(token_secret, str) and token_secret:
+        return token_id, token_secret
+    return None
 
 
 @dataclass(frozen=True)
@@ -61,87 +118,98 @@ def build_image(code_dir: Path, weights_dir: Path, timeout_s: float, *, app_name
                 environment: str | None = None) -> Built:
     spec = {"code_dir": str(code_dir), "weights_dir": str(weights_dir), "app_name": app_name,
             "environment": environment or None}
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(spec, f)
-    t0 = time.monotonic()
-    deadline = t0 + timeout_s
-    proc = subprocess.Popen([sys.executable, "-m", "build.modal_image", f.name], stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, start_new_session=True,
-                            env=_child_env(), cwd=str(Path(__file__).resolve().parents[1]))
-    chunks: deque[str] = deque()
-    buf_len = 0
-    trimmed = False
-    ids: list[str] = []
-
-    def _drain_stdout() -> None:
-        nonlocal buf_len, trimmed
-        assert proc.stdout is not None
-        line_buf = ""
-        skip_line = False
-        try:
-            while True:
-                chunk = proc.stdout.read(8192)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                buf_len += len(chunk)
-                while buf_len > MAX_LOG_BYTES:
-                    excess = buf_len - MAX_LOG_BYTES
-                    if len(chunks[0]) <= excess:
-                        buf_len -= len(chunks.popleft())
-                    else:
-                        chunks[0] = chunks[0][excess:]
-                        buf_len -= excess
-                    trimmed = True
-                pos = 0
-                while pos < len(chunk):
-                    nl = chunk.find("\n", pos)
-                    if skip_line:
-                        if nl == -1:
-                            break
-                        skip_line = False
-                        pos = nl + 1
-                        continue
-                    part = chunk[pos:] if nl == -1 else chunk[pos:nl]
-                    line_buf += part
-                    if nl != -1:
-                        line = line_buf.rstrip("\r")
-                        if line.startswith(IMAGE_PREFIX):
-                            ids.append(line[len(IMAGE_PREFIX):].strip())
-                        line_buf = ""
-                        pos = nl + 1
-                    else:
-                        if len(line_buf) >= len(IMAGE_PREFIX) and not line_buf.startswith(IMAGE_PREFIX):
-                            line_buf = ""
-                            skip_line = True
-                        elif len(line_buf) > 4096:
-                            line_buf = line_buf[:4096]
-                        break
-            if line_buf:
-                line = line_buf.rstrip("\r")
-                if line.startswith(IMAGE_PREFIX):
-                    ids.append(line[len(IMAGE_PREFIX):].strip())
-        finally:
-            proc.stdout.close()
-
-    reader = threading.Thread(target=_drain_stdout, daemon=True)
-    reader.start()
+    spec_path: str | None = None
+    cred_path: str | None = None
     try:
-        proc.wait(timeout=timeout_s)
-        remaining = max(5.0, deadline - time.monotonic())
-        reader.join(timeout=remaining)
-        if reader.is_alive():
-            raise subprocess.TimeoutExpired(proc.args, timeout_s)
-    except subprocess.TimeoutExpired:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(spec, f)
+            spec_path = f.name
+        cred_path = _write_modal_config()
+        t0 = time.monotonic()
+        deadline = t0 + timeout_s
+        proc = subprocess.Popen([sys.executable, "-m", "build.modal_image", spec_path], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                                env=_child_env(modal_config_path=cred_path),
+                                cwd=str(Path(__file__).resolve().parents[1]))
+        chunks: deque[str] = deque()
+        buf_len = 0
+        trimmed = False
+        ids: list[str] = []
+
+        def _drain_stdout() -> None:
+            nonlocal buf_len, trimmed
+            assert proc.stdout is not None
+            line_buf = ""
+            skip_line = False
+            try:
+                while True:
+                    chunk = proc.stdout.read(8192)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    buf_len += len(chunk)
+                    while buf_len > MAX_LOG_BYTES:
+                        excess = buf_len - MAX_LOG_BYTES
+                        if len(chunks[0]) <= excess:
+                            buf_len -= len(chunks.popleft())
+                        else:
+                            chunks[0] = chunks[0][excess:]
+                            buf_len -= excess
+                        trimmed = True
+                    pos = 0
+                    while pos < len(chunk):
+                        nl = chunk.find("\n", pos)
+                        if skip_line:
+                            if nl == -1:
+                                break
+                            skip_line = False
+                            pos = nl + 1
+                            continue
+                        part = chunk[pos:] if nl == -1 else chunk[pos:nl]
+                        line_buf += part
+                        if nl != -1:
+                            line = line_buf.rstrip("\r")
+                            if line.startswith(IMAGE_PREFIX):
+                                ids.append(line[len(IMAGE_PREFIX):].strip())
+                            line_buf = ""
+                            pos = nl + 1
+                        else:
+                            if len(line_buf) >= len(IMAGE_PREFIX) and not line_buf.startswith(IMAGE_PREFIX):
+                                line_buf = ""
+                                skip_line = True
+                            elif len(line_buf) > 4096:
+                                line_buf = line_buf[:4096]
+                            break
+                if line_buf:
+                    line = line_buf.rstrip("\r")
+                    if line.startswith(IMAGE_PREFIX):
+                        ids.append(line[len(IMAGE_PREFIX):].strip())
+            finally:
+                proc.stdout.close()
+
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        reader.join(timeout=5.0)
-        raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded {timeout_s:.0f}s") from None
+            proc.wait(timeout=timeout_s)
+            remaining = max(5.0, deadline - time.monotonic())
+            reader.join(timeout=remaining)
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(proc.args, timeout_s)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            reader.join(timeout=5.0)
+            raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded {timeout_s:.0f}s") from None
     finally:
-        os.unlink(f.name)
+        for path in (spec_path, cred_path):
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
     out = "".join(chunks)
     log = redact_text(("[earlier output trimmed]\n" + out) if trimmed else _tail(out))
     if proc.returncode == INFRA_EXIT_CODE:
@@ -161,11 +229,20 @@ def _child(spec_path: str) -> int:
     spec = json.loads(Path(spec_path).read_text())
     code_dir, weights_dir = Path(spec["code_dir"]), Path(spec["weights_dir"])
     lock = (code_dir / "requirements.lock").read_text()
+    config_path = os.environ.get("MODAL_CONFIG_PATH")
     try:
-        app = modal.App.lookup(spec["app_name"], create_if_missing=True, environment_name=spec["environment"])
-        image = solution_image(modal, code_dir, weights_dir, lock)
-        with modal.enable_output():
-            built = image.build(app)
+        creds = _read_modal_credentials(config_path, os.environ.get("MODAL_PROFILE")) if config_path else None
+        client_ctx = modal.Client.from_credentials(*creds) if creds else contextlib.nullcontext(None)
+        with client_ctx as client:
+            app = modal.App.lookup(
+                spec["app_name"],
+                client=client,
+                create_if_missing=True,
+                environment_name=spec["environment"],
+            )
+            image = solution_image(modal, code_dir, weights_dir, lock)
+            with modal.enable_output():
+                built = image.build(app)
     except Exception as exc:
         if type(exc).__name__ in _MODAL_INFRA_EXC or isinstance(exc, (ConnectionError, TimeoutError, OSError)):
             print(f"modal infra error: {type(exc).__name__}: {exc}", flush=True)
