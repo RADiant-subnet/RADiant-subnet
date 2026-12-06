@@ -7,6 +7,10 @@ Design guarantees:
     computation so R8 auditors reproduce every number bit-for-bit.
   - Failed/missing items are scored as maximally wrong (0.0 for positive labels,
     1.0 for negative labels), never skipped.
+  - F-beta is chance-adjusted per label against the round's exact all-positive
+    baseline ``c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N)`` before applying
+    the quality curve, so zero-intelligence constant (all-positive or
+    all-negative) and blind random predictors score 0.0 regardless of prevalence.
   - Quality curve ``q(m)`` is applied per eligible label BEFORE weighted averaging,
     so a rare label at 5% prevalence moves Q just as much as one at 50%.
 """
@@ -82,6 +86,61 @@ def binary_fbeta(
     return float((1.0 + b2) * tp / denom) if denom > 0 else 0.0
 
 
+def fbeta_all_positive_baseline(
+    positives: int,
+    negatives: int,
+    *,
+    beta: float = 1.0,
+) -> float | None:
+    """Exact raw F-beta achieved by a trivial all-positive predictor.
+
+    Among all blind (input-independent) predictors with positive rate ``r`` in
+    ``[0, 1]``, expected F-beta is strictly increasing in ``r`` and reaches its
+    supremum at ``r = 1`` (predicting positive on every study):
+
+        c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N)
+
+    Returns ``None`` when only one class is present (``P == 0`` or ``N == 0``).
+    """
+    if not math.isfinite(beta) or beta <= 0.0:
+        raise ValueError(f"beta must be finite and > 0, got {beta!r}")
+    if positives < 0 or negatives < 0:
+        raise ValueError("positives and negatives must be non-negative")
+    if positives == 0 or negatives == 0:
+        return None
+    b2 = beta * beta
+    num = (1.0 + b2) * positives
+    return float(num / (num + negatives))
+
+
+def chance_adjusted_fbeta(
+    raw_fbeta: float,
+    positives: int,
+    negatives: int,
+    *,
+    beta: float = 1.0,
+) -> float | None:
+    """Skill-normalize raw F-beta above the label's all-positive chance baseline.
+
+        m_adj = clip((raw_fbeta - c0) / (1 - c0), 0.0, 1.0)
+
+    Properties (whenever ``P > 0`` and ``N > 0``):
+      - All-negative predictor (``raw_fbeta == 0``) -> ``0.0``
+      - All-positive predictor (``raw_fbeta == c0``) -> ``0.0``
+      - Any blind random predictor -> expected ``<= c0`` -> ``0.0``
+      - Perfect predictor (``raw_fbeta == 1``) -> ``1.0``
+      - Denominator ``1 - c0 = N / ((1 + beta^2) * P + N)`` is strictly positive.
+    """
+    c0 = fbeta_all_positive_baseline(positives, negatives, beta=beta)
+    if c0 is None:
+        return None
+    if raw_fbeta <= c0:
+        return 0.0
+    if raw_fbeta >= 1.0:
+        return 1.0
+    return float((raw_fbeta - c0) / (1.0 - c0))
+
+
 @dataclass(frozen=True)
 class QualityReport:
     quality: float
@@ -110,7 +169,8 @@ def compute_entry_quality(
     all_labels = tuple(manifest["labels"])
     decimals = int(manifest["harness"]["prediction_decimals"])
     metric_name = rule["metric"]
-    curve = rule["curve"]
+    curve = rule.get("curve")
+    auroc_cfg = rule.get("auroc")
     label_weights = rule["label_weights"]
     fbeta_cfg = rule.get("fbeta") or {"beta": 1.0, "threshold": 0.5}
 
@@ -172,8 +232,13 @@ def compute_entry_quality(
 
         if metric_name == "auroc":
             m_val = binary_auroc(y_true, y_score)
+            fb_val = None
         elif metric_name == "fbeta":
             m_val = binary_fbeta(y_true, y_score, beta=float(fbeta_cfg["beta"]), threshold=float(fbeta_cfg["threshold"]))
+            fb_val = None
+        elif metric_name == "auroc_fbeta":
+            m_val = binary_auroc(y_true, y_score)
+            fb_val = binary_fbeta(y_true, y_score, beta=float(fbeta_cfg["beta"]), threshold=float(fbeta_cfg["threshold"]))
         else:
             raise ValueError(f"unsupported metric: {metric_name!r}")
 
@@ -182,20 +247,52 @@ def compute_entry_quality(
             per_label[lbl] = {"included": False, "reason": "single_class", "positives": pos, "negatives": neg}
             continue
 
-        q_val = quality_curve(m_val, curve)
+        entry: dict[str, Any] = {
+            "included": True,
+            "metric": metric_name,
+            "raw_metric": round(m_val, 6),
+            "weight": float(label_weights[lbl]),
+            "positives": pos,
+            "negatives": neg,
+        }
+        if metric_name == "fbeta":
+            assert curve is not None
+            beta = float(fbeta_cfg["beta"])
+            c0 = fbeta_all_positive_baseline(pos, neg, beta=beta)
+            adj = chance_adjusted_fbeta(m_val, pos, neg, beta=beta)
+            assert c0 is not None and adj is not None
+            q_val = quality_curve(adj, curve)
+            entry["chance_baseline"] = round(c0, 6)
+            entry["adjusted_metric"] = round(adj, 6)
+        elif metric_name == "auroc_fbeta":
+            assert auroc_cfg is not None and fb_val is not None
+            beta = float(fbeta_cfg["beta"])
+            au_weight = float(auroc_cfg["weight"])
+            fb_weight = float(fbeta_cfg["weight"])
+            c0 = fbeta_all_positive_baseline(pos, neg, beta=beta)
+            adj = chance_adjusted_fbeta(fb_val, pos, neg, beta=beta)
+            assert c0 is not None and adj is not None
+            q_auroc = quality_curve(m_val, auroc_cfg["curve"])
+            q_fbeta = quality_curve(adj, fbeta_cfg["curve"])
+            q_val = au_weight * q_auroc + fb_weight * q_fbeta
+            entry.update({
+                "auroc": round(m_val, 6),
+                "q_auroc": round(q_auroc, 6),
+                "fbeta": round(fb_val, 6),
+                "chance_baseline": round(c0, 6),
+                "adjusted_fbeta": round(adj, 6),
+                "q_fbeta": round(q_fbeta, 6),
+            })
+        else:
+            assert curve is not None
+            q_val = quality_curve(m_val, curve)
+
+        entry["q"] = round(q_val, 6)
         w = float(label_weights[lbl])
         weighted_sum += w * q_val
         weight_total += w
         used_labels.append(lbl)
-        per_label[lbl] = {
-            "included": True,
-            "metric": metric_name,
-            "raw_metric": round(m_val, 6),
-            "q": round(q_val, 6),
-            "weight": w,
-            "positives": pos,
-            "negatives": neg,
-        }
+        per_label[lbl] = entry
 
     Q = (weighted_sum / weight_total) if weight_total > 0 else 0.0
     return QualityReport(

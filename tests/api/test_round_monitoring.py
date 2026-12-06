@@ -313,3 +313,46 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     assert sdk_main(["rounds", "--campaign", "testnet-cxr-01", "--round", "latest",
                      "--api-url", "http://127.0.0.1:8000", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["round_id"] == 12
+
+
+def test_entry_report_returns_two_factor_auroc_fbeta_quality_breakdown(monkeypatch) -> None:
+    fake_conn = _FakeApiConn()
+    fake_conn.campaign["manifest"]["scoring_rule"] = {
+        "metric": "auroc_fbeta",
+        "auroc": {"weight": 0.8, "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0}},
+        "fbeta": {"weight": 0.2, "beta": 2.0, "threshold": 0.5, "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0}},
+    }
+    fake_conn.entries[0]["per_label_metrics"] = {
+        "fibrosis": {
+            "included": True, "metric": "auroc_fbeta", "weight": 1.0,
+            "auroc": 0.90, "q_auroc": 0.95,
+            "fbeta": 0.85, "chance_baseline": 0.55, "adjusted_fbeta": 0.666667, "q_fbeta": 0.855556,
+            "q": 0.931111,
+        },
+        "pneumonia": {
+            "included": True, "metric": "auroc_fbeta", "weight": 1.0,
+            "auroc": 0.80, "q_auroc": 0.80,
+            "fbeta": 0.75, "chance_baseline": 0.50, "adjusted_fbeta": 0.50, "q_fbeta": 0.666667,
+            "q": 0.773333,
+        },
+    }
+
+    @contextmanager
+    def _fake_connect(*_args, **_kwargs):
+        yield fake_conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    rep = client.get("/v1/rounds/12/entries/201/report").json()
+    qb = rep["quality_breakdown"]
+    assert qb["metric"] == "auroc_fbeta"
+    assert qb["auroc"] == {"weight": 0.8, "mean_raw": 0.85, "quality_score": 0.875}
+    assert qb["fbeta"] == {
+        "weight": 0.2,
+        "beta": 2.0,
+        "threshold": 0.5,
+        "mean_raw": 0.8,
+        "mean_adjusted": 0.583333,
+        "quality_score": 0.761111,
+    }

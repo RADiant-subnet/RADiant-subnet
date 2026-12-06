@@ -14,7 +14,7 @@
 - **Access & license:** Distributed via gated Hugging Face repositories under Google's **Health AI Developer Foundations (HAI-DEF)** Terms of Use.
 
 ### Published chest X-ray benchmarks (metric caveat)
-- **Metric difference:** Google reports **Macro-F1** on MIMIC-CXR top-5 conditions (atelectasis, cardiomegaly, consolidation, edema, pleural effusion), while RADiant's v1 campaigns ([campaign/fixtures/testnet-cxr-01.json](../../campaign/fixtures/testnet-cxr-01.json)) score **per-label AUROC** mapped through the diminishing-returns knee curve (`0.70 quality + 0.15 speed + 0.15 cost`).
+- **Metric difference:** Google reports **Macro-F1** on MIMIC-CXR top-5 conditions (atelectasis, cardiomegaly, consolidation, edema, pleural effusion), while RADiant's v1 campaigns ([campaign/fixtures/testnet-cxr-01.json](../../campaign/fixtures/testnet-cxr-01.json)) score a per-label hybrid of **80% AUROC + 20% chance-adjusted F2 (`threshold = 0.5`)** mapped through diminishing-returns knee curves (`0.70 quality + 0.15 speed + 0.15 cost`).
 - **MIMIC-CXR top-5 Macro-F1 (published by Google):**
   - MedGemma 2 4B (E4B): **86.3** *(vs. Gemma 4 E4B base: 74.2, MedGemma 1.5 4B: 89.5)*
   - MedGemma 2 26B MoE: **89.8** *(vs. Gemma 4 26B base: 84.9)*

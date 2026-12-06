@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 04 Dec 2026 (min_positives_per_label default 15). If this changes,
-# every stored campaign of this shape would recompute to a different hash:
+# Pinned on 06 Dec 2026 (metric default auroc_fbeta: symmetrical auroc 80% + chance-adjusted fbeta F2 @ 0.5 20%).
+# If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:4820701588fdbc535f240b03b4128d5e0fc79b13163bb348b353ef32b4fbdfc6"
+FIXTURE_HASH = "sha256:065b21a8b7d935c4d5c008593f725d0c582b9446043403aad7e167373b8208f7"
 
 
 def raw():
@@ -57,7 +57,7 @@ def test_meaning_preserving_changes_keep_the_hash():
     r["labels"][0] = r["labels"][0].upper()
     r["hardware"]["allowed_gpus"] = ["T4", "L40S"]
     r["emission_rule"]["start_weight"] = 0.1
-    r["scoring_rule"]["curve"]["curvature"] = 2  # int vs float
+    r["scoring_rule"]["auroc"]["curve"]["curvature"] = 2  # int vs float
     assert build_manifest(r).manifest_hash == FIXTURE_HASH
 
 
@@ -99,8 +99,10 @@ def test_every_pinned_term_moves_the_hash(path, value):
     (lambda r: r.update(stake=1), "unknown keys"),
     (lambda r: r["hardware"].update(allowed_gpus=["RTX4090"]), "allowed_gpus"),
     (lambda r: r["scoring_rule"].update(weights={"quality": 0.5, "speed": 0.2, "cost": 0.2}), "sum to 1"),
-    (lambda r: r["scoring_rule"].update(curve={"knee": 0.8, "knee_value": 0.5, "curvature": 4.0}), "steeper"),
-    (lambda r: r["scoring_rule"].update(fbeta={"beta": 1}), "only when metric"),
+    (lambda r: r["scoring_rule"]["auroc"].update(curve={"knee": 0.8, "knee_value": 0.5, "curvature": 4.0}), "steeper"),
+    (lambda r: r["scoring_rule"].update(curve={"knee": 0.8}), "auroc.curve and fbeta.curve"),
+    (lambda r: r["scoring_rule"]["auroc"].update(weight=0.7), "sum to 1"),
+    (lambda r: (r["scoring_rule"].pop("auroc", None), r["scoring_rule"].update(metric="auroc", fbeta={"beta": 1})), "only when metric"),
     (lambda r: r["scoring_rule"].update(label_weights={"tuberculosis": 2}), "every label"),
     (lambda r: r["limits"].update(model_load_timeout_s=0), "model_load_timeout_s"),
     (lambda r: r["limits"].update(model_load_timeout_s=True), "integer"),
@@ -122,6 +124,22 @@ def test_fbeta_metric_pins_beta_and_threshold_and_chance_zero():
     s = build_manifest(r).pinned["scoring_rule"]
     assert s["fbeta"] == {"beta": 1.0, "threshold": 0.5}
     assert s["curve"]["chance"] == 0.0 and s["curve"]["knee"] == 0.6
+
+
+def test_auroc_fbeta_default_pins_hybrid_80_20_f2():
+    s = build_manifest(minimal()).pinned["scoring_rule"]
+    assert s["metric"] == "auroc_fbeta"
+    assert "curve" not in s
+    assert s["auroc"] == {
+        "weight": 0.8,
+        "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0},
+    }
+    assert s["fbeta"] == {
+        "weight": 0.2,
+        "beta": 2.0,
+        "threshold": 0.5,
+        "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0},
+    }
 
 
 def test_label_weights_default_to_one_per_label():
@@ -153,7 +171,7 @@ def test_build_does_not_mutate_input():
 @pytest.mark.parametrize("auroc,q", [(0.5, 0.0), (0.6, 0.267), (0.7, 0.533), (0.8, 0.8), (0.85, 0.8875),
                                      (0.9, 0.95), (0.95, 0.9875), (1.0, 1.0)])
 def test_quality_curve_matches_plan_table(auroc, q):
-    curve = build_manifest(minimal()).pinned["scoring_rule"]["curve"]
+    curve = build_manifest(minimal()).pinned["scoring_rule"]["auroc"]["curve"]
     assert quality_curve(auroc, curve) == pytest.approx(q, abs=1e-3)
 
 

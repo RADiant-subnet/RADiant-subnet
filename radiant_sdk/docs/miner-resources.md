@@ -12,7 +12,7 @@ The v1 base class ([`radiant_sdk/models/v1.py`](../models/v1.py)) imposes **no r
 
 - **Input:** Raw 2-D `numpy.uint16` arrays (`MONOCHROME2`, upright, no windowing or resizing).
 - **Output:** `map_to_labels(raw)` returns `{label: float}` with finite probabilities in `[0, 1]` for exactly `self.labels` (e.g. `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), rounded to 3 decimals before scoring.
-- **Scoring:** `0.70 * quality (per-label AUROC knee curve) + 0.15 * speed + 0.15 * cost`. Because AUROC depends on **continuous ranking across all studies in a round**, smooth calibrated logits/probabilities beat quantized or discrete outputs.
+- **Scoring:** `0.70 * quality (per-label 80% AUROC + 20% chance-adjusted F2 @ 0.5 knee curves) + 0.15 * speed + 0.15 * cost`. Because quality combines AUROC ranking with thresholded F2 recall/precision, smooth **and well-calibrated** probabilities around the `0.5` operating point beat uncalibrated or quantized outputs.
 
 Under SDK `1.0.0`, miners can freely implement:
 1. **Supervised multi-label vision backbones** (`timm` ConvNeXt / Swin / EVA-02 / EfficientNet, DenseNet, ResNet, ViT, multi-scale ensembles).

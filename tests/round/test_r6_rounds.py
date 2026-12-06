@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from campaign.models import quality_curve
-from round.quality import binary_auroc, binary_fbeta, compute_entry_quality
+from round.quality import (
+    binary_auroc,
+    binary_fbeta,
+    chance_adjusted_fbeta,
+    compute_entry_quality,
+    fbeta_all_positive_baseline,
+)
 from round.rank import rank_round
 from round.score import EntryMetrics, score_round_entries
 from sandbox.pricing import compute_cost_usd, normalize_observed_gpu
@@ -60,6 +66,154 @@ def test_binary_auroc_and_fbeta():
 
     # F1 (beta=1, threshold=0.5): 2 TP, 1 FP, 1 FN -> F1 = 4 / (4+1+1) = 2/3
     assert binary_fbeta([1, 1, 1, 0, 0], [0.9, 0.8, 0.2, 0.7, 0.1], beta=1.0, threshold=0.5) == pytest.approx(2.0 / 3.0)
+
+    # All-positive baseline c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N)
+    assert fbeta_all_positive_baseline(20, 80, beta=1.0) == pytest.approx(40.0 / 120.0)
+    assert fbeta_all_positive_baseline(20, 80, beta=2.0) == pytest.approx(100.0 / 180.0)
+    assert fbeta_all_positive_baseline(0, 10, beta=1.0) is None
+    assert fbeta_all_positive_baseline(10, 0, beta=1.0) is None
+    with pytest.raises(ValueError, match="beta"):
+        fbeta_all_positive_baseline(10, 10, beta=0.0)
+
+    # Chance-adjusted F-beta maps all-negative (0), all-positive (c0), and perfect (1) to 0, 0, 1.
+    c0_f2 = fbeta_all_positive_baseline(20, 80, beta=2.0)
+    assert c0_f2 is not None
+    assert chance_adjusted_fbeta(0.0, 20, 80, beta=2.0) == 0.0
+    assert chance_adjusted_fbeta(c0_f2, 20, 80, beta=2.0) == 0.0
+    assert chance_adjusted_fbeta(1.0, 20, 80, beta=2.0) == 1.0
+    assert chance_adjusted_fbeta(0.8, 20, 80, beta=1.0) == pytest.approx((0.8 - 1.0 / 3.0) / (2.0 / 3.0))
+
+
+@pytest.mark.parametrize("beta", [1.0, 2.0])
+@pytest.mark.parametrize("positives", [15, 20, 50])
+def test_fbeta_chance_baseline_zeroes_all_positive_and_all_negative_miners(beta: float, positives: int):
+    fbeta_scoring = {
+        "name": "weighted_quality_speed_cost_v1",
+        "metric": "fbeta",
+        "fbeta": {"beta": beta, "threshold": 0.5},
+        "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0},
+        "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+        "label_weights": {"tuberculosis": 1.0},
+        "overtake_epsilon": 0.01,
+    }
+    manifest = {
+        "labels": ["tuberculosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": fbeta_scoring,
+    }
+    n = 100
+    negatives = n - positives
+    items = [
+        {"opaque_item_id": f"item-{i:03d}", "labels_json": {"tuberculosis": 1 if i < positives else 0}}
+        for i in range(n)
+    ]
+
+    # Zero-intelligence all-positive miner must score Q = 0.0 (not inflated by raw F-beta).
+    all_pos = {f"item-{i:03d}": {"tuberculosis": 1.0} for i in range(n)}
+    rep_pos = compute_entry_quality(items=items, predictions_by_key=all_pos, key_field="opaque_item_id", manifest=manifest)
+    expected_c0 = fbeta_all_positive_baseline(positives, negatives, beta=beta)
+    assert expected_c0 is not None
+    assert rep_pos.quality == 0.0
+    assert rep_pos.per_label["tuberculosis"]["raw_metric"] == pytest.approx(expected_c0, abs=1e-6)
+    assert rep_pos.per_label["tuberculosis"]["chance_baseline"] == pytest.approx(expected_c0, abs=1e-6)
+    assert rep_pos.per_label["tuberculosis"]["adjusted_metric"] == 0.0
+    assert rep_pos.per_label["tuberculosis"]["q"] == 0.0
+
+    # Zero-intelligence all-negative miner also scores Q = 0.0.
+    all_neg = {f"item-{i:03d}": {"tuberculosis": 0.0} for i in range(n)}
+    rep_neg = compute_entry_quality(items=items, predictions_by_key=all_neg, key_field="opaque_item_id", manifest=manifest)
+    assert rep_neg.quality == 0.0
+
+    # Perfect miner scores Q = 1.0.
+    perfect = {f"item-{i:03d}": {"tuberculosis": 0.9 if i < positives else 0.1} for i in range(n)}
+    rep_perf = compute_entry_quality(items=items, predictions_by_key=perfect, key_field="opaque_item_id", manifest=manifest)
+    assert rep_perf.quality == 1.0
+    assert rep_perf.per_label["tuberculosis"]["adjusted_metric"] == 1.0
+
+    # Working miner (90% recall, ~90% specificity) beats a 100x faster/cheaper all-positive miner.
+    tp_cut = max(1, int(round(0.9 * positives)))
+    fp_cut = positives + max(1, int(round(0.1 * negatives)))
+    working = {
+        f"item-{i:03d}": {"tuberculosis": 0.8 if (i < tp_cut or positives <= i < fp_cut) else 0.2}
+        for i in range(n)
+    }
+    rep_work = compute_entry_quality(items=items, predictions_by_key=working, key_field="opaque_item_id", manifest=manifest)
+    assert rep_work.per_label["tuberculosis"]["adjusted_metric"] > 0.0
+    assert rep_work.quality > 0.5
+
+    entries = [
+        EntryMetrics(submission_id=1, role="leader", status="scored", quality=rep_work.quality, eval_s=20.0, cost_usd=0.020, commit_block=100),
+        EntryMetrics(submission_id=2, role="challenger", status="scored", quality=rep_pos.quality, eval_s=0.2, cost_usd=0.0002, commit_block=101),
+    ]
+    scored = score_round_entries(entries, fbeta_scoring)
+    decision = rank_round(entries, scored, overtake_epsilon=0.01)
+    assert scored[1].final_score > scored[2].final_score
+    assert not decision.overtaken
+    assert decision.winner_submission_id == 1
+
+
+def test_auroc_fbeta_hybrid_penalizes_uncalibrated_and_zeroes_trivial_miners():
+    hybrid_scoring = {
+        "name": "weighted_quality_speed_cost_v1",
+        "metric": "auroc_fbeta",
+        "auroc": {
+            "weight": 0.8,
+            "curve": DEFAULT_CURVE,
+        },
+        "fbeta": {
+            "weight": 0.2,
+            "beta": 2.0,
+            "threshold": 0.5,
+            "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0},
+        },
+        "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+        "label_weights": {"tuberculosis": 1.0},
+        "overtake_epsilon": 0.01,
+    }
+    manifest = {
+        "labels": ["tuberculosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": hybrid_scoring,
+    }
+    items = [
+        {"opaque_item_id": f"item-{i:03d}", "labels_json": {"tuberculosis": 1 if i < 20 else 0}}
+        for i in range(100)
+    ]
+
+    # Constant all-positive and all-negative miners both score Q = 0.0.
+    for const_val in (0.0, 1.0):
+        rep = compute_entry_quality(
+            items=items,
+            predictions_by_key={f"item-{i:03d}": {"tuberculosis": const_val} for i in range(100)},
+            key_field="opaque_item_id",
+            manifest=manifest,
+        )
+        assert rep.quality == 0.0
+        assert rep.per_label["tuberculosis"]["q_auroc"] == 0.0
+        assert rep.per_label["tuberculosis"]["q_fbeta"] == 0.0
+
+    # Rank-perfect but uncalibrated (all scores below threshold 0.5): AUROC=1.0, F2=0.0 -> Q = 0.80.
+    uncal = {f"item-{i:03d}": {"tuberculosis": 0.002 if i < 20 else 0.001} for i in range(100)}
+    rep_uncal = compute_entry_quality(items=items, predictions_by_key=uncal, key_field="opaque_item_id", manifest=manifest)
+    assert rep_uncal.per_label["tuberculosis"]["auroc"] == 1.0
+    assert rep_uncal.per_label["tuberculosis"]["fbeta"] == 0.0
+    assert rep_uncal.quality == pytest.approx(0.8)
+
+    # Calibrated perfect miner beats uncalibrated rank-perfect miner by full 0.20 quality margin.
+    cal = {f"item-{i:03d}": {"tuberculosis": 0.8 if i < 20 else 0.05} for i in range(100)}
+    rep_cal = compute_entry_quality(items=items, predictions_by_key=cal, key_field="opaque_item_id", manifest=manifest)
+    assert rep_cal.quality == 1.0
+
+    # Realistic model (90% recall, 90% specificity): verify exact 80/20 curve blend.
+    realistic = {
+        f"item-{i:03d}": {"tuberculosis": 0.7 if (i < 18 or 20 <= i < 28) else 0.1}
+        for i in range(100)
+    }
+    rep_real = compute_entry_quality(items=items, predictions_by_key=realistic, key_field="opaque_item_id", manifest=manifest)
+    lbl_rep = rep_real.per_label["tuberculosis"]
+    expected_q = 0.8 * lbl_rep["q_auroc"] + 0.2 * lbl_rep["q_fbeta"]
+    assert rep_real.quality == pytest.approx(expected_q, abs=1e-5)
+    assert lbl_rep["adjusted_fbeta"] > 0.6
 
 
 def test_failed_items_scored_maximally_wrong_never_skipped():

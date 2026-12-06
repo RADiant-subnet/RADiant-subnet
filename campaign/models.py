@@ -24,7 +24,7 @@ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 # Modal GPU names a campaign may allow. Miners pick one per solution.
 KNOWN_GPUS = frozenset({"T4", "L4", "A10G", "L40S", "A100-40GB", "A100-80GB", "H100", "H200", "B200"})
 CERTAINTIES = ("definite", "probable", "possible")
-METRICS = frozenset({"auroc", "fbeta"})
+METRICS = frozenset({"auroc", "fbeta", "auroc_fbeta"})
 SCORING_RULE_NAMES = frozenset({"weighted_quality_speed_cost_v1"})
 EMISSION_RULE_NAMES = frozenset({"linear_decay"})
 
@@ -232,7 +232,7 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 
 # ── scoring ─────────────────────────────────────────────────────────────────
 
-SCORING_KEYS = {"name", "metric", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon"}
+SCORING_KEYS = {"name", "metric", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon"}
 CURVE_KEYS = {"chance", "knee", "knee_value", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
 
@@ -255,45 +255,85 @@ def quality_curve(m: float, curve: Mapping[str, float]) -> float:
     return qk + (1 - qk) * (1 - (1 - (m - k) / (1 - k)) ** p)
 
 
+def _validate_curve(
+    value: Any,
+    field: str,
+    *,
+    default_chance: float,
+    default_knee: float,
+) -> dict[str, float]:
+    c = _section(value, field, CURVE_KEYS)
+    curve = {
+        "chance": _num(c.get("chance", default_chance), f"{field}.chance", lo=0.0, hi=1.0, hi_open=True),
+        "knee": _num(c.get("knee", default_knee), f"{field}.knee", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
+        "knee_value": _num(c.get("knee_value", 0.8), f"{field}.knee_value", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
+        "curvature": _num(c.get("curvature", 2.0), f"{field}.curvature", lo=1.0, hi=10.0),
+    }
+    if curve["knee"] <= curve["chance"]:
+        raise ManifestError(f"{field}.knee must be above chance")
+    below, above = curve_slopes(curve)
+    if above > below + 1e-12:
+        raise ManifestError(
+            f"{field}: the slope just above the knee ({above:.3f}) is steeper than below it "
+            f"({below:.3f}); gains past the knee must be diminishing")
+    return curve
+
+
 def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     v = _section(value, "scoring_rule", SCORING_KEYS)
     name = v.get("name", "weighted_quality_speed_cost_v1")
     if name not in SCORING_RULE_NAMES:
         raise ManifestError(f"scoring_rule.name must be one of {sorted(SCORING_RULE_NAMES)}")
-    metric = v.get("metric", "auroc")
+    metric = v.get("metric", "auroc_fbeta")
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
 
-    fbeta: dict[str, float] | None = None
-    if metric == "fbeta":
-        fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"beta", "threshold"})
+    auroc: dict[str, Any] | None = None
+    fbeta: dict[str, Any] | None = None
+    curve: dict[str, float] | None = None
+    if metric == "auroc_fbeta":
+        if "curve" in v:
+            raise ManifestError("scoring_rule.curve applies only when metric is 'auroc' or 'fbeta'; use auroc.curve and fbeta.curve")
+        au = _section(v.get("auroc"), "scoring_rule.auroc", {"weight", "curve"})
+        fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"weight", "beta", "threshold", "curve"})
+        auroc = {
+            "weight": _num(au.get("weight", 0.8), "scoring_rule.auroc.weight", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
+            "curve": _validate_curve(au.get("curve"), "scoring_rule.auroc.curve", default_chance=0.5, default_knee=0.8),
+        }
         fbeta = {
-            "beta": _num(fb.get("beta", 1.0), "scoring_rule.fbeta.beta", lo=0.0, hi=10.0, lo_open=True),
+            "weight": _num(fb.get("weight", 0.2), "scoring_rule.fbeta.weight", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
+            "beta": _num(fb.get("beta", 2.0), "scoring_rule.fbeta.beta", lo=0.0, hi=10.0, lo_open=True),
             "threshold": _num(fb.get("threshold", 0.5), "scoring_rule.fbeta.threshold", lo=0.0, hi=1.0,
                               lo_open=True, hi_open=True),
+            "curve": _validate_curve(fb.get("curve"), "scoring_rule.fbeta.curve", default_chance=0.0, default_knee=0.6),
         }
-    elif "fbeta" in v:
-        raise ManifestError("scoring_rule.fbeta applies only when metric is 'fbeta'")
-
-    c = _section(v.get("curve"), "scoring_rule.curve", CURVE_KEYS)
-    curve = {
-        "chance": _num(c.get("chance", 0.5 if metric == "auroc" else 0.0), "scoring_rule.curve.chance", lo=0.0, hi=1.0,
-                       hi_open=True),
-        # F-beta's default knee is 0.6, not 0.8: with chance 0 a knee at 0.8
-        # would make the curve steeper above the knee than below it.
-        "knee": _num(c.get("knee", 0.8 if metric == "auroc" else 0.6), "scoring_rule.curve.knee", lo=0.0, hi=1.0,
-                     lo_open=True, hi_open=True),
-        "knee_value": _num(c.get("knee_value", 0.8), "scoring_rule.curve.knee_value", lo=0.0, hi=1.0,
-                           lo_open=True, hi_open=True),
-        "curvature": _num(c.get("curvature", 2.0), "scoring_rule.curve.curvature", lo=1.0, hi=10.0),
-    }
-    if curve["knee"] <= curve["chance"]:
-        raise ManifestError("scoring_rule.curve.knee must be above chance")
-    below, above = curve_slopes(curve)
-    if above > below + 1e-12:
-        raise ManifestError(
-            f"scoring_rule.curve: the slope just above the knee ({above:.3f}) is steeper than below it "
-            f"({below:.3f}); gains past the knee must be diminishing")
+        if abs(auroc["weight"] + fbeta["weight"] - 1.0) > 1e-9:
+            raise ManifestError(
+                f"scoring_rule.auroc.weight + scoring_rule.fbeta.weight must sum to 1, "
+                f"got {auroc['weight'] + fbeta['weight']}"
+            )
+    else:
+        if "auroc" in v:
+            raise ManifestError("scoring_rule.auroc applies only when metric is 'auroc_fbeta'")
+        if metric == "fbeta":
+            fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"beta", "threshold"})
+            fbeta = {
+                "beta": _num(fb.get("beta", 1.0), "scoring_rule.fbeta.beta", lo=0.0, hi=10.0, lo_open=True),
+                "threshold": _num(fb.get("threshold", 0.5), "scoring_rule.fbeta.threshold", lo=0.0, hi=1.0,
+                                  lo_open=True, hi_open=True),
+            }
+        elif "fbeta" in v:
+            raise ManifestError("scoring_rule.fbeta applies only when metric is 'fbeta' or 'auroc_fbeta'")
+        # F-beta is chance-adjusted per label against the round's all-positive
+        # baseline c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N) into [0, 1]
+        # before entering quality_curve, so chance=0.0 maps every trivial
+        # constant (all-negative or all-positive) and blind predictor to Q = 0.
+        curve = _validate_curve(
+            v.get("curve"),
+            "scoring_rule.curve",
+            default_chance=0.0 if metric == "fbeta" else 0.5,
+            default_knee=0.6 if metric == "fbeta" else 0.8,
+        )
 
     w = _section(v.get("weights"), "scoring_rule.weights", set(WEIGHT_KEYS))
     weights = {k: _num(w.get(k, {"quality": 0.7, "speed": 0.15, "cost": 0.15}[k]), f"scoring_rule.weights.{k}",
@@ -318,11 +358,14 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": name,
         "metric": metric,
-        "curve": curve,
         "weights": weights,
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),
     }
+    if curve is not None:
+        out["curve"] = curve
+    if auroc is not None:
+        out["auroc"] = auroc
     if fbeta is not None:
         out["fbeta"] = fbeta
     return out
@@ -344,15 +387,21 @@ def round_warnings(rounds: Mapping[str, Any], labels: list[str]) -> list[str]:
 def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     """Non-fatal warnings the seed CLI prints.
 
-    An all-negative model scores Q = 0, and as the fastest, cheapest entry it
-    can take full speed and cost credit. Warn when that alone would tie a model
-    sitting at the knee (Q = knee_value) with no speed or cost credit.
+    A trivial constant model (all-negative or all-positive) scores Q = 0 under
+    AUROC, chance-adjusted F-beta, and their hybrid, and as the fastest,
+    cheapest entry it can take full speed and cost credit. Warn when that alone
+    would tie a model sitting at the knee with no speed or cost credit.
     """
     w = rule["weights"]
-    if w["speed"] + w["cost"] >= w["quality"] * rule["curve"]["knee_value"]:
+    if rule.get("metric") == "auroc_fbeta":
+        au, fb = rule["auroc"], rule["fbeta"]
+        knee_q = float(au["weight"]) * float(au["curve"]["knee_value"]) + float(fb["weight"]) * float(fb["curve"]["knee_value"])
+    else:
+        knee_q = float(rule["curve"]["knee_value"])
+    if w["speed"] + w["cost"] >= w["quality"] * knee_q:
         return [
             f"speed + cost weight ({w['speed'] + w['cost']:.2f}) is at least quality weight x knee value "
-            f"({w['quality'] * rule['curve']['knee_value']:.2f}): a trivial all-negative model could beat a "
+            f"({w['quality'] * knee_q:.2f}): a trivial constant model could beat a "
             "working one on speed and cost alone"
         ]
     return []

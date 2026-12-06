@@ -125,7 +125,7 @@ Inspect rounds, check your submission's scores, or fork any revealed solution:
 # Monitor recent rounds + queued challenger count
 radiant-sdk rounds --campaign testnet-cxr-01
 
-# Full per-round scorecard (Quality / Speed / Cost / Final / per-label AUROC)
+# Full per-round scorecard (Quality / Speed / Cost / Final / per-label AUROC & F-beta)
 radiant-sdk rounds --campaign testnet-cxr-01 --round latest
 radiant-sdk rounds --campaign testnet-cxr-01 --round <round_id>
 

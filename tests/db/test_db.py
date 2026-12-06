@@ -13,7 +13,7 @@ from db.connection import connect
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-FIXTURE_HASH = "sha256:4820701588fdbc535f240b03b4128d5e0fc79b13163bb348b353ef32b4fbdfc6"
+FIXTURE_HASH = "sha256:065b21a8b7d935c4d5c008593f725d0c582b9446043403aad7e167373b8208f7"
 
 
 @pytest.fixture

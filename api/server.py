@@ -188,6 +188,8 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
                 (r["id"],),
             ).fetchall()
             revealed = r.get("revealed_at") is not None
+            camp = store.get_campaign(conn, r["campaign_id"])
+            scoring_rule = (camp or {}).get("manifest", {}).get("scoring_rule")
             out.append({
                 "submission_id": r["id"],
                 "campaign_id": r["campaign_id"],
@@ -216,6 +218,7 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
                         "sandbox_wall_s": e["sandbox_wall_s"],
                         "cost_usd": e["cost_usd"],
                         "quality_score": e["quality_score"],
+                        "quality_breakdown": _quality_breakdown(e["per_label_metrics"] or {}, scoring_rule),
                         "speed_score": e["speed_score"],
                         "cost_score": e["cost_score"],
                         "final_score": e["final_score"],
@@ -409,8 +412,60 @@ def submission_solution(
 
 # ── round monitoring & scorecards ───────────────────────────────────────────
 
-def _entry_public(row: dict[str, Any]) -> dict[str, Any]:
+def _quality_breakdown(
+    per_label_metrics: dict[str, Any],
+    scoring_rule: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Summarize weighted AUROC and chance-adjusted F-beta quality factors across included labels."""
+    included = [
+        m for m in per_label_metrics.values()
+        if isinstance(m, dict) and m.get("included", True)
+    ]
+    hybrid_rows = [m for m in included if "q_auroc" in m and "q_fbeta" in m]
+    metric = (scoring_rule or {}).get("metric")
+    if not hybrid_rows and metric != "auroc_fbeta":
+        return None
+
+    au_cfg = (scoring_rule or {}).get("auroc") or {}
+    fb_cfg = (scoring_rule or {}).get("fbeta") or {}
+    if hybrid_rows:
+        w_sum = sum(float(m.get("weight", 1.0)) for m in hybrid_rows)
+
+        def _wavg(key: str) -> float | None:
+            if w_sum <= 0 or any(m.get(key) is None for m in hybrid_rows):
+                return None
+            return round(sum(float(m.get("weight", 1.0)) * float(m[key]) for m in hybrid_rows) / w_sum, 6)
+
+        au_mean, au_q = _wavg("auroc"), _wavg("q_auroc")
+        fb_mean, fb_adj, fb_q = _wavg("fbeta"), _wavg("adjusted_fbeta"), _wavg("q_fbeta")
+    else:
+        au_mean = au_q = fb_mean = fb_adj = fb_q = None
+
+    return {
+        "metric": "auroc_fbeta",
+        "auroc": {
+            "weight": au_cfg.get("weight"),
+            "mean_raw": au_mean,
+            "quality_score": au_q,
+        },
+        "fbeta": {
+            "weight": fb_cfg.get("weight"),
+            "beta": fb_cfg.get("beta"),
+            "threshold": fb_cfg.get("threshold"),
+            "mean_raw": fb_mean,
+            "mean_adjusted": fb_adj,
+            "quality_score": fb_q,
+        },
+    }
+
+
+def _entry_public(
+    row: dict[str, Any],
+    *,
+    scoring_rule: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Serialize one round_entry without raw predictions or internal dataset tokens."""
+    per_label = row["per_label_metrics"] or {}
     return {
         "entry_id": int(row["entry_id"]),
         "round_id": int(row["round_id"]),
@@ -427,16 +482,19 @@ def _entry_public(row: dict[str, Any]) -> dict[str, Any]:
         "sandbox_wall_s": row["sandbox_wall_s"],
         "cost_usd": row["cost_usd"],
         "quality_score": row["quality_score"],
+        "quality_breakdown": _quality_breakdown(per_label, scoring_rule),
         "speed_score": row["speed_score"],
         "cost_score": row["cost_score"],
         "final_score": row["final_score"],
-        "per_label_metrics": row["per_label_metrics"] or {},
+        "per_label_metrics": per_label,
         "failed_items": int(row["failed_items"] or 0),
         "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
     }
 
 
 def _round_detail_payload(conn, r_row: dict[str, Any]) -> dict[str, Any]:
+    camp = store.get_campaign(conn, r_row["campaign_id"])
+    scoring_rule = (camp or {}).get("manifest", {}).get("scoring_rule")
     entries = conn.execute(
         """
         SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
@@ -467,7 +525,7 @@ def _round_detail_payload(conn, r_row: dict[str, Any]) -> dict[str, Any]:
         "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
         "heartbeat_at": r_row["heartbeat_at"].isoformat() if r_row["heartbeat_at"] else None,
         "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
-        "entries": [_entry_public(e) for e in entries],
+        "entries": [_entry_public(e, scoring_rule=scoring_rule) for e in entries],
     }
 
 
@@ -638,7 +696,7 @@ def round_detail(round_id: int, response: Response) -> dict[str, Any]:
 
 @app.get("/v1/rounds/{round_id}/entries/{entry_id}/report")
 def round_entry_report(round_id: int, entry_id: int, response: Response) -> dict[str, Any]:
-    """Detailed score, per-label metrics, timings, cost, and hardware for one round entry."""
+    """Detailed score, quality breakdown (AUROC + F-beta), per-label metrics, timings, cost, and hardware."""
     response.headers["Cache-Control"] = "no-store"
     with connect() as conn:
         row = conn.execute(
@@ -657,9 +715,11 @@ def round_entry_report(round_id: int, entry_id: int, response: Response) -> dict
             """,
             (round_id, entry_id),
         ).fetchone()
-    if row is None:
-        raise HTTPException(404, "no such round entry")
-    out = _entry_public(row)
+        if row is None:
+            raise HTTPException(404, "no such round entry")
+        camp = store.get_campaign(conn, row["campaign_id"])
+    scoring_rule = (camp or {}).get("manifest", {}).get("scoring_rule")
+    out = _entry_public(row, scoring_rule=scoring_rule)
     out.update({
         "campaign_id": row["campaign_id"],
         "round_ordinal": int(row["round_ordinal"]),

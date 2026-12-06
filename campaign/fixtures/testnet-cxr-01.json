@@ -30,8 +30,17 @@
   },
   "scoring_rule": {
     "name": "weighted_quality_speed_cost_v1",
-    "metric": "auroc",
-    "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0},
+    "metric": "auroc_fbeta",
+    "auroc": {
+      "weight": 0.8,
+      "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0}
+    },
+    "fbeta": {
+      "weight": 0.2,
+      "beta": 2.0,
+      "threshold": 0.5,
+      "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0}
+    },
     "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
     "overtake_epsilon": 0.01
   },

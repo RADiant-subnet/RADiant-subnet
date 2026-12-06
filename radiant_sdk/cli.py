@@ -195,9 +195,14 @@ def format_round_detail(payload: dict) -> str:
             for lbl in sorted(plm):
                 m = plm[lbl]
                 if isinstance(m, dict):
-                    auroc = m.get("auroc")
-                    q = m.get("quality")
-                    parts.append(f"{lbl}:auroc={_fmt_num(auroc, '.3f')}/q={_fmt_num(q, '.3f')}")
+                    auroc = m.get("auroc") if m.get("auroc") is not None else m.get("raw_metric")
+                    q = m.get("quality") if m.get("quality") is not None else m.get("q")
+                    if m.get("fbeta") is not None:
+                        parts.append(
+                            f"{lbl}:auroc={_fmt_num(auroc, '.3f')}/fbeta={_fmt_num(m.get('fbeta'), '.3f')}/q={_fmt_num(q, '.3f')}"
+                        )
+                    else:
+                        parts.append(f"{lbl}:auroc={_fmt_num(auroc, '.3f')}/q={_fmt_num(q, '.3f')}")
                 else:
                     parts.append(f"{lbl}={m}")
             lines.append(f"      per-label: {', '.join(parts)}")
