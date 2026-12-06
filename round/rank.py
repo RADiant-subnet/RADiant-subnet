@@ -1,0 +1,114 @@
+"""Crown decision and void rules for a scored round.
+
+Rules:
+  1. Leader ``infra_failed`` -> round is VOID (``void_leader_infra``); challengers
+     are requeued without spending their infra retry.
+  2. Zero evaluated challengers (all challengers hit ``infra_failed``) -> round is
+     VOID (``void_no_challengers``).
+  3. A challenger sandbox crash (``failed``) is scored as 0.0, NOT void: if at least
+     one challenger was evaluated (``scored`` or ``failed``), the round settles.
+  4. Crown overtake: with an existing leader, the best surviving challenger takes
+     the crown iff ``best.final_score > leader.final_score * (1 + overtake_epsilon)``.
+     Ties go to earlier ``commit_block``, then lower ``submission_id``.
+  5. Vacant crown (no existing leader): the best surviving challenger with
+     ``final_score > 0`` takes the crown.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping, Sequence
+
+from .score import EntryMetrics, ScoredEntry
+
+
+@dataclass(frozen=True)
+class RankDecision:
+    status: str  # 'completed' | 'void'
+    void_reason: str | None
+    winner_submission_id: int | None
+    overtaken: bool
+    leader_quality: float | None
+
+
+def rank_round(
+    entries: Sequence[EntryMetrics],
+    scored: Mapping[int, ScoredEntry],
+    *,
+    overtake_epsilon: float = 0.01,
+) -> RankDecision:
+    leader_entry = next((e for e in entries if e.role == "leader"), None)
+    challengers = [e for e in entries if e.role == "challenger"]
+
+    # 1. Leader infra failure always voids the round without penalising challengers.
+    if leader_entry is not None and leader_entry.status == "infra_failed":
+        return RankDecision(
+            status="void",
+            void_reason="void_leader_infra",
+            winner_submission_id=leader_entry.submission_id,
+            overtaken=False,
+            leader_quality=None,
+        )
+
+    # 2. If no challenger even ran past infra startup, void the round.
+    evaluated_challengers = [e for e in challengers if e.status in ("scored", "failed")]
+    if not evaluated_challengers:
+        return RankDecision(
+            status="void",
+            void_reason="void_no_challengers",
+            winner_submission_id=leader_entry.submission_id if leader_entry else None,
+            overtaken=False,
+            leader_quality=scored[leader_entry.submission_id].quality if leader_entry else None,
+        )
+
+    # 3. Pick best surviving challenger (deterministic tie-break: higher score, earlier commit_block, lower id).
+    surviving_challengers = [e for e in challengers if e.status == "scored"]
+    best_challenger = (
+        min(
+            surviving_challengers,
+            key=lambda e: (-scored[e.submission_id].final_score, e.commit_block, e.submission_id),
+        )
+        if surviving_challengers
+        else None
+    )
+
+    if leader_entry is None:
+        if best_challenger is not None and scored[best_challenger.submission_id].final_score > 0:
+            bs = scored[best_challenger.submission_id]
+            return RankDecision(
+                status="completed",
+                void_reason=None,
+                winner_submission_id=best_challenger.submission_id,
+                overtaken=True,
+                leader_quality=bs.quality,
+            )
+        return RankDecision(
+            status="completed",
+            void_reason=None,
+            winner_submission_id=None,
+            overtaken=False,
+            leader_quality=0.0,
+        )
+
+    leader_scored = scored[leader_entry.submission_id]
+    threshold = leader_scored.final_score * (1.0 + overtake_epsilon)
+
+    if best_challenger is not None:
+        best_scored = scored[best_challenger.submission_id]
+        # When the leader crashed (score 0.0), any surviving challenger with score > 0 overtakes.
+        if best_scored.final_score > threshold and best_scored.final_score > 0:
+            return RankDecision(
+                status="completed",
+                void_reason=None,
+                winner_submission_id=best_challenger.submission_id,
+                overtaken=True,
+                leader_quality=best_scored.quality,
+            )
+
+    return RankDecision(
+        status="completed",
+        void_reason=None,
+        winner_submission_id=leader_entry.submission_id,
+        overtaken=False,
+        leader_quality=leader_scored.quality,
+    )

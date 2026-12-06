@@ -1,0 +1,95 @@
+{
+  "probe": "storage",
+  "ran_at": "2026-11-27T16:40:53+00:00",
+  "host": {
+    "system": "Darwin",
+    "machine": "arm64",
+    "python": "3.12.6"
+  },
+  "exit_gate_met": false,
+  "gates": [
+    {
+      "gate": "storage_backblaze_presigned_put",
+      "status": "blocked",
+      "summary": "R0_BACKBLAZE_S3_* credentials not set",
+      "details": {}
+    },
+    {
+      "gate": "storage_backblaze_checksum",
+      "status": "blocked",
+      "summary": "R0_BACKBLAZE_S3_* credentials not set",
+      "details": {}
+    },
+    {
+      "gate": "storage_backblaze_if_none_match",
+      "status": "blocked",
+      "summary": "R0_BACKBLAZE_S3_* credentials not set",
+      "details": {}
+    },
+    {
+      "gate": "storage_hippius_presigned_put",
+      "status": "passed",
+      "summary": "PUT 200; stored checksum matches",
+      "details": {
+        "endpoint": "https://s3.hippius.com",
+        "region": "decentralized",
+        "bucket": "radiant-subnet",
+        "put_status": 200,
+        "put_body": "",
+        "content_length": 65536,
+        "checksum_sha256": "GzBdgU51mSEr90CwPFhdF//r+zK5cSbrmesF/keOh8M=",
+        "checksum_round_trips": true
+      }
+    },
+    {
+      "gate": "storage_hippius_private",
+      "status": "passed",
+      "summary": "anonymous GET of the object returned 403, of the listing 403 (want 401/403)",
+      "details": {
+        "endpoint": "https://s3.hippius.com",
+        "region": "decentralized",
+        "bucket": "radiant-subnet",
+        "anonymous_object_status": 403,
+        "anonymous_list_status": 403
+      }
+    },
+    {
+      "gate": "storage_hippius_content_length",
+      "status": "passed",
+      "summary": "a body 1 KiB over the signed Content-Length returned 403 (want 4xx)",
+      "details": {
+        "endpoint": "https://s3.hippius.com",
+        "region": "decentralized",
+        "bucket": "radiant-subnet",
+        "oversize_status": 403,
+        "oversize_body": ""
+      }
+    },
+    {
+      "gate": "storage_hippius_if_none_match",
+      "status": "passed",
+      "summary": "second PUT to the same key returned 412 (want 412)",
+      "details": {
+        "endpoint": "https://s3.hippius.com",
+        "region": "decentralized",
+        "bucket": "radiant-subnet",
+        "second_put_status": 412,
+        "second_put_body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message><Resource/><RequestId>18EBEEAAFACF3ED4</RequestId><HostId>aGlwcGl1cy8xOEVCRUVBQUZBQ0YzRUQ0</HostId></Error>"
+      }
+    },
+    {
+      "gate": "storage_hippius_checksum",
+      "status": "passed",
+      "summary": "tampered body returned 400; missing checksum header returned 403 (want 4xx for both)",
+      "details": {
+        "endpoint": "https://s3.hippius.com",
+        "region": "decentralized",
+        "bucket": "radiant-subnet",
+        "tampered_status": 400,
+        "tampered_body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>BadDigest</Code><Message>The SHA256 you specified did not match the calculated checksum.</Message><Resource/><RequestId>18EBEEAAEC5613E3</RequestId><HostId>aGlwcGl1cy8xOEVCRUVBQUVDNTYxM0Uz</HostId></Error>",
+        "missing_header_status": 403,
+        "missing_header_body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message><AWSAccessKeyId>[REDACTED]</AWSAccessKeyId><StringToSign>[REDACTED]"
+      }
+    }
+  ]
+}

@@ -1,0 +1,830 @@
+"""Unit tests for R5 live data fetch: adapter, draw, stand-in, client, round volume, and usage audit."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image, PngImagePlugin
+
+from data import adapter, draw, round_volume, standin, usage_audit
+from data.datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
+from radiant_sdk import harness
+
+
+def _make_16bit_png(arr: np.ndarray, text_chunks: dict[str, str] | None = None) -> bytes:
+    img = Image.fromarray(arr.astype(np.uint16))
+    info = PngImagePlugin.PngInfo()
+    for k, v in (text_chunks or {}).items():
+        info.add_text(k, v)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", pnginfo=info)
+    return buf.getvalue()
+
+
+def _sample_records(n: int = 12) -> list[standin.StandInRecord]:
+    recs = []
+    for i in range(n):
+        arr = np.full((32, 32), 100 + i * 50, dtype=np.uint16)
+        arr[0, 0] = i
+        png = _make_16bit_png(
+            arr,
+            text_chunks={
+                "PatientName": f"SECRET_PATIENT_{i}",
+                "Diagnosis": "SECRET_LABEL=tuberculosis",
+            },
+        )
+        findings: list[dict[str, Any]] = []
+        if i % 3 == 0:
+            findings.append({"condition": "tuberculosis", "descriptors": [], "laterality": "right",
+                             "location": "upper", "certainty": "definite"})
+        if i % 4 == 0:
+            findings.append({"condition": "silicosis", "descriptors": [], "laterality": "bilateral",
+                             "location": "upper", "certainty": "probable"})
+        if i % 2 == 1:
+            # possible must NOT count as positive under default positive_certainty
+            findings.append({"condition": "pneumonia", "descriptors": [], "laterality": "left",
+                             "location": "lower", "certainty": "possible"})
+        if not findings:
+            findings.append({"condition": "normal", "descriptors": [], "laterality": None,
+                             "location": None, "certainty": "definite"})
+        recs.append(
+            standin.StandInRecord(
+                filename=f"1.2.840.99999.1.{i:03d}.png",
+                png_bytes=png,
+                findings=findings,
+                date="2026-11-27",
+                country="ZA" if i < 10 else "US",
+            )
+        )
+    return recs
+
+
+# ── adapter tests ────────────────────────────────────────────────────────────
+
+
+def test_label_extraction_certainty_and_inactive_rules():
+    findings = [
+        {"condition": "Tuberculosis", "certainty": "definite"},
+        {"condition": "silicosis", "certainty": "probable"},
+        {"condition": "pneumonia", "certainty": "possible"},  # excluded
+        {"condition": "fibrosis", "certainty": "definite", "status": "previous"},  # excluded
+        {"condition": "Normal", "certainty": "definite"},  # excluded
+    ]
+    labels = adapter.extract_labels(findings, ["tuberculosis", "silicosis", "pneumonia", "fibrosis"])
+    assert labels == {"tuberculosis": 1, "silicosis": 1, "pneumonia": 0, "fibrosis": 0}
+
+
+def test_decode_strip_uint16_removes_all_png_metadata_and_preserves_pixels():
+    arr = np.arange(64 * 48, dtype=np.uint16).reshape(64, 48) * 10
+    raw_png = _make_16bit_png(
+        arr,
+        text_chunks={"Secret": "SECRET_LABEL=tuberculosis", "PatientID": "DO_NOT_LEAK_999"},
+    )
+    assert b"SECRET_LABEL" in raw_png and b"DO_NOT_LEAK_999" in raw_png
+
+    pixels, npy_bytes = adapter.decode_strip_uint16(raw_png)
+    assert pixels.dtype == np.uint16
+    assert pixels.shape == (64, 48)
+    assert np.array_equal(pixels, arr)
+    # Zero metadata survives into the .npy bytes uploaded to the Modal Volume.
+    assert b"SECRET_LABEL" not in npy_bytes
+    assert b"DO_NOT_LEAK_999" not in npy_bytes
+    assert b"tuberculosis" not in npy_bytes
+
+    loaded = np.load(io.BytesIO(npy_bytes), allow_pickle=False)
+    assert loaded.dtype == np.uint16 and np.array_equal(loaded, arr)
+
+
+def test_decode_strip_uint16_rejects_corrupt_bytes():
+    with pytest.raises(adapter.InvalidImageError):
+        adapter.decode_strip_uint16(b"not a png at all")
+
+
+def test_opaque_id_and_per_sandbox_shuffle_distinct_and_deterministic():
+    oid1 = adapter.opaque_item_id("1.2.840.99999.1.001.png", "secret-a")
+    oid2 = adapter.opaque_item_id("1.2.840.99999.1.001.png", "secret-b")
+    assert oid1 != oid2 and len(oid1) == 64
+
+    s1 = adapter.sandbox_order_seed("shuf-secret", draw_id=7, submission_id=1)
+    s2 = adapter.sandbox_order_seed("shuf-secret", draw_id=7, submission_id=2)
+    assert s1 != s2
+
+    tokens = [Path(f"{i:032x}.npy") for i in range(20)]
+    o1 = harness._order_paths(tokens, s1)
+    o1_again = harness._order_paths(tokens, s1)
+    o2 = harness._order_paths(tokens, s2)
+    assert o1 == o1_again
+    assert o1 != o2
+    assert set(o1) == set(tokens)
+
+
+# ── draw tests ───────────────────────────────────────────────────────────────
+
+
+def test_seeded_stratified_draw_reproducible_and_respects_quotas_and_exclusions():
+    recs = _sample_records(12)
+    listing = [r.file_entry() for r in recs]
+    seed = draw.compute_draw_seed("0xdeadbeef1234", "testnet-cxr-01", 1)
+
+    d1 = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+        draw_seed=seed,
+        sample_size=8,
+        min_positives=2,
+        min_negatives=2,
+        countries=["ZA"],
+    )
+    d2 = draw.select_round_studies(
+        list(reversed(listing)),  # input order must not affect deterministic draw
+        manifest_labels=["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+        draw_seed=seed,
+        sample_size=8,
+        min_positives=2,
+        min_negatives=2,
+        countries=["ZA"],
+    )
+    assert [c.entry["filename"] for c in d1.candidates] == [c.entry["filename"] for c in d2.candidates]
+    assert d1.listing_sha256 == d2.listing_sha256
+    assert len(d1.candidates) == 8
+    assert all(c.entry["country"] == "ZA" for c in d1.candidates)
+    assert "tuberculosis" in d1.eligible_labels
+    assert "silicosis" in d1.eligible_labels
+    # pneumonia only had `possible` findings and fibrosis had none -> skipped
+    assert "pneumonia" in d1.skipped_labels and "fibrosis" in d1.skipped_labels
+
+    # Duplicate sha256 backstop excludes already-seen images.
+    excluded_sha = d1.candidates[0].entry["sha256"]
+    d3 = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "silicosis"],
+        draw_seed=seed,
+        sample_size=8,
+        min_positives=1,
+        min_negatives=1,
+        exclude_sha256s={excluded_sha},
+    )
+    assert all(c.entry["sha256"] != excluded_sha for c in d3.candidates)
+
+
+# ── stand-in + client + round_volume + usage_audit tests ─────────────────────
+
+
+class _FakeCur:
+    def __init__(self, rows: list[dict[str, Any]]):
+        self._rows = rows
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _FakeDB:
+    """In-memory stand-in for the R5 Postgres tables (no Docker required for unit tests)."""
+
+    def __init__(self) -> None:
+        self.draws: dict[int, dict[str, Any]] = {}
+        self.items: list[dict[str, Any]] = []
+        self.seen: set[str] = set()
+        self.fetch_log: list[dict[str, Any]] = []
+        self.alerts: list[dict[str, Any]] = []
+        self._next_draw_id = 1
+
+    def execute(self, sql: str, params=()):
+        q = " ".join(sql.split())
+        if q.startswith("INSERT INTO datahive_fetch_log"):
+            self.fetch_log.append({"event_type": params[0], "filename": params[1], "draw_id": params[2]})
+            return _FakeCur([])
+        if q.startswith("SELECT image_sha256 FROM seen_eval_images"):
+            return _FakeCur([{"image_sha256": h} for h in self.seen])
+        if q.startswith("INSERT INTO round_data_draws"):
+            did = self._next_draw_id
+            self._next_draw_id += 1
+            self.draws[did] = {"id": did, "volume_name": params[8], "volume_state": "pending"}
+            return _FakeCur([{"id": did}])
+        if q.startswith("INSERT INTO round_data_items"):
+            self.items.append({
+                "draw_id": params[0],
+                "item_index": params[1],
+                "filename": params[2],
+                "opaque_item_id": params[3],
+                "volume_token": params[4],
+                "image_sha256": params[5],
+                "labels_json": params[13].obj if hasattr(params[13], "obj") else params[13],
+                "feedback_status": None,
+            })
+            return _FakeCur([])
+        if q.startswith("INSERT INTO seen_eval_images"):
+            self.seen.add(params[0])
+            return _FakeCur([])
+        if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
+            if len(params) == 3:
+                self.draws[params[2]]["volume_state"] = "uploaded"
+                self.draws[params[2]]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[params[2]]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+            else:
+                self.draws[params[0]]["volume_state"] = "uploaded"
+            return _FakeCur([])
+        if q.startswith("UPDATE round_data_draws SET volume_state = 'deleted'"):
+            self.draws[params[0]]["volume_state"] = "deleted"
+            return _FakeCur([])
+        if q.startswith("UPDATE round_data_draws SET volume_state = 'failed'"):
+            did = params[-1]
+            self.draws[did]["volume_state"] = "failed"
+            if "feedback_invalid_json" in q:
+                if len(params) == 3:
+                    self.draws[did]["eligible_labels"] = []
+                    self.draws[did]["skipped_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                    self.draws[did]["feedback_status"] = "unused"
+                    self.draws[did]["feedback_invalid_json"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+                elif len(params) == 4 and params[0]:
+                    self.draws[did]["feedback_status"] = "unused"
+                    self.draws[did]["feedback_invalid_json"] = params[2].obj if hasattr(params[2], "obj") else params[2]
+            return _FakeCur([])
+        if q.startswith("SELECT volume_name FROM round_data_draws"):
+            row = self.draws.get(params[0])
+            return _FakeCur([row] if row else [])
+        if q.startswith("SELECT filename FROM round_data_items"):
+            return _FakeCur([{"filename": it["filename"]} for it in self.items if it["draw_id"] == params[0]])
+        if q.startswith("UPDATE round_data_items SET feedback_status"):
+            for it in self.items:
+                if it["draw_id"] == params[1]:
+                    it["feedback_status"] = params[0]
+            return _FakeCur([])
+        if q.startswith("SELECT event_type, filename, at FROM datahive_fetch_log"):
+            return _FakeCur(self.fetch_log)
+        if q.startswith("INSERT INTO datahive_breach_alerts"):
+            self.alerts.append({"findings_count": params[2], "findings_json": params[3].obj})
+            return _FakeCur([])
+        raise AssertionError(f"unhandled SQL in fake DB: {q}")
+
+
+def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
+    recs = _sample_records(10)
+    store = standin.StandInStore(recs, api_key="test-key")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 6, "min_positives_per_label": 1, "min_negatives_per_label": 1},
+    }
+
+    with standin.running_standin(store) as base_url:
+        # Bad key gets 401 and logs auth_failed.
+        bad = DataHiveClient(base_url, "wrong-key", mode="spec", max_retries=0)
+        with pytest.raises(DataHiveError) as exc_info:
+            bad.list_files()
+        assert exc_info.value.status == 401
+        # Clear that intentional auth_failed before the clean run test.
+        store.events.clear()
+
+        client = DataHiveClient(base_url, "test-key", mode="spec")
+        db = _FakeDB()
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "volumes")
+        scratch = tmp_path / "tmpfs-scratch"
+
+        t_start = datetime.now(timezone.utc) - timedelta(seconds=5)
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            client,
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=8544000,
+            seed_block_hash="0xabc123456789",
+            scratch_root=scratch,
+            hmac_secret="hmac-secret-test",
+            volume_backend=backend,
+        )
+
+        # 1. Local tmpfs scratch directory is immediately deleted after upload.
+        assert not prepared.scratch_dir.exists()
+        assert list(scratch.iterdir()) == []
+
+        # 2. Volume contains ONLY random 32-hex .npy files — zero labels, zero DataHive IDs, zero PNG metadata.
+        vol_files = backend.list_files(prepared.volume_name)
+        assert len(vol_files) == 6
+        vol_dir = tmp_path / "volumes" / prepared.volume_name
+        for fname in vol_files:
+            assert round_volume.VOLUME_FILE_RE.fullmatch(fname)
+            assert "1.2.840" not in fname
+            raw = (vol_dir / fname).read_bytes()
+            assert b"SECRET_LABEL" not in raw and b"SECRET_PATIENT" not in raw
+            arr = np.load(io.BytesIO(raw), allow_pickle=False)
+            assert arr.dtype == np.uint16 and arr.shape == (32, 32)
+
+        # 3. True labels live only in Postgres.
+        assert len(db.items) == 6
+        assert all(set(it["labels_json"]) == set(manifest["labels"]) for it in db.items)
+
+        # 4. Feedback & Volume teardown.
+        fb = round_volume.report_round_feedback(db, client, prepared.draw_id, status="used")
+        assert fb["accepted"] == 6
+        round_volume.teardown_round_volume(db, prepared.draw_id, volume_backend=backend)
+        assert not backend.volume_exists(prepared.volume_name)
+        assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
+
+        # 5. Clean usage audit finds 0 breaches.
+        t_end = datetime.now(timezone.utc) + timedelta(seconds=5)
+        findings = usage_audit.run_usage_audit(
+            db, client, window_from=t_start, window_to=t_end, expected_ip="127.0.0.1"
+        )
+        assert findings == []
+        assert db.alerts == []
+
+        # 6. Served images left /files (only 4 of 10 remain unserved).
+        remaining = client.list_all_files()
+        assert len(remaining) == 4
+
+        # 7. Plant an unauthorized download from a foreign IP -> breach audit alerts!
+        client._request(
+            "POST",
+            "/_test/plant_event",
+            json_body={"type": "downloaded", "filename": recs[0].filename, "ip": "198.51.100.77"},
+        )
+        t_end2 = datetime.now(timezone.utc) + timedelta(seconds=5)
+        breaches = usage_audit.run_usage_audit(
+            db, client, window_from=t_start, window_to=t_end2, expected_ip="127.0.0.1"
+        )
+        codes = {b.code for b in breaches}
+        assert "FOREIGN_IP" in codes
+        assert "UNEXPECTED_DOWNLOAD" in codes
+        assert len(db.alerts) == 1
+
+        # 8. Reset clears served state so same block hash + listing gives identical draw.
+        client.reset()
+        assert len(client.list_all_files()) == 10
+
+
+def test_assert_volume_is_label_free_rejects_metadata_files():
+    tok = "a" * 32
+    round_volume.assert_volume_is_label_free([f"{tok}.npy"], {tok})
+    with pytest.raises(RuntimeError, match="non-pixel"):
+        round_volume.assert_volume_is_label_free([f"{tok}.npy", "labels.json"], {tok})
+
+
+def test_checksum_mismatch_rejected(tmp_path: Path):
+    recs = _sample_records(1)
+    store = standin.StandInStore(recs, api_key="k")
+    with standin.running_standin(store) as base_url:
+        client = DataHiveClient(base_url, "k", mode="spec")
+        # Corrupt the record's reported sha256 in the stand-in to force a mismatch.
+        recs[0].sha256 = "0" * 64
+        with pytest.raises(ChecksumMismatchError):
+            client.download_image(recs[0].filename)
+
+
+def test_modal_volume_backend_enforces_v2(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+
+    calls: list[dict] = []
+
+    class _FakeBatch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def put_file(self, _src, _dst):
+            pass
+
+    class _FakeVol:
+        def batch_upload(self, force=False):
+            return _FakeBatch()
+
+        def listdir(self, _path, recursive=False):
+            return [types.SimpleNamespace(path="/00000000000000000000000000000001.npy")]
+
+    class _FakeVolumeCls:
+        @staticmethod
+        def from_name(name, **kw):
+            calls.append({"name": name, **kw})
+            return _FakeVol()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Volume = _FakeVolumeCls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    f = tmp_path / "00000000000000000000000000000001.npy"
+    f.write_bytes(b"x")
+    backend = round_volume.ModalVolumeBackend(environment_name="prod")
+    assert backend.upload_files("v-test", {f.name: f}) == [f.name]
+    assert backend.volume_exists("v-test") is True
+    assert len(calls) == 3
+    assert all(c.get("version") == 2 for c in calls)
+
+
+def test_multilabel_packing_and_round_quota_warning():
+    from campaign.models import round_warnings
+
+    # 6 labels, min_positives=2, min_negatives=2, sample_size=6:
+    # Disjoint single-label images alone could satisfy at most 3 labels (3*2=6),
+    # whereas preferring co-occurring multi-label studies satisfies all 6 inside 6 images!
+    labels = ["a", "b", "c", "d", "e", "f"]
+    listing = []
+    # 12 single-label decoy images (2 per label)
+    for idx, lbl in enumerate(labels):
+        for j in range(2):
+            listing.append({
+                "filename": f"single_{idx}_{j}.png",
+                "sha256": f"{idx:02x}{j:02x}" + "0" * 60,
+                "country": "ZA",
+                "findings": [{"condition": lbl, "certainty": "definite"}],
+            })
+    # 6 co-occurring multi-label images (2x {a,b,c}, 2x {d,e,f}) + 2 normal negatives -> total 4 pos images cover all 6!
+    combos = [("a", "b", "c"), ("a", "b", "c"), ("d", "e", "f"), ("d", "e", "f"), (), ()]
+    for k, conds in enumerate(combos):
+        listing.append({
+            "filename": f"multi_{k}.png",
+            "sha256": f"ff{k:02x}" + "1" * 60,
+            "country": "ZA",
+            "findings": [{"condition": c, "certainty": "definite"} for c in conds] or [{"condition": "normal", "certainty": "definite"}],
+        })
+
+    seed = draw.compute_draw_seed("0xdeadbeef", "multi-test", 1)
+    sel1 = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed=seed, sample_size=6, min_positives=2, min_negatives=2
+    )
+    sel2 = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed=seed, sample_size=6, min_positives=2, min_negatives=2
+    )
+    assert sel1.candidates == sel2.candidates  # 100% deterministic
+    assert set(sel1.eligible_labels) == set(labels)
+    assert sel1.skipped_labels == ()
+
+    # Manifest quota warning check
+    assert round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, ["a", "b", "c", "d"]) == []
+    warns = round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, labels)
+    assert len(warns) == 1 and "exceeds round_sample_size" in warns[0]
+
+
+def test_decode_strip_uint16_rejects_decompression_bomb(monkeypatch):
+    arr = np.full((32, 32), 100, dtype=np.uint16)
+    raw_png = _make_16bit_png(arr)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 16)
+    with pytest.raises(adapter.InvalidImageError, match="cannot decode PNG"):
+        adapter.decode_strip_uint16(raw_png)
+
+
+def test_download_image_retries_presigned_5xx_and_request_exception(monkeypatch):
+    import requests as req_lib
+
+    recs = _sample_records(1)
+    store = standin.StandInStore(recs, api_key="k")
+    monkeypatch.setattr("data.datahive_client.time.sleep", lambda _s: None)
+    with standin.running_standin(store) as base_url:
+        client = DataHiveClient(base_url, "k", mode="spec", max_retries=3)
+        real_get = req_lib.get
+        calls = {"n": 0, "urls": []}
+
+        class _FakeResp:
+            status_code = 503
+            text = "storage overloaded"
+            headers: dict[str, str] = {}
+            content = b""
+
+        def flaky_get(url, **kw):
+            calls["n"] += 1
+            calls["urls"].append(url)
+            if calls["n"] == 1:
+                return _FakeResp()
+            if calls["n"] == 2:
+                raise req_lib.ConnectionError("reset by peer")
+            return real_get(url, **kw)
+
+        monkeypatch.setattr(req_lib, "get", flaky_get)
+        dl = client.download_image(recs[0].filename)
+        assert dl.data == recs[0].png_bytes
+        assert dl.attempts == 3
+        assert len(set(calls["urls"])) == 3  # fresh presigned URL on every retry
+
+
+def test_modal_volume_exists_only_swallows_not_found(monkeypatch):
+    import sys
+    import types
+
+    class _NotFound(Exception):
+        pass
+
+    class _AuthErr(Exception):
+        pass
+
+    exc_to_raise: list[Exception] = [_NotFound("gone")]
+
+    class _FakeVol:
+        def listdir(self, _p):
+            raise exc_to_raise[0]
+
+    class _FakeVolumeCls:
+        @staticmethod
+        def from_name(name, **kw):
+            return _FakeVol()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Volume = _FakeVolumeCls  # type: ignore[attr-defined]
+    fake_modal.exception = types.SimpleNamespace(NotFoundError=_NotFound)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    backend = round_volume.ModalVolumeBackend()
+    assert backend.volume_exists("missing-vol") is False
+
+    exc_to_raise[0] = _AuthErr("invalid token")
+    with pytest.raises(_AuthErr):
+        backend.volume_exists("unreachable-vol")
+
+
+def test_round_volume_handles_per_image_network_error_and_logs_intents_first(tmp_path: Path):
+    import requests as req_lib
+
+    recs = _sample_records(4)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 4, "min_positives_per_label": 1, "min_negatives_per_label": 1},
+    }
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols")
+        intent_counts_seen_during_download: list[int] = []
+
+        class _FlakyClient(DataHiveClient):
+            def clone(self):
+                return _FlakyClient(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+            def download_image(self, filename: str, *, expected_sha256: str | None = None):
+                intent_counts_seen_during_download.append(
+                    sum(1 for e in db.fetch_log if e["event_type"] == "downloaded")
+                )
+                if filename == recs[0].filename:
+                    raise req_lib.Timeout("timed out")
+                return super().download_image(filename, expected_sha256=expected_sha256)
+
+        client = _FlakyClient(base_url, "k", mode="spec", max_retries=0)
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            client,
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=1,
+            seed_block_hash="0x1234",
+            scratch_root=tmp_path / "scratch",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        # Intent rows for all 4 candidates were logged before downloads started.
+        assert intent_counts_seen_during_download and all(c == 4 for c in intent_counts_seen_during_download)
+        # The 1 timed-out image became invalid; the other 3 succeeded.
+        assert prepared.item_count == 3
+        assert len(prepared.invalid_files) == 1
+        assert prepared.invalid_files[0]["filename"] == recs[0].filename
+
+
+def test_round_volume_cleanup_deletes_volume_even_when_db_update_fails(tmp_path: Path):
+    recs = _sample_records(2)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 2, "min_positives_per_label": 0, "min_negatives_per_label": 0},
+    }
+    order: list[str] = []
+
+    class _FailingDB(_FakeDB):
+        def execute(self, sql: str, params=()):
+            q = " ".join(sql.split())
+            if q.startswith("INSERT INTO round_data_items"):
+                raise RuntimeError("db connection dropped")
+            if q.startswith("UPDATE round_data_draws SET volume_state = 'failed'"):
+                order.append("db_failed_update")
+                raise RuntimeError("db still down")
+            return super().execute(sql, params)
+
+    class _TrackingBackend(round_volume.LocalDirVolumeBackend):
+        def delete_volume(self, volume_name: str) -> None:
+            order.append("delete_volume")
+            super().delete_volume(volume_name)
+
+    with standin.running_standin(store) as base_url:
+        client = DataHiveClient(base_url, "k", mode="spec")
+        db = _FailingDB()
+        backend = _TrackingBackend(tmp_path / "vols")
+        with pytest.raises(RuntimeError, match="db connection dropped"):
+            round_volume.prepare_and_upload_round_volume(
+                db,
+                client,
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=1,
+                seed_block=1,
+                seed_block_hash="0x5678",
+                scratch_root=tmp_path / "scratch",
+                hmac_secret="sec",
+                volume_backend=backend,
+            )
+        # delete_volume ran BEFORE the failing DB update and purged the uploaded volume.
+        assert order == ["delete_volume", "db_failed_update"]
+        assert list((tmp_path / "vols").iterdir()) == []
+
+
+def test_decode_strip_rejects_decompression_bomb_warning(monkeypatch):
+    import warnings
+    from PIL import Image
+
+    raw_png = _make_16bit_png(np.full((16, 16), 99, dtype=np.uint16))
+
+    def _warn_open(*_a, **_kw):
+        warnings.warn("Image size exceeds limit", Image.DecompressionBombWarning)
+        raise AssertionError("warning should have been turned into an error")
+
+    monkeypatch.setattr("data.adapter.Image.open", _warn_open)
+    with pytest.raises(adapter.InvalidImageError, match="cannot decode PNG"):
+        adapter.decode_strip_uint16(raw_png)
+
+
+def test_datahive_client_enforces_https_on_base_and_presigned_hops(monkeypatch):
+    import requests as req_lib
+
+    with pytest.raises(ValueError, match="https://"):
+        DataHiveClient("http://api.datahive.example/api", "secret-key")
+
+    client = DataHiveClient("https://api.datahive.example/api", "secret-key", max_retries=0)
+    monkeypatch.setattr(
+        client,
+        "get_file_url",
+        lambda _fname: {"url": "http://storage.datahive.example/img.png", "sha256": None},
+    )
+    with pytest.raises(ValueError, match="https://"):
+        client.download_image("img.png")
+
+    # HTTPS presigned URL redirecting to HTTP is also rejected before following.
+    class _RedirectResp:
+        status_code = 302
+        headers = {"Location": "http://storage.datahive.example/downgraded.png"}
+        text = ""
+        content = b""
+
+    monkeypatch.setattr(
+        client,
+        "get_file_url",
+        lambda _fname: {"url": "https://storage.datahive.example/img.png", "sha256": None},
+    )
+    monkeypatch.setattr(req_lib, "get", lambda _url, **_kw: _RedirectResp())
+    with pytest.raises(ValueError, match="https://"):
+        client.download_image("img.png")
+
+
+def test_datahive_client_rejects_conflicting_listing_and_url_sha256(monkeypatch):
+    client = DataHiveClient("https://api.datahive.example/api", "secret-key", max_retries=0)
+    monkeypatch.setattr(
+        client,
+        "get_file_url",
+        lambda _fname: {"url": "https://storage.datahive.example/img.png", "sha256": "b" * 64},
+    )
+    with pytest.raises(ChecksumMismatchError, match="conflicts with listing sha256"):
+        client.download_image("img.png", expected_sha256="a" * 64)
+
+
+def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedback(tmp_path: Path):
+    # 4 images: 2 TB positives + 2 negatives; min_positives=2 -> if 1 TB positive fails download,
+    # TB drops to 1 positive (< 2) and must move from eligible_labels to skipped_labels!
+    recs = [
+        standin.StandInRecord("pos0.png", _make_16bit_png(np.full((16, 16), 10, dtype=np.uint16)), [{"condition": "tuberculosis", "certainty": "definite"}]),
+        standin.StandInRecord("pos1.png", _make_16bit_png(np.full((16, 16), 20, dtype=np.uint16)), [{"condition": "tuberculosis", "certainty": "definite"}]),
+        standin.StandInRecord("neg0.png", _make_16bit_png(np.full((16, 16), 30, dtype=np.uint16)), [{"condition": "normal", "certainty": "definite"}]),
+        standin.StandInRecord("neg1.png", _make_16bit_png(np.full((16, 16), 40, dtype=np.uint16)), [{"condition": "normal", "certainty": "definite"}]),
+    ]
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 4, "min_positives_per_label": 2, "min_negatives_per_label": 1},
+    }
+
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols1")
+
+        class _DropOnePos(DataHiveClient):
+            def clone(self):
+                return _DropOnePos(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+            def download_image(self, filename: str, *, expected_sha256: str | None = None):
+                if filename == "pos0.png":
+                    raise DataHiveError(500, "corrupt upstream")
+                return super().download_image(filename, expected_sha256=expected_sha256)
+
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            _DropOnePos(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=1,
+            seed_block_hash="0xaaaa",
+            scratch_root=tmp_path / "scratch1",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prepared.eligible_labels == ()
+        assert prepared.skipped_labels == ("tuberculosis",)
+        assert db.draws[prepared.draw_id]["eligible_labels"] == []
+        assert db.draws[prepared.draw_id]["skipped_labels"] == ["tuberculosis"]
+
+        # When ALL images fail download/decode, invalid_files are persisted on round_data_draws for retry!
+        store.reset()
+        db2 = _FakeDB()
+        backend2 = round_volume.LocalDirVolumeBackend(tmp_path / "vols2")
+
+        class _DropAll(DataHiveClient):
+            def clone(self):
+                return _DropAll(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+            def download_image(self, filename: str, *, expected_sha256: str | None = None):
+                raise DataHiveError(500, "broken png")
+
+        with pytest.raises(RuntimeError, match="downloaded images were invalid"):
+            round_volume.prepare_and_upload_round_volume(
+                db2,
+                _DropAll(base_url, "k", mode="spec", max_retries=0),
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=2,
+                seed_block=2,
+                seed_block_hash="0xbbbb",
+                scratch_root=tmp_path / "scratch2",
+                hmac_secret="sec",
+                volume_backend=backend2,
+            )
+        assert db2.draws[1]["volume_state"] == "failed"
+        assert db2.draws[1]["feedback_status"] == "unused"
+        assert len(db2.draws[1]["feedback_invalid_json"]) == 4
+
+        # When a concurrent reaper tears down the draw (volume_state='deleted') before
+        # upload commit, round_data_items rolls back AND a separate recovery transaction
+        # persists the finalized per-file unused payload while keeping volume_state='deleted'.
+        store.reset()
+
+        class _ReapedDrawDB(_FakeDB):
+            def __init__(self) -> None:
+                super().__init__()
+                self._snapshot: list[dict[str, Any]] | None = None
+
+            @contextlib.contextmanager
+            def transaction(self):
+                self._snapshot = list(self.items)
+                try:
+                    yield
+                except Exception:
+                    self.items = self._snapshot
+                    raise
+
+            def execute(self, sql: str, params=()):
+                q = " ".join(sql.split())
+                if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
+                    did = params[2]
+                    # Simulate concurrent reaper having already marked draw deleted.
+                    self.draws[did]["volume_state"] = "deleted"
+                    cur = _FakeCur([])
+                    cur.rowcount = 0
+                    return cur
+                if q.startswith("UPDATE round_data_draws SET feedback_status = 'unused', feedback_invalid_json = %s"):
+                    raw_fb, did = params
+                    self.draws[did]["feedback_status"] = "unused"
+                    self.draws[did]["feedback_invalid_json"] = raw_fb.obj if hasattr(raw_fb, "obj") else raw_fb
+                    return _FakeCur([])
+                return super().execute(sql, params)
+
+        db3 = _ReapedDrawDB()
+        backend3 = round_volume.LocalDirVolumeBackend(tmp_path / "vols3")
+        with pytest.raises(RuntimeError, match="torn down before volume upload committed"):
+            round_volume.prepare_and_upload_round_volume(
+                db3,
+                DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=3,
+                seed_block=3,
+                seed_block_hash="0xcccc",
+                scratch_root=tmp_path / "scratch3",
+                hmac_secret="sec",
+                volume_backend=backend3,
+            )
+        assert db3.items == []  # happy-path transaction rolled back
+        assert db3.draws[1]["volume_state"] == "deleted"  # reaper's deleted state preserved
+        assert db3.draws[1]["feedback_status"] == "unused"
+        assert len(db3.draws[1]["feedback_invalid_json"]) == 4
+        assert all(item["status"] == "unused" for item in db3.draws[1]["feedback_invalid_json"])

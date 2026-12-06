@@ -1,0 +1,909 @@
+"""The validator-owned entrypoint that runs a solution inside the sandbox.
+
+    python -m radiant_sdk.harness qualify --solution /solution --weights /weights \
+        --labels tuberculosis,silicosis --batch-size 32 --load-timeout 120 --decimals 3
+
+Modes:
+    qualify  gate g8 and ``radiant-sdk validate``: no evaluation data. Runs the
+             public warmup set (synthetic, deterministic uint16 X-ray-sized
+             arrays), checks every output, and prints a report. Its whole log
+             is shown to the miner.
+    run      a round (R6): reads .npy uint16 images from --inputs and returns
+             predictions only. Its log is never shown to the miner.
+
+The last stdout line is ``RADIANT_RESULT <json>``. The clock for
+``model_load_timeout`` starts before the solution's module is imported and
+stops when ``load_model`` returns, so import-time work counts. Container
+start and image pull happen before this process exists and never count.
+The validator also times the sandbox from outside; the harness's own timings
+are for the miner's report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import importlib.util
+import inspect
+import json
+import math
+import os
+import pwd
+import secrets
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from . import reasons as R
+from .models.v1 import ChestXRayClassifier
+
+RESULT_PREFIX = "RADIANT_RESULT "
+# Printed first, so the caller can tell "the container started" from "still waiting for a GPU".
+STARTED_MARKER = "RADIANT_HARNESS_STARTED"
+# Printed once import + load_model complete, so the host times loading externally.
+LOADED_MARKER = "RADIANT_HARNESS_LOADED"
+# Hermetic trusted parent venv and default miner worker Python inside Modal images.
+# Miner wheels install into WORKER_PYTHON's site-packages and never touch HARNESS_VENV.
+HARNESS_VENV = "/opt/radiant-venv"
+HARNESS_PYTHON = f"{HARNESS_VENV}/bin/python"
+WORKER_PYTHON = "/usr/local/bin/python"
+
+_PROTO_OUT = None
+_PROTO_PREFIX = ""
+_PROTO_TOKEN_ENV = "RADIANT_PROTO_TOKEN"
+_FORBIDDEN_ENV = (
+    "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_IDENTITY_TOKEN",
+    "HF_TOKEN", "HF_PIN_TOKEN", "AWS_SECRET_ACCESS_KEY",
+    "RADIANT_S3_SECRET_KEY", "RADIANT_DATABASE_URL",
+    "DATAHIVE_API_KEY", "DATAHIVE_DEMO_API_KEY",
+    "RADIANT_AUDIT_HMAC_SECRET", "RADIANT_SHUFFLE_SECRET",
+)
+
+# Public warmup set: sizes like real chest X-rays, including non-square and
+# odd sizes, so a miner's resizing is exercised. Contents are deterministic.
+WARMUP_SHAPES = ((2500, 2048), (2048, 2048), (3000, 2500), (1760, 2140), (1024, 1024), (2836, 2336),
+                 (2048, 1662), (2500, 3000))
+
+
+def warmup_images(n: int = len(WARMUP_SHAPES), seed: int = 20261127) -> list[np.ndarray]:
+    """Synthetic chest-X-ray-like uint16 arrays: a bright mediastinum, darker lungs, noise."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for h, w in (WARMUP_SHAPES * (n // len(WARMUP_SHAPES) + 1))[:n]:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        cx, cy = w / 2, h / 2
+        body = np.exp(-(((xx - cx) / (0.45 * w)) ** 2 + ((yy - cy) / (0.55 * h)) ** 2))
+        lungs = np.exp(-(((np.abs(xx - cx) - 0.2 * w) / (0.13 * w)) ** 2 + ((yy - 0.45 * h) / (0.3 * h)) ** 2))
+        img = 2400 * body - 1500 * lungs + 900 + rng.normal(0, 60, (h, w))
+        out.append(np.clip(img, 0, 4095).astype(np.uint16))  # 12-bit, like most CR/DX
+    return out
+
+
+def _proto_write(line: str) -> None:
+    stream = _PROTO_OUT if _PROTO_OUT is not None else sys.stdout
+    stream.write(_PROTO_PREFIX + line + "\n")
+    stream.flush()
+
+
+def _setup_protocol_channel(token: str) -> None:
+    """Move protocol output onto a duplicated private fd and send miner stdout to stderr.
+
+    Miner prints and C-level writes to fd 1 then land on stderr (captured in
+    qualification logs) and can never forge a protocol line on stdout.
+    """
+    global _PROTO_OUT, _PROTO_PREFIX
+    _PROTO_PREFIX = f"{token} " if token else ""
+    try:
+        saved_fd = os.dup(1)
+        os.set_inheritable(saved_fd, False)
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+        _PROTO_OUT = os.fdopen(saved_fd, "w", buffering=1, encoding="utf-8")
+    except OSError:
+        _PROTO_OUT = sys.stdout
+
+
+def _check_isolation() -> None:
+    """Active isolation probe: verify offline sandbox has no secrets and no network egress."""
+    import socket
+
+    leaked = [k for k in _FORBIDDEN_ENV if os.getenv(k)]
+    if leaked:
+        print(f"isolation probe failed: credentials present in env ({', '.join(leaked)})", file=sys.stderr, flush=True)
+        os._exit(2)
+    for host, port, timeout, label in (
+        ("1.1.1.1", 443, 2, "direct IPv4 egress"),
+        ("2606:4700:4700::1111", 443, 2, "direct IPv6 egress"),
+        ("169.254.169.254", 80, 1, "cloud metadata endpoint"),
+    ):
+        try:
+            conn = socket.create_connection((host, port), timeout=timeout)
+            conn.close()
+            print(f"isolation probe failed: {label} reachable", file=sys.stderr, flush=True)
+            os._exit(2)
+        except OSError:
+            pass
+    try:
+        socket.getaddrinfo("huggingface.co", 443)
+        print("isolation probe failed: DNS egress reachable", file=sys.stderr, flush=True)
+        os._exit(2)
+    except OSError:
+        pass
+
+
+def emit(result: dict[str, Any]) -> None:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    _proto_write(RESULT_PREFIX + json.dumps(result, sort_keys=True))
+
+
+def fail(code: str, detail: str, **extra: Any) -> None:
+    safe_code = R.sanitize_sandbox_reason(code, default=R.SANDBOX_FAILED)
+    emit({"status": "failed", "reason_code": safe_code, "detail": detail[-2000:], **extra})
+    os._exit(1)
+
+
+def import_solution(solution_dir: Path) -> type[ChestXRayClassifier]:
+    sys.path.insert(0, str(solution_dir / "src"))
+    sys.path.insert(0, str(solution_dir))
+    spec = importlib.util.spec_from_file_location("radiant_solution_model", solution_dir / "model.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    found = [obj for obj in vars(module).values()
+             if inspect.isclass(obj) and issubclass(obj, ChestXRayClassifier) and obj is not ChestXRayClassifier
+             and obj.__module__ == module.__name__]
+    if len(found) != 1:
+        raise LookupError(f"model.py must define exactly one ChestXRayClassifier subclass, found {len(found)}")
+    return found[0]
+
+
+def check_output(mapped: Any, labels: tuple[str, ...], decimals: int) -> dict[str, float]:
+    """Exactly the labels, each a finite float in [0, 1]; rounded. Raises ValueError otherwise."""
+    if not isinstance(mapped, dict):
+        raise ValueError(f"map_to_labels returned {type(mapped).__name__}, not dict")
+    if set(mapped) != set(labels):
+        missing, extra = sorted(set(labels) - set(mapped)), sorted(set(mapped) - set(labels))
+        raise ValueError(f"labels differ: missing {missing}, unexpected {extra}")
+    out = {}
+    for k in labels:
+        v = mapped[k]
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.floating, np.integer)):
+            raise ValueError(f"{k}: {type(v).__name__} is not a number")
+        f = float(v)
+        if not math.isfinite(f) or not 0.0 <= f <= 1.0:
+            raise ValueError(f"{k}: {f} is not a probability in [0, 1]")
+        out[k] = round(f, decimals)
+    return out
+
+
+class _Watchdog:
+    """Kills the process with a reason code if a phase overruns."""
+
+    def __init__(self, seconds: float, code: str, detail: str) -> None:
+        self._timer = threading.Timer(seconds, fail, args=(code, detail))
+        self._timer.daemon = True
+
+    def __enter__(self):
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+
+
+def _device_info() -> tuple[str, str | None]:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            try:
+                name = str(torch.cuda.get_device_name(0))
+            except Exception:
+                name = None
+            return "cuda", name
+        return "cpu", None
+    except ImportError:
+        return "cpu", None
+
+
+def _device() -> str:
+    return _device_info()[0]
+
+
+def load(args) -> tuple[ChestXRayClassifier, dict[str, float]]:
+    labels = tuple(args.labels.split(","))
+    t0 = time.monotonic()
+    with _Watchdog(args.load_timeout, R.LOAD_TIMEOUT, f"import + load_model exceeded {args.load_timeout}s"):
+        try:
+            cls = import_solution(Path(args.solution))
+        except Exception:
+            fail(R.IMPORT_FAILED, traceback.format_exc())
+        cls.labels = labels
+        try:
+            model = cls()
+        except Exception:
+            fail(R.INIT_FAILED, traceback.format_exc())
+        t_import = time.monotonic() - t0
+        device, observed_gpu = _device_info()
+        try:
+            model.load_model(Path(args.weights), device)
+        except Exception:
+            fail(R.LOAD_CRASH, traceback.format_exc())
+    out: dict[str, Any] = {"import_s": round(t_import, 3), "load_total_s": round(time.monotonic() - t0, 3),
+                           "device": device, "load_timeout_s": args.load_timeout}
+    if observed_gpu:
+        out["observed_gpu"] = observed_gpu
+    return model, out
+
+
+def evaluate(model: ChestXRayClassifier, images: list[np.ndarray], batch_size: int, decimals: int,
+             timeout: float, *, labels: tuple[str, ...] | None = None) -> tuple[list[dict[str, float] | None], list[str], float]:
+    """Batched predictions; a bad output fails that item only. Returns (preds, errors, seconds)."""
+    expected_labels = tuple(model.labels) if labels is None else tuple(labels)
+    preds: list[dict[str, float] | None] = []
+    errors: list[str] = []
+    t0 = time.monotonic()
+    with _Watchdog(timeout, R.EVAL_TIMEOUT, f"evaluation exceeded {timeout}s"):
+        for i in range(0, len(images), batch_size):
+            chunk = images[i:i + batch_size]
+            try:
+                raw = model.run_batched_evaluation(list(chunk))
+                if not isinstance(raw, (list, tuple)) or len(raw) != len(chunk):
+                    raise ValueError(f"run_batched_evaluation returned {len(raw) if hasattr(raw, '__len__') else '?'} "
+                                     f"outputs for {len(chunk)} images")
+            except Exception:
+                fail(R.EVAL_CRASH, traceback.format_exc())
+            for j, r in enumerate(raw):
+                try:
+                    preds.append(check_output(model.map_to_labels(r), expected_labels, decimals))
+                except Exception as exc:
+                    preds.append(None)
+                    errors.append(f"item {i + j}: {exc}")
+    return preds, errors, time.monotonic() - t0
+
+
+# ── isolated worker subprocess (keeps untrusted model.py away from _PROTO_OUT) ──
+
+
+class _IpcReader:
+    """Line-delimited JSON reader over a non-buffered OS pipe fd with hard deadlines."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._buf = bytearray()
+
+    def has_pending(self) -> bool:
+        if self._buf:
+            return True
+        try:
+            ready, _, _ = select.select([self._fd], [], [], 0)
+            if not ready:
+                return False
+            chunk = os.read(self._fd, 65536)
+            if chunk:
+                self._buf.extend(chunk)
+                return True
+            return False
+        except OSError:
+            return False
+
+    def recv(self, deadline: float) -> dict[str, Any] | None:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                raw = bytes(self._buf[:nl])
+                del self._buf[:nl + 1]
+                return json.loads(raw.decode("utf-8"))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("ipc read timed out")
+            ready, _, _ = select.select([self._fd], [], [], left)
+            if not ready:
+                raise TimeoutError("ipc read timed out")
+            chunk = os.read(self._fd, 65536)
+            if not chunk:
+                if self._buf:
+                    raw = bytes(self._buf)
+                    self._buf.clear()
+                    return json.loads(raw.decode("utf-8"))
+                return None
+            self._buf.extend(chunk)
+
+
+def _ipc_send(fd: int, msg: dict[str, Any]) -> None:
+    data = (json.dumps(msg, allow_nan=True) + "\n").encode("utf-8")
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        written += os.write(fd, view[written:])
+
+
+def _serialize_mapped(mapped: Any) -> dict[str, Any]:
+    """Convert map_to_labels output into a flat JSON-safe envelope for parent check_output."""
+    if not isinstance(mapped, dict):
+        return {"ok": False, "error": f"map_to_labels returned {type(mapped).__name__}, not dict"}
+    out: dict[str, Any] = {}
+    for k, v in mapped.items():
+        if not isinstance(k, str):
+            return {"ok": False, "error": f"label key {type(k).__name__} is not a string"}
+        if isinstance(v, (bool, np.bool_)):
+            out[k] = bool(v)
+        elif isinstance(v, (int, np.integer)):
+            out[k] = int(v)
+        elif isinstance(v, (float, np.floating)):
+            out[k] = float(v)
+        else:
+            return {"ok": False, "error": f"{k}: {type(v).__name__} is not a number"}
+    return {"ok": True, "value": out}
+
+
+def _validate_envelope(envelope: Any, expected_labels: tuple[str, ...], decimals: int) -> dict[str, float]:
+    if not isinstance(envelope, dict):
+        raise ValueError("malformed worker prediction envelope")
+    if not envelope.get("ok"):
+        raise ValueError(str(envelope.get("error") or "invalid prediction"))
+    return check_output(envelope.get("value"), expected_labels, decimals)
+
+
+def _cleanup_worker_home(proc: subprocess.Popen) -> None:
+    worker_home = getattr(proc, "_radiant_worker_home", None)
+    if worker_home:
+        setattr(proc, "_radiant_worker_home", None)
+        shutil.rmtree(worker_home, ignore_errors=True)
+
+
+def _kill_worker(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    _cleanup_worker_home(proc)
+
+
+def _worker_main(argv: list[str]) -> int:
+    """Untrusted model execution worker: never receives the protocol fd or token."""
+    p = argparse.ArgumentParser(prog="radiant_sdk.harness --_worker")
+    p.add_argument("req_fd", type=int)
+    p.add_argument("res_fd", type=int)
+    p.add_argument("--solution", required=True)
+    p.add_argument("--weights", required=True)
+    p.add_argument("--labels", required=True)
+    p.add_argument("--batch-size", type=int, required=True)
+    args = p.parse_args(argv)
+
+    # Clear sys.argv so model.py never sees internal IPC fd numbers either.
+    sys.argv[:] = ["radiant_solution_worker"]
+    req_fd, res_fd = args.req_fd, args.res_fd
+    expected_labels = tuple(args.labels.split(","))
+    reader = _IpcReader(req_fd)
+
+    try:
+        _ipc_send(res_fd, {"event": "ready"})
+        cmd = reader.recv(time.monotonic() + 60.0)
+        if not isinstance(cmd, dict) or cmd.get("cmd") != "load" or not isinstance(cmd.get("nonce"), str):
+            return 1
+        load_nonce = cmd["nonce"]
+
+        # Probe CUDA device info before importing untrusted solution code.
+        device, observed_gpu = _device_info()
+        t0 = time.monotonic()
+        try:
+            cls = import_solution(Path(args.solution))
+        except BaseException:
+            _ipc_send(res_fd, {"event": "error", "nonce": load_nonce, "code": R.IMPORT_FAILED,
+                               "detail": traceback.format_exc()})
+            return 1
+        cls.labels = expected_labels
+        try:
+            model = cls()
+        except BaseException:
+            _ipc_send(res_fd, {"event": "error", "nonce": load_nonce, "code": R.INIT_FAILED,
+                               "detail": traceback.format_exc()})
+            return 1
+        t_import = time.monotonic() - t0
+        try:
+            model.load_model(Path(args.weights), device)
+        except BaseException:
+            _ipc_send(res_fd, {"event": "error", "nonce": load_nonce, "code": R.LOAD_CRASH,
+                               "detail": traceback.format_exc()})
+            return 1
+        _ipc_send(res_fd, {
+            "event": "loaded",
+            "nonce": load_nonce,
+            "import_s": round(t_import, 3),
+            "device": device,
+            "observed_gpu": observed_gpu,
+        })
+
+        while True:
+            cmd = reader.recv(time.monotonic() + 3600.0)
+            if cmd is None:
+                return 0
+            if not isinstance(cmd, dict):
+                return 1
+            kind = cmd.get("cmd")
+            cmd_nonce = cmd.get("nonce")
+            if not isinstance(cmd_nonce, str):
+                return 1
+            if kind == "exit":
+                _ipc_send(res_fd, {"event": "exiting", "nonce": cmd_nonce})
+                return 0
+            if kind == "eval_single":
+                img = np.load(cmd["path"], allow_pickle=False)
+                try:
+                    raw_single = model.run_single_evaluation(img)
+                    mapped_single = model.map_to_labels(raw_single)
+                except BaseException:
+                    _ipc_send(res_fd, {"event": "error", "nonce": cmd_nonce, "code": R.EVAL_CRASH,
+                                       "detail": traceback.format_exc()})
+                    return 1
+                _ipc_send(res_fd, {"event": "single_done", "nonce": cmd_nonce,
+                                   "mapped": _serialize_mapped(mapped_single)})
+            elif kind == "eval_batch":
+                paths = [Path(pth) for pth in cmd["paths"]]
+                items: list[dict[str, Any]] = []
+                bs = args.batch_size
+                for i in range(0, len(paths), bs):
+                    chunk = [np.load(pth, allow_pickle=False) for pth in paths[i:i + bs]]
+                    try:
+                        raw = model.run_batched_evaluation(chunk)
+                        if not isinstance(raw, (list, tuple)) or len(raw) != len(chunk):
+                            raise ValueError(
+                                f"run_batched_evaluation returned "
+                                f"{len(raw) if hasattr(raw, '__len__') else '?'} outputs for {len(chunk)} images"
+                            )
+                    except BaseException:
+                        _ipc_send(res_fd, {"event": "error", "nonce": cmd_nonce, "code": R.EVAL_CRASH,
+                                           "detail": traceback.format_exc()})
+                        return 1
+                    for r in raw:
+                        try:
+                            mapped = model.map_to_labels(r)
+                            items.append(_serialize_mapped(mapped))
+                        except Exception as exc:
+                            items.append({"ok": False, "error": str(exc)})
+                _ipc_send(res_fd, {"event": "batch_done", "nonce": cmd_nonce, "items": items})
+            else:
+                return 1
+    finally:
+        for fd in (req_fd, res_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _harden_parent_process() -> None:
+    """Disable ptrace/dumpability on the trusted parent harness process (Linux)."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL(None)
+        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4 -> SUID_DUMP_DISABLE = 0
+    except Exception:
+        pass
+
+
+def _unprivileged_worker_ids() -> tuple[int, int] | None:
+    """When running as root (Modal container), return (uid, gid) for ``nobody``."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        pw = pwd.getpwnam("nobody")
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return 65534, 65534
+
+
+def _ensure_world_readable(root: Path) -> None:
+    """Ensure ``nobody`` can traverse and read staged solution/weights/SDK directories."""
+    if not root.exists():
+        return
+    try:
+        st = root.stat()
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(root, st.st_mode | 0o555)
+        elif stat.S_ISREG(st.st_mode):
+            os.chmod(root, st.st_mode | 0o444)
+    except OSError:
+        return
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, os.stat(p).st_mode | 0o555)
+                except OSError:
+                    pass
+        for f in filenames:
+            p = os.path.join(dirpath, f)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, os.stat(p).st_mode | 0o444)
+                except OSError:
+                    pass
+
+
+def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[str, Any]]:
+    """Emit STARTED_MARKER, spawn the isolated miner worker, and supervise import + load_model."""
+    req_r, req_w = os.pipe()
+    res_r, res_w = os.pipe()
+    worker_python = str(getattr(args, "worker_python", "") or sys.executable)
+    cmd = [
+        worker_python, "-P", "-m", "radiant_sdk.harness", "--_worker",
+        str(req_r), str(res_w),
+        "--solution", str(args.solution),
+        "--weights", str(args.weights),
+        "--labels", str(args.labels),
+        "--batch-size", str(args.batch_size),
+    ]
+    child_env = {
+        k: v for k, v in os.environ.items()
+        if k != _PROTO_TOKEN_ENV and k not in _FORBIDDEN_ENV
+    }
+    sdk_root = str(Path(__file__).resolve().parents[1])
+    existing_pp = [p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if sdk_root not in existing_pp:
+        existing_pp.insert(0, sdk_root)
+    child_env["PYTHONPATH"] = os.pathsep.join(existing_pp)
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": sys.stderr,
+        "stderr": sys.stderr,
+        "close_fds": True,
+        "pass_fds": (req_r, res_w),
+        "start_new_session": True,
+        "env": child_env,
+    }
+    worker_home: str | None = None
+    unpriv = _unprivileged_worker_ids()
+    if unpriv is not None:
+        uid, gid = unpriv
+        _harden_parent_process()
+        _ensure_world_readable(Path(args.solution))
+        _ensure_world_readable(Path(args.weights))
+        _ensure_world_readable(Path(__file__).resolve().parent)
+        worker_home = tempfile.mkdtemp(prefix="radiant-worker-home-")
+        os.chown(worker_home, uid, gid)
+        os.chmod(worker_home, 0o700)
+        child_env["HOME"] = worker_home
+        child_env["TMPDIR"] = worker_home
+        child_env["XDG_CACHE_HOME"] = worker_home
+        child_env["TORCH_HOME"] = worker_home
+        popen_kwargs["user"] = uid
+        popen_kwargs["group"] = gid
+        popen_kwargs["extra_groups"] = []
+
+    # Emit STARTED_MARKER before spawning the worker so worker Python startup and any
+    # miner-installed wheel imports (including overridden numpy/torch) are strictly
+    # inside the externally measured wall-clock and load-timeout interval.
+    _proto_write(STARTED_MARKER)
+    t0 = time.monotonic()
+    load_deadline = t0 + args.load_timeout
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    setattr(proc, "_radiant_worker_home", worker_home)
+    os.close(req_r)
+    os.close(res_w)
+    reader = _IpcReader(res_r)
+
+    try:
+        ready = reader.recv(load_deadline)
+    except TimeoutError:
+        _kill_worker(proc)
+        fail(R.LOAD_TIMEOUT, f"worker startup + load_model exceeded {args.load_timeout}s")
+    except Exception as exc:
+        _kill_worker(proc)
+        fail(R.IMPORT_FAILED, f"harness worker failed during startup: {exc}")
+    if not isinstance(ready, dict) or ready.get("event") != "ready":
+        _kill_worker(proc)
+        fail(R.IMPORT_FAILED, "harness worker exited before becoming ready (check requirements.lock dependencies)")
+
+    load_nonce = secrets.token_hex(16)
+    _ipc_send(req_w, {"cmd": "load", "nonce": load_nonce})
+    try:
+        msg = reader.recv(load_deadline)
+    except TimeoutError:
+        _kill_worker(proc)
+        fail(R.LOAD_TIMEOUT, f"import + load_model exceeded {args.load_timeout}s")
+    except Exception as exc:
+        _kill_worker(proc)
+        fail(R.LOAD_CRASH, f"malformed worker message during load: {exc}")
+    if msg is None:
+        _kill_worker(proc)
+        fail(R.LOAD_CRASH, "solution process exited unexpectedly during load")
+    if not isinstance(msg, dict) or msg.get("nonce") != load_nonce:
+        _kill_worker(proc)
+        fail(R.LOAD_CRASH, "unsolicited or forged worker IPC message during load")
+    if msg.get("event") == "error":
+        _kill_worker(proc)
+        fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.LOAD_CRASH), str(msg.get("detail") or ""))
+    if msg.get("event") != "loaded":
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, "unexpected worker event during load")
+    if reader.has_pending():
+        _kill_worker(proc)
+        fail(R.LOAD_CRASH, "unexpected trailing worker IPC message after load")
+
+    load_total_s = round(time.monotonic() - t0, 3)
+    raw_import = msg.get("import_s")
+    if isinstance(raw_import, (int, float)) and not isinstance(raw_import, bool) and math.isfinite(raw_import):
+        import_s = round(min(max(float(raw_import), 0.0), load_total_s), 3)
+    else:
+        import_s = load_total_s
+    device = msg.get("device") if msg.get("device") in ("cuda", "cpu") else "cpu"
+    observed_gpu = msg.get("observed_gpu")
+    timing: dict[str, Any] = {
+        "import_s": import_s,
+        "load_total_s": load_total_s,
+        "device": device,
+        "load_timeout_s": args.load_timeout,
+    }
+    if isinstance(observed_gpu, str) and observed_gpu:
+        timing["observed_gpu"] = observed_gpu
+    _proto_write(LOADED_MARKER)
+    return proc, req_w, res_r, reader, timing
+
+
+def _eval_batch_via_worker(
+    proc: subprocess.Popen,
+    req_w: int,
+    reader: _IpcReader,
+    paths: list[Path],
+    expected_labels: tuple[str, ...],
+    decimals: int,
+    timeout: float,
+) -> tuple[list[dict[str, float] | None], list[str], float]:
+    t0 = time.monotonic()
+    batch_nonce = secrets.token_hex(16)
+    _ipc_send(req_w, {"cmd": "eval_batch", "nonce": batch_nonce, "paths": [str(p) for p in paths]})
+    try:
+        msg = reader.recv(t0 + timeout)
+    except TimeoutError:
+        _kill_worker(proc)
+        fail(R.EVAL_TIMEOUT, f"evaluation exceeded {timeout}s")
+    except Exception as exc:
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, f"malformed worker message during evaluation: {exc}")
+    if msg is None:
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, "solution process exited unexpectedly during evaluation")
+    if not isinstance(msg, dict) or msg.get("nonce") != batch_nonce:
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, "unsolicited or forged worker IPC message during evaluation")
+    if msg.get("event") == "error":
+        _kill_worker(proc)
+        fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH), str(msg.get("detail") or ""))
+    if msg.get("event") != "batch_done" or not isinstance(msg.get("items"), list):
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, "unexpected worker event during evaluation")
+    if reader.has_pending():
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, "unexpected trailing worker IPC message after evaluation")
+    items = msg["items"]
+    if len(items) != len(paths):
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, f"worker returned {len(items)} outputs for {len(paths)} images")
+    preds: list[dict[str, float] | None] = []
+    errors: list[str] = []
+    for idx, env in enumerate(items):
+        try:
+            preds.append(_validate_envelope(env, expected_labels, decimals))
+        except Exception as exc:
+            preds.append(None)
+            errors.append(f"item {idx}: {exc}")
+    return preds, errors, time.monotonic() - t0
+
+
+def _close_worker(proc: subprocess.Popen, req_w: int, res_r: int) -> None:
+    if getattr(proc, "_radiant_worker_closed", False):
+        return
+    setattr(proc, "_radiant_worker_closed", True)
+    try:
+        _ipc_send(req_w, {"cmd": "exit", "nonce": secrets.token_hex(8)})
+    except OSError:
+        pass
+    for fd in (req_w, res_r):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        _kill_worker(proc)
+    _cleanup_worker_home(proc)
+
+
+def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcReader) -> None:
+    """Require an authenticated clean exit handshake before emitting a passing result."""
+    if reader.has_pending():
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, "unexpected trailing worker IPC message before exit")
+    exit_nonce = secrets.token_hex(16)
+    try:
+        _ipc_send(req_w, {"cmd": "exit", "nonce": exit_nonce})
+        ack = reader.recv(time.monotonic() + 5.0)
+    except Exception as exc:
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, f"worker failed clean exit handshake: {exc}")
+    if not isinstance(ack, dict) or ack.get("event") != "exiting" or ack.get("nonce") != exit_nonce:
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, "worker failed to acknowledge exit")
+    setattr(proc, "_radiant_worker_closed", True)
+    for fd in (req_w, res_r):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        rc = proc.wait(timeout=5)
+    except Exception:
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, "worker did not exit after exit acknowledgement")
+    _cleanup_worker_home(proc)
+    if rc != 0:
+        fail(R.SANDBOX_FAILED, f"worker exited with non-zero status {rc}")
+
+
+def qualify(args) -> None:
+    expected_labels = tuple(args.labels.split(","))
+    proc, req_w, res_r, reader, timing = _spawn_and_load(args)
+    try:
+        images = warmup_images()
+        with tempfile.TemporaryDirectory(prefix="radiant-warmup-") as tmp:
+            os.chmod(tmp, 0o755)
+            paths = []
+            for idx, img in enumerate(images):
+                p = Path(tmp) / f"warmup_{idx:02d}.npy"
+                np.save(p, img)
+                os.chmod(p, 0o644)
+                paths.append(p)
+
+            t0 = time.monotonic()
+            single_nonce = secrets.token_hex(16)
+            _ipc_send(req_w, {"cmd": "eval_single", "nonce": single_nonce, "path": str(paths[0])})
+            try:
+                msg = reader.recv(t0 + args.eval_timeout)
+            except TimeoutError:
+                _kill_worker(proc)
+                fail(R.EVAL_TIMEOUT, "run_single_evaluation exceeded the timeout")
+            except Exception as exc:
+                _kill_worker(proc)
+                fail(R.EVAL_CRASH, f"malformed worker message during single evaluation: {exc}")
+            if msg is None:
+                _kill_worker(proc)
+                fail(R.EVAL_CRASH, "solution process exited unexpectedly during single evaluation")
+            if not isinstance(msg, dict) or msg.get("nonce") != single_nonce:
+                _kill_worker(proc)
+                fail(R.EVAL_CRASH, "unsolicited or forged worker IPC message during single evaluation")
+            if msg.get("event") == "error":
+                _kill_worker(proc)
+                fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH), str(msg.get("detail") or ""))
+            if msg.get("event") != "single_done":
+                _kill_worker(proc)
+                fail(R.SANDBOX_FAILED, "unexpected worker event during single evaluation")
+            if reader.has_pending():
+                _kill_worker(proc)
+                fail(R.EVAL_CRASH, "unexpected trailing worker IPC message after single evaluation")
+            try:
+                single = _validate_envelope(msg.get("mapped"), expected_labels, args.decimals)
+            except ValueError as exc:
+                _kill_worker(proc)
+                fail(R.BAD_OUTPUT, f"run_single_evaluation/map_to_labels: {exc}")
+            single_s = time.monotonic() - t0
+
+            preds, errors, batch_s = _eval_batch_via_worker(
+                proc, req_w, reader, paths, expected_labels, args.decimals, args.eval_timeout,
+            )
+            if errors:
+                _kill_worker(proc)
+                fail(R.BAD_OUTPUT, "; ".join(errors[:5]), **timing)
+        _finish_worker(proc, req_w, res_r, reader)
+    finally:
+        _close_worker(proc, req_w, res_r)
+    emit({"status": "passed", "mode": "qualify", **timing, "single_s": round(single_s, 4),
+          "batch_s": round(batch_s, 4), "images": len(images), "batch_size": args.batch_size,
+          "labels": list(expected_labels), "example_output": single})
+
+
+def _order_paths(paths: list[Path], order_seed: str) -> list[Path]:
+    """Deterministically shuffle input paths when a per-sandbox ``--order-seed`` is given."""
+    if not order_seed:
+        return paths
+    import random
+
+    out = list(paths)
+    try:
+        seed: int | str = int(order_seed, 16)
+    except ValueError:
+        seed = order_seed
+    random.Random(seed).shuffle(out)
+    return out
+
+
+def run(args) -> None:
+    expected_labels = tuple(args.labels.split(","))
+    proc, req_w, res_r, reader, timing = _spawn_and_load(args)
+    try:
+        paths = _order_paths(sorted(Path(args.inputs).glob("*.npy")), getattr(args, "order_seed", ""))
+        for p in paths:
+            img = np.load(p, allow_pickle=False, mmap_mode="r")
+            if img.dtype != np.uint16 or img.ndim != 2:
+                _kill_worker(proc)
+                fail(R.SANDBOX_FAILED, f"input {p.name} is not a 2-D uint16 array")  # validator bug, not the miner's
+        preds, errors, batch_s = _eval_batch_via_worker(
+            proc, req_w, reader, paths, expected_labels, args.decimals, args.eval_timeout,
+        )
+        _finish_worker(proc, req_w, res_r, reader)
+    finally:
+        _close_worker(proc, req_w, res_r)
+    emit({"status": "completed", "mode": "run", **timing, "batch_s": round(batch_s, 4), "failed_items": len(errors),
+          "predictions": {p.stem: pr for p, pr in zip(paths, preds)}})
+
+
+def main(argv: list[str] | None = None) -> None:
+    if argv is None and len(sys.argv) >= 2 and sys.argv[1] == "--_worker":
+        os._exit(_worker_main(sys.argv[2:]))
+    p = argparse.ArgumentParser(prog="python -m radiant_sdk.harness")
+    p.add_argument("mode", choices=("qualify", "run"))
+    p.add_argument("--solution", default="/solution")
+    p.add_argument("--weights", default="/weights")
+    p.add_argument("--inputs", default="/inputs")
+    p.add_argument("--labels", required=True)
+    p.add_argument("--batch-size", type=int, required=True)
+    p.add_argument("--decimals", type=int, default=3)
+    p.add_argument("--load-timeout", type=float, required=True)
+    p.add_argument("--eval-timeout", type=float, default=600.0)
+    p.add_argument("--order-seed", default="", help="per-sandbox hex seed for shuffling --inputs order")
+    p.add_argument("--worker-python", default="", help="Python interpreter for the isolated miner worker")
+    p.add_argument("--token", default="")
+    p.add_argument("--check-isolation", action="store_true")
+    args = p.parse_args(argv)
+    # Prefer protocol token from env (removed before spawning worker) so /proc/<ppid>/cmdline
+    # never contains it; keep --token as a legacy fallback for direct local CLI tests.
+    env_token = os.environ.pop(_PROTO_TOKEN_ENV, "")
+    token = args.token or env_token
+    args.token = ""
+    if argv is None:
+        cleaned: list[str] = []
+        skip_next = False
+        for item in sys.argv:
+            if skip_next:
+                skip_next = False
+                continue
+            if item == "--token":
+                skip_next = True
+                continue
+            if item.startswith("--token="):
+                continue
+            cleaned.append(item)
+        sys.argv[:] = cleaned
+    _setup_protocol_channel(token)
+    if args.check_isolation:
+        _check_isolation()
+    (qualify if args.mode == "qualify" else run)(args)
+    sys.stdout.flush()
+    os._exit(0)  # don't let miner-started threads keep the sandbox alive
+
+
+if __name__ == "__main__":
+    main()
