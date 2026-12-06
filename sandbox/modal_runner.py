@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from radiant_sdk import reasons as R
-from radiant_sdk.harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER
+from radiant_sdk.harness import HARNESS_PYTHON, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
 from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
 
 from .pricing import compute_cost_usd, normalize_observed_gpu
@@ -189,7 +189,8 @@ def run_round_entry(
     loaded_marker = prefix + LOADED_MARKER
 
     cmd = [
-        "python", "-m", "radiant_sdk.harness", "run",
+        HARNESS_PYTHON, "-P", "-m", "radiant_sdk.harness", "run",
+        "--worker-python", WORKER_PYTHON,
         "--inputs", "/inputs",
         "--labels", ",".join(manifest["labels"]),
         "--batch-size", str(batch_size),
@@ -263,7 +264,8 @@ def run_round_entry(
     loaded_at: float | None = None
     finished_at: float | None = None
     load_deadline = started + load_limit + 2.0
-    eval_deadline = started + load_limit + eval_timeout_s + 30.0
+    total_deadline = started + load_limit + eval_timeout_s + 30.0
+    eval_deadline = total_deadline
     timeout_reason: str | None = None
     stream_error: BaseException | None = None
     wait_infra_error: str | None = None
@@ -299,7 +301,7 @@ def run_round_entry(
                 if stripped == loaded_marker:
                     if loaded_at is None:
                         loaded_at = time.monotonic()
-                        eval_deadline = loaded_at + eval_timeout_s + 15.0
+                        eval_deadline = min(total_deadline, loaded_at + eval_timeout_s + 15.0)
                     continue
                 # Only retain protocol result lines; round stdout is NEVER shown to miners.
                 if text.startswith(prefix + RESULT_PREFIX):

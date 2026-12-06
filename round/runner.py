@@ -447,7 +447,7 @@ def execute_round(
                         role=role,
                         status="failed",
                         quality=0.0,
-                        eval_s=outcome.host_eval_s,
+                        eval_s=outcome.sandbox_wall_s,
                         cost_usd=outcome.cost_usd,
                         commit_block=int(er["commit_block"]),
                     )
@@ -516,7 +516,7 @@ def execute_round(
                     role=role,
                     status="scored",
                     quality=q_rep.quality,
-                    eval_s=outcome.host_eval_s,
+                    eval_s=outcome.sandbox_wall_s,
                     cost_usd=outcome.cost_usd,
                     commit_block=int(er["commit_block"]),
                 )

@@ -114,14 +114,29 @@ def _tail(text: str) -> str:
     return text if len(text) <= MAX_LOG_BYTES else "[earlier output trimmed]\n" + text[-MAX_LOG_BYTES:]
 
 
-def build_image(code_dir: Path, weights_dir: Path, timeout_s: float, *, app_name: str = "radiant-validator",
-                environment: str | None = None) -> Built:
-    spec = {"code_dir": str(code_dir), "weights_dir": str(weights_dir), "app_name": app_name,
-            "environment": environment or None}
+def build_image(
+    code_dir: Path,
+    weights_dir: Path | None,
+    timeout_s: float,
+    *,
+    app_name: str = "radiant-validator",
+    environment: str | None = None,
+    weights_spec: dict | None = None,
+    hf_token: str = "",
+) -> Built:
+    spec = {
+        "code_dir": str(code_dir),
+        "weights_dir": str(weights_dir) if weights_dir is not None else None,
+        "weights_spec": weights_spec,
+        "hf_token": hf_token or "",
+        "app_name": app_name,
+        "environment": environment or None,
+    }
     spec_path: str | None = None
     cred_path: str | None = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            os.chmod(f.name, 0o600)
             json.dump(spec, f)
             spec_path = f.name
         cred_path = _write_modal_config()
@@ -227,7 +242,10 @@ def _child(spec_path: str) -> int:
     from radiant_sdk.validate import solution_image
 
     spec = json.loads(Path(spec_path).read_text())
-    code_dir, weights_dir = Path(spec["code_dir"]), Path(spec["weights_dir"])
+    code_dir = Path(spec["code_dir"])
+    weights_dir = Path(spec["weights_dir"]) if spec.get("weights_dir") else None
+    weights_spec = spec.get("weights_spec")
+    hf_token = spec.get("hf_token") or ""
     lock = (code_dir / "requirements.lock").read_text()
     config_path = os.environ.get("MODAL_CONFIG_PATH")
     try:
@@ -240,7 +258,17 @@ def _child(spec_path: str) -> int:
                 create_if_missing=True,
                 environment_name=spec["environment"],
             )
-            image = solution_image(modal, code_dir, weights_dir, lock)
+            if weights_spec is not None:
+                image = solution_image(
+                    modal,
+                    code_dir,
+                    None,
+                    lock,
+                    weights_spec=weights_spec,
+                    hf_token=hf_token,
+                )
+            else:
+                image = solution_image(modal, code_dir, weights_dir, lock)
             with modal.enable_output():
                 built = image.build(app)
     except Exception as exc:

@@ -347,3 +347,34 @@ def test_modal_sdk_reads_written_config_file_without_token_env():
         assert out.strip() == "ak-sdkverify1234 as-sdkverify5678"
     finally:
         os.unlink(cfg_path)
+
+
+def test_build_image_passes_remote_weights_spec_and_hf_token_in_mode_0600_spec_only(tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+    seen: dict[str, object] = {}
+
+    def ok_popen(cmd, **kwargs):
+        spec_path = cmd[-1]
+        seen["env"] = dict(kwargs["env"])
+        seen["spec_mode"] = stat.S_IMODE(os.stat(spec_path).st_mode)
+        seen["spec"] = json.loads(open(spec_path).read())
+        return real_popen(
+            [sys.executable, "-c", f"print('{IMAGE_PREFIX}im-remote-hf')"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", ok_popen)
+    wspec = {
+        "repo": "org/model",
+        "revision": "a" * 40,
+        "max_weights_mb": 2048,
+        "expected_files": ["model.safetensors"],
+        "lfs_hashes": {"model.safetensors": "1" * 64},
+    }
+    built = build_image(tmp_path, None, timeout_s=10, weights_spec=wspec, hf_token="hf_ephemeral_token_12345")
+    assert built.image_id == "im-remote-hf"
+    assert seen["spec_mode"] == 0o600
+    assert "HF_TOKEN" not in seen["env"]
+    assert seen["spec"]["weights_dir"] is None
+    assert seen["spec"]["weights_spec"] == wspec
+    assert seen["spec"]["hf_token"] == "hf_ephemeral_token_12345"

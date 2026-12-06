@@ -64,10 +64,10 @@ class Deps:
     fetch: Callable[[str, int], bytes]
     put: Callable[[str, bytes], None]
     delete: Callable[[str], None]
-    fetch_weights: Callable[[dict, int, Path, list], tuple[Path, dict]]
-    build: Callable[[Path, Path, float], Any]             # -> object with image_id, log
+    fetch_weights: Callable[[dict, int, Path, list], tuple[Path | None, dict]]
+    build: Callable[[Path, Any, float], Any]              # -> object with image_id, log
     qualify: Callable[[str, dict, dict, list], dict]      # (image_id, descriptor, manifest, sink) -> result
-    pin: Callable[[Path, str, str, int], Any]             # (weights_dir, campaign, hotkey, id) -> repo, revision, files
+    pin: Callable[[Any, str, str, int], Any]              # (weights_dir_or_image_id, campaign, hotkey, id) -> repo, revision, files
 
 
 @dataclass
@@ -128,29 +128,24 @@ def stripped_zip(files: dict[str, bytes]) -> bytes:
     return deterministic_zip({k: v for k, v in files.items() if k != ".env"})
 
 
-def weights_digest(weights_dir: Path) -> str:
-    h = hashlib.sha256()
-    for p in sorted(x for x in weights_dir.rglob("*") if x.is_file() and ".cache" not in x.parts):
-        fh = hashlib.sha256(p.read_bytes()).hexdigest()
-        h.update(f"{p.relative_to(weights_dir).as_posix()}\0{fh}\n".encode())
-    return "sha256:" + h.hexdigest()
-
-
-def _cached_weights_dir(scratch: Path, expected_sha: str | None) -> Path | None:
-    """Return the existing g5 weights dir on scratch if its digest still matches."""
-    if not expected_sha:
+def _cached_weights_dir(scratch: Path, weights_repo: str | None, weights_revision: str | None) -> Path | None:
+    """Return the existing g5 weights dir on scratch without reading or hashing weight files."""
+    if not (weights_repo and weights_revision):
         return None
     hf_root = scratch / "hf"
     if not hf_root.is_dir():
         return None
-    for repo_dir in sorted(hf_root.iterdir()):
-        if not repo_dir.is_dir():
-            continue
-        for rev_dir in sorted(repo_dir.iterdir()):
-            if rev_dir.is_dir() and weights_digest(rev_dir) == expected_sha:
-                return rev_dir
-        if weights_digest(repo_dir) == expected_sha:
-            return repo_dir
+    expected = hf_root / weights_repo.replace("/", "--") / weights_revision
+    if expected.is_dir() and any(p.is_file() for p in expected.rglob("*")):
+        return expected
+    marker = scratch / ".weights_path"
+    if marker.is_file():
+        rel = marker.read_text().strip()
+        if rel:
+            hf_resolved = hf_root.resolve()
+            cand = (hf_resolved / rel).resolve()
+            if cand.is_relative_to(hf_resolved) and cand.is_dir() and any(p.is_file() for p in cand.rglob("*")):
+                return cand
     return None
 
 
@@ -254,8 +249,11 @@ def g2_to_g4(conn, run: Run):
     return report
 
 
-def g5_weights(conn, run: Run, deps: Deps, env: dict) -> Path:
-    cached = _cached_weights_dir(run.scratch, run.sub.get("weights_sha256"))
+def g5_weights(conn, run: Run, deps: Deps, env: dict) -> Path | dict[str, Any] | None:
+    if run.sub.get("image_id"):
+        # Resuming g8/g9 after g7 already built the Modal image with verified /weights.
+        return _cached_weights_dir(run.scratch, run.sub.get("weights_repo"), run.sub.get("weights_revision"))
+    cached = _cached_weights_dir(run.scratch, run.sub.get("weights_repo"), run.sub.get("weights_revision"))
     if cached is not None:
         return cached
     if run.sub.get("stripped_object_key"):
@@ -267,13 +265,23 @@ def g5_weights(conn, run: Run, deps: Deps, env: dict) -> Path:
                                                manifest["gates"]["weights_formats"])
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
-    digest = weights_digest(weights_dir)
+    if weights_dir is not None:
+        hf_root = (run.scratch / "hf").resolve()
+        try:
+            rel = weights_dir.resolve().relative_to(hf_root)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            (run.scratch / ".weights_path").write_text(rel.as_posix())
     with conn.transaction():
         update(conn, run.sub["id"], expected_lease=run.lease_until,
-               weights_repo=info["repo"], weights_revision=info["revision"], weights_sha256=digest)
+               weights_repo=info["repo"], weights_revision=info["revision"])
         event(conn, run, "weights_ok", repo=info["repo"], revision=info["revision"], bytes=info["bytes"])
-    run.sub["weights_sha256"] = digest
-    return weights_dir
+    run.sub["weights_repo"] = info["repo"]
+    run.sub["weights_revision"] = info["revision"]
+    if weights_dir is not None:
+        return weights_dir
+    return {**info, "_hf_token": env.get("HF_TOKEN", "")}
 
 
 def _delete_original_zip(run: Run, deps: Deps) -> None:
@@ -324,29 +332,35 @@ def strip_stored_zip(conn, run: Run, deps: Deps, *, terminal_state: str | None =
 
 
 def g6_duplicate(conn, run: Run) -> None:
-    sub = conn.execute("SELECT commit_block, weights_sha256 FROM submissions WHERE id = %s",
-                       (run.sub["id"],)).fetchone()
+    sub = conn.execute(
+        "SELECT commit_block, weights_repo, weights_revision FROM submissions WHERE id = %s",
+        (run.sub["id"],),
+    ).fetchone()
     with conn.transaction():
-        # Serialise concurrent workers checking the same (campaign, code, weights) tuple.
-        lock_key = f"radiant_dedupe:{run.sub['campaign_id']}:{run.sub['code_sha256']}:{sub['weights_sha256']}"
+        # Serialise concurrent workers checking the same (campaign, code, weights_repo, weights_revision) tuple.
+        lock_key = (
+            f"radiant_dedupe:{run.sub['campaign_id']}:{run.sub['code_sha256']}"
+            f":{sub['weights_repo']}:{sub['weights_revision']}"
+        )
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
         earlier = conn.execute(
             """SELECT id FROM submissions
                WHERE campaign_id = %s
                  AND (commit_block, id) < (%s, %s)
                  AND code_sha256 = %s
-                 AND weights_sha256 = %s
+                 AND weights_repo = %s
+                 AND weights_revision = %s
                  AND state NOT IN ('rejected', 'rejected_duplicate')
                ORDER BY commit_block, id LIMIT 1""",
             (run.sub["campaign_id"], sub["commit_block"], run.sub["id"],
-             run.sub["code_sha256"], sub["weights_sha256"])).fetchone()
+             run.sub["code_sha256"], sub["weights_repo"], sub["weights_revision"])).fetchone()
         if earlier:
-            raise Duplicate(f"same code and weights as submission {earlier['id']}")
+            raise Duplicate(f"same code and weights revision as submission {earlier['id']}")
         _assert_lease(conn, run.sub["id"], run.lease_until)
         event(conn, run, "unique")
 
 
-def g7_build(conn, run: Run, deps: Deps, weights_dir: Path) -> str:
+def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | None) -> str:
     if run.sub.get("image_id"):
         return run.sub["image_id"]
     _assert_lease(conn, run.sub["id"], run.lease_until)
@@ -360,7 +374,7 @@ def g7_build(conn, run: Run, deps: Deps, weights_dir: Path) -> str:
         p.write_bytes(content)
     timeout = run.campaign["manifest"]["limits"]["modal_build_timeout_s"]
     try:
-        built = deps.build(code_dir, weights_dir, timeout)
+        built = deps.build(code_dir, weights_ref, timeout)
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     except R.SolutionRejected as exc:
@@ -389,9 +403,9 @@ def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> N
         event(conn, run, "qualified", load_s=result.get("load_total_s"), gpu=descriptor["gpu"])
 
 
-def g9_pin(conn, run: Run, deps: Deps, weights_dir: Path) -> None:
+def g9_pin(conn, run: Run, deps: Deps, weights_or_image: Path | str) -> None:
     _assert_lease(conn, run.sub["id"], run.lease_until)
-    pinned = deps.pin(weights_dir, run.sub["campaign_id"], run.sub["hotkey"], run.sub["id"])
+    pinned = deps.pin(weights_or_image, run.sub["campaign_id"], run.sub["hotkey"], run.sub["id"])
     with conn.transaction():
         update(conn, run.sub["id"], expected_lease=run.lease_until,
                pin_repo=pinned.repo, pin_revision=pinned.revision, pin_files=pinned.files)
@@ -441,12 +455,12 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
         g0_identity(conn, run)
         g1_integrity(conn, run, deps)
         report = g2_to_g4(conn, run)
-        weights_dir = g5_weights(conn, run, deps, report.env)
-        strip_stored_zip(conn, run, deps)
+        weights_ref = g5_weights(conn, run, deps, report.env)
         g6_duplicate(conn, run)
-        image_id = g7_build(conn, run, deps, weights_dir)
+        image_id = g7_build(conn, run, deps, weights_ref)
+        strip_stored_zip(conn, run, deps)
         g8_qualify(conn, run, deps, image_id, report.descriptor)
-        g9_pin(conn, run, deps, weights_dir)
+        g9_pin(conn, run, deps, weights_ref if isinstance(weights_ref, Path) else image_id)
         with conn.transaction():
             update(conn, sub["id"], expected_lease=run.lease_until, state="queued", lease_until=None,
                    next_attempt_at=None, reason_code=None, reason_detail=None)
@@ -567,9 +581,9 @@ def _scratch_root(s: config.Settings) -> str:
 # ── the real dependencies ───────────────────────────────────────────────────
 
 def real_deps(s: config.Settings) -> Deps:
-    from build.hf_pin import pin
+    from build.hf_pin import pin, pin_from_image
     from build.modal_image import build_image
-    from radiant_sdk.validate import fetch_weights
+    from radiant_sdk.validate import check_weights_metadata
     from storage import s3
 
     def qualify(image_id: str, descriptor: dict, manifest: dict, sink: list) -> dict:
@@ -585,17 +599,42 @@ def real_deps(s: config.Settings) -> Deps:
                                  gpu_wait_s=s.sandbox_gpu_wait_s, sink=sink, echo=False,
                                  token=secrets.token_hex(16), check_isolation=True)
 
+    def _build(code: Path, weights_ref: Path | dict[str, Any] | None, timeout: float):
+        if isinstance(weights_ref, dict):
+            hf_token = str(weights_ref.get("_hf_token") or "")
+            spec = {k: v for k, v in weights_ref.items() if k != "_hf_token"}
+            return build_image(
+                code, None, timeout,
+                environment=s.modal_environment or None,
+                weights_spec=spec,
+                hf_token=hf_token,
+            )
+        return build_image(code, weights_ref, timeout, environment=s.modal_environment or None)
+
+    def _pin(weights_or_image: Path | str, campaign: str, hotkey: str, sid: int):
+        if isinstance(weights_or_image, str):
+            return pin_from_image(
+                weights_or_image,
+                org=s.hf_pin_org,
+                token=s.hf_pin_token,
+                campaign_id=campaign,
+                hotkey=hotkey,
+                submission_id=sid,
+                environment=s.modal_environment or None,
+            )
+        return pin(weights_or_image, org=s.hf_pin_org, token=s.hf_pin_token,
+                   campaign_id=campaign, hotkey=hotkey, submission_id=sid)
+
     return Deps(
         head_size=lambda key: s3.head_size(s, key),
         fetch=lambda key, n: s3.fetch_bounded(s, key, n),
         put=lambda key, data: s3.put_object(s, key, data),
         delete=lambda key: s3.delete_object(s, key),
-        fetch_weights=fetch_weights,
-        build=lambda code, weights, timeout: build_image(code, weights, timeout,
-                                                         environment=s.modal_environment or None),
+        # Metadata-only at g5: zero weight bytes downloaded onto the validator CVM.
+        fetch_weights=lambda env, max_mb, _cache, formats: (None, check_weights_metadata(env, max_mb, formats)),
+        build=_build,
         qualify=qualify,
-        pin=lambda weights, campaign, hotkey, sid: pin(weights, org=s.hf_pin_org, token=s.hf_pin_token,
-                                                       campaign_id=campaign, hotkey=hotkey, submission_id=sid),
+        pin=_pin,
     )
 
 

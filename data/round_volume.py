@@ -277,6 +277,7 @@ def prepare_and_upload_round_volume(
     valid_items: list[dict[str, Any]] = []
     invalid_files: list[dict[str, str]] = []
     seen_in_round: set[str] = set()
+    used_tokens: set[str] = set()
 
     try:
         # 4. Log fetch intents before starting downloads so concurrent or post-abort
@@ -321,6 +322,9 @@ def prepare_and_upload_round_volume(
 
                 seen_in_round.add(actual_sha)
                 token = random_volume_token()
+                while token in used_tokens:
+                    token = random_volume_token()
+                used_tokens.add(token)
                 remote_name = f"{token}.npy"
                 local_path = round_scratch / remote_name
                 local_path.write_bytes(npy_bytes)

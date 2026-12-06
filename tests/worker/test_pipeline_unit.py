@@ -11,6 +11,7 @@ import pytest
 
 import config
 from radiant_sdk import reasons as R
+import worker.pipeline as pipeline_mod
 from worker.pipeline import (
     Deps,
     Infra,
@@ -18,23 +19,65 @@ from worker.pipeline import (
     Run,
     _cached_weights_dir,
     _settle_infra,
+    g6_duplicate,
     process,
     strip_stored_zip,
     update,
-    weights_digest,
 )
 
 
-def test_cached_weights_dir_matches_digest_and_rejects_corrupt(tmp_path: Path):
-    w = tmp_path / "hf" / "owner--repo" / ("a" * 40)
+def test_cached_weights_dir_uses_repo_and_revision_without_hashing_weights(tmp_path: Path, monkeypatch):
+    assert not hasattr(pipeline_mod, "weights_digest")
+    rev = "a" * 40
+    w = tmp_path / "hf" / "owner--repo" / rev
     w.mkdir(parents=True)
-    (w / "model.safetensors").write_bytes(b"weights")
+    # Create a large sparse file (1 GiB logical size) and verify _cached_weights_dir never reads it.
+    big = w / "model.safetensors"
+    with big.open("wb") as f:
+        f.truncate(1024 * 1024 * 1024)
     (w / "config.json").write_text("{}")
-    digest = weights_digest(w)
 
-    assert _cached_weights_dir(tmp_path, digest) == w
-    assert _cached_weights_dir(tmp_path, "sha256:" + "0" * 64) is None
-    assert _cached_weights_dir(tmp_path, None) is None
+    def _forbid_read_bytes(self):
+        raise AssertionError("weights must never be read into memory")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    assert _cached_weights_dir(tmp_path, "owner/repo", rev) == w
+    assert _cached_weights_dir(tmp_path, "owner/repo", "b" * 40) is None
+    assert _cached_weights_dir(tmp_path, None, rev) is None
+
+    # Fallback marker supports custom layouts under scratch/hf without hashing.
+    custom = tmp_path / "hf" / "w"
+    custom.mkdir(parents=True)
+    (custom / "model.safetensors").write_text("ok")
+    (tmp_path / ".weights_path").write_text("w")
+    assert _cached_weights_dir(tmp_path, "other/repo", "c" * 40) == custom
+
+
+def test_g6_duplicate_checks_repo_and_revision_without_weights_sha256(tmp_path: Path):
+    lease = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+
+    class _DupConn(_FakeConn):
+        def execute(self, sql: str, params=()):
+            self.queries.append((sql, tuple(params)))
+            q = " ".join(sql.split())
+            if q.startswith("SELECT commit_block"):
+                return _FakeCur(row={"commit_block": 200, "weights_repo": "org/model", "weights_revision": "a" * 40})
+            if q.startswith("SELECT id FROM submissions"):
+                return _FakeCur(row=None)
+            return super().execute(sql, params)
+
+    conn = _DupConn(lease_owned=True, lease_val=lease)
+    run = Run(
+        sub={"id": 10, "campaign_id": "c1", "code_sha256": "sha256:abc"},
+        campaign={},
+        scratch=tmp_path,
+        lease_until=lease,
+    )
+    g6_duplicate(conn, run)
+    all_sql = "\n".join(sql for sql, _ in conn.queries)
+    assert "weights_sha256" not in all_sql
+    assert "weights_repo = %s" in all_sql
+    assert "weights_revision = %s" in all_sql
 
 
 class _FakeCur:
@@ -235,3 +278,43 @@ def test_g8_qualify_skips_when_already_qualified_on_resume(tmp_path: Path) -> No
     )
     pipeline.g8_qualify(object(), run, deps, "im-1", {"gpu": "T4"})
     assert called == []
+
+
+def test_g5_weights_metadata_only_writes_zero_weight_bytes_to_cvm_and_skips_when_image_built(tmp_path: Path) -> None:
+    from worker import pipeline
+
+    lease = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+    conn = _FakeConn(lease_owned=True, lease_val=lease)
+    meta = {
+        "repo": "org/model",
+        "revision": "a" * 40,
+        "bytes": 1_500_000_000,
+        "files": 2,
+        "max_weights_mb": 2048,
+        "expected_files": ["config.json", "model.safetensors"],
+        "lfs_hashes": {"model.safetensors": "0" * 64},
+    }
+    calls = 0
+
+    def fake_meta(env, max_mb, cache, formats):
+        nonlocal calls
+        calls += 1
+        return None, meta
+
+    base = _dummy_deps({})
+    deps = Deps(**{**base.__dict__, "fetch_weights": fake_meta})
+    run = Run(
+        sub={"id": 99, "campaign_id": "c1"},
+        campaign={"manifest": {"limits": {"max_weights_mb": 2048}, "gates": {"weights_formats": ["safetensors"]}}},
+        scratch=tmp_path,
+        lease_until=lease,
+    )
+    res = pipeline.g5_weights(conn, run, deps, {"HF_REPO_ID": "org/model", "HF_REVISION": "a" * 40, "HF_TOKEN": "hf_tok"})
+    assert calls == 1
+    assert isinstance(res, dict) and res["repo"] == "org/model" and res["_hf_token"] == "hf_tok"
+    assert not (tmp_path / "hf").exists()  # zero weight files written to CVM scratch
+
+    # Once image_id is saved (e.g. g8/g9 retry), g5 skips HF completely without needing scratch weights.
+    run.sub["image_id"] = "im-already-built"
+    res2 = pipeline.g5_weights(conn, run, deps, {})
+    assert calls == 1 and res2 is None

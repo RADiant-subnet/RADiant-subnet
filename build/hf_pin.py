@@ -10,6 +10,7 @@ private until reveal (R7), and rebuild an image if Modal ever loses one.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,6 +90,129 @@ def pin(weights_dir: Path, *, org: str, token: str, campaign_id: str, hotkey: st
             except Exception:
                 pass
         raise
+
+
+_PIN_PREFIX = "RADIANT_PINNED "
+_PIN_VENV = "/opt/radiant-pin-venv"
+_PIN_SANDBOX_PY = """\
+import hashlib, json, os, pathlib
+from huggingface_hub import HfApi
+
+weights_dir = pathlib.Path("/weights")
+org = os.environ["RADIANT_PIN_ORG"]
+repo_name = os.environ["RADIANT_PIN_REPO_NAME"]
+submission_id = int(os.environ["RADIANT_PIN_SUB_ID"])
+token = os.environ["HF_PIN_TOKEN"]
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+local_hashes = {
+    p.relative_to(weights_dir).as_posix(): sha256_file(p)
+    for p in sorted(x for x in weights_dir.rglob("*") if x.is_file() and ".cache" not in x.parts)
+}
+api = HfApi(token=token)
+repo = f"{org}/{repo_name}"
+existed = bool(api.repo_exists(repo, repo_type="model"))
+api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
+try:
+    commit = api.upload_folder(
+        repo_id=repo,
+        folder_path=str(weights_dir),
+        commit_message=f"pin submission {submission_id}",
+        ignore_patterns=[".cache/*", ".cache/**"],
+    )
+    info = api.model_info(repo, revision=commit.oid, files_metadata=True)
+    if not info.private:
+        raise RuntimeError(f"{repo} is not private")
+    mismatched = [
+        s.rfilename for s in info.siblings
+        if s.lfs and s.rfilename in local_hashes and s.lfs.sha256 != local_hashes[s.rfilename]
+    ]
+    if mismatched:
+        raise RuntimeError(f"pinned LFS hash mismatch for {', '.join(mismatched)}")
+    files = {
+        s.rfilename: local_hashes.get(s.rfilename, s.lfs.sha256 if s.lfs else "")
+        for s in info.siblings
+    }
+    print("RADIANT_PINNED " + json.dumps({"repo": repo, "revision": commit.oid, "files": files}, sort_keys=True), flush=True)
+except Exception:
+    if not existed:
+        try:
+            api.delete_repo(repo, repo_type="model")
+        except Exception:
+            pass
+    raise
+"""
+
+
+def pin_from_image(
+    image_id: str,
+    *,
+    org: str,
+    token: str,
+    campaign_id: str,
+    hotkey: str,
+    submission_id: int,
+    environment: str | None = None,
+    timeout_s: int = 600,
+) -> Pinned:
+    """Pin ``/weights`` directly from a built Modal image to the validator's private HF org.
+
+    Runs inside a Modal CPU sandbox using a hermetic validator-only venv
+    (``/opt/radiant-pin-venv``, never importing miner code or miner site-packages),
+    so zero weight bytes ever touch the validator Hippius CVM.
+    """
+    import modal
+
+    from radiant_sdk.harness import HARNESS_PYTHON
+
+    if not (org and token):
+        raise RuntimeError("HF_PIN_ORG and HF_PIN_TOKEN must be set for gate g9")
+    repo_name = pin_repo_name(campaign_id, hotkey, submission_id)
+    app = modal.App.lookup("radiant-validator", create_if_missing=True, environment_name=environment or None)
+    pin_img = modal.Image.from_id(image_id).run_commands(
+        f"{HARNESS_PYTHON} -m venv {_PIN_VENV} && "
+        f"{_PIN_VENV}/bin/pip install --no-cache-dir huggingface-hub==2.5.0"
+    )
+    sb = modal.Sandbox.create(
+        f"{_PIN_VENV}/bin/python", "-P", "-c", _PIN_SANDBOX_PY,
+        app=app,
+        image=pin_img,
+        cpu=2.0,
+        memory=2048,
+        timeout=timeout_s,
+        secrets=[modal.Secret.from_dict({"HF_PIN_TOKEN": token})],
+        env={
+            "RADIANT_PIN_ORG": org,
+            "RADIANT_PIN_REPO_NAME": repo_name,
+            "RADIANT_PIN_SUB_ID": str(submission_id),
+        },
+        include_oidc_identity_token=False,
+        tags={"purpose": "radiant-hf-pin"},
+    )
+    try:
+        stdout = sb.stdout.read()
+        stderr = sb.stderr.read()
+        sb.wait(raise_on_termination=False)
+        rc = sb.returncode
+    finally:
+        try:
+            sb.terminate()
+        except Exception:
+            pass
+    if rc != 0:
+        tail = "\n".join((stderr or stdout or "").splitlines()[-15:])
+        raise RuntimeError(f"Modal HF pin failed (exit {rc}): {tail[-1000:]}")
+    for line in reversed((stdout or "").splitlines()):
+        if line.startswith(_PIN_PREFIX):
+            data = json.loads(line[len(_PIN_PREFIX):])
+            return Pinned(data["repo"], data["revision"], data["files"])
+    raise RuntimeError("Modal HF pin sandbox exited without RADIANT_PINNED result")
 
 
 def verify_pin_refs(api, repo: str, expected_revision: str) -> None:

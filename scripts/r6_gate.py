@@ -362,7 +362,7 @@ def main() -> int:
                 ).fetchall()
                 db_entries = conn.execute(
                     """
-                    SELECT re.submission_id, re.role, re.status, re.host_eval_s, re.cost_usd,
+                    SELECT re.submission_id, re.role, re.status, re.sandbox_wall_s, re.cost_usd,
                            re.quality_score, re.speed_score, re.cost_score, re.final_score,
                            re.predictions_json, s.commit_block
                     FROM round_entries re JOIN submissions s ON s.id = re.submission_id
@@ -383,7 +383,7 @@ def main() -> int:
                             eligible_labels=elig,
                         )
                         assert qr.quality == de["quality_score"], f"Q mismatch: {qr.quality} != {de['quality_score']}"
-                        repro_metrics.append(EntryMetrics(de["submission_id"], de["role"], "scored", qr.quality, de["host_eval_s"], de["cost_usd"], de["commit_block"]))
+                        repro_metrics.append(EntryMetrics(de["submission_id"], de["role"], "scored", qr.quality, de["sandbox_wall_s"], de["cost_usd"], de["commit_block"]))
                     else:
                         repro_metrics.append(EntryMetrics(de["submission_id"], de["role"], de["status"], 0.0, 0.0, 0.0, de["commit_block"]))
                 repro_scored = score_round_entries(repro_metrics, manifest["scoring_rule"])

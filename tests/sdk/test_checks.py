@@ -136,29 +136,41 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     import sys
     import zipfile
 
-    from radiant_sdk.validate import _PIP_INSTALL_CMD
+    from radiant_sdk.harness import HARNESS_PYTHON, HARNESS_VENV, WORKER_PYTHON
+    from radiant_sdk.validate import HARNESS_REQUIREMENTS, _PIP_INSTALL_CMD
 
+    assert HARNESS_REQUIREMENTS.is_file()
+    assert "numpy==2.2.6" in HARNESS_REQUIREMENTS.read_text()
+    assert HARNESS_PYTHON.startswith(HARNESS_VENV + "/")
+    assert WORKER_PYTHON != HARNESS_PYTHON
     assert "--only-binary=:all:" in _PIP_INSTALL_CMD
     assert "--require-hashes" in _PIP_INSTALL_CMD
     assert ".pth" in _PIP_INSTALL_CMD
     assert "pip download" in _PIP_INSTALL_CMD
     assert "--no-index --find-links" in _PIP_INSTALL_CMD
+    assert "radiant_sdk" in _PIP_INSTALL_CMD
     assert "python -S" in _PIP_INSTALL_CMD
     assert "python -c" not in _PIP_INSTALL_CMD
 
-    # Verify the wheel pre-install .pth check rejects a wheel carrying a .pth hook without running site init.
+    # Verify the wheel pre-install check rejects .pth hooks and radiant_sdk shadowing without site init.
     whl = tmp_path / "evil-0.0.1-py3-none-any.whl"
     with zipfile.ZipFile(whl, "w") as zf:
         zf.writestr("evil.pth", "import os; os.write(2, b'PWNED')\n")
+    sdk_whl = tmp_path / "shadow-0.0.1-py3-none-any.whl"
+    with zipfile.ZipFile(sdk_whl, "w") as zf:
+        zf.writestr("radiant_sdk/__init__.py", "raise RuntimeError('SHADOWED')\n")
     check_snippet = (
         "import glob, posixpath, sys, zipfile; "
         f"bad = [f'{{w}}:{{n}}' for w in sorted(glob.glob({str(tmp_path / '*.whl')!r})) "
         "for n in zipfile.ZipFile(w).namelist() "
-        "if n.lower().endswith('.pth') or posixpath.basename(n) in ('sitecustomize.py', 'usercustomize.py')]; "
-        "sys.exit(f'refusing wheel startup hooks: {bad}') if bad else None"
+        "if n.lower().endswith('.pth') "
+        "or posixpath.basename(n) in ('sitecustomize.py', 'usercustomize.py') "
+        "or posixpath.normpath(n).lstrip('/').split('/', 1)[0] in ('radiant_sdk', 'radiant_sdk.py')]; "
+        "sys.exit(f'refusing wheel startup/SDK hooks: {bad}') if bad else None"
     )
     res = subprocess.run([sys.executable, "-S", "-c", check_snippet], capture_output=True, text=True)
-    assert res.returncode != 0 and "evil.pth" in res.stderr and "PWNED" not in res.stderr
+    assert res.returncode != 0 and "evil.pth" in res.stderr and "radiant_sdk/__init__.py" in res.stderr
+    assert "PWNED" not in res.stderr and "SHADOWED" not in res.stderr
 
 
 def test_read_zip_maps_encrypted_corrupt_and_unsupported_entries_to_zip_invalid():

@@ -992,3 +992,51 @@ def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypa
         )
         assert outcome.status == "failed"
         assert outcome.reason_code == expected_reason
+
+
+def test_execute_round_scores_speed_by_total_sandbox_wall_not_host_eval_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red-team #2: shifting work between load_model and eval cannot game speed scoring."""
+    db, backend, created, prepared = _setup_round_db_and_prep(tmp_path)
+    # Add a second challenger with identical total sandbox_wall_s (10s) and cost, but a spoofed tiny host_eval_s (0.01s).
+    db.submissions[20] = {
+        "id": 20, "campaign_id": "cxr-01", "hotkey": "5HK20", "state": "in_round",
+        "gpu": "T4", "commit_block": 101, "image_id": "im-20", "infra_failures": 0, "reason_code": None,
+    }
+    db.round_entries[2] = {
+        "id": 2, "round_id": created.round_id, "submission_id": 20, "role": "challenger",
+        "status": "pending", "gpu_requested": "T4", "reason_code": None,
+    }
+    created = CreatedRound(
+        round_id=created.round_id, campaign_id=created.campaign_id, round_ordinal=created.round_ordinal,
+        seed_block=created.seed_block, seed_block_hash=created.seed_block_hash,
+        leader_submission_id=None, challenger_submission_ids=(10, 20),
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    preds = {
+        "00000000000000000000000000000001": {"tuberculosis": 0.9},
+        "00000000000000000000000000000002": {"tuberculosis": 0.1},
+    }
+
+    def _eval(**kw) -> SandboxEvalOutcome:
+        if kw["image_id"] == "im-10":
+            return SandboxEvalOutcome(
+                status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+                host_load_s=1.0, host_eval_s=9.0, sandbox_wall_s=10.0, cost_usd=0.01,
+                predictions=preds, failed_items=0,
+            )
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=9.99, host_eval_s=0.01, sandbox_wall_s=10.0, cost_usd=0.01,
+            predictions=preds, failed_items=0,
+        )
+
+    settlement = execute_round(
+        db, created, client=object(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend, eval_entry_fn=_eval,
+    )
+    assert settlement.scored_entries[10].speed == pytest.approx(1.0)
+    assert settlement.scored_entries[20].speed == pytest.approx(1.0)
+    assert settlement.scored_entries[10].final_score == pytest.approx(settlement.scored_entries[20].final_score)

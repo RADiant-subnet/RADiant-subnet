@@ -21,7 +21,7 @@ class EntryMetrics:
     role: str  # 'leader' | 'challenger'
     status: str  # 'scored' | 'failed' | 'infra_failed'
     quality: float
-    eval_s: float  # validator-measured external evaluation wall time (loaded -> exit)
+    eval_s: float  # validator-measured total external sandbox wall time (started -> exit)
     cost_usd: float
     commit_block: int = 0
 

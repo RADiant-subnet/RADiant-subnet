@@ -71,6 +71,7 @@ include = ["radiant_sdk*"]
 radiant_sdk = [
     "base_image/requirements.in",
     "base_image/requirements.txt",
+    "base_image/harness-requirements.txt",
     "reference_miner/*.py",
     "reference_miner/*.json",
     "reference_miner/*.md",

@@ -18,6 +18,7 @@ shows it to the miner. On success a receipt is written next to the zip;
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -41,12 +42,13 @@ from urllib.parse import urljoin, urlparse
 from . import SDK_VERSION
 from . import reasons as R
 from .checks import StaticReport, check_weight_files, read_zip, run_static_checks
-from .harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER
+from .harness import HARNESS_PYTHON, HARNESS_VENV, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
 
 RECEIPT_SCHEMA = 1
 RECEIPT_MAX_AGE = timedelta(hours=24)
 SDK_DIR = Path(__file__).resolve().parent
 BASE_REQUIREMENTS = SDK_DIR / "base_image" / "requirements.txt"
+HARNESS_REQUIREMENTS = SDK_DIR / "base_image" / "harness-requirements.txt"
 # Approximate Modal list prices (USD per second) for the cost line only.
 APPROX_USD_PER_S = {"T4": 0.000164, "L4": 0.000222, "A10G": 0.000306, "L40S": 0.000542,
                     "A100-40GB": 0.000583, "A100-80GB": 0.000694, "H100": 0.001097}
@@ -136,14 +138,23 @@ def token_write_scopes(token: str) -> list[str]:
     return sorted({p for p in all_perms if any(w in p.lower() for w in _UNSAFE_HF_PERM_WORDS)})
 
 
-def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
-                  formats: list[str] | None = None) -> tuple[Path, dict[str, Any]]:
-    from huggingface_hub import HfApi, snapshot_download
+def check_weights_metadata(
+    env: dict[str, str],
+    max_weights_mb: int,
+    formats: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate HF token scope, exact revision, file types, and declared size via metadata only.
+
+    Downloads ZERO weight bytes to the calling host (used by the lightweight Hippius CVM
+    gate worker so Modal serverless handles all weight downloads and verification).
+    """
+    from pathlib import PurePosixPath
+
+    from huggingface_hub import HfApi
     from huggingface_hub.utils import HfHubHTTPError
 
     repo, revision, token = env["HF_REPO_ID"], env["HF_REVISION"], env["HF_TOKEN"] or False
     if token:
-        # The token travels inside the zip to the validator: it must not be able to write anything.
         try:
             writes = token_write_scopes(token)
         except HfHubHTTPError as exc:
@@ -151,9 +162,11 @@ def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
                 raise R.InfraUnavailable(R.HF_INFRA_ERROR, f"Hugging Face unavailable: {str(exc).splitlines()[0]}") from None
             raise R.SolutionRejected(R.HF_UNREACHABLE, f"HF_TOKEN rejected: {str(exc).splitlines()[0]}") from None
         if writes:
-            raise R.SolutionRejected(R.HF_TOKEN_WRITE_SCOPE,
-                                     f"HF_TOKEN can {', '.join(writes)}; use a fine-grained read-only token "
-                                     "scoped to this one repo (it is uploaded with your solution)")
+            raise R.SolutionRejected(
+                R.HF_TOKEN_WRITE_SCOPE,
+                f"HF_TOKEN can {', '.join(writes)}; use a fine-grained read-only token "
+                "scoped to this one repo (it is uploaded with your solution)",
+            )
     try:
         info = HfApi().model_info(repo, revision=revision, files_metadata=True, token=token)
     except HfHubHTTPError as exc:
@@ -162,11 +175,36 @@ def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
         raise R.SolutionRejected(R.HF_UNREACHABLE, f"{repo}@{revision}: {str(exc).splitlines()[0]}") from None
     if info.sha != revision:
         raise R.SolutionRejected(R.HF_REVISION_MISMATCH, f"{revision} resolved to {info.sha}")
-    check_weight_files([s.rfilename for s in info.siblings], formats or ["safetensors"])
+    filenames = [s.rfilename for s in info.siblings]
+    for name in filenames:
+        p = PurePosixPath(name)
+        if name.startswith("/") or "\\" in name or ".." in p.parts or not p.parts:
+            raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, f"unsafe path in weights repo: {name}")
+    check_weight_files(filenames, formats or ["safetensors"])
     cap_bytes = max_weights_mb * 1_000_000
     total = sum(s.size or 0 for s in info.siblings)
     if total > cap_bytes:
         raise R.SolutionRejected(R.HF_WEIGHTS_TOO_LARGE, f"{total / 1e6:.0f} MB, over {max_weights_mb} MB")
+    lfs_hashes = {s.rfilename: s.lfs.sha256 for s in info.siblings if s.lfs and s.lfs.sha256}
+    return {
+        "repo": repo,
+        "revision": revision,
+        "bytes": total,
+        "files": len(info.siblings),
+        "max_weights_mb": max_weights_mb,
+        "expected_files": sorted(filenames),
+        "lfs_hashes": lfs_hashes,
+    }
+
+
+def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
+                  formats: list[str] | None = None) -> tuple[Path, dict[str, Any]]:
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import HfHubHTTPError
+
+    meta = check_weights_metadata(env, max_weights_mb, formats)
+    repo, revision, token = meta["repo"], meta["revision"], env["HF_TOKEN"] or False
+    cap_bytes = max_weights_mb * 1_000_000
     target = cache / repo.replace("/", "--") / revision
     try:
         snapshot_download(repo, revision=revision, token=token, local_dir=target)
@@ -176,7 +214,7 @@ def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
         raise R.SolutionRejected(R.HF_UNREACHABLE, f"{repo}@{revision}: {str(exc).splitlines()[0]}") from None
     shutil.rmtree(target / ".cache", ignore_errors=True)
     # Verify actual on-disk size, exact file set, and refuse symlinks (never trust HF metadata alone).
-    expected_files = {s.rfilename for s in info.siblings}
+    expected_files = set(meta["expected_files"])
     found_files: set[str] = set()
     actual_bytes = 0
     for p in sorted(target.rglob("*")):
@@ -197,32 +235,48 @@ def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
     if actual_bytes > cap_bytes:
         raise R.SolutionRejected(R.HF_WEIGHTS_TOO_LARGE, f"{actual_bytes / 1e6:.0f} MB on disk, over {max_weights_mb} MB")
     bad = []
-    for s in info.siblings:
-        if s.lfs:
-            h = hashlib.sha256()
-            with (target / s.rfilename).open("rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            if h.hexdigest() != s.lfs.sha256:
-                bad.append(s.rfilename)
+    for rfilename, expected_sha in meta["lfs_hashes"].items():
+        h = hashlib.sha256()
+        with (target / rfilename).open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected_sha:
+            bad.append(rfilename)
     if bad:
         raise R.SolutionRejected(R.HF_HASH_MISMATCH, ", ".join(bad))
-    return target, {"repo": repo, "revision": revision, "bytes": actual_bytes, "files": len(info.siblings)}
+    return target, {"repo": repo, "revision": revision, "bytes": actual_bytes, "files": meta["files"]}
 
 
 # ── Modal (g7, g8) ──────────────────────────────────────────────────────────
 
 
 def base_image(modal):
-    """The SDK version's base image (Python 3.12, torch, torchvision, numpy). Same as the validator's."""
-    return modal.Image.debian_slim(python_version="3.12").pip_install_from_requirements(str(BASE_REQUIREMENTS))
+    """The SDK version's base image (Python 3.12, torch, torchvision, numpy) plus hermetic harness venv.
+
+    The trusted parent harness runs from ``HARNESS_VENV`` (``/opt/radiant-venv``),
+    which contains only our hash-pinned NumPy and never reads system site-packages.
+    Miner wheels install into the default Python environment (``WORKER_PYTHON``) so
+    miners can freely install or upgrade torch/numpy/custom wheels without ever
+    touching the trusted parent harness.
+    """
+    return (
+        modal.Image.debian_slim(python_version="3.12")
+        .pip_install_from_requirements(str(BASE_REQUIREMENTS))
+        .add_local_file(str(HARNESS_REQUIREMENTS), "/tmp/harness-requirements.txt", copy=True)
+        .run_commands(
+            f"python -m venv {HARNESS_VENV} && "
+            f"{HARNESS_PYTHON} -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir "
+            "-r /tmp/harness-requirements.txt && "
+            "rm -f /tmp/harness-requirements.txt"
+        )
+    )
 
 
 # Refuse any wheel that carries or installs a .pth / sitecustomize startup hook
-# (which would execute before radiant_sdk.harness starts its timer). Download
-# pinned binary wheels first, inspect every wheel archive before installing, and
-# run both the pre-install and post-install checks with `python -S` so site
-# initialization never executes a newly unpacked .pth file.
+# or attempts to shadow radiant_sdk during the networked build phase. Download
+# pinned binary wheels first, inspect every wheel archive before installing into
+# the default miner Python environment, and run pre/post checks with `python -S`
+# so site initialization never executes a newly unpacked .pth file.
 _PIP_INSTALL_CMD = (
     "rm -rf /tmp/wheels && mkdir -p /tmp/wheels && "
     "python -S -c 'import glob, site; open(\"/tmp/.pth_before\", \"w\").write("
@@ -233,8 +287,10 @@ _PIP_INSTALL_CMD = (
     "sys.exit(f\"refusing non-wheel artifacts: {non_whl}\") if non_whl else None; "
     "bad = [f\"{w}:{n}\" for w in sorted(glob.glob(\"/tmp/wheels/*.whl\")) "
     "for n in zipfile.ZipFile(w).namelist() "
-    "if n.lower().endswith(\".pth\") or posixpath.basename(n) in (\"sitecustomize.py\", \"usercustomize.py\")]; "
-    "sys.exit(f\"refusing wheel startup hooks: {bad}\") if bad else None' && "
+    "if n.lower().endswith(\".pth\") "
+    "or posixpath.basename(n) in (\"sitecustomize.py\", \"usercustomize.py\") "
+    "or posixpath.normpath(n).lstrip(\"/\").split(\"/\", 1)[0] in (\"radiant_sdk\", \"radiant_sdk.py\")]; "
+    "sys.exit(f\"refusing wheel startup/SDK hooks: {bad}\") if bad else None' && "
     "pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
     "python -S -c 'import glob, site, sys; before = set(open(\"/tmp/.pth_before\").read().splitlines()); "
     "after = set(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\")); "
@@ -244,24 +300,121 @@ _PIP_INSTALL_CMD = (
 )
 
 
-def solution_image(modal, code_dir: Path, weights_dir: Path, lock_text: str):
-    """Base, then the hash-locked wheels, then the SDK, the code and the weights.
+# Streams Hugging Face weights directly into /weights inside Modal's remote image
+# builder (using the hermetic harness Python), verifying total size cap and LFS
+# SHA-256 hashes while streaming so zero weight bytes ever touch the validator CVM.
+_HF_WEIGHTS_FETCH_PY = """\
+import hashlib, json, os, pathlib, shutil, sys, urllib.parse, urllib.request
+spec_path = pathlib.Path("/tmp/radiant_weights_spec.json")
+spec = json.loads(spec_path.read_text())
+spec_path.unlink(missing_ok=True)
+repo = spec["repo"]
+rev = spec["revision"]
+cap = int(spec["max_weights_mb"]) * 1_000_000
+expected = list(spec["expected_files"])
+lfs = dict(spec.get("lfs_hashes") or {})
+token = os.environ.get("HF_TOKEN", "")
 
-    Heavy layers first, so editing model.py or the SDK reuses the cached
-    dependency layers. ``--only-binary=:all:`` prevents source distributions
-    from executing arbitrary setup.py code with network access at build time.
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        nreq = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if nreq is not None and urllib.parse.urlparse(newurl).hostname != urllib.parse.urlparse(req.full_url).hostname:
+            nreq.remove_header("Authorization")
+        return nreq
+
+opener = urllib.request.build_opener(SafeRedirect)
+root = pathlib.Path("/weights")
+shutil.rmtree(root, ignore_errors=True)
+root.mkdir(parents=True, exist_ok=True)
+total = 0
+for rel in expected:
+    p = pathlib.PurePosixPath(rel)
+    if rel.startswith("/") or "\\\\" in rel or ".." in p.parts or not p.parts:
+        sys.exit(f"unsafe weight path: {rel}")
+    dest = root / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://huggingface.co/{repo}/resolve/{rev}/{urllib.parse.quote(rel, safe='/')}"
+    headers = {"User-Agent": "radiant-subnet/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    h = hashlib.sha256()
+    with opener.open(req, timeout=120) as resp, dest.open("wb") as out:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                sys.exit(f"weights exceeded {spec['max_weights_mb']} MB while streaming")
+            out.write(chunk)
+            if rel in lfs:
+                h.update(chunk)
+    if rel in lfs and h.hexdigest() != lfs[rel]:
+        sys.exit(f"LFS sha256 mismatch for {rel}")
+"""
+_HF_WEIGHTS_FETCH_B64 = base64.b64encode(_HF_WEIGHTS_FETCH_PY.encode("utf-8")).decode("ascii")
+
+
+def solution_image(
+    modal,
+    code_dir: Path,
+    weights_dir: Path | None,
+    lock_text: str,
+    *,
+    weights_spec: dict[str, Any] | None = None,
+    hf_token: str = "",
+):
+    """Base, then hash-locked wheels, then weights (local or streamed on Modal), then SDK and code.
+
+    Heavy layers first, so editing model.py or the SDK reuses cached dependency
+    and weight layers. ``--only-binary=:all:`` prevents source distributions from
+    executing arbitrary setup.py code with network access at build time.
+
+    When ``weights_spec`` is given, Modal's remote cloud builder streams and
+    verifies ``/weights`` directly from Hugging Face (using an ephemeral
+    build-time Secret when ``hf_token`` is set), so zero weight bytes touch the
+    validator host and ``HF_TOKEN`` is never baked into the built image.
     """
     image = base_image(modal)
     if any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines()):
         image = image.add_local_file(str(code_dir / "requirements.lock"), "/tmp/requirements.lock", copy=True) \
             .run_commands(_PIP_INSTALL_CMD)
-    return (
+    if weights_spec is not None:
+        spec_payload = json.dumps(
+            {
+                "repo": weights_spec["repo"],
+                "revision": weights_spec["revision"],
+                "max_weights_mb": int(weights_spec["max_weights_mb"]),
+                "expected_files": list(weights_spec["expected_files"]),
+                "lfs_hashes": dict(weights_spec.get("lfs_hashes") or {}),
+            },
+            sort_keys=True,
+        )
+        spec_file = code_dir / ".radiant_weights_spec.json"
+        spec_file.write_text(spec_payload)
+        build_secrets = [modal.Secret.from_dict({"HF_TOKEN": hf_token})] if hf_token else []
+        image = (
+            image.add_local_file(str(spec_file), "/tmp/radiant_weights_spec.json", copy=True)
+            .run_commands(
+                f"{HARNESS_PYTHON} -P -c 'import base64; exec(base64.b64decode(\"{_HF_WEIGHTS_FETCH_B64}\"))' && chmod -R a+rX /weights",
+                secrets=build_secrets,
+            )
+        )
+        code_ignore = [".radiant_weights_spec.json"]
+    else:
+        if weights_dir is None:
+            raise ValueError("solution_image requires either weights_dir or weights_spec")
+        code_ignore = []
+    image = (
         image.env({"PYTHONPATH": "/opt/radiant", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(str(SDK_DIR), "/opt/radiant/radiant_sdk", copy=True,
                        ignore=["**/__pycache__", "reference_miner", "docs", "**/*.pyc", "**/*.md"])
-        .add_local_dir(str(code_dir), "/solution", copy=True)
-        .add_local_dir(str(weights_dir), "/weights", copy=True)
+        .add_local_dir(str(code_dir), "/solution", copy=True, ignore=code_ignore)
     )
+    if weights_spec is None:
+        image = image.add_local_dir(str(weights_dir), "/weights", copy=True)
+    return image
 
 
 MODAL_SETUP_HINT = (
@@ -387,7 +540,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     started_marker = prefix + STARTED_MARKER
     loaded_marker = prefix + LOADED_MARKER
     result_prefix = prefix + RESULT_PREFIX
-    cmd = ["python", "-m", "radiant_sdk.harness", "qualify",
+    cmd = [HARNESS_PYTHON, "-P", "-m", "radiant_sdk.harness", "qualify",
+           "--worker-python", WORKER_PYTHON,
            "--labels", ",".join(manifest["labels"]), "--batch-size", str(descriptor["batch_size"]),
            "--decimals", str(harness["prediction_decimals"]),
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
@@ -412,7 +566,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     loaded_at: float | None = None
     load_limit = float(limits["model_load_timeout_s"])
     load_deadline = started + load_limit + LOAD_MARKER_SKEW_GRACE_S  # 2s grace for watchdog & marker transport skew
-    eval_deadline = started + load_limit + float(eval_timeout_s) + 30.0
+    total_deadline = started + load_limit + float(eval_timeout_s) + 30.0
+    eval_deadline = total_deadline
     try:
         while True:
             now = time.monotonic()
@@ -437,7 +592,7 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
                 if stripped == loaded_marker:
                     if loaded_at is None:
                         loaded_at = time.monotonic()
-                        eval_deadline = loaded_at + float(eval_timeout_s) + 30.0
+                        eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
                     continue
                 lines.append(text)
                 if not text.startswith(result_prefix) and not text.startswith(RESULT_PREFIX):

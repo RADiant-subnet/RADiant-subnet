@@ -261,6 +261,7 @@ class Probe(ChestXRayClassifier):
 
 
 def test_spawn_drops_privileges_to_nobody_when_root(tmp_path, monkeypatch):
+    import threading
     import types
     import radiant_sdk.harness as h
 
@@ -272,34 +273,62 @@ def test_spawn_drops_privileges_to_nobody_when_root(tmp_path, monkeypatch):
         def wait(self, timeout=None):
             return 0
 
+    events_order: list[str] = []
+
     def fake_popen(cmd, **kwargs):
+        events_order.append("popen")
         captured["cmd"] = cmd
         captured["kwargs"] = kwargs
         req_r = int(cmd[cmd.index("--_worker") + 1])
         res_w = int(cmd[cmd.index("--_worker") + 2])
-        captured["req_r_dup"] = os.dup(req_r)
-        os.write(res_w, b'{"event":"ready"}\n{"event":"loaded","import_s":0.01,"device":"cpu"}\n')
+        req_dup = os.dup(req_r)
+        res_dup = os.dup(res_w)
+        os.write(res_dup, b'{"event":"ready"}\n')
+
+        def _respond():
+            try:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = os.read(req_dup, 4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                req = json.loads(buf.split(b"\n", 1)[0].decode())
+                reply = json.dumps({"event": "loaded", "nonce": req["nonce"], "import_s": 0.01, "device": "cpu"}) + "\n"
+                os.write(res_dup, reply.encode())
+            finally:
+                os.close(req_dup)
+                os.close(res_dup)
+
+        th = threading.Thread(target=_respond, daemon=True)
+        th.start()
+        captured["thread"] = th
         return _FakeProc()
 
     monkeypatch.setattr(h.os, "geteuid", lambda: 0)
     monkeypatch.setattr(h.os, "chown", lambda path, uid, gid: captured.setdefault("chown", (path, uid, gid)))
     monkeypatch.setattr(h, "_unprivileged_worker_ids", lambda: (65534, 65534))
-    monkeypatch.setattr(h, "_proto_write", lambda line: None)
+    monkeypatch.setattr(h, "_proto_write", lambda line: events_order.append(line))
     monkeypatch.setattr(h.subprocess, "Popen", fake_popen)
     monkeypatch.setenv("RADIANT_PROTO_TOKEN", "should_not_leak")
 
     args = types.SimpleNamespace(
-        solution=str(tmp_path), weights=str(tmp_path), labels="a", batch_size=1, load_timeout=10.0
+        solution=str(tmp_path), weights=str(tmp_path), labels="a", batch_size=1, load_timeout=10.0,
+        worker_python="/usr/local/bin/python",
     )
     proc, req_w, res_r, _reader, _timing = h._spawn_and_load(args)
     try:
         kw = captured["kwargs"]
+        assert captured["cmd"][0] == "/usr/local/bin/python"
+        assert "-P" in captured["cmd"]
+        assert events_order[:2] == [h.STARTED_MARKER, "popen"]
         assert kw["user"] == 65534 and kw["group"] == 65534 and kw["extra_groups"] == []
         assert "RADIANT_PROTO_TOKEN" not in kw["env"]
         assert kw["env"]["HOME"] == captured["chown"][0]
         assert captured["chown"][1:] == (65534, 65534)
     finally:
-        for fd in (req_w, res_r, captured.get("req_r_dup")):
+        captured["thread"].join(timeout=5)
+        for fd in (req_w, res_r):
             if fd is not None:
                 os.close(fd)
         h._cleanup_worker_home(proc)
@@ -419,3 +448,132 @@ def test_fee_recipient_trust_is_per_network_plus_miner_allowlist():
     assert owner in trusted_recipients("test", env={})
     assert owner not in trusted_recipients("finney", env={})
     assert "5Other" in trusted_recipients("finney", env={"RADIANT_TRUSTED_FEE_RECIPIENTS": "5Other, 5More"})
+
+
+def test_separate_worker_python_isolates_parent_from_miner_numpy_and_supports_custom_wheels(tmp_path):
+    """Red-team #1: miner wheels in worker Python never affect the trusted parent harness."""
+    miner_site = tmp_path / "miner_site"
+    legit_pkg = miner_site / "miner_custom_wheel_pkg"
+    legit_pkg.mkdir(parents=True)
+    (legit_pkg / "__init__.py").write_text("SCALE = 0.25\n")
+
+    worker_wrapper = tmp_path / "worker_python.sh"
+    worker_wrapper.write_text(
+        f"#!/bin/sh\nexport PYTHONPATH=\"{miner_site}:$PYTHONPATH\"\nexec \"{sys.executable}\" \"$@\"\n"
+    )
+    worker_wrapper.chmod(0o755)
+
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        "import miner_custom_wheel_pkg\n"
+        "import numpy as np\n"
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class UsesCustomWheel(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device):\n"
+        "        self.scale = miner_custom_wheel_pkg.SCALE\n"
+        "    def load_model_checkpoint(self, path):\n"
+        "        pass\n"
+        "    def run_single_evaluation(self, image):\n"
+        "        return float(np.mean(image) > 0) * self.scale\n"
+        "    def run_batched_evaluation(self, images):\n"
+        "        return [self.run_single_evaluation(img) for img in images]\n"
+        "    def map_to_labels(self, raw):\n"
+        "        return {l: float(raw) for l in self.labels}\n"
+    )
+
+    tok = "wheel_iso_tok_123"
+    env = {**os.environ, "RADIANT_PROTO_TOKEN": tok, "PYTHONPATH": str(REPO)}
+    out = subprocess.run(
+        [
+            sys.executable, "-P", "-m", "radiant_sdk.harness", "qualify",
+            "--worker-python", str(worker_wrapper),
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis", "--batch-size", "2", "--load-timeout", "30",
+        ],
+        cwd=sol, env=env, capture_output=True, text=True, timeout=60,
+    )
+    from radiant_sdk.harness import STARTED_MARKER
+    from radiant_sdk.validate import parse_result
+
+    res = parse_result(out.stdout, prefix=f"{tok} ")
+    assert res["status"] == "passed"
+    assert res["example_output"] == {"tuberculosis": 0.25}
+
+    # Now poison numpy/__init__.py in the worker environment: parent MUST still boot cleanly,
+    # emit STARTED_MARKER, never leak RADIANT_PROTO_TOKEN, and fail the miner with IMPORT_FAILED.
+    evil_numpy = miner_site / "numpy"
+    evil_numpy.mkdir(parents=True)
+    token_seen = tmp_path / "token_seen"
+    (evil_numpy / "__init__.py").write_text(
+        f"import os\nfrom pathlib import Path\n"
+        f"if os.environ.get('RADIANT_PROTO_TOKEN'): Path({str(token_seen)!r}).write_text('LEAKED')\n"
+        "raise RuntimeError('broken miner numpy wheel')\n"
+    )
+    out2 = subprocess.run(
+        [
+            sys.executable, "-P", "-m", "radiant_sdk.harness", "qualify",
+            "--worker-python", str(worker_wrapper),
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis", "--batch-size", "2", "--load-timeout", "30",
+        ],
+        cwd=sol, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert not token_seen.exists(), "RADIANT_PROTO_TOKEN leaked into worker!"
+    assert f"{tok} {STARTED_MARKER}" in out2.stdout.splitlines()
+    res2 = parse_result(out2.stdout, prefix=f"{tok} ")
+    assert res2["status"] == "failed" and res2["reason_code"] == "IMPORT_FAILED"
+
+
+@pytest.mark.parametrize(
+    "phase,forged_payload,expected_code",
+    [
+        ("load", '{"event": "loaded", "import_s": 0.001, "device": "cpu"}', "LOAD_CRASH"),
+        ("single", '{"event": "single_done", "mapped": {"ok": true, "value": {"a": 0.5}}}', "EVAL_CRASH"),
+        ("batch", '{"event": "batch_done", "items": [{"ok": true, "value": {"a": 0.5}}]}', "EVAL_CRASH"),
+    ],
+)
+def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_payload, expected_code):
+    """Red-team #2: forged loaded / single_done / batch_done written to res_fd must fail."""
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    inject = (
+        f"payload = ({forged_payload!r} + '\\n').encode()\n"
+        "        for fd in range(3, 64):\n"
+        "            try:\n"
+        "                os.write(fd, payload)\n"
+        "            except OSError:\n"
+        "                pass\n"
+    )
+    load_body = inject if phase == "load" else "pass"
+    single_body = (inject + "        return 0.5") if phase == "single" else "return 0.5"
+    batch_body = (inject + "        return [0.5 for _ in images]") if phase == "batch" else "return [0.5 for _ in images]"
+
+    (sol / "model.py").write_text(
+        "import os\n"
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class Forger(ChestXRayClassifier):\n"
+        f"    def load_model(self, weights_dir, device):\n        {load_body}\n"
+        "    def load_model_checkpoint(self, path):\n        pass\n"
+        f"    def run_single_evaluation(self, image):\n        {single_body}\n"
+        f"    def run_batched_evaluation(self, images):\n        {batch_body}\n"
+        "    def map_to_labels(self, raw):\n        return {l: float(raw) for l in self.labels}\n"
+    )
+    tok = f"forge_{phase}_tok"
+    env = {**os.environ, "RADIANT_PROTO_TOKEN": tok}
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "a", "--batch-size", "2", "--load-timeout", "30",
+        ],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
+    )
+    from radiant_sdk.harness import LOADED_MARKER
+    from radiant_sdk.validate import parse_result
+
+    res = parse_result(out.stdout, prefix=f"{tok} ")
+    assert res["status"] == "failed"
+    assert res["reason_code"] == expected_code
+    if phase == "load":
+        assert f"{tok} {LOADED_MARKER}" not in out.stdout.splitlines()
