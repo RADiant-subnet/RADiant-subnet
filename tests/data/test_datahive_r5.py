@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -771,3 +772,59 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
         assert db2.draws[1]["volume_state"] == "failed"
         assert db2.draws[1]["feedback_status"] == "unused"
         assert len(db2.draws[1]["feedback_invalid_json"]) == 4
+
+        # When a concurrent reaper tears down the draw (volume_state='deleted') before
+        # upload commit, round_data_items rolls back AND a separate recovery transaction
+        # persists the finalized per-file unused payload while keeping volume_state='deleted'.
+        store.reset()
+
+        class _ReapedDrawDB(_FakeDB):
+            def __init__(self) -> None:
+                super().__init__()
+                self._snapshot: list[dict[str, Any]] | None = None
+
+            @contextlib.contextmanager
+            def transaction(self):
+                self._snapshot = list(self.items)
+                try:
+                    yield
+                except Exception:
+                    self.items = self._snapshot
+                    raise
+
+            def execute(self, sql: str, params=()):
+                q = " ".join(sql.split())
+                if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
+                    did = params[2]
+                    # Simulate concurrent reaper having already marked draw deleted.
+                    self.draws[did]["volume_state"] = "deleted"
+                    cur = _FakeCur([])
+                    cur.rowcount = 0
+                    return cur
+                if q.startswith("UPDATE round_data_draws SET feedback_status = 'unused', feedback_invalid_json = %s"):
+                    raw_fb, did = params
+                    self.draws[did]["feedback_status"] = "unused"
+                    self.draws[did]["feedback_invalid_json"] = raw_fb.obj if hasattr(raw_fb, "obj") else raw_fb
+                    return _FakeCur([])
+                return super().execute(sql, params)
+
+        db3 = _ReapedDrawDB()
+        backend3 = round_volume.LocalDirVolumeBackend(tmp_path / "vols3")
+        with pytest.raises(RuntimeError, match="torn down before volume upload committed"):
+            round_volume.prepare_and_upload_round_volume(
+                db3,
+                DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=3,
+                seed_block=3,
+                seed_block_hash="0xcccc",
+                scratch_root=tmp_path / "scratch3",
+                hmac_secret="sec",
+                volume_backend=backend3,
+            )
+        assert db3.items == []  # happy-path transaction rolled back
+        assert db3.draws[1]["volume_state"] == "deleted"  # reaper's deleted state preserved
+        assert db3.draws[1]["feedback_status"] == "unused"
+        assert len(db3.draws[1]["feedback_invalid_json"]) == 4
+        assert all(item["status"] == "unused" for item in db3.draws[1]["feedback_invalid_json"])

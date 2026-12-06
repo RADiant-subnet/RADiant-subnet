@@ -109,6 +109,10 @@ class _FakeRevealConn:
         q = " ".join(query.split())
         if "pg_advisory_xact_lock" in q:
             return _FakeCursor([])
+        if "SELECT id, lease_until FROM submissions WHERE id = %s FOR UPDATE" in q:
+            if params[0] != self.sub["id"]:
+                return _FakeCursor([])
+            return _FakeCursor([{"id": self.sub["id"], "lease_until": self.sub.get("lease_until")}])
         if "SELECT id FROM submissions WHERE id = %s FOR UPDATE" in q:
             return _FakeCursor([{"id": self.sub["id"]}] if params[0] == self.sub["id"] else [])
         if "SELECT s.id, s.campaign_id, s.sha256" in q:
@@ -126,13 +130,25 @@ class _FakeRevealConn:
                 "stripped_object_key": self.sub.get("stripped_object_key"),
                 "manifest": self.campaign["manifest"],
             }])
+        if q.startswith("UPDATE submissions SET lease_until = NULL"):
+            if self.sub.get("revealed_at") is None and self.sub.get("lease_until") == params[1]:
+                self.sub["lease_until"] = None
+            return _FakeCursor([])
+        if q.startswith("UPDATE submissions SET lease_until = %s"):
+            if self.sub.get("revealed_at") is None:
+                self.sub["lease_until"] = params[0]
+            return _FakeCursor([])
         if q.startswith("UPDATE submissions SET public_object_key = NULL"):
             if self.sub.get("revealed_at") is None:
-                self.sub["public_object_key"] = None
+                if "lease_until = %s" not in q or self.sub.get("lease_until") == params[1]:
+                    self.sub["public_object_key"] = None
+                    self.sub["lease_until"] = None
             return _FakeCursor([])
         if q.startswith("UPDATE submissions SET public_object_key = %s"):
             if self.sub.get("revealed_at") is None:
                 self.sub["public_object_key"] = params[0]
+                if "lease_until = %s" in q:
+                    self.sub["lease_until"] = params[1]
             return _FakeCursor([])
         if q.startswith("UPDATE submissions SET revealed_at ="):
             if self.sub.get("revealed_at") is not None:
@@ -140,6 +156,7 @@ class _FakeRevealConn:
             self.sub["revealed_at"] = params[0]
             self.sub["public_object_key"] = params[1]
             self.sub["pin_public"] = params[2]
+            self.sub["lease_until"] = None
             return _FakeCursor([{"id": self.sub["id"]}])
         if q.startswith("INSERT INTO submission_events"):
             self.events.append((params[0], "revealed", params[1]))
@@ -1062,3 +1079,90 @@ def test_publish_reveal_prechecks_hf_before_s3_and_clears_unpublished_private_in
     assert res2.published is False
     assert conn2.sub["public_object_key"] is None
     assert puts == []
+
+    # 3. Concurrent sweeper B cannot cancel public_object_key while publisher A holds Phase 2 lease.
+    conn3 = _FakeRevealConn(
+        sub={
+            "id": 52,
+            "campaign_id": "cxr-01",
+            "sha256": sha,
+            "code_sha256": c_sha,
+            "stripped_object_key": "private/stripped.zip",
+            "public_object_key": None,
+            "revealed_at": None,
+            "pin_repo": "org/rad-52",
+            "pin_revision": "a" * 40,
+            "pin_public": False,
+        },
+        campaign={
+            "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 3600},
+            "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+        },
+        first_round={"round_id": 1, "settled_at": now - timedelta(hours=2), "leader_quality": 0.9,
+                     "status": "completed", "entry_status": "scored"},
+    )
+    uploaded_s3: set[str] = set()
+    b_checked_s3 = False
+
+    def _put_while_b_sweeps(key: str, _data: bytes) -> None:
+        nonlocal b_checked_s3
+        # Campaign switches to private while A is in Phase 2 BEFORE S3 upload finishes.
+        conn3.campaign["visibility"] = {"mode": "private"}
+
+        def _b_is_published(k: str, _r: str | None) -> bool:
+            nonlocal b_checked_s3
+            b_checked_s3 = True
+            return k in uploaded_s3
+
+        res_b = publish_reveal(
+            conn3,
+            52,
+            fetch_fn=lambda _k, _c: stripped_zip,
+            put_fn=lambda _k, _d: (_ for _ in ()).throw(AssertionError("B must not publish")),
+            make_public_fn=lambda _r, _v: (_ for _ in ()).throw(AssertionError("B must not touch HF")),
+            public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+            now=now + timedelta(seconds=5),
+            is_published_fn=_b_is_published,
+        )
+        assert res_b.published is False
+        assert conn3.sub["public_object_key"] == key  # B must NOT have cleared A's intent!
+        assert not b_checked_s3  # B was fenced by A's lease before even probing S3
+        uploaded_s3.add(key)
+
+    hf_fail_once = True
+
+    def _hf_fail_first(_repo: str, _rev: str | None) -> None:
+        nonlocal hf_fail_once
+        if hf_fail_once:
+            hf_fail_once = False
+            raise RuntimeError("transient HF 503")
+
+    with pytest.raises(RuntimeError, match="transient HF 503"):
+        publish_reveal(
+            conn3,
+            52,
+            fetch_fn=lambda _k, _c: stripped_zip,
+            put_fn=_put_while_b_sweeps,
+            make_public_fn=_hf_fail_first,
+            public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+            now=now,
+        )
+    # A failed on HF after S3 upload: intent stays intact, lease released so next sweep reconciles.
+    assert conn3.sub["public_object_key"] is not None
+    assert conn3.sub["lease_until"] is None
+    assert conn3.sub["revealed_at"] is None
+
+    # Next sweep sees S3 object IS published and completes reconciliation despite campaign=private.
+    res_reconcile = publish_reveal(
+        conn3,
+        52,
+        fetch_fn=lambda _k, _c: stripped_zip,
+        put_fn=lambda k, _d: uploaded_s3.add(k),
+        make_public_fn=_hf_fail_first,
+        public_key_fn=lambda cid, d: f"public/{cid}/{d}.zip",
+        now=now + timedelta(seconds=10),
+        is_published_fn=lambda k, _r: k in uploaded_s3,
+    )
+    assert res_reconcile.published is True
+    assert conn3.sub["revealed_at"] is not None
+    assert conn3.sub["lease_until"] is None

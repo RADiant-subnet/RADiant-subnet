@@ -45,6 +45,10 @@ VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.npy$")
 MODAL_VOLUME_VERSION = 2
 
 
+class _DrawTornDownError(RuntimeError):
+    """Raised when a draw was reaped concurrently before volume upload committed."""
+
+
 class VolumeBackend(Protocol):
     def upload_files(self, volume_name: str, files: dict[str, Path]) -> list[str]:
         """Create/populate ``volume_name`` with ``{remote_filename: local_path}`` and return remote listing."""
@@ -431,7 +435,7 @@ def prepare_and_upload_round_volume(
                 (Json(eligible_labels), Json(skipped_labels), draw_id),
             )
             if getattr(cur, "rowcount", 1) == 0:
-                raise RuntimeError(f"draw {draw_id} was torn down before volume upload committed")
+                raise _DrawTornDownError(f"draw {draw_id} was torn down before volume upload committed")
 
         return PreparedRoundData(
             draw_id=draw_id,
@@ -447,22 +451,41 @@ def prepare_and_upload_round_volume(
             skipped_labels=tuple(skipped_labels),
             scratch_dir=round_scratch,
         )
-    except Exception:
+    except Exception as exc:
         try:
             backend.delete_volume(volume_name)
         except Exception:
             logger.exception("failed to delete round volume %s", volume_name)
+        recovery_feedback = [{"filename": it["filename"], "status": "unused"} for it in valid_items]
+        recovery_feedback.extend(dict(item) for item in invalid_files)
         try:
-            conn.execute(
-                """
-                UPDATE round_data_draws
-                SET volume_state = 'failed',
-                    feedback_status = CASE WHEN feedback_sent_at IS NULL AND %s THEN 'unused' ELSE feedback_status END,
-                    feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
-                WHERE id = %s AND volume_state = 'pending'
-                """,
-                (bool(invalid_files), bool(invalid_files), Json(invalid_files), draw_id),
-            )
+            if isinstance(exc, _DrawTornDownError):
+                # Draw was already reaped (volume_state='deleted') and the atomic
+                # round_data_items insert rolled back; persist the finalized per-file
+                # unused/invalid payload in a separate recovery transaction without
+                # disturbing volume_state so _deliver_pending_feedback can report it.
+                if recovery_feedback:
+                    with conn.transaction():
+                        conn.execute(
+                            """
+                            UPDATE round_data_draws
+                            SET feedback_status = 'unused',
+                                feedback_invalid_json = %s
+                            WHERE id = %s AND feedback_sent_at IS NULL
+                            """,
+                            (Json(recovery_feedback), draw_id),
+                        )
+            else:
+                conn.execute(
+                    """
+                    UPDATE round_data_draws
+                    SET volume_state = 'failed',
+                        feedback_status = CASE WHEN feedback_sent_at IS NULL AND %s THEN 'unused' ELSE feedback_status END,
+                        feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
+                    WHERE id = %s AND volume_state = 'pending'
+                    """,
+                    (bool(recovery_feedback), bool(recovery_feedback), Json(recovery_feedback), draw_id),
+                )
         except Exception:
             logger.exception("failed to mark draw %s failed", draw_id)
         raise

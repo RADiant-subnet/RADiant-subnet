@@ -180,6 +180,26 @@ def reveal_eligibility(
     )
 
 
+REVEAL_LEASE_S = 300
+
+
+def _release_reveal_lease(conn, submission_id: int, lease_until: datetime) -> None:
+    """Best-effort release of a reveal publication/cancellation lease we still own."""
+    try:
+        with conn.transaction():
+            conn.execute(
+                """
+                UPDATE submissions
+                SET lease_until = NULL,
+                    updated_at = now()
+                WHERE id = %s AND revealed_at IS NULL AND lease_until = %s
+                """,
+                (submission_id, lease_until),
+            )
+    except Exception:
+        logger.warning("could not release reveal lease for submission %d", submission_id, exc_info=True)
+
+
 def publish_reveal(
     conn,
     submission_id: int,
@@ -191,18 +211,18 @@ def publish_reveal(
     now: datetime | None = None,
     verify_pin_fn: Callable[[str, str | None], None] | None = None,
     is_published_fn: Callable[[str, str | None], bool] | None = None,
+    lease_s: int = REVEAL_LEASE_S,
 ) -> RevealResult:
     """Publish one submission if due; idempotent if already revealed.
 
     Reveal authorization is serialized against campaign visibility updates via
     ``pg_advisory_xact_lock(hashtext('radiant_visibility:' || campaign_id))``
     (enforced on visibility writes by ``radiant_campaign_guard``) and a row lock
-    on ``submissions``. Read-only HF pin-ref verification runs BEFORE durable
-    intent (``public_object_key``) or S3 writes so a ref mismatch never leaves
-    an orphan copy in public storage or bypasses a later switch to ``private``.
-    If a campaign switches to ``private`` after Phase 1 recorded intent but
-    before any external S3/HF write occurred, ``is_published_fn`` clears the
-    unused intent and honors ``private``.
+    on ``submissions``. A per-submission ``submissions.lease_until`` fence
+    serializes active Phase 2 publication against concurrent sweepers and
+    ``private`` cancellation so another caller cannot clear ``public_object_key``
+    while a publisher is in flight. Read-only HF pin-ref verification runs
+    BEFORE durable intent (``public_object_key``) or S3 writes.
     """
     ts_now = _as_utc(now) or datetime.now(timezone.utc)
     elig = reveal_eligibility(conn, submission_id, now=ts_now)
@@ -224,150 +244,241 @@ def publish_reveal(
             public_object_key=None,
             pin_public=False,
         )
+
+    held_lease: datetime | None = None
     if not elig.is_due and elig.public_object_key is not None and is_published_fn is not None:
-        if not is_published_fn(elig.public_object_key, elig.pin_repo):
-            with conn.transaction():
-                conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
-                    (elig.campaign_id,),
+        pending_cancel_lease: datetime | None = None
+        cancel_pub_key: str | None = None
+        cancel_pin_repo: str | None = None
+        with conn.transaction():
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
+                (elig.campaign_id,),
+            )
+            lock_row = conn.execute(
+                "SELECT id, lease_until FROM submissions WHERE id = %s FOR UPDATE",
+                (submission_id,),
+            ).fetchone()
+            fresh_chk = reveal_eligibility(conn, submission_id, now=ts_now)
+            if fresh_chk is None or fresh_chk.already_revealed:
+                return RevealResult(
+                    submission_id=submission_id,
+                    published=False,
+                    already_revealed=bool(fresh_chk and fresh_chk.already_revealed),
+                    public_object_key=fresh_chk.public_object_key if fresh_chk else None,
+                    pin_public=fresh_chk.pin_public if fresh_chk else False,
                 )
-                conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
-                fresh_chk = reveal_eligibility(conn, submission_id, now=ts_now)
-                if (
-                    fresh_chk is not None
-                    and not fresh_chk.already_revealed
-                    and not fresh_chk.is_due
-                    and fresh_chk.public_object_key is not None
-                ):
-                    conn.execute(
-                        """
-                        UPDATE submissions
-                        SET public_object_key = NULL,
-                            updated_at = now()
-                        WHERE id = %s AND revealed_at IS NULL
-                        """,
-                        (submission_id,),
-                    )
+            if not fresh_chk.is_due and fresh_chk.public_object_key is None:
+                return RevealResult(
+                    submission_id=submission_id,
+                    published=False,
+                    already_revealed=False,
+                    public_object_key=None,
+                    pin_public=False,
+                )
+            if not fresh_chk.is_due and fresh_chk.public_object_key is not None:
+                existing_lease = _as_utc(lock_row.get("lease_until")) if lock_row else None
+                if existing_lease is not None and existing_lease > ts_now:
+                    # Another publisher holds an active Phase 2 lease; never clear its intent.
                     return RevealResult(
                         submission_id=submission_id,
                         published=False,
                         already_revealed=False,
-                        public_object_key=None,
-                        pin_public=False,
+                        public_object_key=fresh_chk.public_object_key,
+                        pin_public=fresh_chk.pin_public,
                     )
+                pending_cancel_lease = ts_now + timedelta(seconds=lease_s)
+                cancel_pub_key = fresh_chk.public_object_key
+                cancel_pin_repo = fresh_chk.pin_repo
+                conn.execute(
+                    """
+                    UPDATE submissions
+                    SET lease_until = %s,
+                        updated_at = now()
+                    WHERE id = %s AND revealed_at IS NULL
+                    """,
+                    (pending_cancel_lease, submission_id),
+                )
+        held_lease = pending_cancel_lease
 
-    row = conn.execute(
-        """
-        SELECT s.stripped_object_key, c.manifest
-        FROM submissions s
-        JOIN campaigns c ON c.id = s.campaign_id
-        WHERE s.id = %s
-        """,
-        (submission_id,),
-    ).fetchone()
-    if row is None or not row["stripped_object_key"]:
-        raise RevealIntegrityError(f"submission {submission_id} has no stripped_object_key; refusing to reveal")
+        if held_lease is not None and cancel_pub_key is not None:
+            try:
+                published_remotely = is_published_fn(cancel_pub_key, cancel_pin_repo)
+            except BaseException:
+                _release_reveal_lease(conn, submission_id, held_lease)
+                raise
+            if not published_remotely:
+                with conn.transaction():
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
+                        (elig.campaign_id,),
+                    )
+                    conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
+                    fresh_chk = reveal_eligibility(conn, submission_id, now=ts_now)
+                    if (
+                        fresh_chk is not None
+                        and not fresh_chk.already_revealed
+                        and not fresh_chk.is_due
+                        and fresh_chk.public_object_key is not None
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE submissions
+                            SET public_object_key = NULL,
+                                lease_until = NULL,
+                                updated_at = now()
+                            WHERE id = %s AND revealed_at IS NULL AND lease_until = %s
+                            """,
+                            (submission_id, held_lease),
+                        )
+                        return RevealResult(
+                            submission_id=submission_id,
+                            published=False,
+                            already_revealed=False,
+                            public_object_key=None,
+                            pin_public=False,
+                        )
 
-    limits = (row["manifest"] or {}).get("limits", {})
-    max_zip_mb = int(limits.get("max_solution_zip_mb", 64))
-    max_unzipped_mb = int(limits.get("max_solution_unzipped_mb", 256))
-    cap_bytes = max_zip_mb * 1_000_000
+    try:
+        row = conn.execute(
+            """
+            SELECT s.stripped_object_key, c.manifest
+            FROM submissions s
+            JOIN campaigns c ON c.id = s.campaign_id
+            WHERE s.id = %s
+            """,
+            (submission_id,),
+        ).fetchone()
+        if row is None or not row["stripped_object_key"]:
+            raise RevealIntegrityError(f"submission {submission_id} has no stripped_object_key; refusing to reveal")
 
-    data = fetch_fn(str(row["stripped_object_key"]), cap_bytes)
-    verify_stripped_zip(
-        data,
-        elig.code_sha256,
-        max_zip_mb=max_zip_mb,
-        max_unzipped_mb=max_unzipped_mb,
-    )
+        limits = (row["manifest"] or {}).get("limits", {})
+        max_zip_mb = int(limits.get("max_solution_zip_mb", 64))
+        max_unzipped_mb = int(limits.get("max_solution_unzipped_mb", 256))
+        cap_bytes = max_zip_mb * 1_000_000
 
-    # Pre-verify HF pin refs read-only BEFORE committing durable intent or writing S3.
-    if elig.pin_repo and verify_pin_fn is not None:
-        verify_pin_fn(elig.pin_repo, elig.pin_revision)
-
-    # Phase 1: serialize authorization with campaign visibility updates and commit durable intent
-    # (public_object_key) before touching external S3/HF state.
-    with conn.transaction():
-        conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
-            (elig.campaign_id,),
+        data = fetch_fn(str(row["stripped_object_key"]), cap_bytes)
+        verify_stripped_zip(
+            data,
+            elig.code_sha256,
+            max_zip_mb=max_zip_mb,
+            max_unzipped_mb=max_unzipped_mb,
         )
-        conn.execute("SELECT id FROM submissions WHERE id = %s FOR UPDATE", (submission_id,))
-        fresh = reveal_eligibility(conn, submission_id, now=ts_now)
-        if fresh is None:
-            raise ValueError(f"submission {submission_id} not found")
-        if fresh.already_revealed:
-            return RevealResult(
-                submission_id=fresh.submission_id,
-                published=False,
-                already_revealed=True,
-                public_object_key=fresh.public_object_key,
-                pin_public=fresh.pin_public,
+
+        # Pre-verify HF pin refs read-only BEFORE committing durable intent or writing S3.
+        if elig.pin_repo and verify_pin_fn is not None:
+            verify_pin_fn(elig.pin_repo, elig.pin_revision)
+
+        # Phase 1: serialize authorization with campaign visibility updates, acquire
+        # the per-submission reveal lease, and commit durable intent (public_object_key)
+        # before touching external S3/HF state.
+        with conn.transaction():
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('radiant_visibility:' || %s))",
+                (elig.campaign_id,),
             )
-        if not fresh.is_due and fresh.public_object_key is None:
-            return RevealResult(
-                submission_id=fresh.submission_id,
-                published=False,
-                already_revealed=False,
-                public_object_key=None,
-                pin_public=False,
-            )
-        if fresh.pin_repo and make_public_fn is None:
-            raise RuntimeError(f"submission {submission_id} has pin_repo={fresh.pin_repo} but no make_public_fn")
-        pub_key = fresh.public_object_key or public_key_fn(fresh.campaign_id, fresh.sha256)
-        if fresh.public_object_key is None:
+            lock_row = conn.execute(
+                "SELECT id, lease_until FROM submissions WHERE id = %s FOR UPDATE",
+                (submission_id,),
+            ).fetchone()
+            fresh = reveal_eligibility(conn, submission_id, now=ts_now)
+            if fresh is None:
+                raise ValueError(f"submission {submission_id} not found")
+            if fresh.already_revealed:
+                return RevealResult(
+                    submission_id=fresh.submission_id,
+                    published=False,
+                    already_revealed=True,
+                    public_object_key=fresh.public_object_key,
+                    pin_public=fresh.pin_public,
+                )
+            if not fresh.is_due and fresh.public_object_key is None:
+                if held_lease is not None:
+                    conn.execute(
+                        "UPDATE submissions SET lease_until = NULL, updated_at = now() "
+                        "WHERE id = %s AND revealed_at IS NULL AND lease_until = %s",
+                        (submission_id, held_lease),
+                    )
+                    held_lease = None
+                return RevealResult(
+                    submission_id=fresh.submission_id,
+                    published=False,
+                    already_revealed=False,
+                    public_object_key=None,
+                    pin_public=False,
+                )
+            existing_lease = _as_utc(lock_row.get("lease_until")) if lock_row else None
+            if existing_lease is not None and existing_lease > ts_now and existing_lease != held_lease:
+                return RevealResult(
+                    submission_id=fresh.submission_id,
+                    published=False,
+                    already_revealed=False,
+                    public_object_key=fresh.public_object_key,
+                    pin_public=fresh.pin_public,
+                )
+            if fresh.pin_repo and make_public_fn is None:
+                raise RuntimeError(f"submission {submission_id} has pin_repo={fresh.pin_repo} but no make_public_fn")
+            pub_key = fresh.public_object_key or public_key_fn(fresh.campaign_id, fresh.sha256)
+            my_lease = ts_now + timedelta(seconds=lease_s)
             conn.execute(
                 """
                 UPDATE submissions
                 SET public_object_key = %s,
+                    lease_until = %s,
                     updated_at = now()
                 WHERE id = %s AND revealed_at IS NULL
                 """,
-                (pub_key, submission_id),
+                (pub_key, my_lease, submission_id),
             )
+        held_lease = my_lease
 
-    # Phase 2: idempotent external publication (S3 public copy + HF pin public switch).
-    put_fn(pub_key, data)
+        # Phase 2: idempotent external publication (S3 public copy + HF pin public switch).
+        put_fn(pub_key, data)
 
-    pin_public = fresh.pin_public
-    if fresh.pin_repo:
-        assert make_public_fn is not None
-        make_public_fn(fresh.pin_repo, fresh.pin_revision)
-        pin_public = True
+        pin_public = fresh.pin_public
+        if fresh.pin_repo:
+            assert make_public_fn is not None
+            make_public_fn(fresh.pin_repo, fresh.pin_revision)
+            pin_public = True
 
-    # Phase 3: record permanent reveal completion; if this fails, Phase 1's persisted
-    # public_object_key causes the next sweep to reconcile and complete recording.
-    with conn.transaction():
-        updated = conn.execute(
-            """
-            UPDATE submissions
-            SET revealed_at = %s,
-                public_object_key = %s,
-                pin_public = %s,
-                updated_at = now()
-            WHERE id = %s AND revealed_at IS NULL
-            RETURNING id
-            """,
-            (ts_now, pub_key, pin_public, submission_id),
-        ).fetchone()
-        if updated:
-            conn.execute(
+        # Phase 3: record permanent reveal completion and clear the reveal lease.
+        with conn.transaction():
+            updated = conn.execute(
                 """
-                INSERT INTO submission_events (submission_id, state, detail)
-                VALUES (%s, 'revealed', %s)
+                UPDATE submissions
+                SET revealed_at = %s,
+                    public_object_key = %s,
+                    pin_public = %s,
+                    lease_until = NULL,
+                    updated_at = now()
+                WHERE id = %s AND revealed_at IS NULL
+                RETURNING id
                 """,
-                (
-                    submission_id,
-                    Jsonb({
-                        "public_object_key": pub_key,
-                        "pin_repo": fresh.pin_repo,
-                        "pin_public": pin_public,
-                        "round_id": fresh.first_round_id,
-                        "delay_s": fresh.delay_s,
-                        "fast_reveal": fresh.fast_reveal,
-                    }),
-                ),
-            )
+                (ts_now, pub_key, pin_public, submission_id),
+            ).fetchone()
+            if updated:
+                conn.execute(
+                    """
+                    INSERT INTO submission_events (submission_id, state, detail)
+                    VALUES (%s, 'revealed', %s)
+                    """,
+                    (
+                        submission_id,
+                        Jsonb({
+                            "public_object_key": pub_key,
+                            "pin_repo": fresh.pin_repo,
+                            "pin_public": pin_public,
+                            "round_id": fresh.first_round_id,
+                            "delay_s": fresh.delay_s,
+                            "fast_reveal": fresh.fast_reveal,
+                        }),
+                    ),
+                )
+        held_lease = None
+    except BaseException:
+        if held_lease is not None:
+            _release_reveal_lease(conn, submission_id, held_lease)
+        raise
 
     return RevealResult(
         submission_id=submission_id,

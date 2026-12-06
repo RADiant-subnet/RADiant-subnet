@@ -97,19 +97,20 @@ def reap_infra_failed_archives(
     scratch_root: Path | None = None,
     retention_s: int = DEFAULT_INFRA_FAILED_RETENTION_S,
 ) -> list[int]:
-    """Delete unstripped credential-bearing archives for ``infra_failed`` rows older than ``retention_s``.
+    """Delete credential-bearing original archives for ``infra_failed`` rows older than ``retention_s``.
 
     Preserves the ``worker.admin requeue`` recovery window for ``retention_s`` seconds
-    (default 7 days), then removes both the S3 ``object_key`` (holding the miner's
-    ``.env`` / ``HF_TOKEN``) and the local scratch directory so credentials are never
-    retained indefinitely.
+    (default 7 days), then removes both the original S3 ``object_key`` (holding the
+    miner's ``.env`` / ``HF_TOKEN`` — including rows where ``stripped_object_key`` was
+    already saved before a failed post-g7 delete) and the local scratch directory so
+    credentials are never retained indefinitely. Never deletes ``stripped_object_key``.
     """
     candidates = conn.execute(
         """
         SELECT s.id, s.object_key
         FROM submissions s
         WHERE s.state = 'infra_failed'
-          AND s.stripped_object_key IS NULL
+          AND (s.stripped_object_key IS NULL OR s.stripped_object_key <> s.object_key)
           AND s.updated_at < now() - make_interval(secs => %s)
           AND NOT EXISTS (
               SELECT 1 FROM submission_events e
@@ -130,10 +131,13 @@ def reap_infra_failed_archives(
                     """
                     SELECT id, object_key
                     FROM submissions
-                    WHERE id = %s AND state = 'infra_failed' AND stripped_object_key IS NULL
+                    WHERE id = %s
+                      AND state = 'infra_failed'
+                      AND (stripped_object_key IS NULL OR stripped_object_key <> object_key)
+                      AND updated_at < now() - make_interval(secs => %s)
                     FOR UPDATE SKIP LOCKED
                     """,
-                    (sid,),
+                    (sid, retention_s),
                 ).fetchone()
                 if locked is None:
                     continue

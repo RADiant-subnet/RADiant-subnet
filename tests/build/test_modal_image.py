@@ -459,6 +459,7 @@ def test_child_forwards_remote_weights_spec_and_maps_marker_exception_to_infra_e
     fake_modal = types.ModuleType("modal")
     fake_modal.App = types.SimpleNamespace(lookup=lambda *a, **k: object())  # type: ignore[attr-defined]
     fake_modal.enable_output = lambda: contextlib.nullcontext()  # type: ignore[attr-defined]
+    monkeypatch.delenv("MODAL_CONFIG_PATH", raising=False)
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
     monkeypatch.setattr(validate_mod, "solution_image", _fake_solution_image)
 

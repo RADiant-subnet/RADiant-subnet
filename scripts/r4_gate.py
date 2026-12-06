@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -167,15 +168,16 @@ def main() -> int:
         ok(f"dry pin run: reference reached queued with pin name {ref['pin_repo']}; no HF upload made")
         print(f"  ..    worker results: {done}")
         return 0
-    want = f"{s.hf_pin_org}/rad-testnet-cxr-01-{HOTKEY}-s{ref_id}"
-    if ref["pin_repo"] != want:
-        fail(f"pin is {ref['pin_repo']}, expected {want}")
-    info = api.model_info(want, revision=ref["pin_revision"], files_metadata=True)
+    pin_repo = ref["pin_repo"] or ""
+    want_prefix = f"{s.hf_pin_org}/rad-testnet-cxr-01-{HOTKEY}-s{ref_id}"
+    if not re.fullmatch(re.escape(want_prefix) + r"-[0-9a-f]{6}", pin_repo):
+        fail(f"pin is {pin_repo!r}, expected {want_prefix}-<6hex>")
+    info = api.model_info(pin_repo, revision=ref["pin_revision"], files_metadata=True)
     if not info.private:
-        fail(f"{want} is public")
-    ok(f"reference pinned privately as {want} at {ref['pin_revision'][:12]} "
+        fail(f"{pin_repo} is public")
+    ok(f"reference pinned privately as {pin_repo} at {ref['pin_revision'][:12]} "
        f"({', '.join(sorted(x.rfilename for x in info.siblings))})")
-    if pins != [want]:
+    if pins != [pin_repo]:
         fail(f"expected exactly one pin, found {pins}")
     ok("no failing submission was pinned")
     for kind in ("build", "qualification"):
@@ -188,8 +190,8 @@ def main() -> int:
         fail("no qualification log for the slow fixture")
     ok("every stored zip is stripped of .env or deleted")
     if os.environ.get("R4_KEEP_PIN") != "1":
-        api.delete_repo(want)
-        ok(f"deleted the test pin {want} (R4_KEEP_PIN=1 keeps it)")
+        api.delete_repo(pin_repo)
+        ok(f"deleted the test pin {pin_repo} (R4_KEEP_PIN=1 keeps it)")
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"  ..    worker results: {done}")
     return 0

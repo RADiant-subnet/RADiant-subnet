@@ -95,10 +95,15 @@ def test_reap_infra_failed_archives_expires_s3_and_scratch_after_ttl(tmp_path):
     class _InfraConn:
         def __init__(self):
             self.rows = [
-                {"id": 10, "object_key": key1, "other_ref": False},
-                {"id": 11, "object_key": key2, "other_ref": True},
+                {"id": 10, "object_key": key1, "stripped_object_key": None, "other_ref": False, "still_expired": True},
+                {"id": 11, "object_key": key2, "stripped_object_key": None, "other_ref": True, "still_expired": True},
+                # Failed post-g7 delete: stripped_object_key set, original object_key still expires.
+                {"id": 12, "object_key": key1 + ".orig.zip", "stripped_object_key": key1 + ".code.zip", "other_ref": False, "still_expired": True},
+                # Requeued & re-failed after candidate scan: updated_at renewed -> must NOT expire!
+                {"id": 13, "object_key": key1 + ".renewed.zip", "stripped_object_key": None, "other_ref": False, "still_expired": False},
             ]
             self.expired_events: list[int] = []
+            self.locked_queries: list[tuple[str, tuple]] = []
 
         @contextlib.contextmanager
         def transaction(self):
@@ -109,8 +114,9 @@ def test_reap_infra_failed_archives_expires_s3_and_scratch_after_ttl(tmp_path):
             if "SELECT s.id, s.object_key FROM submissions s" in q:
                 return FakeResult([r for r in self.rows if r["id"] not in self.expired_events])
             if "FOR UPDATE SKIP LOCKED" in q:
+                self.locked_queries.append((q, params))
                 sid = params[0]
-                return FakeResult([r for r in self.rows if r["id"] == sid])
+                return FakeResult([r for r in self.rows if r["id"] == sid and r["still_expired"]])
             if "pg_advisory_xact_lock" in q:
                 return FakeResult([])
             if "SELECT 1 FROM submissions WHERE id <> %s" in q:
@@ -125,8 +131,9 @@ def test_reap_infra_failed_archives_expires_s3_and_scratch_after_ttl(tmp_path):
     conn = _InfraConn()
     deleted: list[str] = []
     expired = reap_infra_failed_archives(conn, deleted.append, scratch_root=tmp_path, retention_s=3600)
-    assert expired == [10, 11]
-    assert deleted == [key1]  # key2 kept because another submission shares it
+    assert expired == [10, 11, 12]
+    assert deleted == [key1, key1 + ".orig.zip"]  # key2 shared, key1.renewed skipped on locked cutoff recheck
+    assert all("updated_at < now() - make_interval(secs => %s)" in q and p[1] == 3600 for q, p in conn.locked_queries)
     assert not sub1_scratch.exists()
-    # Second run is a no-op because infra_archive_expired events were recorded.
+    # Second run skips already-expired rows (10, 11, 12) and renewed row (13).
     assert reap_infra_failed_archives(conn, deleted.append, scratch_root=tmp_path, retention_s=3600) == []
