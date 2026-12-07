@@ -470,6 +470,256 @@ def test_multilabel_packing_and_round_quota_warning():
     assert len(warns) == 1 and "exceeds round_sample_size" in warns[0]
 
 
+def _make_listing_entry(idx: int, conds: tuple[str, ...]) -> dict[str, Any]:
+    findings = (
+        [{"condition": c, "certainty": "definite"} for c in conds]
+        if conds
+        else [{"condition": "normal", "certainty": "definite"}]
+    )
+    return {
+        "filename": f"study_{idx:05d}.png",
+        "sha256": f"{idx:064x}",
+        "country": "ZA",
+        "findings": findings,
+    }
+
+
+def _study_cardinality(cand: draw.DrawnCandidate) -> int:
+    return sum(cand.labels.values())
+
+
+def test_balanced_draw_4_labels_150_avoids_greedy_skimming():
+    labels = ["tuberculosis", "silicosis", "pneumonia", "fibrosis"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    # 30 isolated single-label studies per condition (120)
+    for lbl in labels:
+        for _ in range(30):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    # 20 two-label co-occurring studies + 15 four-label studies (bait that old greedy code skimmed 100%)
+    pairs = [
+        ("tuberculosis", "fibrosis"),
+        ("tuberculosis", "silicosis"),
+        ("pneumonia", "fibrosis"),
+        ("silicosis", "pneumonia"),
+    ]
+    for pair in pairs:
+        for _ in range(5):
+            listing.append(_make_listing_entry(idx, pair))
+            idx += 1
+    for _ in range(15):
+        listing.append(_make_listing_entry(idx, tuple(labels)))
+        idx += 1
+    # 100 healthy studies
+    for _ in range(100):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    seed = draw.compute_draw_seed("0x11223344", "testnet-cxr-01", 1)
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=150,
+        min_positives=15,
+        min_negatives=20,
+    )
+    sel_rev = draw.select_round_studies(
+        list(reversed(listing)),
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=150,
+        min_positives=15,
+        min_negatives=20,
+    )
+    assert sel.candidates == sel_rev.candidates  # deterministic across input order
+    assert len(sel.candidates) == 150
+    assert set(sel.eligible_labels) == set(labels)
+    assert sel.skipped_labels == ()
+
+    # Every label has both isolated single-label positives (>=7) and co-occurring positives (>=3).
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        multi_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) >= 2)
+        assert single_pos >= 7, f"{lbl} got only {single_pos} single-label positives"
+        assert multi_pos >= 3, f"{lbl} got only {multi_pos} multi-label positives"
+
+    # Healthy studies are preserved, and 4-label bait is NOT greedily skimmed 100%.
+    normals = sum(1 for c in sel.candidates if _study_cardinality(c) == 0)
+    four_label = sum(1 for c in sel.candidates if _study_cardinality(c) == 4)
+    assert normals >= 22
+    assert four_label < 15
+
+
+def test_balanced_draw_10_labels_150_spreads_cooccurrence_and_keeps_normals():
+    labels = [f"cond_{i}" for i in range(10)]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    # 20 isolated single-label studies per label (200)
+    for lbl in labels:
+        for _ in range(20):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    # 40 two-label co-occurring studies spread across cyclic pairs
+    for k in range(10):
+        pair = (labels[k], labels[(k + 1) % 10])
+        for _ in range(4):
+            listing.append(_make_listing_entry(idx, pair))
+            idx += 1
+    # 20 three-label co-occurring studies
+    for k in range(10):
+        triple = (labels[k], labels[(k + 3) % 10], labels[(k + 6) % 10])
+        for _ in range(2):
+            listing.append(_make_listing_entry(idx, triple))
+            idx += 1
+    # 60 healthy studies
+    for _ in range(60):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    seed = draw.compute_draw_seed("0xabcdef01", "cxr-10-cond", 1)
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=150,
+        min_positives=15,
+        min_negatives=20,
+    )
+    assert len(sel.candidates) == 150
+    assert set(sel.eligible_labels) == set(labels)
+    assert sel.skipped_labels == ()
+
+    # Every single label (including rarest) gets isolated single-label positives AND co-occurring ones.
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        multi_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) >= 2)
+        assert single_pos >= 7, f"{lbl} got only {single_pos} single-label positives"
+        assert multi_pos >= 3, f"{lbl} got only {multi_pos} multi-label positives"
+
+    normals = sum(1 for c in sel.candidates if _study_cardinality(c) == 0)
+    assert normals >= 22
+
+
+def test_balanced_draw_fallbacks_when_subpopulations_missing():
+    labels = ["tb", "silicosis", "pneumonia", "fibrosis"]
+    seed = draw.compute_draw_seed("0x99887766", "fallback-test", 1)
+
+    # 1. Zero healthy (all-zero) studies in DataHive -> all labels still eligible using other diseases as negatives.
+    idx = 0
+    no_normals: list[dict[str, Any]] = []
+    for lbl in labels:
+        for _ in range(25):
+            no_normals.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(10):
+        no_normals.append(_make_listing_entry(idx, ("tb", "fibrosis")))
+        idx += 1
+    sel_no_norm = draw.select_round_studies(
+        no_normals, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_no_norm.candidates) == 100
+    assert set(sel_no_norm.eligible_labels) == set(labels)
+
+    # 2. Zero multi-label studies in DataHive -> cleanly degrades to uniform single-label + normals.
+    idx = 0
+    no_multi: list[dict[str, Any]] = []
+    for lbl in labels:
+        for _ in range(25):
+            no_multi.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(50):
+        no_multi.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_no_multi = draw.select_round_studies(
+        no_multi, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_no_multi.candidates) == 100
+    assert set(sel_no_multi.eligible_labels) == set(labels)
+    assert sum(1 for c in sel_no_multi.candidates if _study_cardinality(c) == 0) >= 15
+
+    # 3. Zero single-label studies for silicosis (always co-occurs with tb) -> still eligible via Phase 1c fallback.
+    idx = 0
+    no_single_silicosis: list[dict[str, Any]] = []
+    for lbl in ("tb", "pneumonia", "fibrosis"):
+        for _ in range(25):
+            no_single_silicosis.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(20):
+        no_single_silicosis.append(_make_listing_entry(idx, ("tb", "silicosis")))
+        idx += 1
+    for _ in range(40):
+        no_single_silicosis.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_no_single = draw.select_round_studies(
+        no_single_silicosis, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert set(sel_no_single.eligible_labels) == set(labels)
+    assert sel_no_single.label_counts["silicosis"]["pos"] >= 15
+
+    # 3b. Zero single-label studies in the ENTIRE pool (every diseased study is multi-label) -> all labels eligible.
+    idx = 0
+    all_multi_pool: list[dict[str, Any]] = []
+    for pair in (("tb", "silicosis"), ("pneumonia", "fibrosis"), ("tb", "pneumonia"), ("silicosis", "fibrosis")):
+        for _ in range(15):
+            all_multi_pool.append(_make_listing_entry(idx, pair))
+            idx += 1
+    for _ in range(40):
+        all_multi_pool.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_all_multi = draw.select_round_studies(
+        all_multi_pool, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_all_multi.candidates) == 100
+    assert set(sel_all_multi.eligible_labels) == set(labels)
+    assert sum(1 for c in sel_all_multi.candidates if _study_cardinality(c) == 0) >= 15
+
+    # 4. Scarce rare label (< min_positives total in pool) -> does not create phantom deficit for other labels.
+    idx = 0
+    scarce_pool: list[dict[str, Any]] = []
+    for _ in range(4):  # only 4 silicosis studies exist (< 15)
+        scarce_pool.append(_make_listing_entry(idx, ("silicosis",)))
+        idx += 1
+    for lbl in ("tb", "pneumonia", "fibrosis"):
+        for _ in range(25):
+            scarce_pool.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(10):
+        scarce_pool.append(_make_listing_entry(idx, ("tb", "pneumonia", "fibrosis")))
+        idx += 1
+    for _ in range(40):
+        scarce_pool.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_scarce = draw.select_round_studies(
+        scarce_pool, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert set(sel_scarce.eligible_labels) == {"tb", "pneumonia", "fibrosis"}
+    assert sel_scarce.skipped_labels == ("silicosis",)
+    assert sel_scarce.label_counts["silicosis"]["pos"] == 4
+
+    # 5. Strictly infeasible tight manifest with 0 multi-label studies (10 * 15 > 100)
+    #    maximizes eligible labels (floor(100 / 15) = 6) rather than spreading slots thin.
+    ten_labels = [f"c{i}" for i in range(10)]
+    idx = 0
+    infeasible_pool: list[dict[str, Any]] = []
+    for lbl in ten_labels:
+        for _ in range(20):
+            infeasible_pool.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    sel_infeasible = draw.select_round_studies(
+        infeasible_pool, manifest_labels=ten_labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_infeasible.candidates) == 100
+    assert len(sel_infeasible.eligible_labels) == 6
+
+    # 6. Share validation rejects out-of-range or overlapping shares.
+    with pytest.raises(ValueError, match="multi_label_share"):
+        draw.select_round_studies(no_multi, manifest_labels=labels, draw_seed=seed, sample_size=10, min_positives=2, min_negatives=2, multi_label_share=-0.1)
+    with pytest.raises(ValueError, match="multi_label_share \\+ single_label_share"):
+        draw.select_round_studies(no_multi, manifest_labels=labels, draw_seed=seed, sample_size=10, min_positives=2, min_negatives=2, multi_label_share=0.6, single_label_share=0.5)
+
+
 def test_decode_strip_uint16_rejects_decompression_bomb(monkeypatch):
     arr = np.full((32, 32), 100, dtype=np.uint16)
     raw_png = _make_16bit_png(arr)
