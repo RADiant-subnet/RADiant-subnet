@@ -720,6 +720,116 @@ def test_balanced_draw_fallbacks_when_subpopulations_missing():
         draw.select_round_studies(no_multi, manifest_labels=labels, draw_seed=seed, sample_size=10, min_positives=2, min_negatives=2, multi_label_share=0.6, single_label_share=0.5)
 
 
+def test_balanced_draw_preserves_negative_quotas_in_tight_draws():
+    # Exact regression: filename-ordered {a}, {a,b}, {}, {b} with seed="0", sample_size=2, min_pos=min_neg=1.
+    labels = ["a", "b"]
+    listing = [
+        _make_listing_entry(0, ("a",)),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ()),
+        _make_listing_entry(3, ("b",)),
+    ]
+    for seed_hex in ("0", "1", "2", "3", "4", "5", "6", "7"):
+        sel = draw.select_round_studies(
+            listing, manifest_labels=labels, draw_seed=seed_hex, sample_size=2, min_positives=1, min_negatives=1
+        )
+        assert len(sel.candidates) == 2
+        assert set(sel.eligible_labels) == {"a", "b"}
+        assert sel.skipped_labels == ()
+
+    # Even without {b}, negative-quota deficit triggers packing {a,b} + {} so both labels stay eligible.
+    listing_no_b = [
+        _make_listing_entry(0, ("a",)),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ()),
+    ]
+    for seed_hex in ("0", "1", "2", "3"):
+        sel2 = draw.select_round_studies(
+            listing_no_b, manifest_labels=labels, draw_seed=seed_hex, sample_size=2, min_positives=1, min_negatives=1
+        )
+        assert len(sel2.candidates) == 2
+        assert set(sel2.eligible_labels) == {"a", "b"}
+        assert sel2.skipped_labels == ()
+
+
+def test_balanced_draw_isolated_target_takes_precedence_over_soft_normal_reserve():
+    # Two labels, sample_size=16, min_positives=10, min_negatives=5 (default shares 0.20 / 0.50 / 0.15):
+    # single_target=5 takes precedence over the 2-study soft normal reserve, yielding
+    # 5 AB + 5 A-only + 5 B-only + 1 normal instead of 6 AB + 4 A-only + 4 B-only + 2 normal.
+    labels = ["a", "b"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    for _ in range(10):
+        listing.append(_make_listing_entry(idx, ("a", "b")))
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(10):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=16, min_positives=10, min_negatives=5
+    )
+    assert len(sel.candidates) == 16
+    assert set(sel.eligible_labels) == {"a", "b"}
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        assert single_pos == 5
+    assert sum(1 for c in sel.candidates if _study_cardinality(c) == 0) == 1
+
+
+def test_balanced_draw_infeasible_multilabel_preserves_sequential_completion():
+    # Exact regression: 3 AB + 3 CD, sample_size=4, min_positives=3, min_negatives=1.
+    # All 4 labels cannot fit (max 8 label hits < 12 needed); sequential completion makes 2 eligible instead of 0.
+    labels = ["a", "b", "c", "d"]
+    listing = [
+        _make_listing_entry(0, ("a", "b")),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ("a", "b")),
+        _make_listing_entry(3, ("c", "d")),
+        _make_listing_entry(4, ("c", "d")),
+        _make_listing_entry(5, ("c", "d")),
+    ]
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=4, min_positives=3, min_negatives=1
+    )
+    assert len(sel.candidates) == 4
+    assert len(sel.eligible_labels) == 2
+
+
+def test_balanced_draw_preserves_isolated_floor_after_incidental_cooccurrence():
+    # Exact regression: hub label 'a' reaches 15 positives incidentally during Phase 1a-ii
+    # via 3 pairs with each of b..f; Phase 1b must still grant 'a' its 7 isolated singles when slots allow.
+    labels = ["a", "b", "c", "d", "e", "f"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    for lbl in labels:
+        for _ in range(30):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for partner in labels[1:]:
+        for _ in range(10):
+            listing.append(_make_listing_entry(idx, ("a", partner)))
+            idx += 1
+    for _ in range(1000):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=150, min_positives=15, min_negatives=20
+    )
+    assert len(sel.candidates) == 150
+    assert set(sel.eligible_labels) == set(labels)
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        multi_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) >= 2)
+        assert single_pos >= 7, f"{lbl} got only {single_pos} single-label positives"
+        assert multi_pos >= 3, f"{lbl} got only {multi_pos} multi-label positives"
+
+
 def test_decode_strip_uint16_rejects_decompression_bomb(monkeypatch):
     arr = np.full((32, 32), 100, dtype=np.uint16)
     raw_png = _make_16bit_png(arr)
