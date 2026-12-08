@@ -207,8 +207,8 @@ def validate_harness(value: Any) -> dict[str, Any]:
 
 
 ROUND_DEFAULTS = {
-    "round_size": 5,
-    "round_max_size": 10,
+    "round_size": 10,
+    "round_max_size": 15,
     "round_max_wait_s": 129_600,
     "round_sample_size": 100,
     "min_positives_per_label": 15,

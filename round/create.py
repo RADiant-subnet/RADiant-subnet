@@ -229,7 +229,7 @@ def trigger_round(
         return None
 
     rounds_cfg = (camp["manifest"] or {}).get("rounds") or {}
-    trigger_size = int(rounds_cfg.get("round_size", 5))
+    trigger_size = int(rounds_cfg.get("round_size", 10))
     max_size = max(trigger_size, int(rounds_cfg.get("round_max_size", trigger_size)))
     max_wait_s = int(rounds_cfg.get("round_max_wait_s", 129_600))
 

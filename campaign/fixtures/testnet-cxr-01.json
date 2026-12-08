@@ -22,8 +22,8 @@
   },
   "harness": {"input_dtype": "uint16", "max_batch_size": 64, "prediction_decimals": 3},
   "rounds": {
-    "round_size": 5,
-    "round_max_size": 10,
+    "round_size": 10,
+    "round_max_size": 15,
     "round_max_wait_s": 129600,
     "round_sample_size": 100,
     "min_positives_per_label": 15,

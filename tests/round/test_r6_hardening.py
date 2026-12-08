@@ -1064,13 +1064,13 @@ def test_execute_round_scores_speed_by_total_sandbox_wall_not_host_eval_s(
 
 
 def test_trigger_round_min_trigger_max_cap_36h_wait_and_daily_cap() -> None:
-    """Default round policy: MAX_ROUNDS_PER_24H=1, launch at 5 queued or 36h wait, cap at 10 FIFO."""
+    """Default round policy: MAX_ROUNDS_PER_24H=1, launch at 10 queued or 36h wait, cap at 15 FIFO."""
     import config
     from campaign.models import ROUND_DEFAULTS
 
     assert config.Settings.from_env({}).max_rounds_per_24h == 1
-    assert ROUND_DEFAULTS["round_size"] == 5
-    assert ROUND_DEFAULTS["round_max_size"] == 10
+    assert ROUND_DEFAULTS["round_size"] == 10
+    assert ROUND_DEFAULTS["round_max_size"] == 15
     assert ROUND_DEFAULTS["round_max_wait_s"] == 129_600
 
     def _make_db(n_queued: int, *, round_cfg: dict[str, Any] | None = None) -> _FakeRoundDB:
@@ -1079,8 +1079,8 @@ def test_trigger_round_min_trigger_max_cap_36h_wait_and_daily_cap() -> None:
             round_cfg
             if round_cfg is not None
             else {
-                "round_size": 5,
-                "round_max_size": 10,
+                "round_size": 10,
+                "round_max_size": 15,
                 "round_max_wait_s": 129_600,
                 "round_sample_size": 4,
                 "min_positives_per_label": 1,
@@ -1095,50 +1095,50 @@ def test_trigger_round_min_trigger_max_cap_36h_wait_and_daily_cap() -> None:
             }
         return db
 
-    # 1. 4 queued (< 5) and earliest waited 35h59m (< 36h) -> waits.
-    db = _make_db(4)
+    # 1. 9 queued (< 10) and earliest waited 35h59m (< 36h) -> waits.
+    db = _make_db(9)
     t_before_36h = db.t0 + timedelta(minutes=1) + timedelta(hours=35, minutes=59)
     assert trigger_round(db, "cxr-01", max_rounds_per_24h=1, seed_block=200, seed_block_hash="0x" + "a" * 64, now=t_before_36h) is None
 
-    # 2. Once earliest has waited 36h -> launches with all 4 queued challengers.
+    # 2. Once earliest has waited 36h -> launches with all 9 queued challengers.
     t_at_36h = db.t0 + timedelta(minutes=1) + timedelta(hours=36)
     r_wait = trigger_round(db, "cxr-01", max_rounds_per_24h=1, seed_block=201, seed_block_hash="0x" + "b" * 64, now=t_at_36h)
     assert r_wait is not None
-    assert r_wait.challenger_submission_ids == (1, 2, 3, 4)
+    assert r_wait.challenger_submission_ids == tuple(range(1, 10))
 
-    # 3. Exactly 5 queued launches immediately even with <1m wait.
-    db5 = _make_db(5)
-    r5 = trigger_round(db5, "cxr-01", max_rounds_per_24h=1, seed_block=202, seed_block_hash="0x" + "c" * 64, now=db5.t0 + timedelta(minutes=6))
-    assert r5 is not None
-    assert r5.challenger_submission_ids == (1, 2, 3, 4, 5)
-
-    # 4. 8 queued (between trigger=5 and max=10) pulls all 8 into one round.
-    db8 = _make_db(8)
-    r8 = trigger_round(db8, "cxr-01", max_rounds_per_24h=1, seed_block=203, seed_block_hash="0x" + "d" * 64, now=db8.t0 + timedelta(minutes=10))
-    assert r8 is not None
-    assert r8.challenger_submission_ids == (1, 2, 3, 4, 5, 6, 7, 8)
-
-    # 5. 12 queued pulls earliest 10 FIFO, leaves 11 & 12 queued, and blocks a 2nd round for 24h.
-    db12 = _make_db(12)
-    t_start = db12.t0 + timedelta(minutes=15)
-    r10 = trigger_round(db12, "cxr-01", max_rounds_per_24h=1, seed_block=204, seed_block_hash="0x" + "e" * 64, now=t_start)
+    # 3. Exactly 10 queued launches immediately even with <1m wait.
+    db10 = _make_db(10)
+    r10 = trigger_round(db10, "cxr-01", max_rounds_per_24h=1, seed_block=202, seed_block_hash="0x" + "c" * 64, now=db10.t0 + timedelta(minutes=11))
     assert r10 is not None
     assert r10.challenger_submission_ids == tuple(range(1, 11))
-    assert db12.submissions[11]["state"] == "queued"
-    assert db12.submissions[12]["state"] == "queued"
+
+    # 4. 12 queued (between trigger=10 and max=15) pulls all 12 into one round.
+    db12 = _make_db(12)
+    r12 = trigger_round(db12, "cxr-01", max_rounds_per_24h=1, seed_block=203, seed_block_hash="0x" + "d" * 64, now=db12.t0 + timedelta(minutes=13))
+    assert r12 is not None
+    assert r12.challenger_submission_ids == tuple(range(1, 13))
+
+    # 5. 17 queued pulls earliest 15 FIFO, leaves 16 & 17 queued, and blocks a 2nd round for 24h.
+    db17 = _make_db(17)
+    t_start = db17.t0 + timedelta(minutes=20)
+    r15 = trigger_round(db17, "cxr-01", max_rounds_per_24h=1, seed_block=204, seed_block_hash="0x" + "e" * 64, now=t_start)
+    assert r15 is not None
+    assert r15.challenger_submission_ids == tuple(range(1, 16))
+    assert db17.submissions[16]["state"] == "queued"
+    assert db17.submissions[17]["state"] == "queued"
 
     # Mark round 1 completed; 23h later MAX_ROUNDS_PER_24H=1 still blocks a 2nd round.
-    db12.rounds[r10.round_id]["status"] = "completed"
-    assert trigger_round(db12, "cxr-01", max_rounds_per_24h=1, seed_block=205, seed_block_hash="0x" + "f" * 64, now=t_start + timedelta(hours=23)) is None
+    db17.rounds[r15.round_id]["status"] = "completed"
+    assert trigger_round(db17, "cxr-01", max_rounds_per_24h=1, seed_block=205, seed_block_hash="0x" + "f" * 64, now=t_start + timedelta(hours=23)) is None
 
-    # After 24h, the 24h cap has cleared, but only 2 challengers remain and submission 11 has only waited ~24h (< 36h).
-    assert trigger_round(db12, "cxr-01", max_rounds_per_24h=1, seed_block=206, seed_block_hash="0x" + "1" * 64, now=t_start + timedelta(hours=24, seconds=1)) is None
+    # After 24h, the 24h cap has cleared, but only 2 challengers remain and submission 16 has only waited ~24h (< 36h).
+    assert trigger_round(db17, "cxr-01", max_rounds_per_24h=1, seed_block=206, seed_block_hash="0x" + "1" * 64, now=t_start + timedelta(hours=24, seconds=1)) is None
 
-    # Once submission 11 reaches 36h of queue wait, the remaining 2 challengers trigger the next round.
-    t_sub11_36h = db12.submissions[11]["updated_at"] + timedelta(hours=36)
-    r_next = trigger_round(db12, "cxr-01", max_rounds_per_24h=1, seed_block=207, seed_block_hash="0x" + "2" * 64, now=t_sub11_36h)
+    # Once submission 16 reaches 36h of queue wait, the remaining 2 challengers trigger the next round.
+    t_sub16_36h = db17.submissions[16]["updated_at"] + timedelta(hours=36)
+    r_next = trigger_round(db17, "cxr-01", max_rounds_per_24h=1, seed_block=207, seed_block_hash="0x" + "2" * 64, now=t_sub16_36h)
     assert r_next is not None
-    assert r_next.challenger_submission_ids == (11, 12)
+    assert r_next.challenger_submission_ids == (16, 17)
 
     # 6. Legacy manifest without round_max_size falls back safely to round_size.
     db_legacy = _make_db(6, round_cfg={

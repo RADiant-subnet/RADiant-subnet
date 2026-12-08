@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 08 Dec 2026 (round_size=5 trigger, round_max_size=10 cap, round_max_wait_s=129600 / 36h).
+# Pinned on 08 Dec 2026 (round_size=10 trigger, round_max_size=15 cap, round_max_wait_s=129600 / 36h).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:834142de7a4fa3c67c9a153c9a0a007adb887512a1b6738a2712b58112ed0a3a"
+FIXTURE_HASH = "sha256:f6f492b3a17e88ae7b49b1a519a45a56aff067f3a01fb4a159250bcde26c97eb"
 
 
 def raw():
@@ -74,8 +74,8 @@ def test_operational_fields_stay_outside_the_hash():
     (("limits", "model_load_timeout_s"), 60),
     (("hardware", "allowed_gpus"), ["L4"]),
     (("scoring_rule", "weights"), {"quality": 0.8, "speed": 0.1, "cost": 0.1}),
-    (("rounds", "round_size"), 6),
-    (("rounds", "round_max_size"), 12),
+    (("rounds", "round_size"), 12),
+    (("rounds", "round_max_size"), 20),
     (("rounds", "round_max_wait_s"), 21600),
     (("solution", "sdk_version"), "1.1.0"),
     (("emission_rule", "decay_blocks"), 100),
@@ -109,8 +109,8 @@ def test_every_pinned_term_moves_the_hash(path, value):
     (lambda r: r["limits"].update(model_load_timeout_s=0), "model_load_timeout_s"),
     (lambda r: r["limits"].update(model_load_timeout_s=True), "integer"),
     (lambda r: r["rounds"].update(round_sample_size=30), "exceeds"),
-    (lambda r: r["rounds"].update(round_max_size=4), "round_max_size"),
-    (lambda r: r["rounds"].update(round_size=12), "round_max_size"),
+    (lambda r: r["rounds"].update(round_max_size=9), "round_max_size"),
+    (lambda r: r["rounds"].update(round_size=16), "round_max_size"),
     (lambda r: r["emission_rule"].update(floor_weight=0.5), "floor_weight"),
     (lambda r: r["harness"].update(input_dtype="float32"), "uint16"),
     (lambda r: r.pop("submission_fee"), "submission_fee"),

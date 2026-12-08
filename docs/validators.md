@@ -118,6 +118,21 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 .venv/bin/python -m data.usage_audit --hours 25
 ```
 
+### Round Cadence & DataHive Budget
+
+Round scheduling separates the validator-wide DataHive budget cap (environment variable) from per-campaign batching rules (pinned in each campaign's `manifest.rounds`):
+
+| Setting | Where | Default | Behavior |
+| :--- | :--- | :---: | :--- |
+| `MAX_ROUNDS_PER_24H` | `round-worker.env` | `1` | Global rolling 24-hour cap across **all** open campaigns. Void rounds still count against the window to prevent retry loops from burning DataHive quota. |
+| `rounds.round_size` | Campaign manifest | `10` | Minimum queued challengers needed to launch a round immediately when 24h budget is available. |
+| `rounds.round_max_size` | Campaign manifest | `15` | Maximum challengers pulled into a single round (FIFO by `commit_block ASC, id ASC`), plus the current leader if seated. Must be `>= round_size`. |
+| `rounds.round_max_wait_s` | Campaign manifest | `129600` (36 h) | Maximum time the earliest queued challenger waits before launching a smaller round (`1` to `round_size - 1` challengers) once 24h budget is open. |
+| `rounds.round_sample_size` | Campaign manifest | `100` | Fresh DataHive studies fetched per round (shared across the leader and all challengers in that round). |
+
+- **Multi-campaign fairness:** `radiant-round-worker` scans open campaigns ordered by least-recently-started round first (`NULLS FIRST`) so a tight `MAX_ROUNDS_PER_24H=1` cap cannot starve other open campaigns, and skips chain RPC polling while the 24h cap is exhausted.
+- **Scaling throughput without raising DataHive spend:** because every contender in a round shares one 100-study DataHive draw, raise `round_max_size` on new campaigns rather than raising `MAX_ROUNDS_PER_24H` to absorb higher submission volume at flat DataHive API cost.
+
 ### Data Isolation Guarantees
 
 - `DATAHIVE_API_KEY` lives exclusively in `/etc/radiant/round-worker.env` on the validator host (static egress IP whitelisted with DataHive).
