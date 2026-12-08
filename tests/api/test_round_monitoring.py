@@ -196,6 +196,13 @@ class _FakeApiConn:
             return _Cursor([self.round_row])
         if "FROM rounds WHERE campaign_id = %s ORDER BY round_ordinal DESC LIMIT 1" in q:
             return _Cursor([self.round_row])
+        if "FROM rounds WHERE campaign_id = %s AND round_ordinal = %s" in q:
+            hit = (
+                [self.round_row]
+                if params[0] == "testnet-cxr-01" and params[1] == self.round_row["round_ordinal"]
+                else []
+            )
+            return _Cursor(hit)
         if "FROM rounds WHERE id = %s" in q:
             return _Cursor([self.round_row] if params[0] == 12 else [])
         if "WHERE re.round_id = ANY(%s)" in q:
@@ -235,6 +242,11 @@ class _FakeApiConn:
             lim = int(params[idx])
             off = int(params[idx + 1]) if len(params) > idx + 1 else 0
             return _Cursor(rows[off:off + lim])
+        if "FROM submissions WHERE campaign_id = %s AND sha256 = %s" in q:
+            return _Cursor([
+                r for r in self.submissions
+                if r["campaign_id"] == params[0] and r["sha256"] == params[1]
+            ])
         if "FROM submissions WHERE sha256 = %s" in q:
             return _Cursor([r for r in self.submissions if r["sha256"] == params[0]])
         if "FROM round_entries re JOIN rounds rd ON rd.id = re.round_id WHERE re.submission_id = %s" in q:
@@ -282,11 +294,15 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     assert len(sp_body["points"][0]["entries"]) == 2
     assert client.get("/v1/campaigns/missing/score-progress").status_code == 404
 
-    # 2. Latest round & /v1/rounds/{id} — zero predictions_json or raw tokens
+    # 2. Latest round, ordinal-addressed round, & /v1/rounds/{id} — zero predictions_json or raw tokens
     r_lat = client.get("/v1/campaigns/testnet-cxr-01/rounds/latest")
     assert r_lat.status_code == 200
     detail = r_lat.json()
     assert detail == client.get("/v1/rounds/12").json()
+    assert detail == client.get("/v1/campaigns/testnet-cxr-01/rounds/3").json()
+    assert client.get("/v1/campaigns/testnet-cxr-01/rounds/99").status_code == 404
+    assert client.get("/v1/campaigns/testnet-cxr-01/rounds/0").status_code == 404
+    assert client.get("/v1/campaigns/missing/rounds/3").status_code == 404
     assert len(detail["entries"]) == 2
     assert detail["entries"][0]["final_score"] == 0.8812
     for entry in detail["entries"]:
@@ -349,6 +365,16 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     assert rev_body["revealed"] is True
     assert rev_body["revealed_at"] is not None
     assert rev_body["pin_repo"] == "radiant-bittensor/rad-testnet-cxr-01-hk-s43"
+
+    # 5b. Campaign-scoped submission detail
+    r_csub = client.get(f"/v1/campaigns/testnet-cxr-01/submissions/sha256:{'a' * 64}")
+    assert r_csub.status_code == 200
+    assert r_csub.json()["campaign_id"] == "testnet-cxr-01"
+    assert r_csub.json()["submission"] == sub_body
+    assert r_csub.json()["rejections"] == []
+    assert client.get("/v1/campaigns/testnet-cxr-01/submissions/bad-hash").status_code == 400
+    assert client.get(f"/v1/campaigns/missing/submissions/sha256:{'a' * 64}").status_code == 404
+    assert client.get(f"/v1/campaigns/testnet-cxr-01/submissions/sha256:{'f' * 64}").status_code == 404
 
     # 6. Terminal formatters & `radiant-sdk rounds` CLI
     list_txt = format_rounds_list(list_body)

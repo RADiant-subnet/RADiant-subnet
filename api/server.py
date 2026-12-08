@@ -276,6 +276,74 @@ def upload_solution(body: UploadRequest, response: Response) -> dict[str, Any]:
             "required_headers": p.required_headers, "already_uploaded": p.already_uploaded}
 
 
+def _submission_detail_payload(conn, r: dict[str, Any]) -> dict[str, Any]:
+    """Serialize one submission row with its gate events and round scorecards."""
+    entries = conn.execute(
+        """
+        SELECT re.id AS entry_id, re.round_id, rd.round_ordinal, rd.status AS round_status,
+               re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+               re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
+               re.quality_score, re.speed_score, re.cost_score, re.final_score,
+               re.per_label_metrics, re.failed_items, rd.settled_at
+        FROM round_entries re
+        JOIN rounds rd ON rd.id = re.round_id
+        WHERE re.submission_id = %s
+        ORDER BY rd.round_ordinal DESC, re.id DESC
+        """,
+        (r["id"],),
+    ).fetchall()
+    revealed = r.get("revealed_at") is not None
+    camp = store.get_campaign(conn, r["campaign_id"])
+    scoring_rule = (camp or {}).get("manifest", {}).get("scoring_rule")
+    return {
+        "submission_id": r["id"],
+        "campaign_id": r["campaign_id"],
+        "hotkey": r["hotkey"],
+        "code_sha256": r.get("code_sha256"),
+        "gpu": r.get("gpu"),
+        "size_bytes": int(r["size_bytes"]) if r.get("size_bytes") is not None else None,
+        "state": r["state"],
+        "commit_block": r["commit_block"],
+        "reason_code": r.get("reason_code"),
+        "reason_detail": r.get("reason_detail"),
+        "pin_repo": r.get("pin_repo") if revealed else None,
+        "pin_revision": r.get("pin_revision") if revealed else None,
+        "pin_public": bool(r.get("pin_public")) if revealed else False,
+        "revealed": revealed,
+        "revealed_at": r["revealed_at"].isoformat() if revealed else None,
+        "payment": None if r["payment_block"] is None else f"{r['payment_block']}-{r['payment_tx']}",
+        "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+        "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+        "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])],
+        "round_entries": [
+            {
+                "entry_id": int(e["entry_id"]),
+                "round_id": int(e["round_id"]),
+                "round_ordinal": int(e["round_ordinal"]),
+                "round_status": e["round_status"],
+                "role": e["role"],
+                "status": e["status"],
+                "reason_code": e["reason_code"],
+                "gpu_requested": e["gpu_requested"],
+                "gpu_observed": e["gpu_observed"],
+                "host_load_s": e["host_load_s"],
+                "host_eval_s": e["host_eval_s"],
+                "sandbox_wall_s": e["sandbox_wall_s"],
+                "cost_usd": e["cost_usd"],
+                "quality_score": e["quality_score"],
+                "quality_breakdown": _quality_breakdown(e["per_label_metrics"] or {}, scoring_rule),
+                "speed_score": e["speed_score"],
+                "cost_score": e["cost_score"],
+                "final_score": e["final_score"],
+                "per_label_metrics": e["per_label_metrics"] or {},
+                "failed_items": int(e["failed_items"] or 0),
+                "settled_at": e["settled_at"].isoformat() if e["settled_at"] else None,
+            }
+            for e in entries
+        ],
+    }
+
+
 @app.get("/v1/submissions/{sha256}")
 def submission(sha256: str, response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -291,78 +359,50 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
             """,
             (sha256,),
         ).fetchall()
-        out = []
-        for r in subs:
-            entries = conn.execute(
-                """
-                SELECT re.id AS entry_id, re.round_id, rd.round_ordinal, rd.status AS round_status,
-                       re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
-                       re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
-                       re.quality_score, re.speed_score, re.cost_score, re.final_score,
-                       re.per_label_metrics, re.failed_items, rd.settled_at
-                FROM round_entries re
-                JOIN rounds rd ON rd.id = re.round_id
-                WHERE re.submission_id = %s
-                ORDER BY rd.round_ordinal DESC, re.id DESC
-                """,
-                (r["id"],),
-            ).fetchall()
-            revealed = r.get("revealed_at") is not None
-            camp = store.get_campaign(conn, r["campaign_id"])
-            scoring_rule = (camp or {}).get("manifest", {}).get("scoring_rule")
-            out.append({
-                "submission_id": r["id"],
-                "campaign_id": r["campaign_id"],
-                "hotkey": r["hotkey"],
-                "code_sha256": r.get("code_sha256"),
-                "gpu": r.get("gpu"),
-                "size_bytes": int(r["size_bytes"]) if r.get("size_bytes") is not None else None,
-                "state": r["state"],
-                "commit_block": r["commit_block"],
-                "reason_code": r.get("reason_code"),
-                "reason_detail": r.get("reason_detail"),
-                "pin_repo": r.get("pin_repo") if revealed else None,
-                "pin_revision": r.get("pin_revision") if revealed else None,
-                "pin_public": bool(r.get("pin_public")) if revealed else False,
-                "revealed": revealed,
-                "revealed_at": r["revealed_at"].isoformat() if revealed else None,
-                "payment": None if r["payment_block"] is None else f"{r['payment_block']}-{r['payment_tx']}",
-                "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
-                "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
-                "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])],
-                "round_entries": [
-                    {
-                        "entry_id": int(e["entry_id"]),
-                        "round_id": int(e["round_id"]),
-                        "round_ordinal": int(e["round_ordinal"]),
-                        "round_status": e["round_status"],
-                        "role": e["role"],
-                        "status": e["status"],
-                        "reason_code": e["reason_code"],
-                        "gpu_requested": e["gpu_requested"],
-                        "gpu_observed": e["gpu_observed"],
-                        "host_load_s": e["host_load_s"],
-                        "host_eval_s": e["host_eval_s"],
-                        "sandbox_wall_s": e["sandbox_wall_s"],
-                        "cost_usd": e["cost_usd"],
-                        "quality_score": e["quality_score"],
-                        "quality_breakdown": _quality_breakdown(e["per_label_metrics"] or {}, scoring_rule),
-                        "speed_score": e["speed_score"],
-                        "cost_score": e["cost_score"],
-                        "final_score": e["final_score"],
-                        "per_label_metrics": e["per_label_metrics"] or {},
-                        "failed_items": int(e["failed_items"] or 0),
-                        "settled_at": e["settled_at"].isoformat() if e["settled_at"] else None,
-                    }
-                    for e in entries
-                ],
-            })
+        out = [_submission_detail_payload(conn, r) for r in subs]
         rejected = [{"hotkey": r["hotkey"], "commit_block": r["commit_block"], "campaign_id": r["campaign_id"],
                      "reason": r["reason"], "last_seen": r["last_seen"].isoformat()}
                     for r in store.rejections_for(conn, sha256)]
     if not out and not rejected:
         raise HTTPException(404, "not seen on chain yet")
     return {"sha256": sha256, "submissions": out, "rejections": rejected}
+
+
+@app.get("/v1/campaigns/{campaign_id}/submissions/{sha256}")
+def campaign_submission_detail(campaign_id: str, sha256: str, response: Response) -> dict[str, Any]:
+    """Campaign-scoped submission detail (single submission + campaign intake rejections)."""
+    response.headers["Cache-Control"] = "no-store"
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", sha256):
+        raise HTTPException(400, "expected sha256:<64 hex>")
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        row = conn.execute(
+            """
+            SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
+                   commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
+                   gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
+            FROM submissions
+            WHERE campaign_id = %s AND sha256 = %s
+            ORDER BY id DESC LIMIT 1
+            """,
+            (campaign_id, sha256),
+        ).fetchone()
+        sub_payload = _submission_detail_payload(conn, row) if row is not None else None
+        rejected = [
+            {"hotkey": r["hotkey"], "commit_block": r["commit_block"], "campaign_id": r["campaign_id"],
+             "reason": r["reason"], "last_seen": r["last_seen"].isoformat()}
+            for r in store.rejections_for(conn, sha256)
+            if r["campaign_id"] in (None, campaign_id)
+        ]
+    if sub_payload is None and not rejected:
+        raise HTTPException(404, "no such submission in campaign")
+    return {
+        "campaign_id": campaign_id,
+        "sha256": sha256,
+        "submission": sub_payload,
+        "rejections": rejected,
+    }
 
 
 @app.get("/v1/submissions/{sha256}/logs")
@@ -827,6 +867,30 @@ def campaign_latest_round(campaign_id: str, response: Response) -> dict[str, Any
         ).fetchone()
         if r_row is None:
             raise HTTPException(404, "no rounds yet for this campaign")
+        return _round_detail_payload(conn, r_row)
+
+
+@app.get("/v1/campaigns/{campaign_id}/rounds/{round_ordinal}")
+def campaign_round_by_ordinal(campaign_id: str, round_ordinal: int, response: Response) -> dict[str, Any]:
+    """Full scorecard for one campaign round addressed directly by its 1-based ordinal."""
+    response.headers["Cache-Control"] = "no-store"
+    if round_ordinal < 1:
+        raise HTTPException(404, "no such round")
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        r_row = conn.execute(
+            """
+            SELECT id, campaign_id, round_ordinal, status, void_reason, seed_block,
+                   leader_submission_id, winner_submission_id, leader_quality, overtaken,
+                   eligible_labels, skipped_labels, started_at, heartbeat_at, settled_at
+            FROM rounds
+            WHERE campaign_id = %s AND round_ordinal = %s
+            """,
+            (campaign_id, round_ordinal),
+        ).fetchone()
+        if r_row is None:
+            raise HTTPException(404, "no such round")
         return _round_detail_payload(conn, r_row)
 
 

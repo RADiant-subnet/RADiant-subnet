@@ -55,12 +55,14 @@ FastAPI validation errors (e.g. invalid query/body schema) return HTTP `422 Unpr
 | **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader` | Public | `no-store` | Current crown holder (or `null`) |
 | **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader-history` | Public | `no-store` | Chronological crown timeline |
 | **Campaigns** | `GET /v1/campaigns/{campaign_id}/score-progress` | Public | `no-store` | Per-round leader & entry score series for dashboard charts |
-| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions` | Public | `no-store` | Filterable list of campaign submissions |
-| **Submissions** | `GET /v1/submissions/{sha256}` | Public | `no-store` | Full submission status, gate timeline, round scores & intake rejections |
+| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions` | Public | `no-store` | Filterable, paginated list of campaign submissions |
+| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions/{sha256}` | Public | `no-store` | Campaign-scoped submission status, gate timeline, round scores & rejections |
+| **Submissions** | `GET /v1/submissions/{sha256}` | Public | `no-store` | Global submission lookup across campaigns by hash |
 | **Submissions** | `GET /v1/submissions/{sha256}/logs` | Public | `no-store` | Build & qualification logs only (never round output) |
 | **Reveal** | `GET /v1/campaigns/{campaign_id}/submissions/{sha256}/solution` | Public | `no-store` | Reveal status, presigned download URL, or `?raw=1` verified zip stream |
-| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds` | Public | `no-store` | Round history + queued challenger progress |
+| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds` | Public | `no-store` | Paginated round history + queued challenger progress |
 | **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/latest` | Public | `no-store` | Full scorecard for campaign's latest round |
+| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}` | Public | `no-store` | Full scorecard for a campaign round by 1-based ordinal |
 | **Rounds** | `GET /v1/rounds/{round_id}` | Public | `no-store` | Full scorecard for any round by ID |
 | **Rounds** | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Public | `no-store` | Detailed single-entry report + two-factor quality breakdown |
 | **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` | Settled per-item opaque IDs, true labels, 3-decimal predictions & scoring rule |
@@ -221,6 +223,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
     "fast_reveal_quality_threshold": 0.7,
     "fast_reveal_delay_s": 21600
   },
+  "opened_at_block": 8500000,
   "created_at": "2026-12-01T00:00:00+00:00",
   "updated_at": "2026-12-01T00:00:00+00:00"
 }
@@ -475,6 +478,23 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
 
 ---
 
+#### `GET /v1/campaigns/{campaign_id}/submissions/{sha256}`
+Campaign-scoped variant of `GET /v1/submissions/{sha256}` (recommended for frontend `/dashboard/campaigns/{id}/submissions/{sha256}` pages). Returns a single `submission` object (or `null` when only intake `rejections` exist) scoped to `{campaign_id}`.
+
+- **200 OK**
+```json
+{
+  "campaign_id": "testnet-cxr-01",
+  "sha256": "sha256:aaaa...",
+  "submission": { "...same schema as submissions[0] above..." : "..." },
+  "rejections": []
+}
+```
+- **400 Bad Request:** Malformed `sha256`.
+- **404 Not Found:** Unknown campaign, or hash has neither a submission nor an intake rejection in this campaign.
+
+---
+
 #### `GET /v1/submissions/{sha256}/logs`
 Returns the Modal image **build** log and **qualification** sandbox log. Neither sandbox ever mounts evaluation data; round sandbox stdout/stderr is **never** stored here or exposed to miners.
 
@@ -577,8 +597,9 @@ Lists rounds for a campaign (newest first) along with live queue progress toward
 ---
 
 #### `GET /v1/campaigns/{campaign_id}/rounds/latest`
+#### `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}`
 #### `GET /v1/rounds/{round_id}`
-Full scorecard for the campaign's latest round or a specific round ID. Entries are sorted by `final_score DESC NULLS LAST, role ASC, id ASC`. Never includes `predictions_json`.
+Full scorecard for the campaign's latest round, a campaign round addressed by 1-based `round_ordinal`, or a specific `round_id`. Entries are sorted by `final_score DESC NULLS LAST, role ASC, id ASC`. Never includes `predictions_json`.
 
 - **200 OK**
 ```json
@@ -745,6 +766,7 @@ Latest on-chain weight vector computed by the owner validator, including per-cam
     {
       "campaign_id": "testnet-cxr-01",
       "status": "active",
+      "leader_history_id": 9,
       "submission_id": 42,
       "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
       "uid": 7,
@@ -852,8 +874,109 @@ export interface Campaign {
   submission_fee: { amount_tao: string; recipient: string };
   submission_fee_history: FeeEntry[];
   visibility: VisibilityPolicy;
+  opened_at_block: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface CampaignLeaderResponse {
+  campaign_id: string;
+  leader: {
+    submission_id: number;
+    hotkey: string;
+    round_id: number | null;
+    event: "seeded" | "overtaken" | "defended" | "vacated";
+    won_at_block: number;
+    is_seed_leader: boolean;
+    score: number | null;
+    quality: number | null;
+    sha256: string | null;
+    code_sha256: string | null;
+    revealed: boolean;
+    revealed_at: string | null;
+    pin_repo: string | null;
+    pin_revision: string | null;
+    pin_public: boolean;
+  } | null;
+}
+
+export interface LeaderHistoryResponse {
+  campaign_id: string;
+  has_more: boolean;
+  next_before_id: number | null;
+  history: Array<{
+    id: number;
+    round_id: number | null;
+    round_ordinal: number | null;
+    submission_id: number | null;
+    sha256: string | null;
+    hotkey: string | null;
+    event: "seeded" | "overtaken" | "defended" | "vacated";
+    won_at_block: number;
+    is_seed_leader: boolean;
+    score: number | null;
+    quality: number | null;
+    created_at: string;
+  }>;
+}
+
+export interface ScoreProgressSeries {
+  campaign_id: string;
+  points: Array<{
+    round_id: number;
+    round_ordinal: number;
+    status: "running" | "completed" | "void";
+    overtaken: boolean;
+    leader_submission_id: number | null;
+    winner_submission_id: number | null;
+    leader_score: number | null;
+    leader_quality: number | null;
+    settled_at: string | null;
+    entries: Array<{
+      entry_id: number;
+      submission_id: number;
+      hotkey: string;
+      role: "leader" | "challenger";
+      status: "pending" | "running" | "scored" | "failed" | "infra_failed";
+      final_score: number | null;
+      quality_score: number | null;
+    }>;
+  }>;
+}
+
+export interface SubmissionsPage {
+  campaign_id: string;
+  total: number;
+  limit: number;
+  offset: number;
+  submissions: Array<{
+    submission_id: number;
+    hotkey: string;
+    sha256: string;
+    code_sha256: string;
+    state: string;
+    gpu: string | null;
+    commit_block: number;
+    reason_code: string | null;
+    revealed: boolean;
+    latest_round_id: number | null;
+    latest_score: number | null;
+    latest_quality: number | null;
+    created_at: string;
+    updated_at: string;
+  }>;
+}
+
+export interface RoundsPage {
+  campaign_id: string;
+  total: number;
+  limit: number;
+  offset: number;
+  round_size: number;
+  round_max_size: number;
+  round_max_wait_s: number;
+  queued_challengers: number;
+  rounds: RoundSummary[];
 }
 
 export interface QualityBreakdown {
@@ -982,6 +1105,7 @@ export interface WeightSet {
   breakdown: Array<{
     campaign_id: string;
     status: "active" | "vacant" | "burned_seed_leader" | "burned_disqualified" | "burned_deregistered";
+    leader_history_id?: number | null;
     submission_id?: number;
     hotkey?: string;
     uid?: number;
@@ -1034,11 +1158,11 @@ export interface WeightSet {
 | :--- | :--- | :--- |
 | **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 292 vs `finney`), required SDK version, validator health indicator |
 | **Campaigns Directory (`/`)** | `GET /v1/campaigns`, `GET /v1/weights` | Open/closed campaign cards, current emission share per campaign, fee in TAO/testTAO, labels & allowed GPUs |
-| **Campaign Overview (`/campaigns/:id`)** | `GET /v1/campaigns/:id`, `GET /v1/campaigns/:id/leader`, `GET /v1/campaigns/:id/rounds`, `GET /v1/campaigns/:id/leader-history` | Current crown holder + emission decay countdown, queue progress (`queued_challengers / round_size`, `round_max_size`, `round_max_wait_s`), crown history chart, manifest terms & scoring curve explainer |
+| **Campaign Overview (`/campaigns/:id`)** | `GET /v1/campaigns/:id`, `GET /v1/campaigns/:id/leader`, `GET /v1/campaigns/:id/rounds`, `GET /v1/campaigns/:id/leader-history`, `GET /v1/campaigns/:id/score-progress` | Current crown holder + emission decay countdown, queue progress (`queued_challengers / round_size`, `round_max_size`, `round_max_wait_s`), score progress & crown history chart, manifest terms & scoring curve explainer |
 | **Miner Dashboard (`/miners/:hotkey`)** | `GET /v1/campaigns/:id/submissions?hotkey=...` | All submissions for a hotkey across states, latest round score/quality, quick links to logs & reveal status |
-| **Submission Inspector (`/submissions/:sha256`)** | `GET /v1/submissions/:sha256`, `GET /v1/submissions/:sha256/logs`, `GET /v1/campaigns/:id/submissions/:sha256/solution` | Gate-by-gate timeline (`events[]`), build & qualification log viewer, intake rejections, per-round scorecards, reveal countdown or one-click ZIP download + HF weights link + `radiant-sdk prepare --from` copy box |
-| **Round Scorecard (`/rounds/:roundId`)** | `GET /v1/rounds/:roundId`, `GET /v1/rounds/:roundId/entries/:entryId/report` | Ranked contender table (leader vs challengers), quality breakdown (80% AUROC + 20% chance-adjusted F2-beta), per-label metric grid, observed GPU, `sandbox_wall_s`, and `cost_usd` |
-| **Round Audit Explorer (`/rounds/:roundId/audit`)** | `GET /v1/rounds/:roundId/evidence` | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
+| **Submission Inspector (`/campaigns/:id/submissions/:sha256`)** | `GET /v1/campaigns/:id/submissions/:sha256`, `GET /v1/submissions/:sha256/logs`, `GET /v1/campaigns/:id/submissions/:sha256/solution` | Gate-by-gate timeline (`events[]`), build & qualification log viewer, intake rejections, per-round scorecards, reveal countdown or one-click ZIP download + HF weights link + `radiant-sdk prepare --from` copy box |
+| **Round Scorecard (`/campaigns/:id/rounds/:ordinal`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/entries/:entryId/report` | Ranked contender table (leader vs challengers), quality breakdown (80% AUROC + 20% chance-adjusted F2-beta), per-label metric grid, observed GPU, `sandbox_wall_s`, and `cost_usd` |
+| **Round Audit Explorer (`/campaigns/:id/rounds/:ordinal/audit`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/evidence` | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
 | **Emissions & Burn (`/emissions`)** | `GET /v1/weights` | Pie/bar breakdown of active campaign leader UIDs vs burn UID, decay progress (`blocks_held / decay_blocks`), and on-chain `tx_hash` |
 
 ---
@@ -1046,6 +1170,7 @@ export interface WeightSet {
 ## 7. Security & Privacy Invariants (Frontend Expectations)
 
 - **No medical images ever touch the API:** Evaluation X-rays never enter Postgres or `api/server.py`; the frontend will never receive image URLs, pixels, image hashes, or DataHive filenames.
+- **No direct superuser DB credentials in the frontend:** Public frontends (e.g. Vercel Next.js apps) should read through this HTTP API (`RADIANT_API_URL`) rather than connecting directly to Neon Postgres with `neondb_owner` (Vercel's default Neon Marketplace role) or `radiant_readonly`, both of which can read restricted `round_data_items` / `round_data_draws` tables.
 - **No round sandbox logs:** Only `build` and `qualification` logs exist on `/v1/submissions/{sha256}/logs`. Round failures always surface as fixed allowlisted `reason_code` strings.
 - **Pre-reveal privacy:** Until a submission's reveal delay elapses and the worker completes reveal publication, `pin_repo`, `pin_revision`, and `download_url` are `null`, and `?raw=1` returns `403`.
 - **Clean revealed archives:** Every revealed ZIP served from `/solution` has `.env` stripped (never contains a miner's `HF_TOKEN`) and is verified against the on-chain `code_sha256`.
