@@ -15,7 +15,12 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Collection, Sequence
 
-from .adapter import DEFAULT_POSITIVE_CERTAINTY, extract_labels, positives_from_findings
+from .adapter import (
+    DEFAULT_POSITIVE_CERTAINTY,
+    INACTIVE_STATUSES,
+    NO_FINDING_CONDITIONS,
+    extract_labels,
+)
 
 DRAW_POLICY_LEGACY = "greedy-v1"
 DRAW_POLICY_BALANCED = "balanced-v2"
@@ -119,6 +124,27 @@ def _select_greedy_v1(
     return selected_idx
 
 
+def _is_explicitly_normal(findings: Sequence[dict[str, Any]] | None) -> bool:
+    """True iff ``findings`` has an explicit no-finding entry and zero active pathology findings (including 'possible')."""
+    if not findings:
+        return False
+    saw_normal = False
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        status = str(f.get("status", "")).strip().lower()
+        if status in INACTIVE_STATUSES:
+            continue
+        cond = str(f.get("condition", "")).strip().lower()
+        if not cond:
+            continue
+        if cond in NO_FINDING_CONDITIONS:
+            saw_normal = True
+        else:
+            return False
+    return saw_normal
+
+
 def _can_complete_quotas(
     num_labels: int,
     pos_needs: Sequence[int],
@@ -128,8 +154,12 @@ def _can_complete_quotas(
     *,
     single_needs: Sequence[int] | None = None,
     max_nodes: int = 512,
-) -> bool:
+) -> bool | None:
     """Check whether ``rem_slots`` studies from ``avail_masks`` can jointly satisfy all remaining needs.
+
+    Returns ``True`` when a valid completion is proven to exist, ``False`` when no
+    completion exists, and ``None`` when the ``max_nodes`` search budget is exhausted
+    without proving completion (callers must not treat ``None`` as a completion proof).
 
     When ``single_needs`` is supplied, the required isolated singleton masks ``1 << j``
     are deducted first (they are uniquely determined), and the remaining positive and
@@ -189,7 +219,7 @@ def _can_complete_quotas(
 
         return _top_sum(p_buckets), _top_sum(n_buckets), _top_sum(b_buckets)
 
-    def _search(cur_p: list[int], cur_n: list[int], cur_rem: int, cur_masks: dict[int, int]) -> bool:
+    def _search(cur_p: list[int], cur_n: list[int], cur_rem: int, cur_masks: dict[int, int]) -> bool | None:
         total_p = sum(cur_p)
         total_n = sum(cur_n)
         if total_p == 0 and total_n == 0:
@@ -252,7 +282,7 @@ def _can_complete_quotas(
             return False
 
         if nodes_left[0] <= 0:
-            return True
+            return None
         nodes_left[0] -= 1
 
         # MRV heuristic: branch on the active requirement with the fewest matching distinct masks.
@@ -281,9 +311,11 @@ def _can_complete_quotas(
             reverse=True,
         )
 
-        # Symmetry breaking: once branch `m` is exhaustively proved infeasible,
-        # no completion uses `m`, so remove `m` for remaining sibling branches.
+        # Symmetry breaking: once branch `m` is exhaustively proved infeasible (`ok is False`),
+        # no completion uses `m`, so remove `m` for remaining sibling branches. If a branch is
+        # unproven (`ok is None`), keep `m` and propagate `None` unless another branch succeeds.
         removed_siblings: list[tuple[int, int]] = []
+        saw_unknown = False
         try:
             for m in best_cands:
                 cnt = cur_masks.get(m, 0)
@@ -304,14 +336,16 @@ def _can_complete_quotas(
                 ]
                 ok = _search(next_p, next_n, cur_rem - 1, cur_masks)
                 cur_masks[m] = cnt
-                if ok:
+                if ok is True:
                     return True
-                if nodes_left[0] > 0:
+                if ok is None:
+                    saw_unknown = True
+                else:
                     removed_siblings.append((m, cur_masks.pop(m)))
         finally:
             for m, cnt in removed_siblings:
                 cur_masks[m] = cnt
-        return False
+        return None if saw_unknown else False
 
     return _search(pn, nn, rem, masks)
 
@@ -462,7 +496,7 @@ def select_round_studies(
     pure_normal_indices = [
         i
         for i in normal_indices
-        if not positives_from_findings(pool[i].entry.get("findings", []), positive_certainty=positive_certainty)
+        if _is_explicitly_normal(pool[i].entry.get("findings", []))
     ]
 
     avail_pos = {lbl: len(pos_indices[lbl]) for lbl in labels}
@@ -588,12 +622,15 @@ def select_round_studies(
         pn = [_pos_need(lbl) for lbl in labels]
         nn = [_neg_need(lbl) for lbl in labels]
         sn = [max(0, single_target_avail[lbl] - single_counts[lbl]) for lbl in labels] if require_singles else None
-        return _can_complete_quotas(
-            num_labels, pn, nn, target - len(selected_idx), all_masks_avail, single_needs=sn
+        return (
+            _can_complete_quotas(
+                num_labels, pn, nn, target - len(selected_idx), all_masks_avail, single_needs=sn
+            )
+            is True
         )
 
     def _filter_feasible_by_mask(cands: Sequence[int], *, require_singles: bool = False) -> list[int]:
-        """Return candidates whose post-pick state admits a joint completion (memoized per distinct bitmask)."""
+        """Return candidates whose post-pick state is proven to admit a joint completion (memoized per mask)."""
         if not cands:
             return []
         rem_after = (target - len(selected_idx)) - 1
@@ -607,8 +644,7 @@ def select_round_studies(
         out: list[int] = []
         for idx in cands:
             m = label_masks[idx]
-            ok = memo.get(m)
-            if ok is None:
+            if m not in memo:
                 pn = [
                     (base_pn[j] - 1 if base_pn[j] > 0 and ((m >> j) & 1) else base_pn[j])
                     for j in range(num_labels)
@@ -629,9 +665,10 @@ def select_round_studies(
                     del masks_after[m]
                 else:
                     masks_after[m] -= 1
-                ok = _can_complete_quotas(num_labels, pn, nn, rem_after, masks_after, single_needs=sn)
-                memo[m] = ok
-            if ok:
+                res = _can_complete_quotas(num_labels, pn, nn, rem_after, masks_after, single_needs=sn)
+                # Only a proven completion (`res is True`) admits the candidate; unproven `None` is rejected.
+                memo[m] = res is True
+            if memo[m]:
                 out.append(idx)
         return out
 

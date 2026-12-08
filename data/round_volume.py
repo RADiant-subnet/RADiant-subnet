@@ -229,8 +229,24 @@ def prepare_and_upload_round_volume(
     for page_idx in range(max(1, getattr(client, "last_list_pages", 1))):
         _log_fetch(conn, "listed", detail={"count": len(listing), "page": page_idx + 1, "date": date, "mode": client.mode})
 
-    # 2. Load validator-side seen image hashes as duplicate backstop.
-    seen_hashes = {r["image_sha256"] for r in conn.execute("SELECT image_sha256 FROM seen_eval_images")}
+    # 2. Load validator-side seen image hashes as duplicate backstop and snapshot the
+    #    subset intersecting this listing alongside effective draw inputs for exact replay.
+    seen_hashes = {str(r["image_sha256"]).strip().lower() for r in conn.execute("SELECT image_sha256 FROM seen_eval_images")}
+    listing_hashes = {
+        str(e.get("sha256", "")).strip().lower()
+        for e in listing
+        if e.get("sha256")
+    }
+    excluded_in_listing = sorted(seen_hashes & listing_hashes)
+    draw_inputs = {
+        "manifest_labels": list(labels),
+        "sample_size": sample_size,
+        "min_positives": min_pos,
+        "min_negatives": min_neg,
+        "positive_certainty": list(pos_cert),
+        "countries": list(countries),
+        "exclude_sha256s": excluded_in_listing,
+    }
 
     # 3. Deterministic seeded stratified draw.
     draw_seed = compute_draw_seed(seed_block_hash, campaign_id, round_ordinal)
@@ -243,7 +259,7 @@ def prepare_and_upload_round_volume(
         min_negatives=min_neg,
         positive_certainty=pos_cert,
         countries=countries,
-        exclude_sha256s=seen_hashes,
+        exclude_sha256s=excluded_in_listing,
     )
     if not selection.candidates:
         raise RuntimeError(f"no eligible DataHive studies available for {campaign_id} round {round_ordinal}")
@@ -254,8 +270,8 @@ def prepare_and_upload_round_volume(
         INSERT INTO round_data_draws
           (campaign_id, round_ordinal, seed_block, seed_block_hash, draw_seed, api_mode,
            listing_json, listing_sha256, volume_name, volume_state, eligible_labels, skipped_labels,
-           draw_policy, draw_policy_params)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s)
+           draw_policy, draw_policy_params, draw_inputs_json)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s)
         RETURNING id
         """,
         (
@@ -272,6 +288,7 @@ def prepare_and_upload_round_volume(
             Json(list(selection.skipped_labels)),
             selection.policy,
             Json(selection.policy_params),
+            Json(draw_inputs),
         ),
     ).fetchone()
     draw_id = int(row["id"])

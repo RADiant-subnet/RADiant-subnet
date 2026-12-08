@@ -211,14 +211,17 @@ class _FakeDB:
         if q.startswith("INSERT INTO round_data_draws"):
             did = self._next_draw_id
             self._next_draw_id += 1
+            def _unwrap(v):
+                return v.obj if hasattr(v, "obj") else v
             self.draws[did] = {
                 "id": did,
+                "draw_seed": params[4],
+                "listing_json": _unwrap(params[6]),
                 "volume_name": params[8],
                 "volume_state": "pending",
                 "draw_policy": params[11] if len(params) > 11 else None,
-                "draw_policy_params": (
-                    params[12].obj if len(params) > 12 and hasattr(params[12], "obj") else (params[12] if len(params) > 12 else None)
-                ),
+                "draw_policy_params": _unwrap(params[12]) if len(params) > 12 else None,
+                "draw_inputs_json": _unwrap(params[13]) if len(params) > 13 else None,
             }
             return _FakeCur([{"id": did}])
         if q.startswith("INSERT INTO round_data_items"):
@@ -331,15 +334,34 @@ def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
             arr = np.load(io.BytesIO(raw), allow_pickle=False)
             assert arr.dtype == np.uint16 and arr.shape == (32, 32)
 
-        # 3. True labels live only in Postgres, and draw policy/params are persisted for exact replay.
+        # 3. True labels live only in Postgres, and draw policy/params/inputs are persisted for exact replay.
         assert len(db.items) == 6
         assert all(set(it["labels_json"]) == set(manifest["labels"]) for it in db.items)
-        assert db.draws[prepared.draw_id]["draw_policy"] == draw.DRAW_POLICY_BALANCED
-        assert db.draws[prepared.draw_id]["draw_policy_params"] == {
+        draw_row = db.draws[prepared.draw_id]
+        assert draw_row["draw_policy"] == draw.DRAW_POLICY_BALANCED
+        assert draw_row["draw_policy_params"] == {
             "multi_label_share": draw.DEFAULT_MULTI_LABEL_SHARE,
             "single_label_share": draw.DEFAULT_SINGLE_LABEL_SHARE,
             "normal_reserve_share": draw.DEFAULT_NORMAL_RESERVE_SHARE,
         }
+        assert draw_row["draw_inputs_json"] == {
+            "manifest_labels": manifest["labels"],
+            "sample_size": 6,
+            "min_positives": 1,
+            "min_negatives": 1,
+            "positive_certainty": ["definite", "probable"],
+            "countries": [],
+            "exclude_sha256s": [],
+        }
+        # Self-contained audit replay from stored draw row matches staged filenames even after seen_eval_images grew.
+        replayed = draw.select_round_studies(
+            draw_row["listing_json"],
+            draw_seed=draw_row["draw_seed"],
+            policy=draw_row["draw_policy"],
+            **draw_row["draw_policy_params"],
+            **draw_row["draw_inputs_json"],
+        )
+        assert [c.entry["filename"] for c in replayed.candidates] == [it["filename"] for it in db.items]
 
         # 4. Feedback & Volume teardown.
         fb = round_volume.report_round_feedback(db, client, prepared.draw_id, status="used")
@@ -1013,6 +1035,133 @@ def test_campaign_negative_reserve_prefers_explicitly_normal_studies():
     )
     # normal_reserve = round(25 * 0.15) = 4 -> all 4 reserved slots come from explicitly normal studies.
     assert normal_selected >= 4
+
+
+def test_possible_findings_excluded_from_preferred_normal_pool_but_kept_in_fallback():
+    # Exact regression: possible finding first in filename order, explicit normal second,
+    # seed="0", zero quota minima, sample_size=1, normal_reserve_share=1.0 -> must pick explicit normal.
+    listing = [
+        {
+            "filename": "study_00000.png",
+            "sha256": "0" * 64,
+            "country": "ZA",
+            "findings": [{"condition": "pneumonia", "certainty": "possible"}],
+        },
+        {
+            "filename": "study_00001.png",
+            "sha256": "1" * 64,
+            "country": "ZA",
+            "findings": [{"condition": "normal", "certainty": "definite"}],
+        },
+    ]
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "pneumonia"],
+        draw_seed="0",
+        sample_size=1,
+        min_positives=0,
+        min_negatives=0,
+        normal_reserve_share=1.0,
+    )
+    assert [c.entry["filename"] for c in sel.candidates] == ["study_00001.png"]
+
+    # When no explicit normal exists, possible-finding studies remain in the fallback campaign-negative pool.
+    sel_fallback = draw.select_round_studies(
+        [listing[0]],
+        manifest_labels=["tuberculosis", "pneumonia"],
+        draw_seed="0",
+        sample_size=1,
+        min_positives=0,
+        min_negatives=1,
+        normal_reserve_share=1.0,
+    )
+    assert [c.entry["filename"] for c in sel_fallback.candidates] == ["study_00000.png"]
+    assert set(sel_fallback.eligible_labels) == {"tuberculosis", "pneumonia"}
+
+
+def test_can_complete_quotas_returns_none_on_node_budget_exhaustion(monkeypatch):
+    # A tight non-trivial state that hits the node cutoff must return None (unproven), NOT True.
+    # Labels a..d (4), 2 slots, need pos=[1,1,1,1], neg=[1,1,1,1], masks={ab:1, cd:1, ac:1, bd:1}
+    masks = {0b0011: 1, 0b1100: 1, 0b0101: 1, 0b1010: 1}
+    assert draw._can_complete_quotas(4, [1, 1, 1, 1], [1, 1, 1, 1], 2, masks, max_nodes=0) is None
+    assert draw._can_complete_quotas(4, [1, 1, 1, 1], [1, 1, 1, 1], 2, masks, max_nodes=16) is True
+
+    # Ensure _filter_feasible_by_mask does not admit a candidate whose search returns None (unproven):
+    # mock _can_complete_quotas so mask {a,b,d} returns None while {c,d} returns True.
+    real_fn = draw._can_complete_quotas
+
+    def _mock_unproven(num_labels, pos_needs, neg_needs, rem_slots, avail_masks, **kw):
+        # If ABD (0b01011) was just picked after ABC (0b00111), simulate budget exhaustion (None).
+        if rem_slots == 1 and pos_needs == [0, 0, 0, 0, 1] and neg_needs == [1, 1, 0, 0, 0]:
+            return None
+        return real_fn(num_labels, pos_needs, neg_needs, rem_slots, avail_masks, **kw)
+
+    monkeypatch.setattr(draw, "_can_complete_quotas", _mock_unproven)
+    labels = ["a", "b", "c", "d", "e"]
+    masks_list = [
+        ("b", "e"), ("a",), ("a",), ("a", "b", "d"), ("d",),
+        ("b", "e"), ("a", "b", "c"), ("a", "e"), ("b",), ("c", "d"), ("c",),
+    ]
+    listing = [_make_listing_entry(i, m) for i, m in enumerate(masks_list)]
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="8", sample_size=3, min_positives=1, min_negatives=1
+    )
+    assert set(sel.eligible_labels) == set(labels)
+
+
+def test_round_volume_persists_intersecting_exclusions_and_overrides_for_replay(tmp_path: Path):
+    recs = _sample_records(6)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 100, "min_positives_per_label": 15, "min_negatives_per_label": 20},
+    }
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        # Pre-seed seen_eval_images with 1 hash from the listing AND 1 unrelated historical hash.
+        pre_seen_in_listing = recs[0].sha256
+        unrelated_old_hash = "f" * 64
+        db.seen.add(pre_seen_in_listing)
+        db.seen.add(unrelated_old_hash)
+
+        client = DataHiveClient(base_url, "k", mode="spec")
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols")
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            client,
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=10,
+            seed_block_hash="0x12345678",
+            scratch_root=tmp_path / "scratch",
+            hmac_secret="sec",
+            sample_size_override=3,
+            min_positives_override=1,
+            min_negatives_override=1,
+            volume_backend=backend,
+        )
+        draw_row = db.draws[prepared.draw_id]
+        # Only the intersecting exclusion hash and the effective overrides are persisted (separate from policy_params).
+        assert draw_row["draw_inputs_json"]["exclude_sha256s"] == [pre_seen_in_listing]
+        assert unrelated_old_hash not in draw_row["draw_inputs_json"]["exclude_sha256s"]
+        assert draw_row["draw_inputs_json"]["sample_size"] == 3
+        assert draw_row["draw_inputs_json"]["min_positives"] == 1
+        assert draw_row["draw_inputs_json"]["min_negatives"] == 1
+        assert "sample_size" not in draw_row["draw_policy_params"]
+
+        # Simulate later draws adding more hashes to seen_eval_images; replay using stored draw_inputs_json stays exact.
+        db.seen.update(r.sha256 for r in recs)
+        replayed = draw.select_round_studies(
+            draw_row["listing_json"],
+            draw_seed=draw_row["draw_seed"],
+            policy=draw_row["draw_policy"],
+            **draw_row["draw_policy_params"],
+            **draw_row["draw_inputs_json"],
+        )
+        assert [c.entry["filename"] for c in replayed.candidates] == [it["filename"] for it in db.items]
+        assert all(c.entry["sha256"] != pre_seen_in_listing for c in replayed.candidates)
 
 
 def test_decode_strip_uint16_rejects_decompression_bomb(monkeypatch):
