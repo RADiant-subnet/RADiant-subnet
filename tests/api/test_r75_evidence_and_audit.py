@@ -1,0 +1,850 @@
+"""R7.5 tests: /v1/rounds/{id}/evidence, recomputing auditor, rate limiting,
+pre-reveal 403 guards, hostile exfiltration/label-hunting fixtures, Finding #5
+bounded sandbox reads/waits, and preflight checks.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import random
+import threading
+import types
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from api import server
+from campaign.manifest import build_manifest, compute_manifest_hash
+from radiant_sdk import reasons as R
+from radiant_sdk.harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER
+from radiant_sdk.validate import _read_stderr_bounded, run_qualification
+from round.quality import compute_entry_quality
+from round.rank import rank_round
+from round.score import EntryMetrics, score_round_entries
+from sandbox import modal_runner
+from scripts import auditor, preflight
+from storage.visibility import RevealEligibility
+from weights.build import _allocate_weights, linear_decay_share
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
+
+
+def _load_fixture_campaign() -> tuple[dict[str, Any], str]:
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    built = build_manifest(raw)
+    return built.pinned, built.manifest_hash
+
+
+def _build_synthetic_round_fixture(
+    *,
+    round_id: int = 10,
+    round_ordinal: int = 1,
+    seed_block: int = 8550000,
+    leader_sub: int = 101,
+    challenger_sub: int = 102,
+    challenger_better: bool = True,
+) -> dict[str, Any]:
+    """Create a complete, mathematically consistent round with auroc_fbeta scoring."""
+    manifest, mhash = _load_fixture_campaign()
+    labels = tuple(manifest["labels"])
+
+    # 40 balanced studies (20 positive / 20 negative per label) with opaque HMAC-style IDs.
+    items_db: list[dict[str, Any]] = []
+    for i in range(40):
+        oid = hashlib.sha256(f"round-{round_id}-item-{i}".encode()).hexdigest()
+        lbl_map = {lbl: (1 if (i + idx * 3) % 2 == 0 else 0) for idx, lbl in enumerate(labels)}
+        items_db.append({
+            "item_index": i,
+            "opaque_item_id": oid,
+            "labels_json": lbl_map,
+            # Sensitive columns that must NEVER appear in API evidence:
+            "filename": f"secret-patient-{i:04d}.png",
+            "volume_token": hashlib.md5(f"tok-{i}".encode()).hexdigest(),
+            "image_sha256": "f" * 64,
+            "pixel_sha256": "e" * 64,
+            "findings_json": [{"name": "tuberculosis", "certainty": "definite"}],
+        })
+
+    def _preds_for(acc: float, *, flip_mod: int = 0) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for idx, it in enumerate(items_db):
+            oid = it["opaque_item_id"]
+            out[oid] = {}
+            for l_i, lbl in enumerate(labels):
+                truth = it["labels_json"][lbl]
+                if flip_mod and (idx + l_i) % flip_mod == 0:
+                    truth = 1 - truth
+                # Deterministic calibrated scores with controlled separation.
+                jitter = ((idx * 7 + l_i * 13) % 10) * 0.01
+                if truth:
+                    p = min(0.99, acc + jitter)
+                else:
+                    p = max(0.01, (1.0 - acc) + jitter)
+                out[oid][lbl] = round(p, 3)
+        return out
+
+    leader_preds = _preds_for(0.75, flip_mod=5)
+    challenger_preds = _preds_for(0.90, flip_mod=0) if challenger_better else _preds_for(0.65, flip_mod=3)
+
+    q_leader = compute_entry_quality(
+        items=items_db, predictions_by_key=leader_preds, key_field="opaque_item_id", manifest=manifest,
+    )
+    q_chal = compute_entry_quality(
+        items=items_db, predictions_by_key=challenger_preds, key_field="opaque_item_id", manifest=manifest,
+    )
+
+    m_leader = EntryMetrics(
+        submission_id=leader_sub, role="leader", status="scored",
+        quality=q_leader.quality, eval_s=20.0, cost_usd=0.005, commit_block=seed_block - 100,
+    )
+    m_chal = EntryMetrics(
+        submission_id=challenger_sub, role="challenger", status="scored",
+        quality=q_chal.quality,
+        eval_s=18.0 if challenger_better else 24.0,
+        cost_usd=0.0045 if challenger_better else 0.006,
+        commit_block=seed_block - 50,
+    )
+    m_failed = EntryMetrics(
+        submission_id=challenger_sub + 1, role="challenger", status="failed",
+        quality=0.0, eval_s=0.0, cost_usd=0.0, commit_block=seed_block - 40,
+    )
+
+    scored = score_round_entries([m_leader, m_chal, m_failed], manifest["scoring_rule"])
+    decision = rank_round(
+        [m_leader, m_chal, m_failed],
+        scored,
+        overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+    )
+
+    t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    campaign_row = {
+        "id": manifest["campaign_id"],
+        "title": "Testnet CXR 01",
+        "status": "open",
+        "manifest_version": 1,
+        "manifest": manifest,
+        "manifest_hash": mhash,
+        "submission_fee_history": [{"amount_tao": "0.01", "recipient": "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a", "effective_from_block": 0}],
+        "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 172800, "fast_reveal_quality_threshold": None, "fast_reveal_delay_s": None},
+        "opened_at_block": 100,
+        "created_at": t0,
+        "updated_at": t0,
+    }
+    round_row = {
+        "id": round_id,
+        "campaign_id": manifest["campaign_id"],
+        "round_ordinal": round_ordinal,
+        "status": decision.status,
+        "void_reason": decision.void_reason,
+        "seed_block": seed_block,
+        "leader_submission_id": leader_sub,
+        "winner_submission_id": decision.winner_submission_id,
+        "leader_quality": decision.leader_quality,
+        "overtaken": decision.overtaken,
+        "eligible_labels": list(q_leader.eligible_labels),
+        "skipped_labels": list(q_leader.skipped_labels),
+        "started_at": t0,
+        "heartbeat_at": t0,
+        "settled_at": t0,
+    }
+
+    entries_db = [
+        {
+            "entry_id": round_id * 10 + 1,
+            "round_id": round_id,
+            "submission_id": challenger_sub,
+            "sha256": "sha256:" + "a" * 64,
+            "hotkey": "5ChallengerHotkey1111111111111111111111111111111",
+            "commit_block": m_chal.commit_block,
+            "role": "challenger",
+            "status": "scored",
+            "reason_code": None,
+            "gpu_requested": "T4",
+            "gpu_observed": "T4",
+            "host_load_s": 10.0,
+            "host_eval_s": 8.0,
+            "sandbox_wall_s": m_chal.eval_s,
+            "cost_usd": m_chal.cost_usd,
+            "quality_score": scored[challenger_sub].quality,
+            "speed_score": scored[challenger_sub].speed,
+            "cost_score": scored[challenger_sub].cost,
+            "final_score": scored[challenger_sub].final_score,
+            "per_label_metrics": q_chal.per_label,
+            "failed_items": q_chal.failed_items,
+            # Include a stray non-opaque key to verify the API serializer strips it:
+            "predictions_json": {**challenger_preds, "stray-volume-token": {lbl: 0.5 for lbl in labels}},
+            "completed_at": t0,
+        },
+        {
+            "entry_id": round_id * 10 + 2,
+            "round_id": round_id,
+            "submission_id": leader_sub,
+            "sha256": "sha256:" + "b" * 64,
+            "hotkey": "5LeaderHotkey11111111111111111111111111111111111",
+            "commit_block": m_leader.commit_block,
+            "role": "leader",
+            "status": "scored",
+            "reason_code": None,
+            "gpu_requested": "T4",
+            "gpu_observed": "T4",
+            "host_load_s": 11.0,
+            "host_eval_s": 9.0,
+            "sandbox_wall_s": m_leader.eval_s,
+            "cost_usd": m_leader.cost_usd,
+            "quality_score": scored[leader_sub].quality,
+            "speed_score": scored[leader_sub].speed,
+            "cost_score": scored[leader_sub].cost,
+            "final_score": scored[leader_sub].final_score,
+            "per_label_metrics": q_leader.per_label,
+            "failed_items": q_leader.failed_items,
+            "predictions_json": leader_preds,
+            "completed_at": t0,
+        },
+        {
+            "entry_id": round_id * 10 + 3,
+            "round_id": round_id,
+            "submission_id": challenger_sub + 1,
+            "sha256": "sha256:" + "c" * 64,
+            "hotkey": "5FailedHotkey11111111111111111111111111111111111",
+            "commit_block": m_failed.commit_block,
+            "role": "challenger",
+            "status": "failed",
+            "reason_code": "EVAL_CRASH",
+            "gpu_requested": "T4",
+            "gpu_observed": "T4",
+            "host_load_s": 5.0,
+            "host_eval_s": 1.0,
+            "sandbox_wall_s": 6.0,
+            "cost_usd": 0.001,
+            "quality_score": 0.0,
+            "speed_score": 0.0,
+            "cost_score": 0.0,
+            "final_score": 0.0,
+            "per_label_metrics": {},
+            "failed_items": 40,
+            "predictions_json": {"should-never-appear": {"pneumonia": 0.9}},
+            "completed_at": t0,
+        },
+    ]
+
+    return {
+        "campaign": campaign_row,
+        "manifest": manifest,
+        "manifest_hash": mhash,
+        "round": round_row,
+        "items": items_db,
+        "entries": entries_db,
+        "scored": scored,
+        "decision": decision,
+    }
+
+
+class _Cursor:
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self._rows = list(rows or [])
+
+    def fetchone(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+
+class _EvidenceApiConn:
+    def __init__(self, rounds_map: dict[int, dict[str, Any]], campaign: dict[str, Any], history: list[dict[str, Any]], weight_set: dict[str, Any]) -> None:
+        self.rounds_map = rounds_map
+        self.campaign = campaign
+        self.history = history
+        self.weight_set = weight_set
+        self.queried_evidence_view_for: list[int] = []
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()) -> _Cursor:
+        q = " ".join(query.split())
+        if "FROM campaigns WHERE id = %s" in q:
+            return _Cursor([self.campaign] if params[0] == self.campaign["id"] else [])
+        if "FROM campaigns ORDER BY" in q:
+            return _Cursor([self.campaign])
+        if "FROM rounds WHERE id = %s" in q:
+            fx = self.rounds_map.get(int(params[0]))
+            return _Cursor([fx["round"]] if fx else [])
+        if "FROM round_evidence_items WHERE round_id = %s" in q:
+            rid = int(params[0])
+            self.queried_evidence_view_for.append(rid)
+            fx = self.rounds_map.get(rid)
+            if not fx or fx["round"]["status"] != "completed":
+                return _Cursor([])
+            # Mirror the SQL view projection exactly (only these 3 columns).
+            return _Cursor([
+                {"item_index": it["item_index"], "opaque_item_id": it["opaque_item_id"], "labels_json": it["labels_json"]}
+                for it in fx["items"]
+            ])
+        if "FROM round_entries re JOIN submissions s ON s.id = re.submission_id WHERE re.round_id = %s" in q:
+            fx = self.rounds_map.get(int(params[0]))
+            return _Cursor(fx["entries"] if fx else [])
+        if "FROM leader_history lh" in q:
+            return _Cursor(list(reversed(self.history)))
+        if "FROM weight_sets" in q:
+            return _Cursor([self.weight_set])
+        if "FROM schema_migrations" in q:
+            return _Cursor([{"n": 3}])
+        raise AssertionError(f"Unexpected SQL in _EvidenceApiConn: {q}")
+
+
+# ── 1. Evidence API & unsettled/void guards ─────────────────────────────────
+
+def test_round_evidence_route_settled_only_and_sanitized(monkeypatch) -> None:
+    server.reset_rate_limiter()
+    fx_done = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, challenger_better=True)
+    fx_running = copy.deepcopy(fx_done)
+    fx_running["round"]["id"] = 11
+    fx_running["round"]["status"] = "running"
+    fx_void = copy.deepcopy(fx_done)
+    fx_void["round"]["id"] = 12
+    fx_void["round"]["status"] = "void"
+    fx_void["round"]["void_reason"] = "void_leader_infra"
+
+    conn = _EvidenceApiConn({10: fx_done, 11: fx_running, 12: fx_void}, fx_done["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    # Settled completed round returns 200 + public cache + sanitized items & predictions.
+    r = client.get("/v1/rounds/10/evidence")
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "public, max-age=30"
+    body = r.json()
+    assert body["evidence_version"] == 1
+    assert body["manifest_hash"] == fx_done["manifest_hash"]
+    assert len(body["items"]) == 40
+    # Strictly no sensitive DataHive fields anywhere in serialized evidence.
+    raw_text = json.dumps(body)
+    for forbidden in ("secret-patient-", "volume_token", "image_sha256", "pixel_sha256", "findings_json", "stray-volume-token"):
+        assert forbidden not in raw_text
+    # Failed entry has empty predictions map.
+    failed_entry = next(e for e in body["entries"] if e["status"] == "failed")
+    assert failed_entry["predictions"] == {}
+    scored_entry = next(e for e in body["entries"] if e["submission_id"] == 102)
+    assert len(scored_entry["predictions"]) == 40
+    assert scored_entry["quality_breakdown"]["metric"] == "auroc_fbeta"
+
+    # Running and void rounds refuse with 409 and never even query round_evidence_items.
+    r_run = client.get("/v1/rounds/11/evidence")
+    assert r_run.status_code == 409
+    assert r_run.headers["cache-control"] == "no-store"
+
+    r_void = client.get("/v1/rounds/12/evidence")
+    assert r_void.status_code == 409
+    assert r_void.headers["cache-control"] == "no-store"
+
+    assert conn.queried_evidence_view_for == [10]
+    assert client.get("/v1/rounds/999/evidence").status_code == 404
+
+
+# ── 2. Recomputing auditor: bit-for-bit verification + tamper detection ─────
+
+def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypatch, tmp_path) -> None:
+    server.reset_rate_limiter()
+    fx1 = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=True)
+    # Round 2: new leader (102) defends against weaker challenger (105); won_at_block must stay 8550000.
+    fx2 = _build_synthetic_round_fixture(round_id=11, round_ordinal=2, seed_block=8560000, leader_sub=102, challenger_sub=105, challenger_better=False)
+    # Fix hotkeys so leader 102 in round 2 has same hotkey as winner 102 in round 1.
+    winner_hk = fx1["entries"][0]["hotkey"]
+    for e in fx2["entries"]:
+        if e["submission_id"] == 102:
+            e["hotkey"] = winner_hk
+
+    t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    history = [
+        {
+            "id": 1, "round_id": None, "submission_id": 101, "sha256": "sha256:" + "b" * 64,
+            "hotkey": fx1["entries"][1]["hotkey"], "event": "seeded", "won_at_block": 8540000,
+            "is_seed_leader": True, "score": None, "quality": None, "created_at": t0,
+        },
+        {
+            "id": 2, "round_id": 10, "submission_id": 102, "sha256": "sha256:" + "a" * 64,
+            "hotkey": winner_hk, "event": "overtaken", "won_at_block": 8550000,
+            "is_seed_leader": False, "score": fx1["scored"][102].final_score,
+            "quality": fx1["decision"].leader_quality, "created_at": t0,
+        },
+        {
+            "id": 3, "round_id": 11, "submission_id": 102, "sha256": "sha256:" + "a" * 64,
+            "hotkey": winner_hk, "event": "defended", "won_at_block": 8550000,
+            "is_seed_leader": False, "score": fx2["scored"][102].final_score,
+            "quality": fx2["decision"].leader_quality, "created_at": t0,
+        },
+    ]
+
+    owner_block = 8600400  # 50,400 blocks held (25% of 201,600)
+    rule = fx1["manifest"]["emission_rule"]
+    expected_share = linear_decay_share(rule, owner_block - 8550000)
+    expected_weights = _allocate_weights({7: expected_share}, burn_uid=0)
+
+    weight_set = {
+        "id": 99,
+        "block_number": owner_block,
+        "burn_uid": 0,
+        "weights_json": {str(u): w for u, w in expected_weights.items()},
+        "breakdown_json": [{
+            "campaign_id": fx1["manifest"]["campaign_id"],
+            "status": "active",
+            "submission_id": 102,
+            "hotkey": winner_hk,
+            "uid": 7,
+            "won_at_block": 8550000,
+            "blocks_held": owner_block - 8550000,
+            "emission_share": round(expected_share, 6),
+        }],
+        "set_on_chain": True,
+        "tx_hash": "0xdead",
+        "created_at": t0,
+    }
+
+    conn = _EvidenceApiConn({10: fx1, 11: fx2}, fx1["campaign"], history, weight_set)
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    def _get_json(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1] if url.startswith("https://api.radiant.test") else url.split("http://127.0.0.1:8000", 1)[1]
+        resp = client.get(path)
+        assert resp.status_code == 200, f"GET {path} -> {resp.status_code}: {resp.text}"
+        return resp.json()
+
+    state_file = tmp_path / "auditor-state.json"
+    submitted: list[dict[int, float]] = []
+
+    # 1. Clean recomputing audit passes bit-for-bit and persists verified state.
+    res = auditor.run_once(
+        api_url="http://127.0.0.1:8000",
+        network="test",
+        netuid=292,
+        wallet_name="aud",
+        wallet_hotkey="hk",
+        dry_run=True,
+        verify=True,
+        state_file=state_file,
+        uid_by_hotkey={winner_hk: 7},
+        get_json=_get_json,
+    )
+    assert res["verified"] is True
+    assert res["fallback_used"] is False
+    assert res["verified_rounds"] == [10, 11]
+    assert {int(k): float(v) for k, v in res["weights"].items()} == expected_weights
+    assert state_file.is_file()
+
+    # 2. Tamper detection: owner inflates challenger's AUROC / quality_score by 0.01.
+    def _tampered_quality(url: str) -> Any:
+        data = _get_json(url)
+        if url.endswith("/v1/rounds/10/evidence"):
+            data = copy.deepcopy(data)
+            data["entries"][0]["quality_score"] = round(data["entries"][0]["quality_score"] + 0.01, 6)
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="quality_score mismatch"):
+        auditor.audit_owner_weights("http://127.0.0.1:8000", allow_loopback_http=True, get_json=_tampered_quality)
+
+    # 3. Tamper detection: owner resets won_at_block on a defense to stop emission decay.
+    def _tampered_defense_clock(url: str) -> Any:
+        data = _get_json(url)
+        if "/leader-history" in url:
+            data = copy.deepcopy(data)
+            data["history"][0]["won_at_block"] = 8560000
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="defense reset won_at_block"):
+        auditor.audit_owner_weights("http://127.0.0.1:8000", allow_loopback_http=True, get_json=_tampered_defense_clock)
+
+    # 4. Tamper detection: owner pays wrong UID relative to auditor's metagraph.
+    with pytest.raises(auditor.AuditMismatchError, match="auditor metagraph maps"):
+        auditor.audit_owner_weights(
+            "http://127.0.0.1:8000",
+            allow_loopback_http=True,
+            get_json=_get_json,
+            uid_by_hotkey={winner_hk: 99},
+        )
+
+    # 5. Tamper detection: owner silently alters final weight vector.
+    def _tampered_weights(url: str) -> Any:
+        data = _get_json(url)
+        if url.endswith("/v1/weights"):
+            data = copy.deepcopy(data)
+            data["weights"] = {"0": 0.5, "7": 0.5}
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="weight vector mismatch"):
+        auditor.audit_owner_weights("http://127.0.0.1:8000", allow_loopback_http=True, get_json=_tampered_weights)
+
+    # 6. Fallback on mismatch: uses persisted last-verified vector instead of tampered owner vector!
+    fb_res = auditor.run_once(
+        api_url="https://api.radiant.test",
+        network="test",
+        netuid=292,
+        wallet_name="aud",
+        wallet_hotkey="hk",
+        dry_run=False,
+        verify=True,
+        state_file=state_file,
+        get_json=_tampered_weights,
+        submit_fn=lambda **kw: (submitted.append(kw["weights"]) or (True, "0xfb")),
+    )
+    assert fb_res["verified"] is False
+    assert fb_res["fallback_used"] is True
+    assert "weight vector mismatch" in (fb_res["audit_error"] or "")
+    assert submitted == [expected_weights]
+
+    # 7. Without any prior verified vector, mismatch refuses to submit at all.
+    submitted.clear()
+    with pytest.raises(auditor.AuditMismatchError):
+        auditor.run_once(
+            api_url="https://api.radiant.test",
+            network="test",
+            netuid=292,
+            wallet_name="aud",
+            wallet_hotkey="hk",
+            dry_run=False,
+            verify=True,
+            state_file=tmp_path / "nonexistent.json",
+            get_json=_tampered_weights,
+            submit_fn=lambda **kw: (submitted.append(kw["weights"]) or (True, "0xbad")),
+        )
+    assert submitted == []
+
+
+# ── 3. Pre-reveal 403 guard & per-IP rate limiting ──────────────────────────
+
+def test_pre_reveal_403_guard_and_rate_limiting(monkeypatch) -> None:
+    server.reset_rate_limiter()
+    fx = _build_synthetic_round_fixture()
+    sha = "sha256:" + "a" * 64
+    csha = "sha256:" + "b" * 64
+
+    class _PreRevealConn:
+        def execute(self, query: str, params: tuple[Any, ...] = ()) -> _Cursor:
+            q = " ".join(query.split())
+            if "FROM campaigns WHERE id = %s" in q:
+                return _Cursor([fx["campaign"]])
+            if "SELECT id FROM submissions WHERE campaign_id = %s AND sha256 = %s" in q:
+                return _Cursor([{"id": 102}])
+            if "FROM schema_migrations" in q:
+                return _Cursor([{"n": 3}])
+            raise AssertionError(f"Unexpected SQL: {q}")
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield _PreRevealConn()
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    monkeypatch.setattr(
+        "storage.visibility.reveal_eligibility",
+        lambda _conn, _sid: RevealEligibility(
+            submission_id=102,
+            campaign_id="testnet-cxr-01",
+            sha256=sha,
+            code_sha256=csha,
+            already_revealed=False,
+            revealed_at=None,
+            public_object_key=None,
+            pin_repo="radiant-bittensor/rad-secret-pin",
+            pin_revision="1" * 40,
+            pin_public=False,
+            first_round_id=10,
+            first_round_settled_at=datetime(2026, 12, 8, 0, 0, 0, tzinfo=timezone.utc),
+            leader_quality=0.85,
+            delay_s=172800,
+            fast_reveal=False,
+            eligible_at=datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc),
+            is_due=False,
+        ),
+    )
+
+    client = TestClient(server.app)
+
+    # Metadata hides pin_repo, download_url, and public_object_key before reveal.
+    meta = client.get(f"/v1/campaigns/testnet-cxr-01/submissions/{sha}/solution")
+    assert meta.status_code == 200
+    mb = meta.json()
+    assert mb["revealed"] is False
+    assert mb["download_url"] is None
+    assert mb["pin_repo"] is None
+    assert mb["pin_revision"] is None
+    assert mb["public_object_key"] is None
+
+    # ?raw=1 MUST return 403 before reveal.
+    raw_resp = client.get(f"/v1/campaigns/testnet-cxr-01/submissions/{sha}/solution?raw=1")
+    assert raw_resp.status_code == 403
+    assert "not revealed" in raw_resp.json()["detail"].lower()
+
+    # Rate limiting: enforce read cap, return 429 + Retry-After, keep /health exempt.
+    server.reset_rate_limiter()
+    monkeypatch.setenv("RADIANT_API_RATE_LIMIT_READ_PER_MIN", "2")
+    monkeypatch.setenv("RADIANT_API_RATE_LIMIT_WRITE_PER_MIN", "1")
+    assert client.get("/v1/info").status_code == 200
+    assert client.get("/v1/info").status_code == 200
+    limited = client.get("/v1/info")
+    assert limited.status_code == 429
+    assert int(limited.headers["retry-after"]) >= 1
+    assert limited.headers["cache-control"] == "no-store"
+    # /health stays exempt even when read bucket is exhausted.
+    assert client.get("/health").status_code == 200
+    server.reset_rate_limiter()
+
+
+def test_rate_limiter_client_ip_proxy_trust_prevents_spoofing() -> None:
+    def _req(peer: str, headers: dict[str, str] | None = None):
+        return types.SimpleNamespace(
+            client=types.SimpleNamespace(host=peer),
+            headers={k.lower(): v for k, v in (headers or {}).items()},
+        )
+
+    # Trusted loopback proxy (Caddy on systemd) -> honor Caddy-set X-Real-IP.
+    assert server._client_ip(_req("127.0.0.1", {"X-Real-IP": "203.0.113.10"})) == "203.0.113.10"
+    # Trusted Docker bridge proxy -> use rightmost X-Forwarded-For hop when X-Real-IP absent.
+    assert server._client_ip(_req("172.18.0.5", {"X-Forwarded-For": "1.2.3.4, 198.51.100.7"})) == "198.51.100.7"
+    # Untrusted direct public peer -> IGNORE spoofed X-Real-IP / X-Forwarded-For.
+    assert server._client_ip(_req("198.51.100.99", {"X-Real-IP": "1.1.1.1", "X-Forwarded-For": "2.2.2.2"})) == "198.51.100.99"
+
+
+# ── 4. Red-team hostile label-hunting & exfiltration guard tests ────────────
+
+def test_redteam_label_hunting_fixture_scores_at_chance() -> None:
+    """A hostile model predicting strictly from opaque filenames and shuffled item order
+    cannot beat chance (AUROC ~ 0.5, Q ~ 0) on a round's shuffled opaque-token inputs.
+    """
+    manifest, _ = _load_fixture_campaign()
+    labels = tuple(manifest["labels"])
+    rng = random.Random(20261208)
+
+    # 200 studies with balanced labels and random opaque tokens (mirroring Volume tokens).
+    items: list[dict[str, Any]] = []
+    for i in range(200):
+        tok = hashlib.sha256(f"secret-salt:{i}".encode()).hexdigest()[:32]
+        items.append({
+            "volume_token": tok,
+            "labels_json": {lbl: (1 if i < 100 else 0) for lbl in labels},
+        })
+
+    # Per-sandbox secret shuffle (identical to round/runner.py + harness --order-seed).
+    shuffled_tokens = [it["volume_token"] for it in items]
+    rng.shuffle(shuffled_tokens)
+
+    # Hostile strategy 1: predict linearly from presentation order (trying to exploit quota-first draw).
+    order_preds = {
+        tok: {lbl: round(idx / len(shuffled_tokens), 3) for lbl in labels}
+        for idx, tok in enumerate(shuffled_tokens)
+    }
+    rep_order = compute_entry_quality(items=items, predictions_by_key=order_preds, key_field="volume_token", manifest=manifest)
+    for lbl in labels:
+        assert 0.35 <= rep_order.per_label[lbl]["auroc"] <= 0.65
+    assert rep_order.quality < 0.25
+
+    # Hostile strategy 2: predict from opaque filename hash.
+    name_preds = {
+        tok: {lbl: round(int(tok[:4], 16) / 65535.0, 3) for lbl in labels}
+        for tok in shuffled_tokens
+    }
+    rep_name = compute_entry_quality(items=items, predictions_by_key=name_preds, key_field="volume_token", manifest=manifest)
+    for lbl in labels:
+        assert 0.35 <= rep_name.per_label[lbl]["auroc"] <= 0.65
+    assert rep_name.quality < 0.25
+
+
+def test_redteam_reason_code_sanitization_blocks_exfiltrated_exception_text() -> None:
+    """Hostile miner raising secret/pixel text as a reason code is reduced to fixed allowlist codes."""
+    leaked = "EVAL_CRASH: PATIENT_NAME=JaneDoe PIXEL=65535 HF_TOKEN=hf_secret123"
+    assert R.sanitize_sandbox_reason(leaked, default=R.SANDBOX_FAILED) == R.SANDBOX_FAILED
+    assert R.sanitize_sandbox_reason(R.EVAL_CRASH, default=R.SANDBOX_FAILED) == R.EVAL_CRASH
+
+
+# ── 5. Red-Team Finding #5: bounded stderr/stdout reads & bounded wait ──────
+
+def test_bounded_stderr_reader_caps_huge_single_line_and_many_lines() -> None:
+    # Single 500 KB line with zero newlines must be truncated to <= 4096 chars + marker.
+    huge_chunks = ["A" * 50_000 for _ in range(10)]
+    lines = _read_stderr_bounded(huge_chunks, max_bytes=100_000, max_lines=200, max_line_chars=1024)
+    assert len(lines) <= 2
+    assert len(lines[0]) <= 1050
+    assert any("truncated" in ln for ln in lines)
+
+    # 1,000 short lines capped at max_lines=50.
+    many = [f"line-{i}\n" for i in range(1000)]
+    tail = _read_stderr_bounded(many, max_bytes=200_000, max_lines=50, max_line_chars=1024)
+    assert len(tail) == 50
+    assert tail[-1] == "line-999"
+
+
+def test_qualification_bounded_wait_and_oversized_result_rejection(monkeypatch) -> None:
+    manifest, _ = _load_fixture_campaign()
+    descriptor = {"gpu": "T4", "cpus": 2, "batch_size": 4}
+    monkeypatch.setattr("radiant_sdk.validate.QUAL_POST_EOF_WAIT_S", 0.15)
+
+    # 1. Hanging sb.wait() after stdout EOF must time out cleanly and terminate the sandbox.
+    class _HangingWaitSandbox:
+        def __init__(self) -> None:
+            self.terminated = False
+            self._unblock = threading.Event()
+            self.stdout = [
+                f"{STARTED_MARKER}\n",
+                f"{LOADED_MARKER}\n",
+                f'{RESULT_PREFIX}{json.dumps({"status": "passed", "load_total_s": 1.0})}\n',
+            ]
+            self.stderr = []
+
+        def wait(self, raise_on_termination: bool = False) -> None:
+            self._unblock.wait(timeout=5.0)
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._unblock.set()
+
+    sb_hang = _HangingWaitSandbox()
+    fake_modal = types.SimpleNamespace(Sandbox=types.SimpleNamespace(create=lambda *_a, **_kw: sb_hang))
+    with pytest.raises(R.SolutionRejected) as exc_info:
+        run_qualification(fake_modal, None, None, descriptor, manifest, gpu_wait_s=2.0, echo=False)
+    assert exc_info.value.code == R.EVAL_TIMEOUT
+    assert sb_hang.terminated
+
+    # 2. Oversized result line rejected with BAD_OUTPUT before full buffering.
+    class _FloodResultSandbox:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.stdout = [
+                f"{STARTED_MARKER}\n",
+                f"{LOADED_MARKER}\n",
+                f"{RESULT_PREFIX}{'x' * 600_000}\n",
+            ]
+            self.stderr = []
+
+        def wait(self, raise_on_termination: bool = False) -> None:
+            pass
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    sb_flood = _FloodResultSandbox()
+    fake_modal2 = types.SimpleNamespace(Sandbox=types.SimpleNamespace(create=lambda *_a, **_kw: sb_flood))
+    with pytest.raises(R.SolutionRejected) as exc_info2:
+        run_qualification(fake_modal2, None, None, descriptor, manifest, gpu_wait_s=2.0, echo=False)
+    assert exc_info2.value.code == R.BAD_OUTPUT
+    assert sb_flood.terminated
+
+
+def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
+    manifest, _ = _load_fixture_campaign()
+    monkeypatch.setattr(modal_runner, "MAX_ROUND_RESULT_BYTES", 4096)
+
+    class _FakeVol:
+        def read_only(self):
+            return self
+
+    class _FloodRoundSandbox:
+        def __init__(self, token: str) -> None:
+            self.terminated = False
+            self.returncode = 0
+            self.stdout = [
+                f"{token} {STARTED_MARKER}\n",
+                f"{token} {LOADED_MARKER}\n",
+                f"{token} {RESULT_PREFIX}{'9' * 10_000}\n",
+            ]
+
+        def wait(self, raise_on_termination: bool = False) -> None:
+            pass
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    created_box: list[_FloodRoundSandbox] = []
+
+    class _FakeModalModule:
+        class App:
+            @staticmethod
+            def lookup(*_a, **_kw):
+                return object()
+
+        class Image:
+            @staticmethod
+            def from_id(_id):
+                return object()
+
+        class Volume:
+            @staticmethod
+            def from_name(*_a, **_kw):
+                return _FakeVol()
+
+        class Sandbox:
+            @staticmethod
+            def create(*_cmd, **kwargs):
+                sb = _FloodRoundSandbox(kwargs["env"]["RADIANT_PROTO_TOKEN"])
+                created_box.append(sb)
+                return sb
+
+    monkeypatch.setitem(__import__("sys").modules, "modal", _FakeModalModule)
+
+    outcome = modal_runner.run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=2,
+        batch_size=4,
+        manifest=manifest,
+        total_megapixels=1.0,
+        order_seed="abc",
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "failed"
+    assert outcome.reason_code == R.BAD_OUTPUT
+    assert created_box and created_box[0].terminated
+
+
+# ── 6. Preflight checks (burn UID guard, Caddyfile, CVM attestation, tmpfs) ─
+
+def test_preflight_checks(tmp_path) -> None:
+    # Mainnet (finney) refuses placeholder burn_uid=0 and missing burn_hotkey.
+    bad_finney = preflight.check_config_safety({"RADIANT_NETWORK": "finney", "RADIANT_NETUID": "99"})
+    by_name = {r.name: r for r in bad_finney}
+    assert by_name["burn_hotkey"].ok is False
+    assert by_name["burn_uid"].ok is False
+
+    # Mainnet passes when burn_uid and burn_hotkey are explicitly configured.
+    good_finney = preflight.check_config_safety({
+        "RADIANT_NETWORK": "finney",
+        "RADIANT_NETUID": "99",
+        "RADIANT_BURN_UID": "12",
+        "RADIANT_BURN_HOTKEY": "5OwnerHotkey111111111111111111111111111111111111",
+    })
+    assert all(r.ok for r in good_finney)
+
+    # Repo Caddyfile passes hardening check.
+    assert preflight.check_caddyfile().ok is True
+
+    # CVM attestation check uses Hippius /attestation/ verdict.
+    good_cli = types.SimpleNamespace(attestation=lambda _id: {"verdict": "attested"})
+    bad_cli = types.SimpleNamespace(attestation=lambda _id: {"verdict": "unattested"})
+    assert preflight.check_cvm_attestation("hipc-123", client=good_cli).ok is True
+    assert preflight.check_cvm_attestation("hipc-123", client=bad_cli).ok is False
+
+    # tmpfs scratch mount check parses /proc/mounts accurately.
+    mounts = tmp_path / "mounts"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    mounts.write_text(f"/dev/vda1 / ext4 rw 0 0\ntmpfs {scratch} tmpfs rw,size=4G 0 0\n", encoding="utf-8")
+    assert preflight.check_tmpfs_mount(str(scratch), proc_mounts_path=mounts).ok is True
+
+    disk_scratch = tmp_path / "disk_scratch"
+    disk_scratch.mkdir()
+    assert preflight.check_tmpfs_mount(str(disk_scratch), proc_mounts_path=mounts).ok is False

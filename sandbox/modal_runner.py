@@ -30,6 +30,8 @@ from .pricing import compute_cost_usd, normalize_observed_gpu
 
 logger = logging.getLogger("radiant.sandbox")
 POST_EOF_WAIT_S = 30.0
+MAX_ROUND_RESULT_LINES = 16
+MAX_ROUND_RESULT_BYTES = 4_000_000
 
 
 class _TrackedStdout:
@@ -266,6 +268,8 @@ def run_round_entry(
         )
 
     lines: list[str] = []
+    result_bytes = 0
+    result_overflow = False
     loaded_at: float | None = None
     finished_at: float | None = None
     load_deadline = started + load_limit + 2.0
@@ -310,8 +314,15 @@ def run_round_entry(
                     continue
                 # Only retain protocol result lines; round stdout is NEVER shown to miners.
                 if text.startswith(prefix + RESULT_PREFIX):
-                    lines.append(text)
-        if timeout_reason is None and stream_error is None:
+                    if len(lines) < MAX_ROUND_RESULT_LINES and (result_bytes + len(text)) <= MAX_ROUND_RESULT_BYTES:
+                        lines.append(text)
+                        result_bytes += len(text)
+                    else:
+                        result_overflow = True
+                        break
+            if result_overflow:
+                break
+        if timeout_reason is None and stream_error is None and not result_overflow:
             completed, wait_exc = _bounded_wait(sb, POST_EOF_WAIT_S)
             if not completed:
                 wait_infra_error = "sandbox wait timed out after stdout EOF"
@@ -350,10 +361,10 @@ def run_round_entry(
     host_load_s = round((loaded_at - started), 4) if loaded_at is not None else round(wall_s, 4)
     host_eval_s = round(max(0.001, (finished_at or time.monotonic()) - loaded_at), 4) if loaded_at is not None else 0.0
 
-    if timeout_reason is not None:
+    if timeout_reason is not None or result_overflow:
         return SandboxEvalOutcome(
             status="failed",
-            reason_code=timeout_reason,
+            reason_code=R.BAD_OUTPUT if result_overflow else timeout_reason,
             gpu_requested=gpu,
             gpu_observed=gpu,
             host_load_s=host_load_s,

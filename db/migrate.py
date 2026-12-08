@@ -172,6 +172,7 @@ SERVICE_GRANTS: dict[str, list[tuple[str, str, bool]]] = {
         ("SELECT", "campaign_disqualifications", False),
         ("SELECT", "rounds", False),
         ("SELECT", "round_entries", False),
+        ("SELECT", "round_evidence_items", False),
         ("SELECT", "leader_history", False),
         ("SELECT", "weight_sets", False),
     ],

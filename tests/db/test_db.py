@@ -24,7 +24,7 @@ def seed_out(capsys, *args):
 
 
 def test_migrations_apply_once_and_detect_edits(db_url, tmp_path):
-    assert mig.migrate(db_url) == ["0001_initial", "0002_draw_policy"]
+    assert mig.migrate(db_url) == ["0001_initial", "0002_draw_policy", "0003_round_evidence_view"]
     assert mig.migrate(db_url) == []
     edited = tmp_path / "m"
     shutil.copytree(mig.MIGRATIONS_DIR, edited)
@@ -70,11 +70,17 @@ def test_service_roles_enforce_least_privilege(db_url, monkeypatch):
         watcher_url = psycopg.conninfo.make_conninfo(db_url, user=roles["watcher"][0], password="pw-watcher")
         worker_url = psycopg.conninfo.make_conninfo(db_url, user=roles["worker"][0], password="pw-worker")
 
-        # API: can SELECT campaigns and INSERT upload_authorizations, cannot UPDATE campaigns or INSERT submissions.
+        # API: can SELECT campaigns and round_evidence_items and INSERT upload_authorizations,
+        # cannot SELECT raw round_data_* tables, UPDATE campaigns, or INSERT submissions.
         with psycopg.connect(api_url, autocommit=True) as c:
             assert c.execute("SELECT count(*) FROM campaigns").fetchone()[0] == 1
+            assert c.execute("SELECT count(*) FROM round_evidence_items").fetchone()[0] == 0
             c.execute("INSERT INTO upload_authorizations (hotkey, campaign_id, sha256, object_key, size_bytes) "
                       "VALUES ('5H', 'testnet-cxr-01', 'sha256:x', 'k', 1)")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute("SELECT count(*) FROM round_data_items")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute("SELECT count(*) FROM round_data_draws")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 c.execute("UPDATE campaigns SET title = 'hacked'")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):

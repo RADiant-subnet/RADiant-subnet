@@ -10,9 +10,10 @@ and sets decaying leader emissions on chain.
 ## Documentation
 
 - **Miners:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
+- **Public API Reference (Frontend & Miners):** [docs/api-reference.md](docs/api-reference.md) — complete HTTP API specification, TypeScript interfaces, rate limits, reason codes, and miner website page-to-endpoint guide.
 - **Validators (auditors & owner):** [docs/validators.md](docs/validators.md) — running an auditor validator (`scripts/auditor.py`), owner validator architecture, secret boundaries, and operator CLIs.
 - **Production Operations:** [ops/README.md](ops/README.md) — native `systemd` + Caddy deployment backed by Neon Postgres and Hippius S3 (portable across Hippius AMD SEV-SNP Confidential VMs, regular cloud VMs, and bare-metal).
-- **Implementation Plan & Launch Checklist:** [docs/implementation-plan.md](docs/implementation-plan.md), [TODO.md](TODO.md), and phase reports in `docs/implementation/R0.md`–`R7.md`.
+- **Implementation Plan & Launch Checklist:** [docs/implementation-plan.md](docs/implementation-plan.md), [TODO.md](TODO.md), and phase reports in `docs/implementation/R0.md`–`R7.5.md`.
 
 ## Architecture
 
@@ -48,7 +49,8 @@ Five isolated services share one Postgres database (**Neon Postgres** in product
 | **R5** Live data fetch (Demo API + v1 stand-in) | Complete (29 Nov 2026) | [docs/implementation/R5.md](docs/implementation/R5.md) |
 | **R6** Rounds & scoring (offline Modal T4) | Complete (29 Nov 2026) | [docs/implementation/R6.md](docs/implementation/R6.md) |
 | **R7** Emissions, weights, reveal & auditor | Complete (29 Nov 2026) | [docs/implementation/R7.md](docs/implementation/R7.md) |
-| **R8** Evidence API, recomputing auditor, DataHive staging/prod cutover & rollout | Next | [docs/implementation-plan.md](docs/implementation-plan.md) |
+| **R7.5** Evidence API, recomputing auditor & hardening | Complete (8 Dec 2026) | [docs/implementation/R7.5.md](docs/implementation/R7.5.md) |
+| **R8** DataHive staging/prod cutover & rollout | Next | [docs/implementation-plan.md](docs/implementation-plan.md) |
 
 ## Quickstarts
 
