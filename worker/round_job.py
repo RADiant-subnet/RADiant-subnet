@@ -18,6 +18,7 @@ import config
 from data import round_volume
 from data.datahive_client import DataHiveClient
 from db.connection import connect
+from round.budget import can_start_round
 from round.create import reap_stale_rounds, trigger_round
 from round.runner import RoundFencedError, execute_round, retry_pending_feedback
 
@@ -69,10 +70,34 @@ def run_once(s: config.Settings) -> list[dict]:
         if retried_fb:
             logger.info("retried pending DataHive feedback for %d draw(s)", retried_fb)
 
+        # Skip chain RPC polling when the global 24h cap is already exhausted
+        # (trigger_round still enforces the authoritative check under ROUND_LOCK_KEY).
+        allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
+        if not allowed:
+            return settled
+
+        # Order least-recently-started campaigns first so a tight MAX_ROUNDS_PER_24H
+        # cap (default 1) cannot starve campaigns alphabetically behind another.
         open_campaigns = [
-            r["id"] for r in conn.execute("SELECT id FROM campaigns WHERE status = 'open' ORDER BY id").fetchall()
+            r["id"]
+            for r in conn.execute(
+                """
+                SELECT c.id
+                FROM campaigns c
+                LEFT JOIN (
+                    SELECT campaign_id, MAX(started_at) AS last_started_at
+                    FROM rounds
+                    GROUP BY campaign_id
+                ) lr ON lr.campaign_id = c.id
+                WHERE c.status = 'open'
+                ORDER BY lr.last_started_at ASC NULLS FIRST, c.id ASC
+                """
+            ).fetchall()
         ]
         for cid in open_campaigns:
+            allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
+            if not allowed:
+                break
             seed_block, seed_hash = _seed_block_and_hash(s)
             with conn.transaction():
                 created = trigger_round(

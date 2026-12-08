@@ -32,7 +32,7 @@ class _FakeApiConn:
             "title": "Testnet CXR",
             "status": "open",
             "manifest_version": 1,
-            "manifest": {"rounds": {"round_size": 5}},
+            "manifest": {"rounds": {"round_size": 5, "round_max_size": 10, "round_max_wait_s": 129600}},
             "manifest_hash": "sha256:" + "1" * 64,
             "submission_fee_history": [{"amount_tao": "0.01", "recipient": "5A", "effective_from_block": 0}],
             "visibility": {"mode": "public_after_reveal", "reveal_delay_s": 172800,
@@ -240,6 +240,8 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     list_body = r.json()
     assert list_body["queued_challengers"] == 2
     assert list_body["round_size"] == 5
+    assert list_body["round_max_size"] == 10
+    assert list_body["round_max_wait_s"] == 129600
     assert list_body["rounds"][0]["round_id"] == 12
     assert client.get("/v1/campaigns/missing/rounds").status_code == 404
 
@@ -299,7 +301,7 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
 
     # 6. Terminal formatters & `radiant-sdk rounds` CLI
     list_txt = format_rounds_list(list_body)
-    assert "Queued challengers: 2/5" in list_txt and "#3" in list_txt
+    assert "Queued challengers: 2/5 (max 10)" in list_txt and "#3" in list_txt
     detail_txt = format_round_detail(detail)
     assert "*WINNER" in detail_txt and "fibrosis:auroc=0.880/q=0.850" in detail_txt
 

@@ -113,9 +113,11 @@ def test_403_is_reported_as_allowlist_failure():
     assert res["datahive_fetch_time"].status is GateStatus.BLOCKED
 
 
-def test_low_daily_limit_or_throttling_fails_rate_gate():
-    make, _ = factory(daily=200)
+def test_low_daily_limit_or_throttling_fails_rate_gate(monkeypatch):
+    monkeypatch.delenv("MAX_ROUNDS_PER_24H", raising=False)
+    make, _ = factory(daily=50)
     res = by_gate(datahive.run(make_args(base="https://staging.datahive.example/api"), client_factory=make))
+    assert res["datahive_rate_limits"].details["required_daily"] == 100
     assert res["datahive_rate_limits"].status is GateStatus.FAILED
     make, _ = factory(throttle=3)
     res = by_gate(datahive.run(make_args(base="https://staging.datahive.example/api"), client_factory=make))

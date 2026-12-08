@@ -129,7 +129,7 @@ class Settings:
             validator_egress_ip=e.get("RADIANT_VALIDATOR_EGRESS_IP", "").strip(),
             audit_hmac_secret=e.get("RADIANT_AUDIT_HMAC_SECRET", ""),
             shuffle_secret=e.get("RADIANT_SHUFFLE_SECRET", ""),
-            max_rounds_per_24h=_int(e, "MAX_ROUNDS_PER_24H", 3),
+            max_rounds_per_24h=_int(e, "MAX_ROUNDS_PER_24H", 1),
             sandbox_gpu_wait_s=_int(e, "SANDBOX_GPU_WAIT_S", 900),
             infra_retry_after_s=_int(e, "RADIANT_INFRA_RETRY_AFTER_S", 900),
             infra_failed_retention_s=_int(e, "RADIANT_INFRA_FAILED_RETENTION_S", 7 * 86400),
