@@ -623,9 +623,13 @@ def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> di
             (campaign_id, lim),
         ).fetchall()
     rounds_cfg = (camp["manifest"] or {}).get("rounds", {})
+    round_size = int(rounds_cfg.get("round_size", 10))
+    round_max_size = max(round_size, int(rounds_cfg.get("round_max_size", round_size)))
     return {
         "campaign_id": campaign_id,
-        "round_size": int(rounds_cfg.get("round_size", 5)),
+        "round_size": round_size,
+        "round_max_size": round_max_size,
+        "round_max_wait_s": int(rounds_cfg.get("round_max_wait_s", 129_600)),
         "queued_challengers": int(queued_row["n"]) if queued_row else 0,
         "rounds": [
             {

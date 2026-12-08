@@ -104,6 +104,16 @@ Every rejection has a stable code, and the validator gives the same one
 solution: Modal had no free GPU of the type you chose. Retry, wait longer
 with `--gpu-wait`, or pick another GPU the campaign allows.
 
+## When Rounds Run
+
+Once your submission passes all gates (g0–g9), it enters the campaign's `queued` pool. Rounds are batched to evaluate multiple challengers on the same fresh DataHive draw (default `100` studies) alongside the current leader:
+
+- **Launch trigger:** a round starts once **`round_size`** challengers are queued (default **10**) **or** the earliest queued submission has waited **`round_max_wait_s`** (default **36 hours**).
+- **Batch cap & ordering:** each round pulls up to **`round_max_size`** challengers (default **15**) in FIFO order by on-chain `commit_block`. Any extra queued submissions remain queued for the next round.
+- **Daily cap:** the validator enforces a global rolling 24-hour cap (`MAX_ROUNDS_PER_24H`, default **1 round / 24h** across all campaigns). If a round has already started within the last 24 hours, queued submissions wait until that 24-hour window clears.
+
+Check live queue depth and exact per-campaign thresholds with `radiant-sdk rounds --campaign <campaign_id>` or `GET /v1/campaigns/<campaign_id>/rounds`.
+
 ## Reveals, Leaderboard & Forking
 
 Every evaluated submission (winner or loser) is revealed after its first

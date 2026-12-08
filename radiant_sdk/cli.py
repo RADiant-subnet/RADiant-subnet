@@ -135,8 +135,11 @@ def _fmt_num(val, fmt: str = ".4f", suffix: str = "") -> str:
 
 
 def format_rounds_list(payload: dict) -> str:
+    round_size = payload.get("round_size", "?")
+    round_max_size = payload.get("round_max_size")
+    cap_note = f" (max {round_max_size})" if round_max_size is not None and round_max_size != round_size else ""
     lines = [
-        f"Campaign: {payload['campaign_id']} | Queued challengers: {payload.get('queued_challengers', 0)}/{payload.get('round_size', '?')}",
+        f"Campaign: {payload['campaign_id']} | Queued challengers: {payload.get('queued_challengers', 0)}/{round_size}{cap_note}",
     ]
     rounds = payload.get("rounds") or []
     if not rounds:

@@ -55,7 +55,7 @@ def _resolve_rounds_per_day(rounds_per_day: int | None) -> int:
     else:
         raw = os.getenv("MAX_ROUNDS_PER_24H")
         if raw is None or not raw.strip():
-            value = 3
+            value = 1
         else:
             try:
                 value = int(raw)
@@ -80,7 +80,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--concurrency", type=int, default=8, help="parallel downloads assumed in the round projection")
     p.add_argument("--round-size", type=int, default=100, help="studies per round (round_sample_size)")
     p.add_argument("--rounds-per-day", type=int, default=None,
-                   help="rounds per 24h (default: MAX_ROUNDS_PER_24H or 3)")
+                   help="rounds per 24h (default: MAX_ROUNDS_PER_24H or 1)")
     p.add_argument("--round-fetch-budget-s", type=float, default=900.0,
                    help="max acceptable projected fetch time for one round")
     p.add_argument("--burst", type=_positive_int, default=20, help="listing calls in the throttle burst")

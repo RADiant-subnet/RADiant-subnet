@@ -228,9 +228,10 @@ def trigger_round(
     if not allowed:
         return None
 
-    rounds_cfg = camp["manifest"]["rounds"]
-    round_size = int(rounds_cfg["round_size"])
-    max_wait_s = int(rounds_cfg["round_max_wait_s"])
+    rounds_cfg = (camp["manifest"] or {}).get("rounds") or {}
+    trigger_size = int(rounds_cfg.get("round_size", 10))
+    max_size = max(trigger_size, int(rounds_cfg.get("round_max_size", trigger_size)))
+    max_wait_s = int(rounds_cfg.get("round_max_wait_s", 129_600))
 
     leader = current_leader(conn, campaign_id)
     leader_sub_id = int(leader["submission_id"]) if leader is not None else None
@@ -247,13 +248,13 @@ def trigger_round(
         LIMIT %s
         FOR UPDATE
         """,
-        (campaign_id, ts_now, leader_sub_id, leader_sub_id, round_size),
+        (campaign_id, ts_now, leader_sub_id, leader_sub_id, max_size),
     ).fetchall()
 
     if not queued:
         return None
 
-    if len(queued) < round_size:
+    if len(queued) < trigger_size:
         oldest = min(r["updated_at"] or r["created_at"] for r in queued)
         if oldest.tzinfo is None:
             oldest = oldest.replace(tzinfo=timezone.utc)

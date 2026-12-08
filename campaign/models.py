@@ -207,8 +207,9 @@ def validate_harness(value: Any) -> dict[str, Any]:
 
 
 ROUND_DEFAULTS = {
-    "round_size": 5,
-    "round_max_wait_s": 21_600,
+    "round_size": 10,
+    "round_max_size": 15,
+    "round_max_wait_s": 129_600,
     "round_sample_size": 100,
     "min_positives_per_label": 15,
     "min_negatives_per_label": 20,
@@ -220,11 +221,16 @@ def validate_rounds(value: Any) -> dict[str, Any]:
     d = {**ROUND_DEFAULTS, **v}
     out = {
         "round_size": _int(d["round_size"], "rounds.round_size", lo=1, hi=100),
+        "round_max_size": _int(d["round_max_size"], "rounds.round_max_size", lo=1, hi=100),
         "round_max_wait_s": _int(d["round_max_wait_s"], "rounds.round_max_wait_s", lo=60, hi=30 * 86_400),
         "round_sample_size": _int(d["round_sample_size"], "rounds.round_sample_size", lo=1, hi=10_000),
         "min_positives_per_label": _int(d["min_positives_per_label"], "rounds.min_positives_per_label", lo=0, hi=10_000),
         "min_negatives_per_label": _int(d["min_negatives_per_label"], "rounds.min_negatives_per_label", lo=0, hi=10_000),
     }
+    if out["round_max_size"] < out["round_size"]:
+        raise ManifestError(
+            f"rounds.round_max_size ({out['round_max_size']}) must be >= rounds.round_size ({out['round_size']})"
+        )
     if out["min_positives_per_label"] + out["min_negatives_per_label"] > out["round_sample_size"]:
         raise ManifestError("rounds: min_positives_per_label + min_negatives_per_label exceeds round_sample_size")
     return out
