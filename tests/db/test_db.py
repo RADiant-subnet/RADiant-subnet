@@ -1,6 +1,5 @@
 import json
 import shutil
-from pathlib import Path
 
 import psycopg
 import pytest
@@ -10,10 +9,7 @@ from campaign import seed, store
 from campaign.manifest import load_manifest_file
 from db import migrate as mig
 from db.connection import connect
-
-REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-FIXTURE_HASH = "sha256:065b21a8b7d935c4d5c008593f725d0c582b9446043403aad7e167373b8208f7"
+from tests.campaign.test_manifest import FIXTURE, FIXTURE_HASH
 
 
 @pytest.fixture
