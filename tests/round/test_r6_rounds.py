@@ -349,11 +349,20 @@ def test_leader_infra_failure_voids_round_and_all_challenger_infra_voids_round()
 
 
 def test_locked_gpu_pricing():
+    from campaign.models import KNOWN_GPUS
+    from radiant_sdk.validate import APPROX_USD_PER_S
+    from sandbox.pricing import LOCKED_GPU_USD_PER_S
+
     assert normalize_observed_gpu("Tesla T4", "L40S") == "T4"
     assert normalize_observed_gpu("NVIDIA L40S", "T4") == "L40S"
+    assert normalize_observed_gpu("NVIDIA A10", "T4") == "A10G"
+    assert normalize_observed_gpu("NVIDIA A10G", "T4") == "A10G"
     assert normalize_observed_gpu("NVIDIA A100-SXM4-80GB", "T4") == "A100-80GB"
     assert normalize_observed_gpu(None, "T4") == "T4"
-    assert compute_cost_usd("T4", 100.0) == pytest.approx(0.0164)
+    assert set(LOCKED_GPU_USD_PER_S) == set(KNOWN_GPUS)
+    assert APPROX_USD_PER_S == LOCKED_GPU_USD_PER_S
+    assert compute_cost_usd("T4", 100.0) == pytest.approx(0.0150)
+    assert compute_cost_usd("L40S", 100.0) == pytest.approx(0.0553)
     assert compute_cost_usd("L40S", 100.0) > compute_cost_usd("T4", 100.0)
 
 

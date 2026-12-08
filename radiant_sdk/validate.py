@@ -50,9 +50,18 @@ RECEIPT_MAX_AGE = timedelta(hours=24)
 SDK_DIR = Path(__file__).resolve().parent
 BASE_REQUIREMENTS = SDK_DIR / "base_image" / "requirements.txt"
 HARNESS_REQUIREMENTS = SDK_DIR / "base_image" / "harness-requirements.txt"
-# Approximate Modal list prices (USD per second) for the cost line only.
-APPROX_USD_PER_S = {"T4": 0.000164, "L4": 0.000222, "A10G": 0.000306, "L40S": 0.000542,
-                    "A100-40GB": 0.000583, "A100-80GB": 0.000694, "H100": 0.001097}
+# Approximate Modal list prices (USD per second, https://modal.com/pricing, verified Dec 2026) for the cost line only.
+APPROX_USD_PER_S = {
+    "T4": 0.000150,
+    "L4": 0.000206,
+    "A10G": 0.000275,
+    "L40S": 0.000553,
+    "A100-40GB": 0.000608,
+    "A100-80GB": 0.000747,
+    "H100": 0.001192,
+    "H200": 0.001386,
+    "B200": 0.002081,
+}
 
 Log = Callable[[str, str], None]
 
