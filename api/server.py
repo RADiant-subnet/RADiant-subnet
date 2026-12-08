@@ -162,6 +162,7 @@ def _public(row: dict[str, Any]) -> dict[str, Any]:
         "submission_fee": {k: history[-1][k] for k in ("amount_tao", "recipient")},
         "submission_fee_history": history,
         "visibility": row["visibility"],
+        "opened_at_block": row.get("opened_at_block"),
         "created_at": row["created_at"].isoformat(),
         "updated_at": row["updated_at"].isoformat(),
     }
@@ -285,7 +286,7 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
             """
             SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
                    commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
-                   pin_repo, revealed_at, created_at, updated_at
+                   gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
             FROM submissions WHERE sha256 = %s ORDER BY id
             """,
             (sha256,),
@@ -313,13 +314,21 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
                 "submission_id": r["id"],
                 "campaign_id": r["campaign_id"],
                 "hotkey": r["hotkey"],
+                "code_sha256": r.get("code_sha256"),
+                "gpu": r.get("gpu"),
+                "size_bytes": int(r["size_bytes"]) if r.get("size_bytes") is not None else None,
                 "state": r["state"],
                 "commit_block": r["commit_block"],
                 "reason_code": r.get("reason_code"),
                 "reason_detail": r.get("reason_detail"),
                 "pin_repo": r.get("pin_repo") if revealed else None,
+                "pin_revision": r.get("pin_revision") if revealed else None,
+                "pin_public": bool(r.get("pin_public")) if revealed else False,
                 "revealed": revealed,
+                "revealed_at": r["revealed_at"].isoformat() if revealed else None,
                 "payment": None if r["payment_block"] is None else f"{r['payment_block']}-{r['payment_tx']}",
+                "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+                "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
                 "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])],
                 "round_entries": [
                     {
@@ -655,22 +664,29 @@ def campaign_submissions(
     hotkey: str | None = None,
     state: str | None = None,
     limit: int = 50,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """List submissions in a campaign (newest first), filterable by hotkey or state."""
     response.headers["Cache-Control"] = "no-store"
     lim = max(1, min(limit, 200))
+    off = max(0, offset)
     with connect() as conn:
         if store.get_campaign(conn, campaign_id) is None:
             raise HTTPException(404, "no such campaign")
         clauses = ["s.campaign_id = %s"]
-        params: list[Any] = [campaign_id]
+        filter_params: list[Any] = [campaign_id]
         if hotkey:
             clauses.append("s.hotkey = %s")
-            params.append(hotkey)
+            filter_params.append(hotkey)
         if state:
             clauses.append("s.state = %s")
-            params.append(state)
-        params.append(lim)
+            filter_params.append(state)
+        where_sql = " AND ".join(clauses)
+        total_row = conn.execute(
+            f"SELECT count(*) AS n FROM submissions s WHERE {where_sql}",
+            tuple(filter_params),
+        ).fetchone()
+        total = int(total_row["n"]) if total_row else 0
         rows = conn.execute(
             f"""
             SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu,
@@ -685,14 +701,17 @@ def campaign_submissions(
                 ORDER BY re.id DESC
                 LIMIT 1
             ) le ON true
-            WHERE {' AND '.join(clauses)}
+            WHERE {where_sql}
             ORDER BY s.id DESC
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            tuple(params),
+            (*filter_params, lim, off),
         ).fetchall()
     return {
         "campaign_id": campaign_id,
+        "total": total,
+        "limit": lim,
+        "offset": off,
         "submissions": [
             {
                 "submission_id": int(r["id"]),
@@ -716,10 +735,16 @@ def campaign_submissions(
 
 
 @app.get("/v1/campaigns/{campaign_id}/rounds")
-def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> dict[str, Any]:
+def campaign_rounds(
+    campaign_id: str,
+    response: Response,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
     """List rounds for a campaign (newest first) along with queued challenger count."""
     response.headers["Cache-Control"] = "no-store"
     lim = max(1, min(limit, 100))
+    off = max(0, offset)
     with connect() as conn:
         camp = store.get_campaign(conn, campaign_id)
         if camp is None:
@@ -728,6 +753,11 @@ def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> di
             "SELECT count(*) AS n FROM submissions WHERE campaign_id = %s AND state = 'queued'",
             (campaign_id,),
         ).fetchone()
+        total_row = conn.execute(
+            "SELECT count(*) AS n FROM rounds WHERE campaign_id = %s",
+            (campaign_id,),
+        ).fetchone()
+        total = int(total_row["n"]) if total_row else 0
         rows = conn.execute(
             """
             SELECT r.id, r.campaign_id, r.round_ordinal, r.status, r.void_reason, r.seed_block,
@@ -737,15 +767,18 @@ def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> di
             FROM rounds r
             WHERE r.campaign_id = %s
             ORDER BY r.round_ordinal DESC
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            (campaign_id, lim),
+            (campaign_id, lim, off),
         ).fetchall()
     rounds_cfg = (camp["manifest"] or {}).get("rounds", {})
     round_size = int(rounds_cfg.get("round_size", 10))
     round_max_size = max(round_size, int(rounds_cfg.get("round_max_size", round_size)))
     return {
         "campaign_id": campaign_id,
+        "total": total,
+        "limit": lim,
+        "offset": off,
         "round_size": round_size,
         "round_max_size": round_max_size,
         "round_max_wait_s": int(rounds_cfg.get("round_max_wait_s", 129_600)),
@@ -855,31 +888,57 @@ def round_entry_report(round_id: int, entry_id: int, response: Response) -> dict
 
 
 @app.get("/v1/campaigns/{campaign_id}/leader-history")
-def campaign_leader_history(campaign_id: str, response: Response, limit: int = 50) -> dict[str, Any]:
-    """Crown timeline for a campaign (newest first)."""
+def campaign_leader_history(
+    campaign_id: str,
+    response: Response,
+    limit: int = 50,
+    before_id: int | None = None,
+    max_id: int | None = None,
+) -> dict[str, Any]:
+    """Crown timeline for a campaign (newest first), with cursor pagination & snapshot cutoff.
+
+    ``before_id`` pages backward through older rows (``lh.id < before_id``).
+    ``max_id`` caps results at a weight-set snapshot cutoff (``lh.id <= max_id``).
+    """
     response.headers["Cache-Control"] = "no-store"
     lim = max(1, min(limit, 200))
     with connect() as conn:
         if store.get_campaign(conn, campaign_id) is None:
             raise HTTPException(404, "no such campaign")
+        clauses = ["lh.campaign_id = %s"]
+        params: list[Any] = [campaign_id]
+        if max_id is not None:
+            clauses.append("lh.id <= %s")
+            params.append(max_id)
+        if before_id is not None:
+            clauses.append("lh.id < %s")
+            params.append(before_id)
+        params.append(lim + 1)
         rows = conn.execute(
-            """
-            SELECT lh.id, lh.round_id, lh.submission_id, s.sha256, lh.hotkey,
+            f"""
+            SELECT lh.id, lh.round_id, rd.round_ordinal, lh.submission_id, s.sha256, lh.hotkey,
                    lh.event, lh.won_at_block, lh.is_seed_leader, lh.score, lh.quality, lh.created_at
             FROM leader_history lh
             LEFT JOIN submissions s ON s.id = lh.submission_id
-            WHERE lh.campaign_id = %s
+            LEFT JOIN rounds rd ON rd.id = lh.round_id
+            WHERE {' AND '.join(clauses)}
             ORDER BY lh.id DESC
             LIMIT %s
             """,
-            (campaign_id, lim),
+            tuple(params),
         ).fetchall()
+    has_more = len(rows) > lim
+    page = rows[:lim]
+    next_before_id = int(page[-1]["id"]) if (has_more and page) else None
     return {
         "campaign_id": campaign_id,
+        "has_more": has_more,
+        "next_before_id": next_before_id,
         "history": [
             {
                 "id": int(r["id"]),
                 "round_id": r["round_id"],
+                "round_ordinal": int(r["round_ordinal"]) if r.get("round_ordinal") is not None else None,
                 "submission_id": r["submission_id"],
                 "sha256": r["sha256"],
                 "hotkey": r["hotkey"],
@@ -890,8 +949,87 @@ def campaign_leader_history(campaign_id: str, response: Response, limit: int = 5
                 "quality": r["quality"],
                 "created_at": r["created_at"].isoformat(),
             }
-            for r in rows
+            for r in page
         ],
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/score-progress")
+def campaign_score_progress(campaign_id: str, response: Response, limit: int = 200) -> dict[str, Any]:
+    """Chronological per-round leader and entry scores for frontend score-progress charts."""
+    response.headers["Cache-Control"] = "no-store"
+    lim = max(1, min(limit, 500))
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        round_rows = conn.execute(
+            """
+            SELECT id, round_ordinal, status, overtaken, leader_submission_id,
+                   winner_submission_id, leader_quality, settled_at
+            FROM rounds
+            WHERE campaign_id = %s
+            ORDER BY round_ordinal DESC
+            LIMIT %s
+            """,
+            (campaign_id, lim),
+        ).fetchall()
+        round_ids = [int(r["id"]) for r in round_rows]
+        entries_by_round: dict[int, list[dict[str, Any]]] = {rid: [] for rid in round_ids}
+        if round_ids:
+            entry_rows = conn.execute(
+                """
+                SELECT re.id AS entry_id, re.round_id, re.submission_id, s.hotkey,
+                       re.role, re.status, re.final_score, re.quality_score
+                FROM round_entries re
+                JOIN submissions s ON s.id = re.submission_id
+                WHERE re.round_id = ANY(%s)
+                ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
+                """,
+                (round_ids,),
+            ).fetchall()
+            for e in entry_rows:
+                rid = int(e["round_id"])
+                if rid in entries_by_round:
+                    entries_by_round[rid].append({
+                        "entry_id": int(e["entry_id"]),
+                        "submission_id": int(e["submission_id"]),
+                        "hotkey": e["hotkey"],
+                        "role": e["role"],
+                        "status": e["status"],
+                        "final_score": e["final_score"],
+                        "quality_score": e["quality_score"],
+                    })
+
+    points: list[dict[str, Any]] = []
+    for r in reversed(round_rows):
+        rid = int(r["id"])
+        ents = entries_by_round.get(rid, [])
+        leader_score: float | None = None
+        if r["status"] == "completed":
+            winner_id = r["winner_submission_id"]
+            if winner_id is not None:
+                win_entry = next((e for e in ents if e["submission_id"] == winner_id), None)
+                if win_entry is not None:
+                    leader_score = win_entry["final_score"]
+            if leader_score is None:
+                scored_vals = [e["final_score"] for e in ents if e["final_score"] is not None]
+                if scored_vals:
+                    leader_score = max(scored_vals)
+        points.append({
+            "round_id": rid,
+            "round_ordinal": int(r["round_ordinal"]),
+            "status": r["status"],
+            "overtaken": bool(r["overtaken"]),
+            "leader_submission_id": r["leader_submission_id"],
+            "winner_submission_id": r["winner_submission_id"],
+            "leader_score": leader_score,
+            "leader_quality": r["leader_quality"],
+            "settled_at": r["settled_at"].isoformat() if r["settled_at"] else None,
+            "entries": ents,
+        })
+    return {
+        "campaign_id": campaign_id,
+        "points": points,
     }
 
 

@@ -1,13 +1,17 @@
 """Auditor validator: verify owner round evidence and set weights every 360 blocks.
 
     # Recomputing auditor (default in CLI, R7.5): verifies every open campaign's
-    # manifest_hash, leader_history, per-round evidence (AUROC + chance-adjusted
-    # F2-beta, relative speed/cost, crown rule), and linear-decay weight vector
-    # bit-for-bit before submitting on-chain. Falls back to the last verified
-    # vector on mismatch.
+    # manifest_hash, leader_history (paginated to crown origin & bound to weight-set
+    # snapshot cutoff), per-round evidence (AUROC + chance-adjusted F2-beta, relative
+    # speed/cost, crown rule), independent burn UID, metagraph UID ownership, and
+    # linear-decay weight vector bit-for-bit before submitting on-chain. Falls back
+    # to the last verified vector ONLY when chain/subnet/API identity and current
+    # metagraph UID holders still match.
     python -m scripts.auditor --api-url https://api.radiant.example --once --dry-run
     python -m scripts.auditor --api-url https://api.radiant.example \\
-        --wallet-name val --wallet-hotkey default --state-file /var/lib/radiant/auditor-state.json
+        --wallet-name val --wallet-hotkey default \\
+        --burn-hotkey 5OwnerHotkey... \\
+        --state-file /var/lib/radiant/auditor-state.json
 
     # Legacy R7 copy-only mode (no evidence recomputation):
     python -m scripts.auditor --api-url https://api.radiant.example --copy-only --once --dry-run
@@ -41,6 +45,10 @@ from weights.build import _allocate_weights, linear_decay_share
 logger = logging.getLogger("radiant.auditor")
 
 _FLOAT_TOL = 1e-6
+_STATE_SCHEMA_VERSION = 2
+_MAX_HISTORY_PAGES = 50
+_DEFAULT_MAX_429_RETRIES = 5
+_DEFAULT_MAX_RETRY_AFTER_S = 120.0
 
 
 class AuditMismatchError(RuntimeError):
@@ -73,15 +81,46 @@ def _validate_api_url(api_url: str, *, allow_loopback_http: bool = False) -> str
     raise ValueError(f"api_url must use https:// (or loopback http:// in --dry-run): {api_url!r}")
 
 
-def _http_get_json(url: str, *, timeout_s: float = 30.0) -> Any:
+def _parse_retry_after(header_val: str | None, *, default_s: float, max_s: float) -> float:
+    if header_val:
+        try:
+            val = float(header_val.strip())
+            if math.isfinite(val) and val > 0:
+                return min(val, max_s)
+        except ValueError:
+            pass
+    return min(default_s, max_s)
+
+
+def _http_get_json(
+    url: str,
+    *,
+    timeout_s: float = 30.0,
+    max_429_retries: int = _DEFAULT_MAX_429_RETRIES,
+    max_retry_after_s: float = _DEFAULT_MAX_RETRY_AFTER_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """GET JSON with bounded HTTP 429 Retry-After backoff so multi-round audits can finish."""
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "radiant-auditor/2.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"GET {url} returned HTTP {exc.code}: {body}") from None
-    return json.loads(raw)
+    for attempt in range(max_429_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw = resp.read().decode("utf-8")
+            return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < max_429_retries:
+                retry_hdr = exc.headers.get("Retry-After") if exc.headers else None
+                wait_s = _parse_retry_after(
+                    retry_hdr,
+                    default_s=float(min(60, 2 ** (attempt + 1))),
+                    max_s=max_retry_after_s,
+                )
+                logger.info("auditor hit HTTP 429 on %s; waiting %.1fs (attempt %d/%d)", url, wait_s, attempt + 1, max_429_retries)
+                sleep_fn(wait_s)
+                continue
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"GET {url} returned HTTP {exc.code}: {body}") from None
+    raise RuntimeError(f"GET {url} exhausted {max_429_retries} rate-limit retries")
 
 
 def fetch_owner_weights(
@@ -153,8 +192,10 @@ def verify_round_evidence(
     if not isinstance(entries, list) or not entries:
         raise AuditMismatchError(f"round {round_id}: evidence has no round entries")
 
-    eligible_labels = list(evidence.get("eligible_labels") or [])
-    skipped_labels = list(evidence.get("skipped_labels") or [])
+    # Draw-level eligibility lists are inputs to compute_entry_quality; scorer-level
+    # inclusion (e.g. single_class exclusion when min_positives_per_label == 0) is
+    # validated per label via per_label_metrics below.
+    draw_eligible_labels = list(evidence.get("eligible_labels") or [])
     manifest_labels = list(campaign_manifest["labels"])
     scoring_rule = campaign_manifest["scoring_rule"]
 
@@ -177,7 +218,7 @@ def verify_round_evidence(
                 predictions_by_key=preds,
                 key_field="opaque_item_id",
                 manifest=campaign_manifest,
-                eligible_labels=eligible_labels,
+                eligible_labels=draw_eligible_labels,
             )
             if not _close(q_rep.quality, entry.get("quality_score")):
                 raise AuditMismatchError(
@@ -207,16 +248,11 @@ def verify_round_evidence(
                                 f"round {round_id} sub {sub_id} label {lbl!r} {field}: mismatch "
                                 f"(recomputed={rec[field]}, reported={rep.get(field)})"
                             )
-            if list(q_rep.eligible_labels) != eligible_labels:
-                raise AuditMismatchError(
-                    f"round {round_id} sub {sub_id}: eligible_labels mismatch "
-                    f"(recomputed={list(q_rep.eligible_labels)}, reported={eligible_labels})"
-                )
-            if list(q_rep.skipped_labels) != skipped_labels:
-                raise AuditMismatchError(
-                    f"round {round_id} sub {sub_id}: skipped_labels mismatch "
-                    f"(recomputed={list(q_rep.skipped_labels)}, reported={skipped_labels})"
-                )
+                elif rec.get("reason") and rep.get("reason") != rec.get("reason"):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id} label {lbl!r}: exclusion reason mismatch "
+                        f"(recomputed={rec.get('reason')!r}, reported={rep.get('reason')!r})"
+                    )
             metrics_list.append(
                 EntryMetrics(
                     submission_id=sub_id,
@@ -302,6 +338,63 @@ def verify_round_evidence(
     }
 
 
+def _fetch_campaign_history_to_origin(
+    base: str,
+    campaign_id: str,
+    getter: Callable[[str], Any],
+    *,
+    max_id: int | None = None,
+    page_limit: int = 200,
+    max_pages: int = _MAX_HISTORY_PAGES,
+) -> list[dict[str, Any]]:
+    """Paginate backward through ``leader-history`` until reaching the current crown's origin.
+
+    Stops as soon as an anchor event (``seeded``, ``overtaken``, or ``vacated``)
+    preceding/establishing the latest crown is fetched, returning the slice from
+    that anchor through ``max_id`` (chronological order). Raises
+    ``AuditMismatchError`` if history is truncated without an originating anchor.
+    """
+    collected: list[dict[str, Any]] = []
+    before_id: int | None = None
+    found_anchor = False
+
+    for _ in range(max_pages):
+        params = [f"limit={page_limit}"]
+        if max_id is not None:
+            params.append(f"max_id={max_id}")
+        if before_id is not None:
+            params.append(f"before_id={before_id}")
+        url = f"{base}/v1/campaigns/{campaign_id}/leader-history?{'&'.join(params)}"
+        payload = getter(url)
+        page = payload.get("history", []) if isinstance(payload, Mapping) else []
+        if not page:
+            break
+        for row in page:
+            collected.append(dict(row))
+            if str(row.get("event")) in ("seeded", "overtaken", "vacated"):
+                found_anchor = True
+                break
+        if found_anchor:
+            break
+        has_more = bool(payload.get("has_more")) if isinstance(payload, Mapping) else False
+        next_before = payload.get("next_before_id") if isinstance(payload, Mapping) else None
+        if not has_more:
+            break
+        if next_before is None:
+            next_before = int(page[-1]["id"])
+        if before_id is not None and int(next_before) >= before_id:
+            raise AuditMismatchError(f"campaign {campaign_id}: leader-history pagination stalled at before_id={before_id}")
+        before_id = int(next_before)
+
+    if not collected:
+        return []
+    if not found_anchor:
+        raise AuditMismatchError(
+            f"campaign {campaign_id}: leader history truncated before reaching originating seeded/overtaken/vacated event"
+        )
+    return sorted(collected, key=lambda r: int(r["id"]))
+
+
 def verify_campaign_leader_history(
     campaign: Mapping[str, Any],
     history: Sequence[Mapping[str, Any]],
@@ -309,7 +402,10 @@ def verify_campaign_leader_history(
 ) -> dict[str, Any] | None:
     """Replay a campaign's ``leader_history`` chronologically against per-round evidence.
 
-    Returns the verified current leader dict (or ``None`` when vacant).
+    Requires every ``defended`` row to have a verified originating ``seeded`` or
+    ``overtaken`` predecessor so defense rows can never forge ``won_at_block``,
+    ``hotkey``, or ``is_seed_leader``. Returns the verified current leader dict
+    (or ``None`` when vacant).
     """
     cid = str(campaign["campaign_id"])
     manifest = campaign["manifest"]
@@ -335,6 +431,7 @@ def verify_campaign_leader_history(
             if not row.get("is_seed_leader"):
                 raise AuditMismatchError(f"campaign {cid} history #{row['id']}: seeded row must have is_seed_leader=true")
             current = {
+                "leader_history_id": int(row["id"]),
                 "submission_id": int(row["submission_id"]),
                 "hotkey": str(row["hotkey"]),
                 "won_at_block": int(row["won_at_block"]),
@@ -387,6 +484,7 @@ def verify_campaign_leader_history(
                     f"campaign {cid} round {rid}: history quality {row.get('quality')} != recomputed {rs['leader_quality']}"
                 )
             current = {
+                "leader_history_id": int(row["id"]),
                 "submission_id": sub_id,
                 "hotkey": str(row["hotkey"]),
                 "won_at_block": won_at,
@@ -394,30 +492,83 @@ def verify_campaign_leader_history(
                 "round_id": rid,
             }
         else:  # defended
+            if current is None:
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defended row #{row['id']} has no verified originating crown event"
+                )
             if rs["overtaken"]:
                 raise AuditMismatchError(f"campaign {cid} round {rid}: history says defended, evidence says overtaken")
             if sub_id != rs["winner_submission_id"]:
                 raise AuditMismatchError(
                     f"campaign {cid} round {rid}: defended sub {sub_id} != evidence leader {rs['winner_submission_id']}"
                 )
-            if current is not None:
-                if current["submission_id"] != sub_id:
-                    raise AuditMismatchError(
-                        f"campaign {cid} round {rid}: defended sub {sub_id} != prior leader {current['submission_id']}"
-                    )
-                if won_at != current["won_at_block"]:
-                    raise AuditMismatchError(
-                        f"campaign {cid} round {rid}: defense reset won_at_block ({won_at} != {current['won_at_block']})"
-                    )
+            if current["submission_id"] != sub_id:
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defended sub {sub_id} != prior leader {current['submission_id']}"
+                )
+            if str(row["hotkey"]) != current["hotkey"]:
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defended hotkey {row['hotkey']} != prior leader {current['hotkey']}"
+                )
+            if rs["winner_hotkey"] and str(row["hotkey"]) != str(rs["winner_hotkey"]):
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defended hotkey {row['hotkey']} != evidence leader {rs['winner_hotkey']}"
+                )
+            if won_at != current["won_at_block"]:
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defense reset won_at_block ({won_at} != {current['won_at_block']})"
+                )
+            if bool(row.get("is_seed_leader")) != bool(current["is_seed_leader"]):
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defense altered is_seed_leader "
+                    f"({bool(row.get('is_seed_leader'))} != {bool(current['is_seed_leader'])})"
+                )
+            if not _close(row.get("score"), rs["winner_score"]):
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defense score {row.get('score')} != recomputed {rs['winner_score']}"
+                )
+            if not _close(row.get("quality"), rs["leader_quality"]):
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: defense quality {row.get('quality')} != recomputed {rs['leader_quality']}"
+                )
+            # Carry forward the verified identity and seed flag rather than trusting mutable fields.
             current = {
-                "submission_id": sub_id,
-                "hotkey": str(row["hotkey"]),
-                "won_at_block": won_at,
-                "is_seed_leader": bool(row.get("is_seed_leader")),
+                "leader_history_id": int(row["id"]),
+                "submission_id": current["submission_id"],
+                "hotkey": current["hotkey"],
+                "won_at_block": current["won_at_block"],
+                "is_seed_leader": current["is_seed_leader"],
                 "round_id": rid,
             }
 
     return current
+
+
+def _verify_burn_uid(
+    burn_uid: int,
+    *,
+    expected_burn_uid: int | None,
+    expected_burn_hotkey: str,
+    uid_by_hotkey: Mapping[str, int] | None,
+) -> None:
+    if expected_burn_hotkey:
+        if uid_by_hotkey is None:
+            raise AuditMismatchError(
+                "cannot verify expected_burn_hotkey without metagraph uid_by_hotkey"
+            )
+        derived = uid_by_hotkey.get(expected_burn_hotkey)
+        if derived is None:
+            raise AuditMismatchError(
+                f"configured burn hotkey {expected_burn_hotkey} is not registered in auditor metagraph"
+            )
+        if derived != burn_uid:
+            raise AuditMismatchError(
+                f"owner burn_uid={burn_uid} != metagraph UID {derived} for configured burn hotkey {expected_burn_hotkey}"
+            )
+    if expected_burn_uid is not None and burn_uid != expected_burn_uid:
+        raise AuditMismatchError(
+            f"owner burn_uid={burn_uid} != expected_burn_uid={expected_burn_uid}"
+        )
 
 
 def audit_owner_weights(
@@ -427,12 +578,15 @@ def audit_owner_weights(
     allow_loopback_http: bool = False,
     get_json: Callable[[str], Any] | None = None,
     uid_by_hotkey: Mapping[str, int] | None = None,
+    expected_burn_uid: int | None = None,
+    expected_burn_hotkey: str = "",
 ) -> dict[str, Any]:
-    """Fetch and cryptographically/mathematically audit the owner's weight vector.
+    """Fetch and mathematically audit the owner's weight vector against settled evidence.
 
-    Recomputes every open campaign's manifest hash, round evidence scores (both
-    AUROC and chance-adjusted F-beta), crown history, linear-decay emission share,
-    and integer-millionth burn allocation, raising ``AuditMismatchError`` on any
+    Recomputes every campaign's manifest hash, paginated/snapshot-bound leader
+    history, round evidence scores (AUROC + chance-adjusted F-beta), independent
+    burn UID, metagraph UID ownership, linear-decay emission share, and
+    integer-millionth burn allocation, raising ``AuditMismatchError`` on any
     discrepancy.
     """
     base = _validate_api_url(api_url, allow_loopback_http=allow_loopback_http)
@@ -442,9 +596,19 @@ def audit_owner_weights(
     raw_owner_weights = weights_payload.get("weights")
     if not isinstance(raw_owner_weights, dict) or not raw_owner_weights:
         raise AuditMismatchError("owner /v1/weights returned an empty or malformed weights map")
-    owner_weights = validate_weight_vector(raw_owner_weights)
+    try:
+        owner_weights = validate_weight_vector(raw_owner_weights)
+    except ValueError as exc:
+        raise AuditMismatchError(f"invalid owner weight vector: {exc}") from None
     owner_block = int(weights_payload["block_number"])
     burn_uid = int(weights_payload["burn_uid"])
+    _verify_burn_uid(
+        burn_uid,
+        expected_burn_uid=expected_burn_uid,
+        expected_burn_hotkey=expected_burn_hotkey,
+        uid_by_hotkey=uid_by_hotkey,
+    )
+
     breakdown = weights_payload.get("breakdown")
     if not isinstance(breakdown, list):
         raise AuditMismatchError("owner /v1/weights missing breakdown list")
@@ -453,7 +617,7 @@ def audit_owner_weights(
     if not isinstance(campaigns_payload, list):
         raise AuditMismatchError("owner /v1/campaigns returned a non-list payload")
 
-    open_campaigns = {str(c["campaign_id"]): c for c in campaigns_payload if c.get("status") == "open"}
+    campaigns_by_id = {str(c["campaign_id"]): c for c in campaigns_payload}
     breakdown_by_cid: dict[str, Mapping[str, Any]] = {}
     for b in breakdown:
         cid = str(b.get("campaign_id", ""))
@@ -461,10 +625,34 @@ def audit_owner_weights(
             raise AuditMismatchError(f"invalid or duplicate breakdown entry for campaign {cid!r}")
         breakdown_by_cid[cid] = b
 
-    if set(breakdown_by_cid) != set(open_campaigns):
-        raise AuditMismatchError(
-            f"breakdown campaigns {sorted(breakdown_by_cid)} != open campaigns {sorted(open_campaigns)}"
-        )
+    # Every currently-open campaign that was already open at owner_block MUST appear in breakdown.
+    # Campaigns opened strictly after owner_block (opened_at_block > owner_block) are allowed
+    # to be absent, and campaigns closed after owner_block are fetched individually below.
+    missing_open = [
+        cid
+        for cid, c in campaigns_by_id.items()
+        if c.get("status") == "open"
+        and (c.get("opened_at_block") is None or int(c["opened_at_block"]) <= owner_block)
+        and cid not in breakdown_by_cid
+    ]
+    if missing_open:
+        raise AuditMismatchError(f"open campaigns missing from owner weight breakdown: {sorted(missing_open)}")
+
+    # Resolve every campaign present in breakdown (falling back to GET /v1/campaigns/{cid}
+    # if it transitioned out of the default listing after the weight set was persisted).
+    audit_campaigns: dict[str, Mapping[str, Any]] = {}
+    for cid in sorted(breakdown_by_cid):
+        camp = campaigns_by_id.get(cid)
+        if camp is None:
+            camp = getter(f"{base}/v1/campaigns/{cid}")
+        if not isinstance(camp, Mapping) or camp.get("status") == "draft":
+            raise AuditMismatchError(f"campaign {cid} in weight breakdown is draft or invalid")
+        opened_at = camp.get("opened_at_block")
+        if opened_at is not None and int(opened_at) > owner_block:
+            raise AuditMismatchError(
+                f"campaign {cid} opened at block {opened_at}, after weight set block {owner_block}"
+            )
+        audit_campaigns[cid] = camp
 
     evidence_cache: dict[int, dict[str, Any]] = {}
 
@@ -474,17 +662,19 @@ def audit_owner_weights(
         return evidence_cache[rid]
 
     raw_weights: dict[int, float] = {}
+    uid_holders: dict[int, str] = {}
     verified_rounds: set[int] = set()
 
-    for cid, camp in sorted(open_campaigns.items()):
-        hist_payload = getter(f"{base}/v1/campaigns/{cid}/leader-history?limit=200")
-        history = hist_payload.get("history", []) if isinstance(hist_payload, Mapping) else []
+    for cid, camp in sorted(audit_campaigns.items()):
+        b = breakdown_by_cid[cid]
+        snapshot_lh_id = b.get("leader_history_id")
+        max_id = int(snapshot_lh_id) if snapshot_lh_id is not None else None
+        history = _fetch_campaign_history_to_origin(base, cid, getter, max_id=max_id)
         for h in history:
             if h.get("round_id") is not None:
                 verified_rounds.add(int(h["round_id"]))
 
         leader = verify_campaign_leader_history(camp, history, _fetch_evidence)
-        b = breakdown_by_cid[cid]
         b_status = str(b.get("status", ""))
         rule = camp["manifest"]["emission_rule"]
 
@@ -550,8 +740,17 @@ def audit_owner_weights(
                     f"campaign {cid}: owner paid UID {uid}, but auditor metagraph maps {leader['hotkey']} to UID {expected_uid}"
                 )
 
+        if uid in uid_holders and uid_holders[uid] != leader["hotkey"]:
+            raise AuditMismatchError(
+                f"campaign {cid}: conflicting hotkeys claimed for UID {uid}: {uid_holders[uid]} vs {leader['hotkey']}"
+            )
+        uid_holders[uid] = leader["hotkey"]
+
         if theoretical > 0:
             raw_weights[uid] = raw_weights.get(uid, 0.0) + theoretical
+
+    if expected_burn_hotkey:
+        uid_holders.setdefault(burn_uid, expected_burn_hotkey)
 
     recomputed_weights = _allocate_weights(raw_weights, burn_uid=burn_uid)
     if set(recomputed_weights) != set(owner_weights) or any(
@@ -565,40 +764,88 @@ def audit_owner_weights(
         "weight_set_id": weights_payload.get("weight_set_id", weights_payload.get("id")),
         "block_number": owner_block,
         "burn_uid": burn_uid,
+        "burn_hotkey": expected_burn_hotkey or None,
         "weights": recomputed_weights,
+        "uid_holders": uid_holders,
         "breakdown": breakdown,
         "verified": True,
-        "verified_campaigns": sorted(open_campaigns),
+        "verified_campaigns": sorted(audit_campaigns),
         "verified_rounds": sorted(verified_rounds),
     }
 
 
-def _load_verified_state(path: Path | None) -> dict[str, Any] | None:
+def _load_verified_state(
+    path: Path | None,
+    *,
+    network: str,
+    netuid: int,
+    api_url: str,
+) -> dict[str, Any] | None:
     if path is None or not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if int(data.get("schema_version", 0)) != _STATE_SCHEMA_VERSION:
+            logger.warning("ignoring auditor state file %s with missing/old schema_version", path)
+            return None
+        if (
+            data.get("network") != network
+            or int(data.get("netuid", -1)) != int(netuid)
+            or str(data.get("api_url", "")).rstrip("/") != api_url.rstrip("/")
+        ):
+            logger.warning(
+                "rejecting auditor state file %s: target mismatch (file=%s/%s/%s, current=%s/%s/%s)",
+                path,
+                data.get("network"),
+                data.get("netuid"),
+                data.get("api_url"),
+                network,
+                netuid,
+                api_url,
+            )
+            return None
         weights = validate_weight_vector(data["weights"])
+        raw_holders = data.get("uid_holders")
+        if not isinstance(raw_holders, dict):
+            logger.warning("rejecting auditor state file %s: missing uid_holders binding", path)
+            return None
+        uid_holders = {int(k): str(v) for k, v in raw_holders.items() if str(v)}
         return {
             "weight_set_id": data.get("weight_set_id"),
             "block_number": data.get("block_number"),
-            "burn_uid": data.get("burn_uid"),
+            "burn_uid": int(data["burn_uid"]) if data.get("burn_uid") is not None else None,
+            "burn_hotkey": data.get("burn_hotkey"),
             "weights": weights,
+            "uid_holders": uid_holders,
         }
     except Exception as exc:
         logger.warning("ignoring unreadable auditor state file %s: %s", path, exc)
         return None
 
 
-def _save_verified_state(path: Path | None, state: Mapping[str, Any]) -> None:
+def _save_verified_state(
+    path: Path | None,
+    state: Mapping[str, Any],
+    *,
+    network: str,
+    netuid: int,
+    api_url: str,
+) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    uid_holders = state.get("uid_holders") or {}
     payload = json.dumps(
         {
+            "schema_version": _STATE_SCHEMA_VERSION,
+            "network": network,
+            "netuid": int(netuid),
+            "api_url": api_url.rstrip("/"),
             "weight_set_id": state.get("weight_set_id"),
             "block_number": state.get("block_number"),
             "burn_uid": state.get("burn_uid"),
+            "burn_hotkey": state.get("burn_hotkey"),
+            "uid_holders": {str(u): hk for u, hk in sorted(uid_holders.items())},
             "weights": {str(u): w for u, w in sorted(state["weights"].items())},
         },
         indent=2,
@@ -618,6 +865,59 @@ def _save_verified_state(path: Path | None, state: Mapping[str, Any]) -> None:
         raise
 
 
+def _validate_fallback_holders(
+    prior: Mapping[str, Any],
+    *,
+    uid_by_hotkey: Mapping[str, int] | None,
+    expected_burn_uid: int | None,
+    expected_burn_hotkey: str,
+    require_metagraph: bool,
+) -> bool:
+    """Confirm every paid UID in a fallback vector still belongs to its verified holder hotkey."""
+    weights: Mapping[int, float] = prior["weights"]
+    burn_uid = prior.get("burn_uid")
+    uid_holders: Mapping[int, str] = prior.get("uid_holders") or {}
+
+    if burn_uid is not None:
+        try:
+            _verify_burn_uid(
+                int(burn_uid),
+                expected_burn_uid=expected_burn_uid,
+                expected_burn_hotkey=expected_burn_hotkey,
+                uid_by_hotkey=uid_by_hotkey,
+            )
+        except AuditMismatchError as exc:
+            logger.error("fallback rejected (burn UID check failed): %s", exc)
+            return False
+
+    non_burn_uids = [u for u, w in weights.items() if w > 0 and u != burn_uid]
+    for uid in non_burn_uids:
+        if uid not in uid_holders:
+            logger.error("fallback rejected: paid UID %d has no recorded holder hotkey", uid)
+            return False
+
+    if uid_by_hotkey is None:
+        if require_metagraph and (non_burn_uids or expected_burn_hotkey or prior.get("burn_hotkey")):
+            logger.error("fallback rejected: metagraph uid_by_hotkey is required to verify UID holders on live run")
+            return False
+        return True
+
+    for uid, expected_hk in uid_holders.items():
+        if weights.get(uid, 0.0) <= 0:
+            continue
+        live_uid = uid_by_hotkey.get(expected_hk)
+        if live_uid != uid:
+            logger.error(
+                "fallback rejected: UID %d holder changed (expected %s at UID %d, metagraph has %s)",
+                uid,
+                expected_hk,
+                uid,
+                live_uid,
+            )
+            return False
+    return True
+
+
 def run_once(
     *,
     api_url: str,
@@ -628,8 +928,10 @@ def run_once(
     dry_run: bool = False,
     verify: bool = False,
     state_file: Path | None = None,
-    fallback_weights: Mapping[int, float] | None = None,
+    fallback_state: Mapping[str, Any] | None = None,
     uid_by_hotkey: Mapping[str, int] | None = None,
+    expected_burn_uid: int | None = None,
+    expected_burn_hotkey: str = "",
     get_json: Callable[[str], Any] | None = None,
     fetch_fn: Callable[[str], dict[str, Any]] | None = None,
     submit_fn: Callable[..., tuple[bool, str]] | None = None,
@@ -638,39 +940,70 @@ def run_once(
 
     When ``verify=True``, recomputes scores, crowns, and decayed emissions from
     ``/v1/rounds/{id}/evidence``. On ``AuditMismatchError``, logs an alert and
-    falls back to ``fallback_weights`` (or the persisted ``state_file``) if
-    available; otherwise raises ``AuditMismatchError`` without submitting.
+    falls back to ``fallback_state`` (or the chain/holder-bound ``state_file``)
+    ONLY if every paid UID still belongs to its recorded holder hotkey;
+    otherwise re-raises ``AuditMismatchError`` without submitting.
     """
     verified = False
     fallback_used = False
     audit_error: str | None = None
     verified_rounds: list[int] = []
+    verified_uid_holders: dict[int, str] = {}
 
     if fetch_fn is not None and not verify:
         fetched = fetch_fn(api_url)
     elif verify:
+        normalized_url = _validate_api_url(api_url, allow_loopback_http=dry_run)
         try:
             fetched = audit_owner_weights(
-                api_url,
+                normalized_url,
                 allow_loopback_http=dry_run,
                 get_json=get_json,
                 uid_by_hotkey=uid_by_hotkey,
+                expected_burn_uid=expected_burn_uid,
+                expected_burn_hotkey=expected_burn_hotkey,
             )
             verified = True
             verified_rounds = list(fetched.get("verified_rounds", []))
-            _save_verified_state(state_file, fetched)
+            verified_uid_holders = dict(fetched.get("uid_holders") or {})
+            _save_verified_state(
+                state_file,
+                fetched,
+                network=network,
+                netuid=netuid,
+                api_url=normalized_url,
+            )
         except AuditMismatchError as exc:
             audit_error = str(exc)
             logger.error("AUDIT MISMATCH ALERT: %s", audit_error)
-            prior = (
-                {"weights": validate_weight_vector(fallback_weights), "weight_set_id": None, "block_number": None, "burn_uid": None}
-                if fallback_weights is not None
-                else _load_verified_state(state_file)
-            )
-            if prior is None:
+            prior: dict[str, Any] | None = None
+            if fallback_state is not None:
+                prior = {
+                    "weight_set_id": fallback_state.get("weight_set_id"),
+                    "block_number": fallback_state.get("block_number"),
+                    "burn_uid": fallback_state.get("burn_uid"),
+                    "burn_hotkey": fallback_state.get("burn_hotkey"),
+                    "weights": validate_weight_vector(fallback_state["weights"]),
+                    "uid_holders": {int(k): str(v) for k, v in (fallback_state.get("uid_holders") or {}).items()},
+                }
+            else:
+                prior = _load_verified_state(
+                    state_file,
+                    network=network,
+                    netuid=netuid,
+                    api_url=normalized_url,
+                )
+            if prior is None or not _validate_fallback_holders(
+                prior,
+                uid_by_hotkey=uid_by_hotkey,
+                expected_burn_uid=expected_burn_uid,
+                expected_burn_hotkey=expected_burn_hotkey,
+                require_metagraph=not dry_run,
+            ):
                 raise
             logger.warning("falling back to last verified weight vector: %s", prior["weights"])
             fetched = prior
+            verified_uid_holders = dict(prior.get("uid_holders") or {})
             fallback_used = True
     else:
         fetched = fetch_owner_weights(api_url, allow_loopback_http=dry_run)
@@ -680,7 +1013,9 @@ def run_once(
         "weight_set_id": fetched.get("weight_set_id"),
         "owner_block_number": fetched.get("block_number"),
         "burn_uid": fetched.get("burn_uid"),
+        "burn_hotkey": fetched.get("burn_hotkey"),
         "weights": {str(u): w for u, w in clean.items()},
+        "uid_holders": {str(u): hk for u, hk in sorted(verified_uid_holders.items())},
         "verified": verified,
         "verified_rounds": verified_rounds,
         "fallback_used": fallback_used,
@@ -716,6 +1051,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--netuid", type=int, default=s.netuid)
     p.add_argument("--wallet-name", default=s.validator_wallet_name)
     p.add_argument("--wallet-hotkey", default=s.validator_wallet_hotkey)
+    p.add_argument("--burn-uid", type=int, default=None, help="independent expected burn UID (overrides env)")
+    p.add_argument("--burn-hotkey", default=s.burn_hotkey, help="independent expected burn owner hotkey")
     p.add_argument("--interval-blocks", type=int, default=s.weights_interval_blocks)
     p.add_argument("--poll-s", type=float, default=s.poll_interval_s)
     p.add_argument(
@@ -727,7 +1064,7 @@ def main(argv: list[str] | None = None) -> int:
         "--state-file",
         type=Path,
         default=None,
-        help="persist last verified weight vector for fallback on audit mismatch",
+        help="persist chain/holder-bound last verified weight vector for fallback on audit mismatch",
     )
     p.add_argument("--once", action="store_true", help="fetch and set weights once, then exit")
     p.add_argument("--dry-run", action="store_true", help="fetch and validate weights without submitting on-chain")
@@ -744,18 +1081,33 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     verify_mode = not args.copy_only
-    last_verified_weights: dict[int, float] | None = None
+    expected_burn_hotkey = (args.burn_hotkey or "").strip()
+    expected_burn_uid = args.burn_uid
+    if verify_mode and not args.dry_run and expected_burn_uid is None and not expected_burn_hotkey:
+        # On live verification runs, independently pin the burn UID from config if burn_hotkey isn't set.
+        if args.network == "finney" and s.burn_uid == 0:
+            print(
+                "auditor: live verification on finney requires --burn-hotkey / RADIANT_BURN_HOTKEY "
+                "or an explicit --burn-uid",
+                file=sys.stderr,
+            )
+            return 2
+        expected_burn_uid = s.burn_uid
+
+    last_verified_state: dict[str, Any] | None = None
     last_block: int | None = None
     while True:
         try:
             current_block: int | None = None
             uid_by_hotkey: dict[str, int] | None = None
-            if not args.once:
+            need_chain = (not args.once) or (verify_mode and not args.dry_run) or bool(expected_burn_hotkey)
+            if need_chain:
                 import bittensor as bt
 
                 subtensor = bt.Subtensor(network=args.network)
                 try:
-                    current_block = int(subtensor.block)
+                    if not args.once:
+                        current_block = int(subtensor.block)
                     if verify_mode:
                         mg = subtensor.metagraph(args.netuid)
                         uid_by_hotkey = {str(hk): int(uid) for uid, hk in enumerate(mg.hotkeys)}
@@ -765,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
                             subtensor.close()
                         except Exception:
                             pass
-                if last_block is not None and (current_block - last_block) < args.interval_blocks:
+                if not args.once and last_block is not None and current_block is not None and (current_block - last_block) < args.interval_blocks:
                     time.sleep(args.poll_s)
                     continue
 
@@ -778,11 +1130,20 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 verify=verify_mode,
                 state_file=args.state_file,
-                fallback_weights=last_verified_weights,
+                fallback_state=last_verified_state,
                 uid_by_hotkey=uid_by_hotkey,
+                expected_burn_uid=expected_burn_uid,
+                expected_burn_hotkey=expected_burn_hotkey,
             )
             if res.get("verified"):
-                last_verified_weights = {int(u): float(w) for u, w in res["weights"].items()}
+                last_verified_state = {
+                    "weight_set_id": res["weight_set_id"],
+                    "block_number": res["owner_block_number"],
+                    "burn_uid": res["burn_uid"],
+                    "burn_hotkey": res["burn_hotkey"],
+                    "weights": {int(u): float(w) for u, w in res["weights"].items()},
+                    "uid_holders": {int(u): hk for u, hk in (res.get("uid_holders") or {}).items()},
+                }
             if not args.dry_run and not res["set_on_chain"]:
                 raise RuntimeError(f"on-chain set_weights rejected: {res.get('message') or 'unknown error'}")
             if current_block is not None:

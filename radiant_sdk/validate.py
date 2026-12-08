@@ -489,20 +489,25 @@ MAX_QUAL_RESULT_BYTES = 512_000
 MAX_PRE_START_BYTES = 64_000
 
 
-def _bounded_wait_qual(sb, timeout_s: float = QUAL_POST_EOF_WAIT_S) -> bool:
-    """Wait for ``sb.wait(raise_on_termination=False)`` up to ``timeout_s`` seconds."""
-    done = threading.Event()
+def _bounded_wait_qual(sb, timeout_s: float = QUAL_POST_EOF_WAIT_S) -> tuple[bool, BaseException | None]:
+    """Wait for ``sb.wait(raise_on_termination=False)`` up to ``timeout_s`` seconds.
+
+    Returns ``(completed, error)`` so RPC errors are never masked as clean completion.
+    """
+    err_box: list[BaseException] = []
 
     def _run() -> None:
         try:
             sb.wait(raise_on_termination=False)
-        except Exception:
-            pass
-        finally:
-            done.set()
+        except BaseException as exc:
+            err_box.append(exc)
 
-    threading.Thread(target=_run, daemon=True).start()
-    return done.wait(max(0.0, timeout_s))
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(max(0.0, timeout_s))
+    if th.is_alive():
+        return False, None
+    return True, (err_box[0] if err_box else None)
 
 
 def _read_stderr_bounded(
@@ -753,8 +758,11 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
                             sink_truncated = True
                     if echo and not sink_truncated:
                         print(f"  | {clean_line}", file=sys.stderr, flush=True)
-        if not _bounded_wait_qual(sb, QUAL_POST_EOF_WAIT_S):
-            raise R.SolutionRejected(R.EVAL_TIMEOUT, "sandbox wait timed out after stdout EOF")
+        completed, wait_exc = _bounded_wait_qual(sb, QUAL_POST_EOF_WAIT_S)
+        if not completed:
+            raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "sandbox wait timed out after stdout EOF")
+        if wait_exc is not None:
+            raise R.InfraUnavailable(R.SANDBOX_START_FAILED, f"sandbox wait failed: {type(wait_exc).__name__}: {wait_exc}")
         for text in _read_stderr_bounded(sb.stderr):
             if sink is not None:
                 sink.append("! " + text)

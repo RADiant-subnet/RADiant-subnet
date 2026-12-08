@@ -54,6 +54,7 @@ FastAPI validation errors (e.g. invalid query/body schema) return HTTP `422 Unpr
 | **Campaigns** | `GET /v1/campaigns/{campaign_id}` | Public | `no-store` | Single campaign manifest, fees, visibility |
 | **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader` | Public | `no-store` | Current crown holder (or `null`) |
 | **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader-history` | Public | `no-store` | Chronological crown timeline |
+| **Campaigns** | `GET /v1/campaigns/{campaign_id}/score-progress` | Public | `no-store` | Per-round leader & entry score series for dashboard charts |
 | **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions` | Public | `no-store` | Filterable list of campaign submissions |
 | **Submissions** | `GET /v1/submissions/{sha256}` | Public | `no-store` | Full submission status, gate timeline, round scores & intake rejections |
 | **Submissions** | `GET /v1/submissions/{sha256}/logs` | Public | `no-store` | Build & qualification logs only (never round output) |
@@ -131,31 +132,34 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
     "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
     "solution": {
       "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
-      "sdk_version": "1.0.0"
+      "sdk_version": "1.0.0",
+      "format": "r1"
     },
     "data_pool": {
+      "source": "datahive",
+      "api_version": "v1",
       "countries": [],
       "positive_certainty": ["definite", "probable"]
     },
     "hardware": {
       "allowed_gpus": ["L40S", "T4"],
       "max_cpus": 8,
-      "max_memory_mib": 16384
+      "max_memory_mib": 32768
     },
     "limits": {
       "max_solution_zip_mb": 10,
       "max_solution_unzipped_mb": 50,
       "max_weights_mb": 2048,
       "image_cap_gb": 10,
+      "modal_build_timeout_s": 1800,
       "model_load_timeout_s": 120,
-      "eval_min_timeout_s": 60,
-      "eval_s_per_megapixel": 0.5,
-      "modal_build_timeout_s": 900
+      "eval_timeout_min_s": 300,
+      "eval_timeout_per_megapixel_s": 0.05
     },
     "harness": {
-      "prediction_decimals": 3,
-      "min_batch_size": 1,
-      "max_batch_size": 32
+      "input_dtype": "uint16",
+      "max_batch_size": 64,
+      "prediction_decimals": 3
     },
     "rounds": {
       "round_size": 10,
@@ -166,6 +170,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "min_negatives_per_label": 20
     },
     "scoring_rule": {
+      "name": "weighted_quality_speed_cost_v1",
       "metric": "auroc_fbeta",
       "weights": { "quality": 0.7, "speed": 0.15, "cost": 0.15 },
       "overtake_epsilon": 0.01,
@@ -188,7 +193,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
     },
     "gates": {
       "weights_formats": ["safetensors"],
-      "obfuscation_ruleset": "v1"
+      "obfuscation_rules": "radiant-v1"
     },
     "emission_rule": {
       "name": "linear_decay",
@@ -261,14 +266,19 @@ Crown timeline for a campaign, **newest first**.
 
 - **Query parameters:**
   - `limit` (`integer`, default `50`, clamped to `1..200`)
+  - `before_id` (`integer`, optional): Cursor for backward pagination (`lh.id < before_id`).
+  - `max_id` (`integer`, optional): Snapshot cutoff (`lh.id <= max_id`), matching `leader_history_id` in `/v1/weights` breakdown entries.
 - **200 OK**
 ```json
 {
   "campaign_id": "testnet-cxr-01",
+  "has_more": false,
+  "next_before_id": null,
   "history": [
     {
       "id": 9,
       "round_id": 12,
+      "round_ordinal": 3,
       "submission_id": 42,
       "sha256": "sha256:aaaa...",
       "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
@@ -287,6 +297,45 @@ Crown timeline for a campaign, **newest first**.
 
 ---
 
+#### `GET /v1/campaigns/{campaign_id}/score-progress`
+Chronological per-round leader and contender score series (oldest round first) for frontend score-progress charts.
+
+- **Query parameters:**
+  - `limit` (`integer`, default `200`, clamped to `1..500`)
+- **200 OK**
+```json
+{
+  "campaign_id": "testnet-cxr-01",
+  "points": [
+    {
+      "round_id": 12,
+      "round_ordinal": 3,
+      "status": "completed",
+      "overtaken": true,
+      "leader_submission_id": 31,
+      "winner_submission_id": 42,
+      "leader_score": 0.8812,
+      "leader_quality": 0.8421,
+      "settled_at": "2026-12-01T21:00:00+00:00",
+      "entries": [
+        {
+          "entry_id": 201,
+          "submission_id": 42,
+          "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
+          "role": "challenger",
+          "status": "scored",
+          "final_score": 0.8812,
+          "quality_score": 0.8421
+        }
+      ]
+    }
+  ]
+}
+```
+- **404 Not Found:** Unknown campaign.
+
+---
+
 ### 3.3 Submissions, Logs & Reveal Downloads
 
 #### `GET /v1/campaigns/{campaign_id}/submissions`
@@ -294,12 +343,16 @@ Lists submissions in a campaign (newest first), filterable by miner `hotkey` or 
 
 - **Query parameters:**
   - `hotkey` (`string`, optional): Exact SS58 hotkey filter.
-  - `state` (`string`, optional): Exact pipeline state filter (e.g. `queued`, `scored`, `rejected`, `infra_failed`).
+  - `state` (`string`, optional): Exact pipeline state filter (e.g. `gating`, `queued`, `scored`, `rejected`, `infra_failed`).
   - `limit` (`integer`, default `50`, clamped to `1..200`).
+  - `offset` (`integer`, default `0`, `>= 0`).
 - **200 OK**
 ```json
 {
   "campaign_id": "testnet-cxr-01",
+  "total": 42,
+  "limit": 50,
+  "offset": 0,
   "submissions": [
     {
       "submission_id": 42,
@@ -337,17 +390,34 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
       "submission_id": 42,
       "campaign_id": "testnet-cxr-01",
       "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
+      "code_sha256": "sha256:cccc...",
+      "gpu": "T4",
+      "size_bytes": 451230,
       "state": "scored",
       "commit_block": 8549050,
       "reason_code": null,
       "reason_detail": null,
       "pin_repo": null,
+      "pin_revision": null,
+      "pin_public": false,
       "revealed": false,
+      "revealed_at": null,
       "payment": "8549049-3",
+      "created_at": "2026-12-01T18:00:00+00:00",
+      "updated_at": "2026-12-01T21:00:00+00:00",
       "events": [
         { "state": "pending", "at": "2026-12-01T18:00:01+00:00" },
-        { "state": "picked_up", "at": "2026-12-01T18:00:12+00:00" },
+        { "state": "identity_ok", "at": "2026-12-01T18:00:12+00:00" },
+        { "state": "fetched", "at": "2026-12-01T18:00:15+00:00" },
+        { "state": "static_ok", "at": "2026-12-01T18:00:18+00:00" },
+        { "state": "weights_ok", "at": "2026-12-01T18:01:02+00:00" },
+        { "state": "stripped", "at": "2026-12-01T18:01:04+00:00" },
+        { "state": "unique", "at": "2026-12-01T18:01:05+00:00" },
+        { "state": "built", "at": "2026-12-01T18:03:40+00:00" },
+        { "state": "qualified", "at": "2026-12-01T18:04:10+00:00" },
+        { "state": "pinned", "at": "2026-12-01T18:04:30+00:00" },
         { "state": "queued", "at": "2026-12-01T18:04:33+00:00" },
+        { "state": "in_round", "at": "2026-12-01T20:00:00+00:00" },
         { "state": "scored", "at": "2026-12-01T21:00:00+00:00" }
       ],
       "round_entries": [
@@ -469,10 +539,14 @@ Lists rounds for a campaign (newest first) along with live queue progress toward
 
 - **Query parameters:**
   - `limit` (`integer`, default `20`, clamped to `1..100`)
+  - `offset` (`integer`, default `0`, `>= 0`)
 - **200 OK**
 ```json
 {
   "campaign_id": "testnet-cxr-01",
+  "total": 3,
+  "limit": 20,
+  "offset": 0,
   "round_size": 10,
   "round_max_size": 15,
   "round_max_wait_s": 129600,
@@ -930,14 +1004,13 @@ export interface WeightSet {
 | State | Meaning | Suggested UI Badge |
 | :--- | :--- | :--- |
 | `pending` | Commitment ingested by watcher; waiting for gate worker | Neutral / Pending |
-| `picked_up` … `pinning` | Active in gates g0–g9 (see `events[]` for exact step) | Info / In Progress |
+| `gating` | Claimed by gate worker; active in gates g0–g9 (see `events[]` for step: `identity_ok`, `fetched`, `static_ok`, `weights_ok`, `stripped`, `unique`, `built`, `qualified`, `pinned`) | Info / In Progress |
 | `queued` | Passed all gates & pinned; waiting for next round | Info / Queued |
 | `in_round` | Currently being evaluated in a live round | Info / Running |
 | `scored` | Evaluated in a completed round | Success |
 | `infra_failed` | Validator/GPU/Modal infra failure (never miner's fault; auto-requeued once) | Warning / Retry |
 | `rejected` | Failed a static, HF, build, or qualification gate (see `reason_code` & `/logs`) | Error |
 | `rejected_duplicate` | Identical `(code_sha256, weights_repo, weights_revision)` already submitted earlier | Error |
-| `disqualified` | Disqualified from campaign by operator | Error |
 
 ### Reason Codes (`radiant_sdk/reasons.py`)
 - **Infrastructure (not miner's fault — highlight as retryable warning):**

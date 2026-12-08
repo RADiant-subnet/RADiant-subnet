@@ -357,7 +357,91 @@ def _validate_envelope(envelope: Any, expected_labels: tuple[str, ...], decimals
     return check_output(envelope.get("value"), expected_labels, decimals)
 
 
+MAX_QUAL_STDERR_BYTES = 200_000
+MAX_QUAL_STDERR_LINE_BYTES = 4096
+
+
+def _drain_worker_logs(
+    pipe,
+    dst,
+    *,
+    max_bytes: int = MAX_QUAL_STDERR_BYTES,
+    max_line_bytes: int = MAX_QUAL_STDERR_LINE_BYTES,
+) -> None:
+    """Forward worker stdout/stderr to parent stderr with hard line-length and byte caps.
+
+    Enforcing caps in the trusted parent ensures Modal's ``by_line=True`` StreamReader
+    on the validator host can never buffer an unbounded single line or gigabytes of
+    stderr before yielding to the host (closes Red-Team Finding #5 at the source).
+    """
+    total = 0
+    line_len = 0
+    skipping_line = False
+    truncated = False
+    try:
+        while True:
+            chunk = pipe.read(4096)
+            if not chunk:
+                break
+            if truncated:
+                continue  # keep draining so the worker never blocks on a full pipe
+            out = bytearray()
+            for b in chunk:
+                if b == 10:  # '\n'
+                    if not skipping_line:
+                        out.append(10)
+                        total += 1
+                    line_len = 0
+                    skipping_line = False
+                    if total >= max_bytes:
+                        out.extend(b"... [stderr truncated]\n")
+                        truncated = True
+                        break
+                    continue
+                if skipping_line:
+                    continue
+                if line_len >= max_line_bytes:
+                    out.extend(b"... [line truncated]\n")
+                    total += len(b"... [line truncated]\n")
+                    skipping_line = True
+                    if total >= max_bytes:
+                        out.extend(b"... [stderr truncated]\n")
+                        truncated = True
+                        break
+                    continue
+                out.append(b)
+                line_len += 1
+                total += 1
+                if total >= max_bytes:
+                    out.extend(b"\n... [stderr truncated]\n")
+                    truncated = True
+                    break
+            if out:
+                try:
+                    dst.write(bytes(out))
+                    dst.flush()
+                except OSError:
+                    truncated = True
+        if line_len > 0 and not skipping_line and not truncated:
+            try:
+                dst.write(b"\n")
+                dst.flush()
+            except OSError:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
 def _cleanup_worker_home(proc: subprocess.Popen) -> None:
+    log_thread = getattr(proc, "_radiant_log_thread", None)
+    if log_thread is not None:
+        setattr(proc, "_radiant_log_thread", None)
+        log_thread.join(timeout=2.0)
     worker_home = getattr(proc, "_radiant_worker_home", None)
     if worker_home:
         setattr(proc, "_radiant_worker_home", None)
@@ -564,10 +648,11 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
     if sdk_root not in existing_pp:
         existing_pp.insert(0, sdk_root)
     child_env["PYTHONPATH"] = os.pathsep.join(existing_pp)
+    capture_logs = getattr(args, "mode", "qualify") != "run"
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
-        "stdout": sys.stderr,
-        "stderr": sys.stderr,
+        "stdout": subprocess.PIPE if capture_logs else subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT if capture_logs else subprocess.DEVNULL,
         "close_fds": True,
         "pass_fds": (req_r, res_w),
         "start_new_session": True,
@@ -601,6 +686,12 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     setattr(proc, "_radiant_worker_home", worker_home)
+    proc_stdout = getattr(proc, "stdout", None)
+    if capture_logs and proc_stdout is not None:
+        err_bin = getattr(sys.stderr, "buffer", sys.stderr)
+        log_th = threading.Thread(target=_drain_worker_logs, args=(proc_stdout, err_bin), daemon=True)
+        log_th.start()
+        setattr(proc, "_radiant_log_thread", log_th)
     os.close(req_r)
     os.close(res_w)
     reader = _IpcReader(res_r)

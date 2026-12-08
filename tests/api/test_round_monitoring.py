@@ -174,12 +174,33 @@ class _FakeApiConn:
             return _Cursor([self.campaign] if params[0] == "testnet-cxr-01" else [])
         if "SELECT count(*) AS n FROM submissions WHERE campaign_id = %s AND state = 'queued'" in q:
             return _Cursor([{"n": 2}])
+        if "SELECT count(*) AS n FROM rounds WHERE campaign_id = %s" in q:
+            return _Cursor([{"n": 1}])
+        if "SELECT count(*) AS n FROM submissions s WHERE " in q:
+            rows = [r for r in self.submissions if r["campaign_id"] == params[0]]
+            idx = 1
+            if "s.hotkey = %s" in q:
+                hk = params[idx]
+                idx += 1
+                rows = [r for r in rows if r["hotkey"] == hk]
+            if "s.state = %s" in q:
+                st = params[idx]
+                idx += 1
+                rows = [r for r in rows if r["state"] == st]
+            return _Cursor([{"n": len(rows)}])
         if "FROM rounds r WHERE r.campaign_id = %s" in q:
+            lim = int(params[1]) if len(params) > 1 else 20
+            off = int(params[2]) if len(params) > 2 else 0
+            return _Cursor([self.round_row][off:off + lim])
+        if "FROM rounds WHERE campaign_id = %s ORDER BY round_ordinal DESC LIMIT %s" in q:
             return _Cursor([self.round_row])
         if "FROM rounds WHERE campaign_id = %s ORDER BY round_ordinal DESC LIMIT 1" in q:
             return _Cursor([self.round_row])
         if "FROM rounds WHERE id = %s" in q:
             return _Cursor([self.round_row] if params[0] == 12 else [])
+        if "WHERE re.round_id = ANY(%s)" in q:
+            wanted = set(params[0])
+            return _Cursor([e for e in self.entries if e["round_id"] in wanted])
         if "FROM round_entries re JOIN submissions s ON s.id = re.submission_id WHERE re.round_id = %s" in q:
             return _Cursor(self.entries if params[0] == 12 else [])
         if "WHERE re.round_id = %s AND re.id = %s" in q:
@@ -189,6 +210,7 @@ class _FakeApiConn:
             return _Cursor([{
                 "id": 9,
                 "round_id": 12,
+                "round_ordinal": 3,
                 "submission_id": 42,
                 "sha256": "sha256:" + "a" * 64,
                 "hotkey": self.entries[0]["hotkey"],
@@ -211,7 +233,8 @@ class _FakeApiConn:
                 idx += 1
                 rows = [r for r in rows if r["state"] == st]
             lim = int(params[idx])
-            return _Cursor(rows[:lim])
+            off = int(params[idx + 1]) if len(params) > idx + 1 else 0
+            return _Cursor(rows[off:off + lim])
         if "FROM submissions WHERE sha256 = %s" in q:
             return _Cursor([r for r in self.submissions if r["sha256"] == params[0]])
         if "FROM round_entries re JOIN rounds rd ON rd.id = re.round_id WHERE re.submission_id = %s" in q:
@@ -233,17 +256,31 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     monkeypatch.setattr(server, "connect", _fake_connect)
     client = TestClient(server.app)
 
-    # 1. List rounds + queued count
-    r = client.get("/v1/campaigns/testnet-cxr-01/rounds")
+    # 1. List rounds + queued count + pagination metadata
+    r = client.get("/v1/campaigns/testnet-cxr-01/rounds?limit=10&offset=0")
     assert r.status_code == 200
     assert r.headers["cache-control"] == "no-store"
     list_body = r.json()
+    assert list_body["total"] == 1
+    assert list_body["limit"] == 10
+    assert list_body["offset"] == 0
     assert list_body["queued_challengers"] == 2
     assert list_body["round_size"] == 10
     assert list_body["round_max_size"] == 15
     assert list_body["round_max_wait_s"] == 129600
     assert list_body["rounds"][0]["round_id"] == 12
     assert client.get("/v1/campaigns/missing/rounds").status_code == 404
+
+    # 1b. Score progress series
+    r_sp = client.get("/v1/campaigns/testnet-cxr-01/score-progress")
+    assert r_sp.status_code == 200
+    sp_body = r_sp.json()
+    assert sp_body["campaign_id"] == "testnet-cxr-01"
+    assert len(sp_body["points"]) == 1
+    assert sp_body["points"][0]["round_ordinal"] == 3
+    assert sp_body["points"][0]["leader_score"] == 0.8812
+    assert len(sp_body["points"][0]["entries"]) == 2
+    assert client.get("/v1/campaigns/missing/score-progress").status_code == 404
 
     # 2. Latest round & /v1/rounds/{id} — zero predictions_json or raw tokens
     r_lat = client.get("/v1/campaigns/testnet-cxr-01/rounds/latest")
@@ -264,15 +301,23 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     assert r_rep.json()["per_label_metrics"]["fibrosis"]["auroc"] == 0.88
     assert client.get("/v1/rounds/12/entries/999/report").status_code == 404
 
-    # 4. Leader history & campaign submissions
+    # 4. Leader history & campaign submissions (with pagination)
     r_lh = client.get("/v1/campaigns/testnet-cxr-01/leader-history")
-    assert r_lh.status_code == 200 and r_lh.json()["history"][0]["event"] == "overtaken"
+    assert r_lh.status_code == 200
+    assert r_lh.json()["history"][0]["event"] == "overtaken"
+    assert r_lh.json()["history"][0]["round_ordinal"] == 3
 
-    r_all_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions")
-    assert r_all_subs.status_code == 200 and len(r_all_subs.json()["submissions"]) == 2
+    r_all_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions?limit=1&offset=1")
+    assert r_all_subs.status_code == 200
+    assert r_all_subs.json()["total"] == 2
+    assert r_all_subs.json()["limit"] == 1
+    assert r_all_subs.json()["offset"] == 1
+    assert len(r_all_subs.json()["submissions"]) == 1
+    assert r_all_subs.json()["submissions"][0]["submission_id"] == 43
 
     r_subs = client.get("/v1/campaigns/testnet-cxr-01/submissions?state=scored")
     assert r_subs.status_code == 200
+    assert r_subs.json()["total"] == 1
     scored_subs = r_subs.json()["submissions"]
     assert len(scored_subs) == 1
     assert scored_subs[0]["submission_id"] == 42
@@ -284,19 +329,25 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     queued_subs = r_queued.json()["submissions"]
     assert len(queued_subs) == 1 and queued_subs[0]["submission_id"] == 43
 
-    # 5. Enriched /v1/submissions/{sha256} includes round_entries scores and withholds pin_repo until revealed
+    # 5. Enriched /v1/submissions/{sha256} includes round_entries scores, metadata, and withholds pin_repo until revealed
     r_sub = client.get(f"/v1/submissions/sha256:{'a' * 64}")
     assert r_sub.status_code == 200
     sub_body = r_sub.json()["submissions"][0]
     assert len(sub_body["round_entries"]) == 1
     assert sub_body["round_entries"][0]["final_score"] == 0.8812
+    assert sub_body["gpu"] == "T4"
+    assert sub_body["code_sha256"] == f"sha256:{'c' * 64}"
+    assert sub_body["created_at"] is not None
     assert sub_body["revealed"] is False
+    assert sub_body["revealed_at"] is None
     assert sub_body["pin_repo"] is None
+    assert sub_body["pin_public"] is False
 
     r_sub_rev = client.get(f"/v1/submissions/sha256:{'d' * 64}")
     assert r_sub_rev.status_code == 200
     rev_body = r_sub_rev.json()["submissions"][0]
     assert rev_body["revealed"] is True
+    assert rev_body["revealed_at"] is not None
     assert rev_body["pin_repo"] == "radiant-bittensor/rad-testnet-cxr-01-hk-s43"
 
     # 6. Terminal formatters & `radiant-sdk rounds` CLI

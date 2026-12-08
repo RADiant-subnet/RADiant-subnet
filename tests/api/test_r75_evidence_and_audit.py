@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import random
 import threading
 import types
+import urllib.error
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +24,7 @@ from fastapi.testclient import TestClient
 from api import server
 from campaign.manifest import build_manifest, compute_manifest_hash
 from radiant_sdk import reasons as R
-from radiant_sdk.harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER
+from radiant_sdk.harness import LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, _drain_worker_logs
 from radiant_sdk.validate import _read_stderr_bounded, run_qualification
 from round.quality import compute_entry_quality
 from round.rank import rank_round
@@ -290,7 +292,18 @@ class _EvidenceApiConn:
             fx = self.rounds_map.get(int(params[0]))
             return _Cursor(fx["entries"] if fx else [])
         if "FROM leader_history lh" in q:
-            return _Cursor(list(reversed(self.history)))
+            rows = list(reversed(self.history))
+            idx = 1
+            if "lh.id <= %s" in q:
+                max_id = int(params[idx])
+                idx += 1
+                rows = [r for r in rows if int(r["id"]) <= max_id]
+            if "lh.id < %s" in q:
+                before_id = int(params[idx])
+                idx += 1
+                rows = [r for r in rows if int(r["id"]) < before_id]
+            lim = int(params[idx])
+            return _Cursor(rows[:lim])
         if "FROM weight_sets" in q:
             return _Cursor([self.weight_set])
         if "FROM schema_migrations" in q:
@@ -399,6 +412,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         "breakdown_json": [{
             "campaign_id": fx1["manifest"]["campaign_id"],
             "status": "active",
+            "leader_history_id": 3,
             "submission_id": 102,
             "hotkey": winner_hk,
             "uid": 7,
@@ -429,9 +443,9 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
     state_file = tmp_path / "auditor-state.json"
     submitted: list[dict[int, float]] = []
 
-    # 1. Clean recomputing audit passes bit-for-bit and persists verified state.
+    # 1. Clean recomputing audit passes bit-for-bit and persists chain/holder-bound verified state.
     res = auditor.run_once(
-        api_url="http://127.0.0.1:8000",
+        api_url="https://api.radiant.test",
         network="test",
         netuid=292,
         wallet_name="aud",
@@ -440,6 +454,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         verify=True,
         state_file=state_file,
         uid_by_hotkey={winner_hk: 7},
+        expected_burn_uid=0,
         get_json=_get_json,
     )
     assert res["verified"] is True
@@ -457,7 +472,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         return data
 
     with pytest.raises(auditor.AuditMismatchError, match="quality_score mismatch"):
-        auditor.audit_owner_weights("http://127.0.0.1:8000", allow_loopback_http=True, get_json=_tampered_quality)
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_tampered_quality)
 
     # 3. Tamper detection: owner resets won_at_block on a defense to stop emission decay.
     def _tampered_defense_clock(url: str) -> Any:
@@ -468,13 +483,12 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         return data
 
     with pytest.raises(auditor.AuditMismatchError, match="defense reset won_at_block"):
-        auditor.audit_owner_weights("http://127.0.0.1:8000", allow_loopback_http=True, get_json=_tampered_defense_clock)
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_tampered_defense_clock)
 
     # 4. Tamper detection: owner pays wrong UID relative to auditor's metagraph.
     with pytest.raises(auditor.AuditMismatchError, match="auditor metagraph maps"):
         auditor.audit_owner_weights(
-            "http://127.0.0.1:8000",
-            allow_loopback_http=True,
+            "https://api.radiant.test",
             get_json=_get_json,
             uid_by_hotkey={winner_hk: 99},
         )
@@ -488,9 +502,9 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         return data
 
     with pytest.raises(auditor.AuditMismatchError, match="weight vector mismatch"):
-        auditor.audit_owner_weights("http://127.0.0.1:8000", allow_loopback_http=True, get_json=_tampered_weights)
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_tampered_weights)
 
-    # 6. Fallback on mismatch: uses persisted last-verified vector instead of tampered owner vector!
+    # 6. Fallback on mismatch: uses persisted last-verified vector ONLY when chain & UID holders match.
     fb_res = auditor.run_once(
         api_url="https://api.radiant.test",
         network="test",
@@ -500,6 +514,8 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         dry_run=False,
         verify=True,
         state_file=state_file,
+        uid_by_hotkey={winner_hk: 7},
+        expected_burn_uid=0,
         get_json=_tampered_weights,
         submit_fn=lambda **kw: (submitted.append(kw["weights"]) or (True, "0xfb")),
     )
@@ -507,6 +523,43 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
     assert fb_res["fallback_used"] is True
     assert "weight vector mismatch" in (fb_res["audit_error"] or "")
     assert submitted == [expected_weights]
+
+    # 6b. Fallback rejected if UID 7 changed holder in the live metagraph!
+    submitted.clear()
+    with pytest.raises(auditor.AuditMismatchError):
+        auditor.run_once(
+            api_url="https://api.radiant.test",
+            network="test",
+            netuid=292,
+            wallet_name="aud",
+            wallet_hotkey="hk",
+            dry_run=False,
+            verify=True,
+            state_file=state_file,
+            uid_by_hotkey={"5DifferentHolderHotkey11111111111111111111111111": 7},
+            expected_burn_uid=0,
+            get_json=_tampered_weights,
+            submit_fn=lambda **kw: (submitted.append(kw["weights"]) or (True, "0xbad")),
+        )
+    assert submitted == []
+
+    # 6c. Fallback rejected if state file belongs to a different chain / netuid!
+    with pytest.raises(auditor.AuditMismatchError):
+        auditor.run_once(
+            api_url="https://api.radiant.test",
+            network="finney",
+            netuid=99,
+            wallet_name="aud",
+            wallet_hotkey="hk",
+            dry_run=False,
+            verify=True,
+            state_file=state_file,
+            uid_by_hotkey={winner_hk: 7},
+            expected_burn_uid=0,
+            get_json=_tampered_weights,
+            submit_fn=lambda **kw: (submitted.append(kw["weights"]) or (True, "0xbad")),
+        )
+    assert submitted == []
 
     # 7. Without any prior verified vector, mismatch refuses to submit at all.
     submitted.clear()
@@ -520,6 +573,8 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
             dry_run=False,
             verify=True,
             state_file=tmp_path / "nonexistent.json",
+            uid_by_hotkey={winner_hk: 7},
+            expected_burn_uid=0,
             get_json=_tampered_weights,
             submit_fn=lambda **kw: (submitted.append(kw["weights"]) or (True, "0xbad")),
         )
@@ -714,10 +769,22 @@ def test_qualification_bounded_wait_and_oversized_result_rejection(monkeypatch) 
 
     sb_hang = _HangingWaitSandbox()
     fake_modal = types.SimpleNamespace(Sandbox=types.SimpleNamespace(create=lambda *_a, **_kw: sb_hang))
-    with pytest.raises(R.SolutionRejected) as exc_info:
+    with pytest.raises(R.InfraUnavailable) as exc_info:
         run_qualification(fake_modal, None, None, descriptor, manifest, gpu_wait_s=2.0, echo=False)
-    assert exc_info.value.code == R.EVAL_TIMEOUT
+    assert exc_info.value.code == R.SANDBOX_START_FAILED
     assert sb_hang.terminated
+
+    # 1b. RPC error from sb.wait() must raise InfraUnavailable (never swallowed as pass).
+    class _WaitErrorSandbox(_HangingWaitSandbox):
+        def wait(self, raise_on_termination: bool = False) -> None:
+            raise ConnectionError("modal rpc dropped")
+
+    sb_err = _WaitErrorSandbox()
+    fake_modal_err = types.SimpleNamespace(Sandbox=types.SimpleNamespace(create=lambda *_a, **_kw: sb_err))
+    with pytest.raises(R.InfraUnavailable) as exc_err:
+        run_qualification(fake_modal_err, None, None, descriptor, manifest, gpu_wait_s=2.0, echo=False)
+    assert exc_err.value.code == R.SANDBOX_START_FAILED
+    assert sb_err.terminated
 
     # 2. Oversized result line rejected with BAD_OUTPUT before full buffering.
     class _FloodResultSandbox:
@@ -848,3 +915,228 @@ def test_preflight_checks(tmp_path) -> None:
     disk_scratch = tmp_path / "disk_scratch"
     disk_scratch.mkdir()
     assert preflight.check_tmpfs_mount(str(disk_scratch), proc_mounts_path=mounts).ok is False
+
+
+# ── 7. Regression tests for PR #5 review findings ───────────────────────────
+
+def test_uvicorn_launcher_disables_wildcard_proxy_headers() -> None:
+    import ast
+
+    tree = ast.parse((REPO / "api" / "__main__.py").read_text(encoding="utf-8"))
+    run_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run"
+    ]
+    assert len(run_calls) == 1
+    kw = {k.arg: ast.literal_eval(k.value) for k in run_calls[0].keywords if k.arg and isinstance(k.value, ast.Constant)}
+    assert kw.get("proxy_headers") is False
+    assert kw.get("forwarded_allow_ips") != "*"
+
+
+def test_harness_drain_worker_logs_caps_unterminated_line_at_source() -> None:
+    """Finding #5: trusted parent caps line length & total bytes before Modal's by_line=True reader."""
+    src = io.BytesIO(b"X" * 1_000_000)
+    dst = io.BytesIO()
+    _drain_worker_logs(src, dst, max_bytes=20_000, max_line_bytes=1024)
+    out = dst.getvalue()
+    assert len(out) <= 20_500
+    lines = out.splitlines()
+    assert len(lines) >= 1
+    assert all(len(ln) <= 1100 for ln in lines)
+    assert out.endswith(b"\n")
+    assert b"[line truncated]" in out
+
+
+def test_round_result_budget_scales_for_large_campaigns() -> None:
+    small_manifest = {"labels": ["a", "b", "c", "d"], "rounds": {"round_sample_size": 100}}
+    large_manifest = {"labels": [f"label_{i:02d}_long_name_x" for i in range(16)], "rounds": {"round_sample_size": 10_000}}
+    small_cap = modal_runner._max_round_result_bytes(small_manifest, 100)
+    large_cap = modal_runner._max_round_result_bytes(large_manifest, 10_000)
+    assert small_cap == 256_000
+    assert large_cap > 6_500_000
+    assert large_cap <= 32_000_000
+
+
+def test_auditor_draw_vs_score_eligibility_single_class_label() -> None:
+    """An all-negative label in draw eligible_labels skipped as single_class by scorer must verify."""
+    fx = _build_synthetic_round_fixture(round_id=20, round_ordinal=1, challenger_better=True)
+    manifest = fx["manifest"]
+    labels = tuple(manifest["labels"])
+    # Force the first label to be all-negative (0 positives) across all items while keeping draw eligible_labels full.
+    items = []
+    for it in fx["items"]:
+        lbls = dict(it["labels_json"])
+        lbls[labels[0]] = 0
+        items.append({"opaque_item_id": it["opaque_item_id"], "labels": lbls})
+
+    entries_ev = []
+    metrics_list = []
+    for e in fx["entries"]:
+        if e["status"] == "scored":
+            preds = {oid: p for oid, p in e["predictions_json"].items() if oid in {i["opaque_item_id"] for i in items}}
+            q_rep = compute_entry_quality(items=items, predictions_by_key=preds, key_field="opaque_item_id", manifest=manifest, eligible_labels=list(labels))
+            assert q_rep.per_label[labels[0]]["included"] is False
+            assert q_rep.per_label[labels[0]]["reason"] == "single_class"
+            m = EntryMetrics(e["submission_id"], e["role"], "scored", q_rep.quality, e["sandbox_wall_s"], e["cost_usd"], e["commit_block"])
+            metrics_list.append(m)
+            entries_ev.append({**e, "quality_score": q_rep.quality, "per_label_metrics": q_rep.per_label, "failed_items": q_rep.failed_items, "predictions": preds})
+        else:
+            metrics_list.append(EntryMetrics(e["submission_id"], e["role"], e["status"], 0.0, 0.0, 0.0, e["commit_block"]))
+            entries_ev.append({**e, "predictions": {}})
+
+    scored = score_round_entries(metrics_list, manifest["scoring_rule"])
+    dec = rank_round(metrics_list, scored, overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]))
+    for e in entries_ev:
+        sc = scored[e["submission_id"]]
+        e.update({"quality_score": sc.quality, "speed_score": sc.speed, "cost_score": sc.cost, "final_score": sc.final_score})
+
+    ev = {
+        "round_id": 20, "campaign_id": manifest["campaign_id"], "status": "completed", "seed_block": 8550000,
+        "manifest_hash": fx["manifest_hash"], "eligible_labels": list(labels), "skipped_labels": [],
+        "winner_submission_id": dec.winner_submission_id, "overtaken": dec.overtaken, "leader_quality": dec.leader_quality,
+        "items": items, "entries": entries_ev,
+    }
+    res = auditor.verify_round_evidence(ev, manifest, expected_manifest_hash=fx["manifest_hash"])
+    assert res["winner_submission_id"] == dec.winner_submission_id
+
+
+def test_auditor_rejects_unanchored_defense_seed_flip_bad_burn_uid_and_invalid_vector() -> None:
+    fx = _build_synthetic_round_fixture(round_id=30, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=False)
+    manifest = fx["manifest"]
+    camp = {"campaign_id": manifest["campaign_id"], "manifest": manifest, "manifest_hash": fx["manifest_hash"]}
+    leader_hk = fx["entries"][1]["hotkey"]
+    ev = {
+        "round_id": 30, "campaign_id": manifest["campaign_id"], "status": "completed", "seed_block": 8550000,
+        "manifest_hash": fx["manifest_hash"], "eligible_labels": list(fx["round"]["eligible_labels"]), "skipped_labels": [],
+        "winner_submission_id": 101, "overtaken": False, "leader_quality": fx["decision"].leader_quality,
+        "items": [{"opaque_item_id": it["opaque_item_id"], "labels": it["labels_json"]} for it in fx["items"]],
+        "entries": [
+            {**e, "predictions": ({k: v for k, v in e["predictions_json"].items() if k != "stray-volume-token"} if e["status"] == "scored" else {})}
+            for e in fx["entries"]
+        ],
+    }
+
+    # Unanchored defense (truncated history without seeded/overtaken predecessor) MUST fail.
+    with pytest.raises(auditor.AuditMismatchError, match="no verified originating crown"):
+        auditor.verify_campaign_leader_history(
+            camp,
+            [{"id": 50, "round_id": 30, "submission_id": 101, "hotkey": leader_hk, "event": "defended",
+              "won_at_block": 8540000, "is_seed_leader": False, "score": fx["scored"][101].final_score, "quality": fx["decision"].leader_quality}],
+            lambda _rid: ev,
+        )
+
+    # Seed leader defense trying to drop is_seed_leader=True -> False MUST fail.
+    with pytest.raises(auditor.AuditMismatchError, match="altered is_seed_leader"):
+        auditor.verify_campaign_leader_history(
+            camp,
+            [
+                {"id": 1, "round_id": None, "submission_id": 101, "hotkey": leader_hk, "event": "seeded",
+                 "won_at_block": 8540000, "is_seed_leader": True, "score": None, "quality": None},
+                {"id": 2, "round_id": 30, "submission_id": 101, "hotkey": leader_hk, "event": "defended",
+                 "won_at_block": 8540000, "is_seed_leader": False, "score": fx["scored"][101].final_score, "quality": fx["decision"].leader_quality},
+            ],
+            lambda _rid: ev,
+        )
+
+    # Invalid owner vector summing to 0.5 MUST raise AuditMismatchError (not raw ValueError).
+    with pytest.raises(auditor.AuditMismatchError, match="invalid owner weight vector"):
+        auditor.audit_owner_weights(
+            "https://api.radiant.test",
+            get_json=lambda _u: {"block_number": 100, "burn_uid": 0, "weights": {"0": 0.5}, "breakdown": []},
+        )
+
+    # Mismatched burn_uid against independent reference MUST raise AuditMismatchError.
+    with pytest.raises(auditor.AuditMismatchError, match="burn_uid"):
+        auditor.audit_owner_weights(
+            "https://api.radiant.test",
+            expected_burn_uid=0,
+            get_json=lambda _u: {"block_number": 100, "burn_uid": 99, "weights": {"99": 1.0}, "breakdown": []},
+        )
+
+
+def test_auditor_http_429_retry_after_and_history_pagination(monkeypatch) -> None:
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def read(self):
+            return b'{"ok": true}'
+
+    def _fake_urlopen(req, timeout=30.0):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {"Retry-After": "3"}, io.BytesIO(b"rate limited"))
+        return _Resp()
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    data = auditor._http_get_json("https://api.radiant.test/v1/rounds/1/evidence", sleep_fn=sleeps.append)
+    assert data == {"ok": True}
+    assert sleeps == [3.0, 3.0]
+
+    # Paginated history fetches across multiple pages until reaching originating overtaken event,
+    # and respects max_id snapshot cutoff.
+    all_rows = [
+        {"id": 1, "event": "overtaken", "round_id": 10, "submission_id": 102},
+        {"id": 2, "event": "defended", "round_id": 11, "submission_id": 102},
+        {"id": 3, "event": "defended", "round_id": 12, "submission_id": 102},
+        {"id": 4, "event": "overtaken", "round_id": 13, "submission_id": 109},  # after snapshot max_id=3
+    ]
+
+    def _paged_getter(url: str) -> dict[str, Any]:
+        qs = dict(p.split("=", 1) for p in url.split("?", 1)[1].split("&"))
+        rows = list(reversed(all_rows))
+        if "max_id" in qs:
+            rows = [r for r in rows if r["id"] <= int(qs["max_id"])]
+        if "before_id" in qs:
+            rows = [r for r in rows if r["id"] < int(qs["before_id"])]
+        page = rows[:1]
+        has_more = len(rows) > 1
+        return {"history": page, "has_more": has_more, "next_before_id": page[-1]["id"] if has_more else None}
+
+    hist = auditor._fetch_campaign_history_to_origin("https://api.radiant.test", "c1", _paged_getter, max_id=3, page_limit=1)
+    assert [r["id"] for r in hist] == [1, 2, 3]
+
+
+def test_auditor_cli_once_loads_metagraph_for_live_verification(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeSubtensor:
+        def __init__(self, network: str) -> None:
+            captured["network"] = network
+        def metagraph(self, netuid: int):
+            captured["metagraph_netuid"] = netuid
+            return types.SimpleNamespace(hotkeys=["5OwnerBurn", "5MinerA"])
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", types.SimpleNamespace(Subtensor=_FakeSubtensor))
+    monkeypatch.setattr(
+        auditor,
+        "run_once",
+        lambda **kw: (captured.update(kw) or {
+            "weight_set_id": 1, "owner_block_number": 100, "burn_uid": 0, "burn_hotkey": "5OwnerBurn",
+            "weights": {"0": 1.0}, "uid_holders": {"0": "5OwnerBurn"},
+            "verified": True, "verified_rounds": [], "fallback_used": False, "audit_error": None,
+            "dry_run": False, "set_on_chain": True, "message": "ok",
+        }),
+    )
+
+    rc = auditor.main([
+        "--api-url", "https://api.radiant.test",
+        "--network", "test",
+        "--netuid", "292",
+        "--wallet-name", "aud",
+        "--wallet-hotkey", "hk",
+        "--burn-hotkey", "5OwnerBurn",
+        "--once",
+    ])
+    assert rc == 0
+    assert captured["metagraph_netuid"] == 292
+    assert captured["uid_by_hotkey"] == {"5OwnerBurn": 0, "5MinerA": 1}
+    assert captured["expected_burn_hotkey"] == "5OwnerBurn"
