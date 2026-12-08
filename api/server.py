@@ -1,5 +1,10 @@
 """Public API behind Caddy.
 
+R7.5 adds:
+    GET  /v1/rounds/{id}/evidence  settled per-item audit evidence (opaque IDs, true labels,
+                                   3-decimal predictions, scoring rule & quality breakdown; never images)
+    Per-IP sliding-window read/write rate limiting behind Caddy.
+
 R3 adds:
     POST /v1/uploads/solution      hotkey-signed request -> presigned PUT
     GET  /v1/submissions/{sha256}  state, events and any intake rejections
@@ -17,17 +22,131 @@ Hugging Face, DataHive or wallet keys. Live data is served with no-store.
 
 from __future__ import annotations
 
+from collections import deque
+import ipaddress
+import math
+import re
+import threading
+import time
 from typing import Any
 
-import re
-
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from campaign import store
 from db.connection import connect
 
 app = FastAPI(title="RADiant API", version="0.1.0", docs_url=None, redoc_url=None)
+
+
+# ── per-IP rate limiting (R7.5) ─────────────────────────────────────────────
+
+class _SlidingWindowLimiter:
+    """Thread-safe, memory-bounded per-key 60-second sliding-window rate limiter."""
+
+    def __init__(self, *, window_s: float = 60.0, max_keys: int = 8192) -> None:
+        self._window_s = window_s
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._hits: dict[tuple[str, str], deque[float]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+    def check(self, bucket: str, client_key: str, limit: int, *, now: float | None = None) -> tuple[bool, int]:
+        if limit <= 0:
+            return True, 0
+        ts = time.monotonic() if now is None else now
+        cutoff = ts - self._window_s
+        key = (bucket, client_key)
+        with self._lock:
+            q = self._hits.get(key)
+            if q is None:
+                if len(self._hits) >= self._max_keys:
+                    # Evict expired keys first; if still full, drop oldest key to bound memory.
+                    expired = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
+                    for k in expired:
+                        self._hits.pop(k, None)
+                    if len(self._hits) >= self._max_keys:
+                        self._hits.pop(next(iter(self._hits)), None)
+                q = deque()
+                self._hits[key] = q
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(math.ceil(q[0] + self._window_s - ts)))
+                return False, retry_after
+            q.append(ts)
+            return True, 0
+
+
+_rate_limiter = _SlidingWindowLimiter()
+
+
+def reset_rate_limiter() -> None:
+    """Clear in-memory rate-limit counters (intended for tests)."""
+    _rate_limiter.reset()
+
+
+_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in net for net in _TRUSTED_PROXY_NETS)
+
+
+def _client_ip(request: Request) -> str:
+    peer = (request.client.host if request.client else "") or "unknown"
+    if _is_trusted_proxy(peer):
+        # Caddy overwrites X-Real-IP with {remote_host}; prefer it when present and valid.
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            try:
+                return str(ipaddress.ip_address(real_ip))
+            except ValueError:
+                pass
+        xff = request.headers.get("x-forwarded-for") or ""
+        if xff:
+            # Rightmost hop added by our reverse proxy is not client-spoofable.
+            for part in reversed([p.strip() for p in xff.split(",") if p.strip()]):
+                try:
+                    return str(ipaddress.ip_address(part))
+                except ValueError:
+                    continue
+    return peer
+
+
+@app.middleware("http")
+async def _rate_limit_middleware(request: Request, call_next):
+    if request.url.path == "/health":
+        return await call_next(request)
+    import config
+
+    s = config.settings()
+    is_write = request.method.upper() not in ("GET", "HEAD", "OPTIONS")
+    bucket = "write" if is_write else "read"
+    limit = s.api_rate_limit_write_per_min if is_write else s.api_rate_limit_read_per_min
+    allowed, retry_after = _rate_limiter.check(bucket, _client_ip(request), limit)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": f"rate limit exceeded ({limit} {bucket} requests/min); retry after {retry_after}s"},
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )
+    return await call_next(request)
 
 
 def _public(row: dict[str, Any]) -> dict[str, Any]:
@@ -43,6 +162,7 @@ def _public(row: dict[str, Any]) -> dict[str, Any]:
         "submission_fee": {k: history[-1][k] for k in ("amount_tao", "recipient")},
         "submission_fee_history": history,
         "visibility": row["visibility"],
+        "opened_at_block": row.get("opened_at_block"),
         "created_at": row["created_at"].isoformat(),
         "updated_at": row["updated_at"].isoformat(),
     }
@@ -166,7 +286,7 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
             """
             SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
                    commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
-                   pin_repo, revealed_at, created_at, updated_at
+                   gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
             FROM submissions WHERE sha256 = %s ORDER BY id
             """,
             (sha256,),
@@ -194,13 +314,21 @@ def submission(sha256: str, response: Response) -> dict[str, Any]:
                 "submission_id": r["id"],
                 "campaign_id": r["campaign_id"],
                 "hotkey": r["hotkey"],
+                "code_sha256": r.get("code_sha256"),
+                "gpu": r.get("gpu"),
+                "size_bytes": int(r["size_bytes"]) if r.get("size_bytes") is not None else None,
                 "state": r["state"],
                 "commit_block": r["commit_block"],
                 "reason_code": r.get("reason_code"),
                 "reason_detail": r.get("reason_detail"),
                 "pin_repo": r.get("pin_repo") if revealed else None,
+                "pin_revision": r.get("pin_revision") if revealed else None,
+                "pin_public": bool(r.get("pin_public")) if revealed else False,
                 "revealed": revealed,
+                "revealed_at": r["revealed_at"].isoformat() if revealed else None,
                 "payment": None if r["payment_block"] is None else f"{r['payment_block']}-{r['payment_tx']}",
+                "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+                "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
                 "events": [{"state": e["state"], "at": e["at"].isoformat()} for e in store.submission_events(conn, r["id"])],
                 "round_entries": [
                     {
@@ -536,22 +664,29 @@ def campaign_submissions(
     hotkey: str | None = None,
     state: str | None = None,
     limit: int = 50,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """List submissions in a campaign (newest first), filterable by hotkey or state."""
     response.headers["Cache-Control"] = "no-store"
     lim = max(1, min(limit, 200))
+    off = max(0, offset)
     with connect() as conn:
         if store.get_campaign(conn, campaign_id) is None:
             raise HTTPException(404, "no such campaign")
         clauses = ["s.campaign_id = %s"]
-        params: list[Any] = [campaign_id]
+        filter_params: list[Any] = [campaign_id]
         if hotkey:
             clauses.append("s.hotkey = %s")
-            params.append(hotkey)
+            filter_params.append(hotkey)
         if state:
             clauses.append("s.state = %s")
-            params.append(state)
-        params.append(lim)
+            filter_params.append(state)
+        where_sql = " AND ".join(clauses)
+        total_row = conn.execute(
+            f"SELECT count(*) AS n FROM submissions s WHERE {where_sql}",
+            tuple(filter_params),
+        ).fetchone()
+        total = int(total_row["n"]) if total_row else 0
         rows = conn.execute(
             f"""
             SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu,
@@ -566,14 +701,17 @@ def campaign_submissions(
                 ORDER BY re.id DESC
                 LIMIT 1
             ) le ON true
-            WHERE {' AND '.join(clauses)}
+            WHERE {where_sql}
             ORDER BY s.id DESC
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            tuple(params),
+            (*filter_params, lim, off),
         ).fetchall()
     return {
         "campaign_id": campaign_id,
+        "total": total,
+        "limit": lim,
+        "offset": off,
         "submissions": [
             {
                 "submission_id": int(r["id"]),
@@ -597,10 +735,16 @@ def campaign_submissions(
 
 
 @app.get("/v1/campaigns/{campaign_id}/rounds")
-def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> dict[str, Any]:
+def campaign_rounds(
+    campaign_id: str,
+    response: Response,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
     """List rounds for a campaign (newest first) along with queued challenger count."""
     response.headers["Cache-Control"] = "no-store"
     lim = max(1, min(limit, 100))
+    off = max(0, offset)
     with connect() as conn:
         camp = store.get_campaign(conn, campaign_id)
         if camp is None:
@@ -609,6 +753,11 @@ def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> di
             "SELECT count(*) AS n FROM submissions WHERE campaign_id = %s AND state = 'queued'",
             (campaign_id,),
         ).fetchone()
+        total_row = conn.execute(
+            "SELECT count(*) AS n FROM rounds WHERE campaign_id = %s",
+            (campaign_id,),
+        ).fetchone()
+        total = int(total_row["n"]) if total_row else 0
         rows = conn.execute(
             """
             SELECT r.id, r.campaign_id, r.round_ordinal, r.status, r.void_reason, r.seed_block,
@@ -618,15 +767,18 @@ def campaign_rounds(campaign_id: str, response: Response, limit: int = 20) -> di
             FROM rounds r
             WHERE r.campaign_id = %s
             ORDER BY r.round_ordinal DESC
-            LIMIT %s
+            LIMIT %s OFFSET %s
             """,
-            (campaign_id, lim),
+            (campaign_id, lim, off),
         ).fetchall()
     rounds_cfg = (camp["manifest"] or {}).get("rounds", {})
     round_size = int(rounds_cfg.get("round_size", 10))
     round_max_size = max(round_size, int(rounds_cfg.get("round_max_size", round_size)))
     return {
         "campaign_id": campaign_id,
+        "total": total,
+        "limit": lim,
+        "offset": off,
         "round_size": round_size,
         "round_max_size": round_max_size,
         "round_max_wait_s": int(rounds_cfg.get("round_max_wait_s", 129_600)),
@@ -736,31 +888,57 @@ def round_entry_report(round_id: int, entry_id: int, response: Response) -> dict
 
 
 @app.get("/v1/campaigns/{campaign_id}/leader-history")
-def campaign_leader_history(campaign_id: str, response: Response, limit: int = 50) -> dict[str, Any]:
-    """Crown timeline for a campaign (newest first)."""
+def campaign_leader_history(
+    campaign_id: str,
+    response: Response,
+    limit: int = 50,
+    before_id: int | None = None,
+    max_id: int | None = None,
+) -> dict[str, Any]:
+    """Crown timeline for a campaign (newest first), with cursor pagination & snapshot cutoff.
+
+    ``before_id`` pages backward through older rows (``lh.id < before_id``).
+    ``max_id`` caps results at a weight-set snapshot cutoff (``lh.id <= max_id``).
+    """
     response.headers["Cache-Control"] = "no-store"
     lim = max(1, min(limit, 200))
     with connect() as conn:
         if store.get_campaign(conn, campaign_id) is None:
             raise HTTPException(404, "no such campaign")
+        clauses = ["lh.campaign_id = %s"]
+        params: list[Any] = [campaign_id]
+        if max_id is not None:
+            clauses.append("lh.id <= %s")
+            params.append(max_id)
+        if before_id is not None:
+            clauses.append("lh.id < %s")
+            params.append(before_id)
+        params.append(lim + 1)
         rows = conn.execute(
-            """
-            SELECT lh.id, lh.round_id, lh.submission_id, s.sha256, lh.hotkey,
+            f"""
+            SELECT lh.id, lh.round_id, rd.round_ordinal, lh.submission_id, s.sha256, lh.hotkey,
                    lh.event, lh.won_at_block, lh.is_seed_leader, lh.score, lh.quality, lh.created_at
             FROM leader_history lh
             LEFT JOIN submissions s ON s.id = lh.submission_id
-            WHERE lh.campaign_id = %s
+            LEFT JOIN rounds rd ON rd.id = lh.round_id
+            WHERE {' AND '.join(clauses)}
             ORDER BY lh.id DESC
             LIMIT %s
             """,
-            (campaign_id, lim),
+            tuple(params),
         ).fetchall()
+    has_more = len(rows) > lim
+    page = rows[:lim]
+    next_before_id = int(page[-1]["id"]) if (has_more and page) else None
     return {
         "campaign_id": campaign_id,
+        "has_more": has_more,
+        "next_before_id": next_before_id,
         "history": [
             {
                 "id": int(r["id"]),
                 "round_id": r["round_id"],
+                "round_ordinal": int(r["round_ordinal"]) if r.get("round_ordinal") is not None else None,
                 "submission_id": r["submission_id"],
                 "sha256": r["sha256"],
                 "hotkey": r["hotkey"],
@@ -771,6 +949,240 @@ def campaign_leader_history(campaign_id: str, response: Response, limit: int = 5
                 "quality": r["quality"],
                 "created_at": r["created_at"].isoformat(),
             }
-            for r in rows
+            for r in page
         ],
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/score-progress")
+def campaign_score_progress(campaign_id: str, response: Response, limit: int = 200) -> dict[str, Any]:
+    """Chronological per-round leader and entry scores for frontend score-progress charts."""
+    response.headers["Cache-Control"] = "no-store"
+    lim = max(1, min(limit, 500))
+    with connect() as conn:
+        if store.get_campaign(conn, campaign_id) is None:
+            raise HTTPException(404, "no such campaign")
+        round_rows = conn.execute(
+            """
+            SELECT id, round_ordinal, status, overtaken, leader_submission_id,
+                   winner_submission_id, leader_quality, settled_at
+            FROM rounds
+            WHERE campaign_id = %s
+            ORDER BY round_ordinal DESC
+            LIMIT %s
+            """,
+            (campaign_id, lim),
+        ).fetchall()
+        round_ids = [int(r["id"]) for r in round_rows]
+        entries_by_round: dict[int, list[dict[str, Any]]] = {rid: [] for rid in round_ids}
+        if round_ids:
+            entry_rows = conn.execute(
+                """
+                SELECT re.id AS entry_id, re.round_id, re.submission_id, s.hotkey,
+                       re.role, re.status, re.final_score, re.quality_score
+                FROM round_entries re
+                JOIN submissions s ON s.id = re.submission_id
+                WHERE re.round_id = ANY(%s)
+                ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
+                """,
+                (round_ids,),
+            ).fetchall()
+            for e in entry_rows:
+                rid = int(e["round_id"])
+                if rid in entries_by_round:
+                    entries_by_round[rid].append({
+                        "entry_id": int(e["entry_id"]),
+                        "submission_id": int(e["submission_id"]),
+                        "hotkey": e["hotkey"],
+                        "role": e["role"],
+                        "status": e["status"],
+                        "final_score": e["final_score"],
+                        "quality_score": e["quality_score"],
+                    })
+
+    points: list[dict[str, Any]] = []
+    for r in reversed(round_rows):
+        rid = int(r["id"])
+        ents = entries_by_round.get(rid, [])
+        leader_score: float | None = None
+        if r["status"] == "completed":
+            winner_id = r["winner_submission_id"]
+            if winner_id is not None:
+                win_entry = next((e for e in ents if e["submission_id"] == winner_id), None)
+                if win_entry is not None:
+                    leader_score = win_entry["final_score"]
+            if leader_score is None:
+                scored_vals = [e["final_score"] for e in ents if e["final_score"] is not None]
+                if scored_vals:
+                    leader_score = max(scored_vals)
+        points.append({
+            "round_id": rid,
+            "round_ordinal": int(r["round_ordinal"]),
+            "status": r["status"],
+            "overtaken": bool(r["overtaken"]),
+            "leader_submission_id": r["leader_submission_id"],
+            "winner_submission_id": r["winner_submission_id"],
+            "leader_score": leader_score,
+            "leader_quality": r["leader_quality"],
+            "settled_at": r["settled_at"].isoformat() if r["settled_at"] else None,
+            "entries": ents,
+        })
+    return {
+        "campaign_id": campaign_id,
+        "points": points,
+    }
+
+
+# ── audit evidence (R7.5) ───────────────────────────────────────────────────
+
+def _sanitize_evidence_predictions(
+    raw_preds: Any,
+    *,
+    valid_opaque_ids: set[str],
+    labels: tuple[str, ...],
+    decimals: int,
+) -> dict[str, dict[str, float] | None]:
+    """Allowlist-filter stored predictions strictly to known opaque_item_ids and manifest labels."""
+    if not isinstance(raw_preds, dict):
+        return {}
+    out: dict[str, dict[str, float] | None] = {}
+    for oid, pred in raw_preds.items():
+        if not isinstance(oid, str) or oid not in valid_opaque_ids:
+            continue
+        if pred is None or not isinstance(pred, dict):
+            out[oid] = None
+            continue
+        cleaned: dict[str, float] = {}
+        ok = True
+        for lbl in labels:
+            v = pred.get(lbl)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                ok = False
+                break
+            fv = float(v)
+            if not math.isfinite(fv) or not 0.0 <= fv <= 1.0:
+                ok = False
+                break
+            cleaned[lbl] = round(fv, decimals)
+        out[oid] = cleaned if ok else None
+    return out
+
+
+@app.get("/v1/rounds/{round_id}/evidence")
+def round_evidence(round_id: int, response: Response) -> dict[str, Any]:
+    """Per-item audit evidence for a settled (completed) round.
+
+    Publishes ONLY opaque_item_id, true binary labels, 3-decimal rounded
+    predictions, and the scoring rule / quality breakdown so external auditors
+    can reproduce every score and crown decision bit-for-bit. Never exposes
+    pixels, image/pixel hashes, DataHive filenames, volume tokens, clinical
+    findings, or any data from running/void rounds.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    with connect() as conn:
+        r_row = conn.execute(
+            """
+            SELECT id, campaign_id, round_ordinal, status, void_reason, seed_block,
+                   leader_submission_id, winner_submission_id, leader_quality, overtaken,
+                   eligible_labels, skipped_labels, started_at, settled_at
+            FROM rounds
+            WHERE id = %s
+            """,
+            (round_id,),
+        ).fetchone()
+        if r_row is None:
+            raise HTTPException(404, "no such round")
+        if r_row["status"] != "completed":
+            raise HTTPException(
+                409,
+                f"round evidence is only published for completed rounds (status={r_row['status']})",
+                headers={"Cache-Control": "no-store"},
+            )
+        camp = store.get_campaign(conn, r_row["campaign_id"])
+        if camp is None:
+            raise HTTPException(404, "no such campaign")
+
+        manifest = camp["manifest"] or {}
+        labels = tuple(str(lbl) for lbl in (manifest.get("labels") or ()))
+        scoring_rule = manifest.get("scoring_rule") or {}
+        decimals = int((manifest.get("harness") or {}).get("prediction_decimals", 3))
+        overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
+
+        # Query the settled-only SQL view (radiant_api has no grant on raw round_data_items).
+        item_rows = conn.execute(
+            """
+            SELECT item_index, opaque_item_id, labels_json
+            FROM round_evidence_items
+            WHERE round_id = %s
+            ORDER BY item_index ASC
+            """,
+            (round_id,),
+        ).fetchall()
+
+        entry_rows = conn.execute(
+            """
+            SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
+                   s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
+                   re.gpu_observed, re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
+                   re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
+                   re.final_score, re.per_label_metrics, re.failed_items,
+                   re.predictions_json, re.completed_at
+            FROM round_entries re
+            JOIN submissions s ON s.id = re.submission_id
+            WHERE re.round_id = %s
+            ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
+            """,
+            (round_id,),
+        ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    valid_opaque_ids: set[str] = set()
+    for it in item_rows:
+        oid = str(it["opaque_item_id"])
+        valid_opaque_ids.add(oid)
+        raw_labels = it["labels_json"] or {}
+        items.append({
+            "opaque_item_id": oid,
+            "labels": {lbl: (1 if raw_labels.get(lbl) else 0) for lbl in labels},
+        })
+
+    entries_out: list[dict[str, Any]] = []
+    for e in entry_rows:
+        pub = _entry_public(e, scoring_rule=scoring_rule)
+        pub["commit_block"] = int(e["commit_block"])
+        if e["status"] == "scored":
+            pub["predictions"] = _sanitize_evidence_predictions(
+                e["predictions_json"],
+                valid_opaque_ids=valid_opaque_ids,
+                labels=labels,
+                decimals=decimals,
+            )
+        else:
+            pub["predictions"] = {}
+        entries_out.append(pub)
+
+    # Settled round evidence is immutable; short public caching matches Pareton API policy.
+    response.headers["Cache-Control"] = "public, max-age=30"
+    return {
+        "evidence_version": 1,
+        "round_id": int(r_row["id"]),
+        "campaign_id": r_row["campaign_id"],
+        "round_ordinal": int(r_row["round_ordinal"]),
+        "status": r_row["status"],
+        "seed_block": int(r_row["seed_block"]),
+        "manifest_hash": camp["manifest_hash"],
+        "labels": list(labels),
+        "prediction_decimals": decimals,
+        "overtake_epsilon": overtake_epsilon,
+        "scoring_rule": scoring_rule,
+        "leader_submission_id": r_row["leader_submission_id"],
+        "winner_submission_id": r_row["winner_submission_id"],
+        "leader_quality": r_row["leader_quality"],
+        "overtaken": bool(r_row["overtaken"]),
+        "eligible_labels": list(r_row["eligible_labels"] or []),
+        "skipped_labels": list(r_row["skipped_labels"] or []),
+        "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
+        "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
+        "items": items,
+        "entries": entries_out,
     }

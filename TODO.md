@@ -90,7 +90,8 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [x] R4: the stored zip is stripped of `.env` after g5 and on any rejection; zips refused at intake are reaped.
 - [x] R4: per-campaign disqualified hotkeys (g0, `campaign_disqualifications`).
 - [x] R4 follow-up: the upload API refuses disqualified hotkeys (`campaign_disqualifications`), and `worker.admin` provides operator CLIs to disqualify/undisqualify and requeue.
-- [ ] R8: rate limiting at Caddy for the public API, and alerts on watcher scan failures and spikes in intake rejections.
+- [x] R7.5: per-IP API rate limiting (`api/server.py`, `RADIANT_API_RATE_LIMIT_*`) and stock-Caddy edge hardening (`Caddyfile` body-size limit + security headers + `X-Real-IP`).
+- [ ] R8: alerts on watcher scan failures and spikes in intake rejections.
 
 ## Found in R4
 

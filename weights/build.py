@@ -141,9 +141,20 @@ def build_weight_vector(
                 continue
 
             if leader is None:
-                breakdown.append({"campaign_id": cid, "status": "vacant", "emission_share": 0.0})
+                vac_row = conn.execute(
+                    "SELECT id FROM leader_history WHERE campaign_id = %s ORDER BY id DESC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+                vac_lh_id = int(vac_row["id"]) if (vac_row and vac_row.get("id") is not None) else 0
+                breakdown.append({
+                    "campaign_id": cid,
+                    "status": "vacant",
+                    "leader_history_id": vac_lh_id,
+                    "emission_share": 0.0,
+                })
                 continue
 
+            lh_id = int(leader["id"]) if leader.get("id") is not None else None
             hotkey = str(leader["hotkey"])
             won_at = int(leader["won_at_block"])
             blocks_held = max(0, current_block - won_at)
@@ -153,6 +164,7 @@ def build_weight_vector(
                 breakdown.append({
                     "campaign_id": cid,
                     "status": "burned_seed_leader",
+                    "leader_history_id": lh_id,
                     "submission_id": int(leader["submission_id"]),
                     "hotkey": hotkey,
                     "won_at_block": won_at,
@@ -166,6 +178,7 @@ def build_weight_vector(
                 breakdown.append({
                     "campaign_id": cid,
                     "status": "burned_disqualified",
+                    "leader_history_id": lh_id,
                     "submission_id": int(leader["submission_id"]),
                     "hotkey": hotkey,
                     "reason": dq,
@@ -178,6 +191,7 @@ def build_weight_vector(
                 breakdown.append({
                     "campaign_id": cid,
                     "status": "burned_deregistered",
+                    "leader_history_id": lh_id,
                     "submission_id": int(leader["submission_id"]),
                     "hotkey": hotkey,
                     "won_at_block": won_at,
@@ -192,6 +206,7 @@ def build_weight_vector(
             breakdown.append({
                 "campaign_id": cid,
                 "status": "active",
+                "leader_history_id": lh_id,
                 "submission_id": int(leader["submission_id"]),
                 "hotkey": hotkey,
                 "uid": uid,

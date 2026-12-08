@@ -86,6 +86,8 @@ class Settings:
     # API
     api_host: str
     api_port: int
+    api_rate_limit_read_per_min: int = 180
+    api_rate_limit_write_per_min: int = 30
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -144,6 +146,8 @@ class Settings:
             validator_wallet_hotkey=e.get("RADIANT_VALIDATOR_HOTKEY", ""),
             api_host=e.get("RADIANT_API_HOST", "0.0.0.0"),
             api_port=_int(e, "RADIANT_API_PORT", 8000),
+            api_rate_limit_read_per_min=_int(e, "RADIANT_API_RATE_LIMIT_READ_PER_MIN", 180),
+            api_rate_limit_write_per_min=_int(e, "RADIANT_API_RATE_LIMIT_WRITE_PER_MIN", 30),
         )
         if s.network not in ("local", "test", "finney"):
             raise ValueError("RADIANT_NETWORK must be local, test or finney")
@@ -159,6 +163,8 @@ class Settings:
             raise ValueError("RADIANT_MAX_PAYMENT_AGE_BLOCKS must be non-negative")
         if s.infra_failed_retention_s < 0:
             raise ValueError("RADIANT_INFRA_FAILED_RETENTION_S must be non-negative")
+        if s.api_rate_limit_read_per_min < 0 or s.api_rate_limit_write_per_min < 0:
+            raise ValueError("RADIANT_API_RATE_LIMIT_* must be non-negative")
         return s
 
     def require_database(self) -> str:

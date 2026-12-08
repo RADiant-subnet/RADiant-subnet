@@ -480,6 +480,100 @@ def require_modal_credentials() -> None:
 _BUILD_IMAGE_PREFIX = "RADIANT_IMAGE_ID "
 _BUILD_ERROR_PREFIX = "RADIANT_BUILD_ERROR "
 LOAD_MARKER_SKEW_GRACE_S = 2.0
+QUAL_POST_EOF_WAIT_S = 30.0
+MAX_QUAL_LOG_BYTES = 200_000
+MAX_QUAL_STDERR_LINES = 200
+MAX_QUAL_LINE_CHARS = 4096
+MAX_QUAL_RESULT_LINES = 16
+MAX_QUAL_RESULT_BYTES = 512_000
+MAX_PRE_START_BYTES = 64_000
+
+
+def _bounded_wait_qual(sb, timeout_s: float = QUAL_POST_EOF_WAIT_S) -> tuple[bool, BaseException | None]:
+    """Wait for ``sb.wait(raise_on_termination=False)`` up to ``timeout_s`` seconds.
+
+    Returns ``(completed, error)`` so RPC errors are never masked as clean completion.
+    """
+    err_box: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            sb.wait(raise_on_termination=False)
+        except BaseException as exc:
+            err_box.append(exc)
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(max(0.0, timeout_s))
+    if th.is_alive():
+        return False, None
+    return True, (err_box[0] if err_box else None)
+
+
+def _read_stderr_bounded(
+    stream,
+    *,
+    max_bytes: int = MAX_QUAL_LOG_BYTES,
+    max_lines: int = MAX_QUAL_STDERR_LINES,
+    max_line_chars: int = MAX_QUAL_LINE_CHARS,
+) -> list[str]:
+    """Stream stderr with hard byte, line-count, and line-length caps before allocation."""
+    from collections import deque
+
+    tail: deque[str] = deque(maxlen=max_lines)
+    total = 0
+    truncated = False
+    pending = ""
+
+    def _push_line(line: str) -> None:
+        if len(line) > max_line_chars:
+            line = line[:max_line_chars] + "... [line truncated]"
+        tail.append(line)
+
+    def _feed(text: str) -> bool:
+        nonlocal total, truncated, pending
+        if not text:
+            return True
+        remaining = max_bytes - total
+        if remaining <= 0:
+            truncated = True
+            return False
+        if len(text) > remaining:
+            text = text[:remaining]
+            truncated = True
+        total += len(text)
+        parts = text.split("\n")
+        if len(parts) == 1:
+            if len(pending) < max_line_chars:
+                pending += parts[0][: max_line_chars - len(pending)]
+        else:
+            first = pending + parts[0][: max(0, max_line_chars - len(pending))]
+            _push_line(first.rstrip("\r"))
+            for mid in parts[1:-1]:
+                _push_line(mid.rstrip("\r"))
+            pending = parts[-1][:max_line_chars]
+        return not truncated
+
+    try:
+        iterator = iter(stream)
+    except TypeError:
+        iterator = None
+
+    if iterator is not None:
+        for chunk in iterator:
+            text = chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace")
+            if not _feed(text):
+                break
+    elif hasattr(stream, "read"):
+        raw = stream.read()
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+        _feed(text)
+
+    if pending:
+        _push_line(pending.rstrip("\r"))
+    if truncated:
+        tail.append(f"... [stderr truncated after {max_bytes} chars]")
+    return list(tail)
 
 
 def _build_image_child(spec_path: str) -> int:
@@ -609,7 +703,10 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     t0 = time.monotonic()
     sb, q, started = start_sandbox(modal, cmd, kwargs, gpu=descriptor["gpu"], wait_s=gpu_wait_s,
                                    restart_after_s=restart_after_s, started_marker=started_marker)
-    lines: list[str] = []
+    result_lines: list[str] = []
+    result_bytes = 0
+    sink_bytes = 0
+    sink_truncated = False
     loaded_at: float | None = None
     load_limit = float(limits["model_load_timeout_s"])
     load_deadline = started + load_limit + LOAD_MARKER_SKEW_GRACE_S  # 2s grace for watchdog & marker transport skew
@@ -641,16 +738,32 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
                         loaded_at = time.monotonic()
                         eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
                     continue
-                lines.append(text)
-                if not text.startswith(result_prefix) and not text.startswith(RESULT_PREFIX):
-                    if sink is not None:
-                        sink.append(text.rstrip("\n"))
-                    if echo:
-                        print(f"  | {text.rstrip()}", file=sys.stderr, flush=True)
-        sb.wait(raise_on_termination=False)
-        err = sb.stderr.read()
-        err = err if isinstance(err, str) else err.decode("utf-8", "replace")
-        for text in err.splitlines()[-200:]:
+                is_result = text.startswith(result_prefix) or text.startswith(RESULT_PREFIX)
+                if is_result:
+                    if len(result_lines) < MAX_QUAL_RESULT_LINES and (result_bytes + len(text)) <= MAX_QUAL_RESULT_BYTES:
+                        result_lines.append(text)
+                        result_bytes += len(text)
+                    else:
+                        raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+                else:
+                    clean_line = text.rstrip("\n")
+                    if len(clean_line) > MAX_QUAL_LINE_CHARS:
+                        clean_line = clean_line[:MAX_QUAL_LINE_CHARS] + "... [line truncated]"
+                    if sink is not None and not sink_truncated:
+                        if sink_bytes + len(clean_line) + 1 <= MAX_QUAL_LOG_BYTES:
+                            sink.append(clean_line)
+                            sink_bytes += len(clean_line) + 1
+                        else:
+                            sink.append(f"... [stdout truncated after {MAX_QUAL_LOG_BYTES} chars]")
+                            sink_truncated = True
+                    if echo and not sink_truncated:
+                        print(f"  | {clean_line}", file=sys.stderr, flush=True)
+        completed, wait_exc = _bounded_wait_qual(sb, QUAL_POST_EOF_WAIT_S)
+        if not completed:
+            raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "sandbox wait timed out after stdout EOF")
+        if wait_exc is not None:
+            raise R.InfraUnavailable(R.SANDBOX_START_FAILED, f"sandbox wait failed: {type(wait_exc).__name__}: {wait_exc}")
+        for text in _read_stderr_bounded(sb.stderr):
             if sink is not None:
                 sink.append("! " + text)
             if echo:
@@ -660,7 +773,7 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
             sb.terminate()
         except Exception:
             pass
-    result = parse_result("".join(lines), prefix=prefix)
+    result = parse_result("".join(result_lines), prefix=prefix)
     wall = time.monotonic() - started
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
     result["sandbox_wall_s"] = round(wall, 1)
@@ -780,7 +893,8 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
                 raw.put(None)
 
         threading.Thread(target=pump, daemon=True).start()
-        seen: list = []
+        seen: list[str] = []
+        seen_bytes = 0
         while True:
             left = attempt_end - time.monotonic()
             if left <= 0:
@@ -798,8 +912,14 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
                     pass
                 raise R.InfraUnavailable(R.SANDBOX_START_FAILED,
                                          "sandbox exited before the harness started (no start marker)")
-            seen.append(chunk)
-            if not any(line.strip() == started_marker for line in chunk.splitlines()):
+            has_marker = any(line.strip() == started_marker for line in chunk.splitlines())
+            if has_marker:
+                seen.append(chunk)
+            elif seen_bytes < MAX_PRE_START_BYTES:
+                keep = chunk[: MAX_PRE_START_BYTES - seen_bytes]
+                seen.append(keep)
+                seen_bytes += len(keep)
+            if not has_marker:
                 continue
             out: queue.Queue = queue.Queue()
             for c in seen:

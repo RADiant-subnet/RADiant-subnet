@@ -3,7 +3,31 @@
 # to the docker-compose service "api:8000". On a systemd host, set
 # RADIANT_API_SITE to the API domain (e.g. api.radiant.example) and
 # RADIANT_API_UPSTREAM=127.0.0.1:8000 in /etc/radiant/caddy.env.
+#
+# Uses stock Caddy v2 directives only (no third-party xcaddy modules required);
+# per-IP read/write rate limiting is enforced in api/server.py using the
+# proxy-forwarded client IP from Caddy.
 {$RADIANT_API_SITE::80} {
 	encode zstd gzip
-	reverse_proxy {$RADIANT_API_UPSTREAM:api:8000}
+
+	# Bound request bodies (only small JSON upload-auth payloads are accepted here;
+	# solution zips upload directly to presigned S3 URLs).
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy {$RADIANT_API_UPSTREAM:api:8000} {
+		header_up X-Real-IP {remote_host}
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
+	}
 }

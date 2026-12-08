@@ -363,10 +363,13 @@ def run_neon_checks(
     with connection.connect(role_urls["radiant_api"]) as conn:
         conn.execute("SELECT count(*) FROM campaigns").fetchone()
         conn.execute("SELECT count(*) FROM upload_authorizations").fetchone()
+        conn.execute("SELECT count(*) FROM round_evidence_items").fetchone()
+        _expect_privilege_error(conn, "radiant_api SELECT round_data_items", "SELECT count(*) FROM round_data_items")
+        _expect_privilege_error(conn, "radiant_api SELECT round_data_draws", "SELECT count(*) FROM round_data_draws")
         _expect_privilege_error(conn, "radiant_api DELETE campaigns", "DELETE FROM campaigns WHERE id = '__api_probe'")
         _expect_privilege_error(conn, "radiant_api UPDATE submissions", "UPDATE submissions SET state = 'rejected' WHERE id = -1")
         _expect_privilege_error(conn, "radiant_api DELETE upload_authorizations", "DELETE FROM upload_authorizations WHERE id = -1")
-    log("    OK: radiant_api SELECT allowed, writes to campaigns/submissions and DELETE upload_authorizations denied")
+    log("    OK: radiant_api SELECT allowed (incl. round_evidence_items), raw round_data_* and unauthorized writes denied")
 
     with connection.connect(role_urls["radiant_watcher"]) as conn:
         conn.execute("SELECT count(*) FROM submissions").fetchone()

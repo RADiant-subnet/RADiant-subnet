@@ -30,6 +30,25 @@ from .pricing import compute_cost_usd, normalize_observed_gpu
 
 logger = logging.getLogger("radiant.sandbox")
 POST_EOF_WAIT_S = 30.0
+MAX_ROUND_RESULT_LINES = 16
+MAX_ROUND_RESULT_BYTES: int | None = None  # optional override; otherwise sized dynamically per campaign
+_MIN_ROUND_RESULT_BYTES = 256_000
+_HARD_MAX_ROUND_RESULT_BYTES = 32_000_000
+
+
+def _max_round_result_bytes(manifest: dict[str, Any], expected_item_count: int | None) -> int:
+    """Compute a tight per-round result byte cap sized to the campaign's items and labels."""
+    if MAX_ROUND_RESULT_BYTES is not None:
+        return MAX_ROUND_RESULT_BYTES
+    n_items = (
+        int(expected_item_count)
+        if expected_item_count is not None
+        else int((manifest.get("rounds") or {}).get("round_sample_size", 100))
+    )
+    labels = manifest.get("labels") or ()
+    # Per-item JSON: `"<32-char token>": {"<label>": 0.123, ...}, ` plus 2x safety margin.
+    per_item = 64 + sum(len(str(lbl)) + 16 for lbl in labels)
+    return max(_MIN_ROUND_RESULT_BYTES, min(_HARD_MAX_ROUND_RESULT_BYTES, 65_536 + max(1, n_items) * per_item * 2))
 
 
 class _TrackedStdout:
@@ -266,6 +285,9 @@ def run_round_entry(
         )
 
     lines: list[str] = []
+    result_bytes = 0
+    max_result_bytes = _max_round_result_bytes(manifest, expected_item_count)
+    result_overflow = False
     loaded_at: float | None = None
     finished_at: float | None = None
     load_deadline = started + load_limit + 2.0
@@ -310,8 +332,15 @@ def run_round_entry(
                     continue
                 # Only retain protocol result lines; round stdout is NEVER shown to miners.
                 if text.startswith(prefix + RESULT_PREFIX):
-                    lines.append(text)
-        if timeout_reason is None and stream_error is None:
+                    if len(lines) < MAX_ROUND_RESULT_LINES and (result_bytes + len(text)) <= max_result_bytes:
+                        lines.append(text)
+                        result_bytes += len(text)
+                    else:
+                        result_overflow = True
+                        break
+            if result_overflow:
+                break
+        if timeout_reason is None and stream_error is None and not result_overflow:
             completed, wait_exc = _bounded_wait(sb, POST_EOF_WAIT_S)
             if not completed:
                 wait_infra_error = "sandbox wait timed out after stdout EOF"
@@ -350,10 +379,10 @@ def run_round_entry(
     host_load_s = round((loaded_at - started), 4) if loaded_at is not None else round(wall_s, 4)
     host_eval_s = round(max(0.001, (finished_at or time.monotonic()) - loaded_at), 4) if loaded_at is not None else 0.0
 
-    if timeout_reason is not None:
+    if timeout_reason is not None or result_overflow:
         return SandboxEvalOutcome(
             status="failed",
-            reason_code=timeout_reason,
+            reason_code=R.BAD_OUTPUT if result_overflow else timeout_reason,
             gpu_requested=gpu,
             gpu_observed=gpu,
             host_load_s=host_load_s,
