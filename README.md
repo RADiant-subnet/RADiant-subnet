@@ -59,7 +59,7 @@ Five isolated services share one Postgres database (**Neon Postgres** in product
 See [docs/miners.md](docs/miners.md) for full details.
 
 ```bash
-pip install "radiant-subnet[sdk] @ git+https://github.com/tripathiarpan20/RADiant-subnet"
+pip install "radiant-subnet[sdk] @ git+https://github.com/RADiant-subnet/RADiant-subnet"
 modal setup
 cp -r radiant_sdk/reference_miner my-miner && cp my-miner/.env.template my-miner/.env
 radiant-sdk prepare my-miner --out build
