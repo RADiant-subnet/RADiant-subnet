@@ -211,7 +211,18 @@ class _FakeDB:
         if q.startswith("INSERT INTO round_data_draws"):
             did = self._next_draw_id
             self._next_draw_id += 1
-            self.draws[did] = {"id": did, "volume_name": params[8], "volume_state": "pending"}
+            def _unwrap(v):
+                return v.obj if hasattr(v, "obj") else v
+            self.draws[did] = {
+                "id": did,
+                "draw_seed": params[4],
+                "listing_json": _unwrap(params[6]),
+                "volume_name": params[8],
+                "volume_state": "pending",
+                "draw_policy": params[11] if len(params) > 11 else None,
+                "draw_policy_params": _unwrap(params[12]) if len(params) > 12 else None,
+                "draw_inputs_json": _unwrap(params[13]) if len(params) > 13 else None,
+            }
             return _FakeCur([{"id": did}])
         if q.startswith("INSERT INTO round_data_items"):
             self.items.append({
@@ -323,9 +334,34 @@ def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
             arr = np.load(io.BytesIO(raw), allow_pickle=False)
             assert arr.dtype == np.uint16 and arr.shape == (32, 32)
 
-        # 3. True labels live only in Postgres.
+        # 3. True labels live only in Postgres, and draw policy/params/inputs are persisted for exact replay.
         assert len(db.items) == 6
         assert all(set(it["labels_json"]) == set(manifest["labels"]) for it in db.items)
+        draw_row = db.draws[prepared.draw_id]
+        assert draw_row["draw_policy"] == draw.DRAW_POLICY_BALANCED
+        assert draw_row["draw_policy_params"] == {
+            "multi_label_share": draw.DEFAULT_MULTI_LABEL_SHARE,
+            "single_label_share": draw.DEFAULT_SINGLE_LABEL_SHARE,
+            "normal_reserve_share": draw.DEFAULT_NORMAL_RESERVE_SHARE,
+        }
+        assert draw_row["draw_inputs_json"] == {
+            "manifest_labels": manifest["labels"],
+            "sample_size": 6,
+            "min_positives": 1,
+            "min_negatives": 1,
+            "positive_certainty": ["definite", "probable"],
+            "countries": [],
+            "exclude_sha256s": [],
+        }
+        # Self-contained audit replay from stored draw row matches staged filenames even after seen_eval_images grew.
+        replayed = draw.select_round_studies(
+            draw_row["listing_json"],
+            draw_seed=draw_row["draw_seed"],
+            policy=draw_row["draw_policy"],
+            **draw_row["draw_policy_params"],
+            **draw_row["draw_inputs_json"],
+        )
+        assert [c.entry["filename"] for c in replayed.candidates] == [it["filename"] for it in db.items]
 
         # 4. Feedback & Volume teardown.
         fb = round_volume.report_round_feedback(db, client, prepared.draw_id, status="used")
@@ -468,6 +504,664 @@ def test_multilabel_packing_and_round_quota_warning():
     assert round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, ["a", "b", "c", "d"]) == []
     warns = round_warnings({"round_sample_size": 100, "min_positives_per_label": 20}, labels)
     assert len(warns) == 1 and "exceeds round_sample_size" in warns[0]
+
+
+def _make_listing_entry(idx: int, conds: tuple[str, ...]) -> dict[str, Any]:
+    findings = (
+        [{"condition": c, "certainty": "definite"} for c in conds]
+        if conds
+        else [{"condition": "normal", "certainty": "definite"}]
+    )
+    return {
+        "filename": f"study_{idx:05d}.png",
+        "sha256": f"{idx:064x}",
+        "country": "ZA",
+        "findings": findings,
+    }
+
+
+def _study_cardinality(cand: draw.DrawnCandidate) -> int:
+    return sum(cand.labels.values())
+
+
+def test_balanced_draw_4_labels_150_avoids_greedy_skimming():
+    labels = ["tuberculosis", "silicosis", "pneumonia", "fibrosis"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    # 30 isolated single-label studies per condition (120)
+    for lbl in labels:
+        for _ in range(30):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    # 20 two-label co-occurring studies + 15 four-label studies (bait that old greedy code skimmed 100%)
+    pairs = [
+        ("tuberculosis", "fibrosis"),
+        ("tuberculosis", "silicosis"),
+        ("pneumonia", "fibrosis"),
+        ("silicosis", "pneumonia"),
+    ]
+    for pair in pairs:
+        for _ in range(5):
+            listing.append(_make_listing_entry(idx, pair))
+            idx += 1
+    for _ in range(15):
+        listing.append(_make_listing_entry(idx, tuple(labels)))
+        idx += 1
+    # 100 healthy studies
+    for _ in range(100):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    seed = draw.compute_draw_seed("0x11223344", "testnet-cxr-01", 1)
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=150,
+        min_positives=15,
+        min_negatives=20,
+    )
+    sel_rev = draw.select_round_studies(
+        list(reversed(listing)),
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=150,
+        min_positives=15,
+        min_negatives=20,
+    )
+    assert sel.candidates == sel_rev.candidates  # deterministic across input order
+    assert len(sel.candidates) == 150
+    assert set(sel.eligible_labels) == set(labels)
+    assert sel.skipped_labels == ()
+
+    # Every label has both isolated single-label positives (>=7) and co-occurring positives (>=3).
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        multi_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) >= 2)
+        assert single_pos >= 7, f"{lbl} got only {single_pos} single-label positives"
+        assert multi_pos >= 3, f"{lbl} got only {multi_pos} multi-label positives"
+
+    # Healthy studies are preserved, and 4-label bait is NOT greedily skimmed 100%.
+    normals = sum(1 for c in sel.candidates if _study_cardinality(c) == 0)
+    four_label = sum(1 for c in sel.candidates if _study_cardinality(c) == 4)
+    assert normals >= 22
+    assert four_label < 15
+
+
+def test_balanced_draw_10_labels_150_spreads_cooccurrence_and_keeps_normals():
+    labels = [f"cond_{i}" for i in range(10)]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    # 20 isolated single-label studies per label (200)
+    for lbl in labels:
+        for _ in range(20):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    # 40 two-label co-occurring studies spread across cyclic pairs
+    for k in range(10):
+        pair = (labels[k], labels[(k + 1) % 10])
+        for _ in range(4):
+            listing.append(_make_listing_entry(idx, pair))
+            idx += 1
+    # 20 three-label co-occurring studies
+    for k in range(10):
+        triple = (labels[k], labels[(k + 3) % 10], labels[(k + 6) % 10])
+        for _ in range(2):
+            listing.append(_make_listing_entry(idx, triple))
+            idx += 1
+    # 60 healthy studies
+    for _ in range(60):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    seed = draw.compute_draw_seed("0xabcdef01", "cxr-10-cond", 1)
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=150,
+        min_positives=15,
+        min_negatives=20,
+    )
+    assert len(sel.candidates) == 150
+    assert set(sel.eligible_labels) == set(labels)
+    assert sel.skipped_labels == ()
+
+    # Every single label (including rarest) gets isolated single-label positives AND co-occurring ones.
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        multi_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) >= 2)
+        assert single_pos >= 7, f"{lbl} got only {single_pos} single-label positives"
+        assert multi_pos >= 3, f"{lbl} got only {multi_pos} multi-label positives"
+
+    normals = sum(1 for c in sel.candidates if _study_cardinality(c) == 0)
+    assert normals >= 22
+
+
+def test_balanced_draw_fallbacks_when_subpopulations_missing():
+    labels = ["tb", "silicosis", "pneumonia", "fibrosis"]
+    seed = draw.compute_draw_seed("0x99887766", "fallback-test", 1)
+
+    # 1. Zero healthy (all-zero) studies in DataHive -> all labels still eligible using other diseases as negatives.
+    idx = 0
+    no_normals: list[dict[str, Any]] = []
+    for lbl in labels:
+        for _ in range(25):
+            no_normals.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(10):
+        no_normals.append(_make_listing_entry(idx, ("tb", "fibrosis")))
+        idx += 1
+    sel_no_norm = draw.select_round_studies(
+        no_normals, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_no_norm.candidates) == 100
+    assert set(sel_no_norm.eligible_labels) == set(labels)
+
+    # 2. Zero multi-label studies in DataHive -> cleanly degrades to uniform single-label + normals.
+    idx = 0
+    no_multi: list[dict[str, Any]] = []
+    for lbl in labels:
+        for _ in range(25):
+            no_multi.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(50):
+        no_multi.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_no_multi = draw.select_round_studies(
+        no_multi, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_no_multi.candidates) == 100
+    assert set(sel_no_multi.eligible_labels) == set(labels)
+    assert sum(1 for c in sel_no_multi.candidates if _study_cardinality(c) == 0) >= 15
+
+    # 3. Zero single-label studies for silicosis (always co-occurs with tb) -> still eligible via Phase 1c fallback.
+    idx = 0
+    no_single_silicosis: list[dict[str, Any]] = []
+    for lbl in ("tb", "pneumonia", "fibrosis"):
+        for _ in range(25):
+            no_single_silicosis.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(20):
+        no_single_silicosis.append(_make_listing_entry(idx, ("tb", "silicosis")))
+        idx += 1
+    for _ in range(40):
+        no_single_silicosis.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_no_single = draw.select_round_studies(
+        no_single_silicosis, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert set(sel_no_single.eligible_labels) == set(labels)
+    assert sel_no_single.label_counts["silicosis"]["pos"] >= 15
+
+    # 3b. Zero single-label studies in the ENTIRE pool (every diseased study is multi-label) -> all labels eligible.
+    idx = 0
+    all_multi_pool: list[dict[str, Any]] = []
+    for pair in (("tb", "silicosis"), ("pneumonia", "fibrosis"), ("tb", "pneumonia"), ("silicosis", "fibrosis")):
+        for _ in range(15):
+            all_multi_pool.append(_make_listing_entry(idx, pair))
+            idx += 1
+    for _ in range(40):
+        all_multi_pool.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_all_multi = draw.select_round_studies(
+        all_multi_pool, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_all_multi.candidates) == 100
+    assert set(sel_all_multi.eligible_labels) == set(labels)
+    assert sum(1 for c in sel_all_multi.candidates if _study_cardinality(c) == 0) >= 15
+
+    # 4. Scarce rare label (< min_positives total in pool) -> does not create phantom deficit for other labels.
+    idx = 0
+    scarce_pool: list[dict[str, Any]] = []
+    for _ in range(4):  # only 4 silicosis studies exist (< 15)
+        scarce_pool.append(_make_listing_entry(idx, ("silicosis",)))
+        idx += 1
+    for lbl in ("tb", "pneumonia", "fibrosis"):
+        for _ in range(25):
+            scarce_pool.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(10):
+        scarce_pool.append(_make_listing_entry(idx, ("tb", "pneumonia", "fibrosis")))
+        idx += 1
+    for _ in range(40):
+        scarce_pool.append(_make_listing_entry(idx, ()))
+        idx += 1
+    sel_scarce = draw.select_round_studies(
+        scarce_pool, manifest_labels=labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert set(sel_scarce.eligible_labels) == {"tb", "pneumonia", "fibrosis"}
+    assert sel_scarce.skipped_labels == ("silicosis",)
+    assert sel_scarce.label_counts["silicosis"]["pos"] == 4
+
+    # 5. Strictly infeasible tight manifest with 0 multi-label studies (10 * 15 > 100)
+    #    maximizes eligible labels (floor(100 / 15) = 6) rather than spreading slots thin.
+    ten_labels = [f"c{i}" for i in range(10)]
+    idx = 0
+    infeasible_pool: list[dict[str, Any]] = []
+    for lbl in ten_labels:
+        for _ in range(20):
+            infeasible_pool.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    sel_infeasible = draw.select_round_studies(
+        infeasible_pool, manifest_labels=ten_labels, draw_seed=seed, sample_size=100, min_positives=15, min_negatives=20
+    )
+    assert len(sel_infeasible.candidates) == 100
+    assert len(sel_infeasible.eligible_labels) == 6
+
+    # 6. Share validation rejects out-of-range or overlapping shares.
+    with pytest.raises(ValueError, match="multi_label_share"):
+        draw.select_round_studies(no_multi, manifest_labels=labels, draw_seed=seed, sample_size=10, min_positives=2, min_negatives=2, multi_label_share=-0.1)
+    with pytest.raises(ValueError, match="multi_label_share \\+ single_label_share"):
+        draw.select_round_studies(no_multi, manifest_labels=labels, draw_seed=seed, sample_size=10, min_positives=2, min_negatives=2, multi_label_share=0.6, single_label_share=0.5)
+
+
+def test_balanced_draw_preserves_negative_quotas_in_tight_draws():
+    # Exact regression: filename-ordered {a}, {a,b}, {}, {b} with seed="0", sample_size=2, min_pos=min_neg=1.
+    labels = ["a", "b"]
+    listing = [
+        _make_listing_entry(0, ("a",)),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ()),
+        _make_listing_entry(3, ("b",)),
+    ]
+    for seed_hex in ("0", "1", "2", "3", "4", "5", "6", "7"):
+        sel = draw.select_round_studies(
+            listing, manifest_labels=labels, draw_seed=seed_hex, sample_size=2, min_positives=1, min_negatives=1
+        )
+        assert len(sel.candidates) == 2
+        assert set(sel.eligible_labels) == {"a", "b"}
+        assert sel.skipped_labels == ()
+
+    # Even without {b}, negative-quota deficit triggers packing {a,b} + {} so both labels stay eligible.
+    listing_no_b = [
+        _make_listing_entry(0, ("a",)),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ()),
+    ]
+    for seed_hex in ("0", "1", "2", "3"):
+        sel2 = draw.select_round_studies(
+            listing_no_b, manifest_labels=labels, draw_seed=seed_hex, sample_size=2, min_positives=1, min_negatives=1
+        )
+        assert len(sel2.candidates) == 2
+        assert set(sel2.eligible_labels) == {"a", "b"}
+        assert sel2.skipped_labels == ()
+
+
+def test_balanced_draw_isolated_target_takes_precedence_over_soft_normal_reserve():
+    # Two labels, sample_size=16, min_positives=10, min_negatives=5 (default shares 0.20 / 0.50 / 0.15):
+    # single_target=5 takes precedence over the 2-study soft normal reserve, yielding
+    # 5 AB + 5 A-only + 5 B-only + 1 normal instead of 6 AB + 4 A-only + 4 B-only + 2 normal.
+    labels = ["a", "b"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    for _ in range(10):
+        listing.append(_make_listing_entry(idx, ("a", "b")))
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for _ in range(10):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=16, min_positives=10, min_negatives=5
+    )
+    assert len(sel.candidates) == 16
+    assert set(sel.eligible_labels) == {"a", "b"}
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        assert single_pos == 5
+    assert sum(1 for c in sel.candidates if _study_cardinality(c) == 0) == 1
+
+
+def test_balanced_draw_infeasible_multilabel_preserves_sequential_completion():
+    # Exact regression: 3 AB + 3 CD, sample_size=4, min_positives=3, min_negatives=1.
+    # All 4 labels cannot fit (max 8 label hits < 12 needed); sequential completion makes 2 eligible instead of 0.
+    labels = ["a", "b", "c", "d"]
+    listing = [
+        _make_listing_entry(0, ("a", "b")),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ("a", "b")),
+        _make_listing_entry(3, ("c", "d")),
+        _make_listing_entry(4, ("c", "d")),
+        _make_listing_entry(5, ("c", "d")),
+    ]
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=4, min_positives=3, min_negatives=1
+    )
+    assert len(sel.candidates) == 4
+    assert len(sel.eligible_labels) == 2
+
+
+def test_balanced_draw_preserves_isolated_floor_after_incidental_cooccurrence():
+    # Exact regression: hub label 'a' reaches 15 positives incidentally during Phase 1a-ii
+    # via 3 pairs with each of b..f; Phase 1b must still grant 'a' its 7 isolated singles when slots allow.
+    labels = ["a", "b", "c", "d", "e", "f"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    for lbl in labels:
+        for _ in range(30):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    for partner in labels[1:]:
+        for _ in range(10):
+            listing.append(_make_listing_entry(idx, ("a", partner)))
+            idx += 1
+    for _ in range(1000):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=150, min_positives=15, min_negatives=20
+    )
+    assert len(sel.candidates) == 150
+    assert set(sel.eligible_labels) == set(labels)
+    for lbl in labels:
+        single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+        multi_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) >= 2)
+        assert single_pos >= 7, f"{lbl} got only {single_pos} single-label positives"
+        assert multi_pos >= 3, f"{lbl} got only {multi_pos} multi-label positives"
+
+
+def test_draw_policy_replay_legacy_greedy_v1_and_balanced_v2():
+    labels = ["a", "b"]
+    listing = [
+        _make_listing_entry(0, ("a", "b")),
+        _make_listing_entry(1, ("a", "b")),
+        _make_listing_entry(2, ("a",)),
+        _make_listing_entry(3, ("a",)),
+        _make_listing_entry(4, ("b",)),
+        _make_listing_entry(5, ("b",)),
+        _make_listing_entry(6, ()),
+        _make_listing_entry(7, ()),
+    ]
+    seed = draw.compute_draw_seed("0xfeedbeef", "replay-test", 1)
+
+    legacy = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=6,
+        min_positives=2,
+        min_negatives=2,
+        policy=draw.DRAW_POLICY_LEGACY,
+    )
+    assert legacy.policy == "greedy-v1"
+    assert legacy.policy_params == {}
+    # Legacy greedy selector packs both co-occurring studies first.
+    assert _study_cardinality(legacy.candidates[0]) == 2
+    assert _study_cardinality(legacy.candidates[1]) == 2
+
+    balanced = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=6,
+        min_positives=2,
+        min_negatives=2,
+    )
+    assert balanced.policy == "balanced-v2"
+    assert balanced.policy_params == {
+        "multi_label_share": draw.DEFAULT_MULTI_LABEL_SHARE,
+        "single_label_share": draw.DEFAULT_SINGLE_LABEL_SHARE,
+        "normal_reserve_share": draw.DEFAULT_NORMAL_RESERVE_SHARE,
+    }
+    # Replaying balanced-v2 with stored policy + params reproduces bit-for-bit.
+    replayed = draw.select_round_studies(
+        listing,
+        manifest_labels=labels,
+        draw_seed=seed,
+        sample_size=6,
+        min_positives=2,
+        min_negatives=2,
+        policy=balanced.policy,
+        **balanced.policy_params,
+    )
+    assert replayed.candidates == balanced.candidates
+
+    with pytest.raises(ValueError, match="unsupported draw policy"):
+        draw.select_round_studies(
+            listing, manifest_labels=labels, draw_seed=seed, sample_size=6, min_positives=2, min_negatives=2, policy="v99"
+        )
+
+
+def test_hard_deficit_preserves_feasible_isolated_floors():
+    # Exact regression: labels a..f, 8 slots, min_positives=2, single_target=1.
+    # ABDE covers 4 unmet labels vs ABC's 3, but picking ABDE makes the 6 isolated singletons
+    # impossible (c and f both still need a non-singleton positive in 1 slot). Must prefer ABC + DEF + 6 singles.
+    labels = ["a", "b", "c", "d", "e", "f"]
+    listing = [
+        _make_listing_entry(0, ("a", "b", "d", "e")),
+        _make_listing_entry(1, ("a", "b", "c")),
+        _make_listing_entry(2, ("d", "e", "f")),
+        _make_listing_entry(3, ("a",)),
+        _make_listing_entry(4, ("b",)),
+        _make_listing_entry(5, ("d",)),
+        _make_listing_entry(6, ("e",)),
+        _make_listing_entry(7, ("c",)),
+        _make_listing_entry(8, ("c",)),
+        _make_listing_entry(9, ("f",)),
+        _make_listing_entry(10, ("f",)),
+    ]
+    for seed_hex in ("0", "1", "2", "3", "4"):
+        sel = draw.select_round_studies(
+            listing, manifest_labels=labels, draw_seed=seed_hex, sample_size=8, min_positives=2, min_negatives=1
+        )
+        assert len(sel.candidates) == 8
+        assert set(sel.eligible_labels) == set(labels)
+        for lbl in labels:
+            single_pos = sum(1 for c in sel.candidates if c.labels[lbl] == 1 and _study_cardinality(c) == 1)
+            assert single_pos >= 1, f"seed={seed_hex} {lbl} missed isolated floor"
+
+
+def test_isolated_pick_credited_for_negative_quota_it_supplies():
+    # Exact regression: labels a..d, sample_size=5, min_positives=2, min_negatives=1, seed="3".
+    # Filename-ordered: ABC, ABD, A, BC, BC, BD, BD, {}.
+    # After ABD and ABC, A supplies b's negative itself, leaving 2 slots for BC and BD.
+    labels = ["a", "b", "c", "d"]
+    listing = [
+        _make_listing_entry(0, ("a", "b", "c")),
+        _make_listing_entry(1, ("a", "b", "d")),
+        _make_listing_entry(2, ("a",)),
+        _make_listing_entry(3, ("b", "c")),
+        _make_listing_entry(4, ("b", "c")),
+        _make_listing_entry(5, ("b", "d")),
+        _make_listing_entry(6, ("b", "d")),
+        _make_listing_entry(7, ()),
+    ]
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="3", sample_size=5, min_positives=2, min_negatives=1
+    )
+    assert len(sel.candidates) == 5
+    assert set(sel.eligible_labels) == set(labels)
+    assert sum(1 for c in sel.candidates if c.labels["a"] == 1 and _study_cardinality(c) == 1) == 1
+
+
+def test_tight_draw_checks_joint_completion_for_all_remaining_quotas():
+    # Exact regression: labels a..e, sample_size=3, min_positives=1, min_negatives=1, seed="8".
+    # Filename-ordered masks: BE, A, A, ABD, D, BE, ABC, AE, B, CD, C.
+    # After ABC, ABD must be rejected because no single remaining study has e=1, a=0, b=0 simultaneously.
+    labels = ["a", "b", "c", "d", "e"]
+    masks = [
+        ("b", "e"),
+        ("a",),
+        ("a",),
+        ("a", "b", "d"),
+        ("d",),
+        ("b", "e"),
+        ("a", "b", "c"),
+        ("a", "e"),
+        ("b",),
+        ("c", "d"),
+        ("c",),
+    ]
+    listing = [_make_listing_entry(i, m) for i, m in enumerate(masks)]
+    for seed_hex in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+        sel = draw.select_round_studies(
+            listing, manifest_labels=labels, draw_seed=seed_hex, sample_size=3, min_positives=1, min_negatives=1
+        )
+        assert len(sel.candidates) == 3
+        assert set(sel.eligible_labels) == set(labels), f"seed={seed_hex} skipped {sel.skipped_labels}"
+
+
+def test_campaign_negative_reserve_prefers_explicitly_normal_studies():
+    # Active findings outside campaign labels map to all-zero vectors; Step 2b should prefer
+    # explicitly finding-free (normal) studies first when topping up the soft reserve.
+    labels = ["tb", "fibrosis"]
+    listing: list[dict[str, Any]] = []
+    idx = 0
+    for lbl in labels:
+        for _ in range(10):
+            listing.append(_make_listing_entry(idx, (lbl,)))
+            idx += 1
+    # 5 explicitly normal studies + 20 studies with an active non-campaign finding ("cardiomegaly")
+    for _ in range(5):
+        listing.append(_make_listing_entry(idx, ()))
+        idx += 1
+    for _ in range(20):
+        listing.append(_make_listing_entry(idx, ("cardiomegaly",)))
+        idx += 1
+
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="0", sample_size=25, min_positives=5, min_negatives=5
+    )
+    normal_selected = sum(
+        1
+        for c in sel.candidates
+        if any(f.get("condition") == "normal" for f in c.entry.get("findings", []))
+    )
+    # normal_reserve = round(25 * 0.15) = 4 -> all 4 reserved slots come from explicitly normal studies.
+    assert normal_selected >= 4
+
+
+def test_possible_findings_excluded_from_preferred_normal_pool_but_kept_in_fallback():
+    # Exact regression: possible finding first in filename order, explicit normal second,
+    # seed="0", zero quota minima, sample_size=1, normal_reserve_share=1.0 -> must pick explicit normal.
+    listing = [
+        {
+            "filename": "study_00000.png",
+            "sha256": "0" * 64,
+            "country": "ZA",
+            "findings": [{"condition": "pneumonia", "certainty": "possible"}],
+        },
+        {
+            "filename": "study_00001.png",
+            "sha256": "1" * 64,
+            "country": "ZA",
+            "findings": [{"condition": "normal", "certainty": "definite"}],
+        },
+    ]
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "pneumonia"],
+        draw_seed="0",
+        sample_size=1,
+        min_positives=0,
+        min_negatives=0,
+        normal_reserve_share=1.0,
+    )
+    assert [c.entry["filename"] for c in sel.candidates] == ["study_00001.png"]
+
+    # When no explicit normal exists, possible-finding studies remain in the fallback campaign-negative pool.
+    sel_fallback = draw.select_round_studies(
+        [listing[0]],
+        manifest_labels=["tuberculosis", "pneumonia"],
+        draw_seed="0",
+        sample_size=1,
+        min_positives=0,
+        min_negatives=1,
+        normal_reserve_share=1.0,
+    )
+    assert [c.entry["filename"] for c in sel_fallback.candidates] == ["study_00000.png"]
+    assert set(sel_fallback.eligible_labels) == {"tuberculosis", "pneumonia"}
+
+
+def test_can_complete_quotas_returns_none_on_node_budget_exhaustion(monkeypatch):
+    # A tight non-trivial state that hits the node cutoff must return None (unproven), NOT True.
+    # Labels a..d (4), 2 slots, need pos=[1,1,1,1], neg=[1,1,1,1], masks={ab:1, cd:1, ac:1, bd:1}
+    masks = {0b0011: 1, 0b1100: 1, 0b0101: 1, 0b1010: 1}
+    assert draw._can_complete_quotas(4, [1, 1, 1, 1], [1, 1, 1, 1], 2, masks, max_nodes=0) is None
+    assert draw._can_complete_quotas(4, [1, 1, 1, 1], [1, 1, 1, 1], 2, masks, max_nodes=16) is True
+
+    # Ensure _filter_feasible_by_mask does not admit a candidate whose search returns None (unproven):
+    # mock _can_complete_quotas so mask {a,b,d} returns None while {c,d} returns True.
+    real_fn = draw._can_complete_quotas
+
+    def _mock_unproven(num_labels, pos_needs, neg_needs, rem_slots, avail_masks, **kw):
+        # If ABD (0b01011) was just picked after ABC (0b00111), simulate budget exhaustion (None).
+        if rem_slots == 1 and pos_needs == [0, 0, 0, 0, 1] and neg_needs == [1, 1, 0, 0, 0]:
+            return None
+        return real_fn(num_labels, pos_needs, neg_needs, rem_slots, avail_masks, **kw)
+
+    monkeypatch.setattr(draw, "_can_complete_quotas", _mock_unproven)
+    labels = ["a", "b", "c", "d", "e"]
+    masks_list = [
+        ("b", "e"), ("a",), ("a",), ("a", "b", "d"), ("d",),
+        ("b", "e"), ("a", "b", "c"), ("a", "e"), ("b",), ("c", "d"), ("c",),
+    ]
+    listing = [_make_listing_entry(i, m) for i, m in enumerate(masks_list)]
+    sel = draw.select_round_studies(
+        listing, manifest_labels=labels, draw_seed="8", sample_size=3, min_positives=1, min_negatives=1
+    )
+    assert set(sel.eligible_labels) == set(labels)
+
+
+def test_round_volume_persists_intersecting_exclusions_and_overrides_for_replay(tmp_path: Path):
+    recs = _sample_records(6)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 100, "min_positives_per_label": 15, "min_negatives_per_label": 20},
+    }
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        # Pre-seed seen_eval_images with 1 hash from the listing AND 1 unrelated historical hash.
+        pre_seen_in_listing = recs[0].sha256
+        unrelated_old_hash = "f" * 64
+        db.seen.add(pre_seen_in_listing)
+        db.seen.add(unrelated_old_hash)
+
+        client = DataHiveClient(base_url, "k", mode="spec")
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols")
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            client,
+            campaign_id="testnet-cxr-01",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=10,
+            seed_block_hash="0x12345678",
+            scratch_root=tmp_path / "scratch",
+            hmac_secret="sec",
+            sample_size_override=3,
+            min_positives_override=1,
+            min_negatives_override=1,
+            volume_backend=backend,
+        )
+        draw_row = db.draws[prepared.draw_id]
+        # Only the intersecting exclusion hash and the effective overrides are persisted (separate from policy_params).
+        assert draw_row["draw_inputs_json"]["exclude_sha256s"] == [pre_seen_in_listing]
+        assert unrelated_old_hash not in draw_row["draw_inputs_json"]["exclude_sha256s"]
+        assert draw_row["draw_inputs_json"]["sample_size"] == 3
+        assert draw_row["draw_inputs_json"]["min_positives"] == 1
+        assert draw_row["draw_inputs_json"]["min_negatives"] == 1
+        assert "sample_size" not in draw_row["draw_policy_params"]
+
+        # Simulate later draws adding more hashes to seen_eval_images; replay using stored draw_inputs_json stays exact.
+        db.seen.update(r.sha256 for r in recs)
+        replayed = draw.select_round_studies(
+            draw_row["listing_json"],
+            draw_seed=draw_row["draw_seed"],
+            policy=draw_row["draw_policy"],
+            **draw_row["draw_policy_params"],
+            **draw_row["draw_inputs_json"],
+        )
+        assert [c.entry["filename"] for c in replayed.candidates] == [it["filename"] for it in db.items]
+        assert all(c.entry["sha256"] != pre_seen_in_listing for c in replayed.candidates)
 
 
 def test_decode_strip_uint16_rejects_decompression_bomb(monkeypatch):
