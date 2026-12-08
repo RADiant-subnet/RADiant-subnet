@@ -10,20 +10,20 @@ from __future__ import annotations
 
 import re
 
-# Locked Modal list prices (USD per second) per GPU tier.
+# Locked Modal list prices (USD per second) per GPU tier (https://modal.com/pricing, verified Dec 2026).
 LOCKED_GPU_USD_PER_S: dict[str, float] = {
-    "T4": 0.000164,
-    "L4": 0.000222,
-    "A10G": 0.000306,
-    "L40S": 0.000542,
-    "A100-40GB": 0.000583,
-    "A100-80GB": 0.000694,
-    "H100": 0.001097,
-    "H200": 0.001261,
-    "B200": 0.001736,
+    "T4": 0.000150,
+    "L4": 0.000206,
+    "A10G": 0.000275,
+    "L40S": 0.000553,
+    "A100-40GB": 0.000608,
+    "A100-80GB": 0.000747,
+    "H100": 0.001192,
+    "H200": 0.001386,
+    "B200": 0.002081,
 }
 
-# Locked Modal CPU rate (USD per vCPU-second).
+# Locked Modal CPU rate (USD per physical-core-second, https://modal.com/pricing).
 LOCKED_CPU_USD_PER_S: float = 0.0000131
 
 _GPU_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -34,7 +34,7 @@ _GPU_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bA100\b.*40", re.I), "A100-40GB"),
     (re.compile(r"\bA100\b", re.I), "A100-40GB"),
     (re.compile(r"\bL40S\b", re.I), "L40S"),
-    (re.compile(r"\bA10G\b", re.I), "A10G"),
+    (re.compile(r"\bA10G?\b", re.I), "A10G"),
     (re.compile(r"\bL4\b", re.I), "L4"),
     (re.compile(r"\bT4\b", re.I), "T4"),
 )

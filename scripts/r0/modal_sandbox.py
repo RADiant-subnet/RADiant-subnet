@@ -33,9 +33,9 @@ from typing import Any
 
 from .report import GateResult, GateStatus
 
-# Approximate Modal list prices (USD per GPU-second), Nov 2026, for the
+# Approximate Modal list prices (USD per GPU-second, https://modal.com/pricing, Dec 2026), for the
 # report's cost estimate only. R6 locks real rates in sandbox/pricing.py.
-APPROX_USD_PER_S = {"L4": 0.000222, "L40S": 0.000542, "CPU": 0.0000131}
+APPROX_USD_PER_S = {"L4": 0.000206, "L40S": 0.000553, "CPU": 0.0000131}
 
 REMOTE_PROBE = r'''
 import json, os, socket, subprocess, time, urllib.error, urllib.request
