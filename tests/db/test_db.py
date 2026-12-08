@@ -28,7 +28,7 @@ def seed_out(capsys, *args):
 
 
 def test_migrations_apply_once_and_detect_edits(db_url, tmp_path):
-    assert mig.migrate(db_url) == ["0001_initial"]
+    assert mig.migrate(db_url) == ["0001_initial", "0002_draw_policy"]
     assert mig.migrate(db_url) == []
     edited = tmp_path / "m"
     shutil.copytree(mig.MIGRATIONS_DIR, edited)

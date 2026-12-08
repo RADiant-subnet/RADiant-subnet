@@ -253,8 +253,9 @@ def prepare_and_upload_round_volume(
         """
         INSERT INTO round_data_draws
           (campaign_id, round_ordinal, seed_block, seed_block_hash, draw_seed, api_mode,
-           listing_json, listing_sha256, volume_name, volume_state, eligible_labels, skipped_labels)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)
+           listing_json, listing_sha256, volume_name, volume_state, eligible_labels, skipped_labels,
+           draw_policy, draw_policy_params)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s)
         RETURNING id
         """,
         (
@@ -269,6 +270,8 @@ def prepare_and_upload_round_volume(
             volume_name,
             Json(list(selection.eligible_labels)),
             Json(list(selection.skipped_labels)),
+            selection.policy,
+            Json(selection.policy_params),
         ),
     ).fetchone()
     draw_id = int(row["id"])
