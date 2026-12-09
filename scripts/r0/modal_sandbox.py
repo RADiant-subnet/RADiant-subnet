@@ -103,7 +103,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gpus", default=",".join(GPUS), type=_non_empty_gpus)
     p.add_argument("--app-name", default="radiant-r0-probe")
     p.add_argument("--environment", default=os.getenv("MODAL_ENVIRONMENT") or None)
-    p.add_argument("--model-load-timeout", type=float, default=120.0)
+    p.add_argument("--model-load-timeout", type=float, default=60.0)
     p.add_argument("--sandbox-timeout", type=int, default=240)
     p.add_argument("--skip-timeout-check", action="store_true")
 

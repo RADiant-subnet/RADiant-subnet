@@ -1,7 +1,7 @@
 """The validator-owned entrypoint that runs a solution inside the sandbox.
 
     python -m radiant_sdk.harness qualify --solution /solution --weights /weights \
-        --labels tuberculosis,silicosis --batch-size 32 --load-timeout 120 --decimals 3
+        --labels tuberculosis,silicosis --batch-size 5 --load-timeout 60 --decimals 3
 
 Modes:
     qualify  gate g8 and ``radiant-sdk validate``: no evaluation data. Runs the

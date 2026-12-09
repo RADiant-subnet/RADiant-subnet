@@ -167,7 +167,7 @@ LIMIT_DEFAULTS: dict[str, Any] = {
     "max_weights_mb": 2048,
     "image_cap_gb": 10,
     "modal_build_timeout_s": 1800,
-    "model_load_timeout_s": 120,
+    "model_load_timeout_s": 60,
     "eval_timeout_min_s": 300,
     "eval_timeout_per_megapixel_s": 0.05,
 }
@@ -201,7 +201,7 @@ def validate_harness(value: Any) -> dict[str, Any]:
         raise ManifestError("harness.input_dtype must be 'uint16' (raw pixels; miners own preprocessing)")
     return {
         "input_dtype": "uint16",
-        "max_batch_size": _int(v.get("max_batch_size", 64), "harness.max_batch_size", lo=1, hi=1024),
+        "max_batch_size": _int(v.get("max_batch_size", 5), "harness.max_batch_size", lo=1, hi=1024),
         "prediction_decimals": _int(v.get("prediction_decimals", 3), "harness.prediction_decimals", lo=1, hi=6),
     }
 
