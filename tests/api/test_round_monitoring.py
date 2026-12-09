@@ -271,7 +271,8 @@ def test_round_monitoring_routes_and_cli(monkeypatch, capsys) -> None:
     # 1. List rounds + queued count + pagination metadata
     r = client.get("/v1/campaigns/testnet-cxr-01/rounds?limit=10&offset=0")
     assert r.status_code == 200
-    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["cache-control"] == "public, max-age=10"
+    assert r.headers["x-cache"] == "MISS"
     list_body = r.json()
     assert list_body["total"] == 1
     assert list_body["limit"] == 10

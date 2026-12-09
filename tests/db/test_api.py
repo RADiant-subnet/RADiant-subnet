@@ -23,7 +23,10 @@ def test_health_info_and_campaigns(client):
     listed = client.get("/v1/campaigns", params={"include_drafts": 1}).json()
     assert [c["manifest_hash"] for c in listed] == [FIXTURE_HASH]
     one = client.get("/v1/campaigns/testnet-cxr-01")
-    assert one.headers["cache-control"] == "no-store"
+    assert one.headers["cache-control"] == "public, max-age=30"
+    assert one.headers["x-cache"] == "MISS"
+    one_cached = client.get("/v1/campaigns/testnet-cxr-01")
+    assert one_cached.headers["x-cache"] == "HIT"
     body = one.json()
     assert body["labels"] == ["fibrosis", "pneumonia", "silicosis", "tuberculosis"]
     assert body["submission_fee"] == {"amount_tao": "0.01",

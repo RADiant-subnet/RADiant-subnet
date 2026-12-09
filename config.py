@@ -21,6 +21,17 @@ def _int(env: Mapping[str, str], key: str, default: int) -> int:
         raise ValueError(f"{key} must be an integer, got {raw!r}") from None
 
 
+def _bool(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = env.get(key, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{key} must be a boolean (0/1/true/false), got {raw!r}")
+
+
 @dataclass(frozen=True)
 class Settings:
     # chain. Fees are paid in the TAO of this network: testTAO on "test".
@@ -86,8 +97,16 @@ class Settings:
     # API
     api_host: str
     api_port: int
-    api_rate_limit_read_per_min: int = 180
+    api_rate_limit_read_per_min: int = 600
     api_rate_limit_write_per_min: int = 30
+    api_cache_enabled: bool = True
+    api_cache_max_entries: int = 1024
+    api_cache_max_bytes: int = 64 * 1024 * 1024
+    api_cache_max_entry_bytes: int = 4 * 1024 * 1024
+    api_cache_ttl_detail_s: int = 5
+    api_cache_ttl_live_s: int = 10
+    api_cache_ttl_short_s: int = 30
+    api_cache_ttl_settled_s: int = 300
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -146,8 +165,16 @@ class Settings:
             validator_wallet_hotkey=e.get("RADIANT_VALIDATOR_HOTKEY", ""),
             api_host=e.get("RADIANT_API_HOST", "0.0.0.0"),
             api_port=_int(e, "RADIANT_API_PORT", 8000),
-            api_rate_limit_read_per_min=_int(e, "RADIANT_API_RATE_LIMIT_READ_PER_MIN", 180),
+            api_rate_limit_read_per_min=_int(e, "RADIANT_API_RATE_LIMIT_READ_PER_MIN", 600),
             api_rate_limit_write_per_min=_int(e, "RADIANT_API_RATE_LIMIT_WRITE_PER_MIN", 30),
+            api_cache_enabled=_bool(e, "RADIANT_API_CACHE_ENABLED", True),
+            api_cache_max_entries=_int(e, "RADIANT_API_CACHE_MAX_ENTRIES", 1024),
+            api_cache_max_bytes=_int(e, "RADIANT_API_CACHE_MAX_BYTES", 64 * 1024 * 1024),
+            api_cache_max_entry_bytes=_int(e, "RADIANT_API_CACHE_MAX_ENTRY_BYTES", 4 * 1024 * 1024),
+            api_cache_ttl_detail_s=_int(e, "RADIANT_API_CACHE_TTL_DETAIL_S", 5),
+            api_cache_ttl_live_s=_int(e, "RADIANT_API_CACHE_TTL_LIVE_S", 10),
+            api_cache_ttl_short_s=_int(e, "RADIANT_API_CACHE_TTL_SHORT_S", 30),
+            api_cache_ttl_settled_s=_int(e, "RADIANT_API_CACHE_TTL_SETTLED_S", 300),
         )
         if s.network not in ("local", "test", "finney"):
             raise ValueError("RADIANT_NETWORK must be local, test or finney")
@@ -165,6 +192,18 @@ class Settings:
             raise ValueError("RADIANT_INFRA_FAILED_RETENTION_S must be non-negative")
         if s.api_rate_limit_read_per_min < 0 or s.api_rate_limit_write_per_min < 0:
             raise ValueError("RADIANT_API_RATE_LIMIT_* must be non-negative")
+        if s.api_cache_max_entries < 1 or s.api_cache_max_bytes < 1 or s.api_cache_max_entry_bytes < 1:
+            raise ValueError("RADIANT_API_CACHE_MAX_* must be at least 1")
+        if any(
+            t < 0
+            for t in (
+                s.api_cache_ttl_detail_s,
+                s.api_cache_ttl_live_s,
+                s.api_cache_ttl_short_s,
+                s.api_cache_ttl_settled_s,
+            )
+        ):
+            raise ValueError("RADIANT_API_CACHE_TTL_* must be non-negative")
         return s
 
     def require_database(self) -> str:
