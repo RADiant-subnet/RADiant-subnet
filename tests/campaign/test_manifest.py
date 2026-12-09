@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 08 Dec 2026 (round_size=10 trigger, round_max_size=15 cap, round_max_wait_s=129600 / 36h).
+# Pinned on 09 Dec 2026 (model_load_timeout_s=60, max_batch_size=5).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:f6f492b3a17e88ae7b49b1a519a45a56aff067f3a01fb4a159250bcde26c97eb"
+FIXTURE_HASH = "sha256:0bbe45007ede9c373d8c4630ed24aea4c5aaa8ed933e56fa443b28e584baa31c"
 
 
 def raw():
@@ -48,7 +48,10 @@ def test_defaults_make_the_fixture_and_a_minimal_file_agree():
     full = raw()
     small = {"campaign_id": full["campaign_id"], "labels": full["labels"],
              "submission_fee": full["submission_fee"], "visibility": full["visibility"]}
-    assert build_manifest(small).manifest_hash == FIXTURE_HASH
+    built = build_manifest(small)
+    assert built.manifest_hash == FIXTURE_HASH
+    assert built.pinned["limits"]["model_load_timeout_s"] == 60
+    assert built.pinned["harness"]["max_batch_size"] == 5
 
 
 def test_meaning_preserving_changes_keep_the_hash():
@@ -71,7 +74,8 @@ def test_operational_fields_stay_outside_the_hash():
 
 @pytest.mark.parametrize("path,value", [
     (("labels",), ["tuberculosis"]),
-    (("limits", "model_load_timeout_s"), 60),
+    (("limits", "model_load_timeout_s"), 120),
+    (("harness", "max_batch_size"), 16),
     (("hardware", "allowed_gpus"), ["L4"]),
     (("scoring_rule", "weights"), {"quality": 0.8, "speed": 0.1, "cost": 0.1}),
     (("rounds", "round_size"), 12),

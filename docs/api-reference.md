@@ -161,13 +161,13 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "max_weights_mb": 2048,
       "image_cap_gb": 10,
       "modal_build_timeout_s": 1800,
-      "model_load_timeout_s": 120,
+      "model_load_timeout_s": 60,
       "eval_timeout_min_s": 300,
       "eval_timeout_per_megapixel_s": 0.05
     },
     "harness": {
       "input_dtype": "uint16",
-      "max_batch_size": 64,
+      "max_batch_size": 5,
       "prediction_decimals": 3
     },
     "rounds": {

@@ -92,7 +92,7 @@ def _insert_queued_submission(conn, campaign_id: str, hotkey: str, tag: str, com
         INSERT INTO submissions
           (campaign_id, hotkey, coldkey, sha256, code_sha256, object_key, size_bytes,
            commit_block, fee_exempt, state, gpu, image_id, qualification)
-        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', 'T4', %s, '{"cpus":4,"batch_size":32}'::jsonb)
+        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', 'T4', %s, '{"cpus":4,"batch_size":5}'::jsonb)
         RETURNING id
         """,
         (campaign_id, hotkey, sha, csha, f"r6/{tag}.code.zip", commit_block, image_id),

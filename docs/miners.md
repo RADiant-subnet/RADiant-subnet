@@ -95,7 +95,9 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
 - **Outputs** from `map_to_labels` must be a probability in [0, 1] for exactly
   the campaign's labels; they are rounded to 3 decimals.
 - **The load clock** runs from importing your `model.py` until `load_model`
-  returns (default limit 120 s). GPU queueing and container start never count.
+  returns (default limit 60 s). GPU queueing and container start never count.
+- **Batch size** (`batch_size` in `radiant_solution.json`) must be between 1 and
+  the campaign's `harness.max_batch_size` (default 5).
 
 ## When validate says no
 

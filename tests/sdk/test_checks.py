@@ -93,6 +93,7 @@ def test_banned_import_in_src_module(miner_dir, manifest):
     ({"base_class": "radiant_sdk.models.v2:ChestXRayClassifier"}, R.BASE_CLASS_MISMATCH),
     ({"cpus": 64}, R.CPUS_OVER_LIMIT),
     ({"batch_size": 0}, R.BATCH_SIZE_INVALID),
+    ({"batch_size": 6}, R.BATCH_SIZE_INVALID),
     ({"extra": 1}, R.DESCRIPTOR_INVALID),
 ])
 def test_descriptor_rejections(miner_dir, manifest, change, code):

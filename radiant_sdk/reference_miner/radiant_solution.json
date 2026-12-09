@@ -3,5 +3,5 @@
   "sdk_version": "1.0.0",
   "gpu": "T4",
   "cpus": 4,
-  "batch_size": 32
+  "batch_size": 5
 }
