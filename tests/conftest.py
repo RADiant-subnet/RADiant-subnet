@@ -27,6 +27,21 @@ def fee_recipient_env(monkeypatch):
     monkeypatch.delenv("RADIANT_FEE_TAO", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def reset_api_in_memory_state():
+    """Keep API response cache and rate-limit counters isolated across tests."""
+    try:
+        from api import server
+    except ImportError:
+        yield
+        return
+    server.reset_response_cache()
+    server.reset_rate_limiter()
+    yield
+    server.reset_response_cache()
+    server.reset_rate_limiter()
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

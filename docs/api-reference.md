@@ -18,17 +18,24 @@ All endpoints, schemas, headers, and status codes below reflect the live FastAPI
 - **Hotkeys:** Bittensor SS58 addresses matching `^5[1-9A-HJ-NP-Za-km-z]{46,47}$`.
 
 ### Caching
-- **Live endpoints:** `Cache-Control: no-store` on all dynamic endpoints (`/health`, `/v1/info`, `/v1/campaigns*`, `/v1/submissions*`, `/v1/rounds/{id}`, `/v1/weights`, etc.).
-- **Settled immutable evidence:** `Cache-Control: public, max-age=30` on `GET /v1/rounds/{round_id}/evidence` when `status == "completed"`.
+`api/server.py` shields Neon Postgres with a bounded in-process LRU response cache (`api/cache.py`: `RADIANT_API_CACHE_MAX_ENTRIES=1024`, `RADIANT_API_CACHE_MAX_BYTES=64 MiB`, `RADIANT_API_CACHE_MAX_ENTRY_BYTES=4 MiB`) with **per-key single-flight request coalescing** so concurrent misses from 20+ dashboard users trigger at most one DB query per TTL window. Cached routes emit `X-Cache: HIT | MISS | BYPASS` (and `Age` on hits). Errors (`4xx`/`5xx`), `POST /v1/uploads/solution`, and `?raw=1` solution ZIP streams are **never cached** (`Cache-Control: no-store`).
+
+| Tier | Default TTL (env var) | HTTP `Cache-Control` | Routes |
+| :--- | :--- | :--- | :--- |
+| **Detail / short live** | `5s` (`RADIANT_API_CACHE_TTL_DETAIL_S`) | `public, max-age=5` (`no-store` for `/health` and `/solution`) | `GET /health` (`200` only), active submission details, `GET .../solution` (`raw=false`, capped by presign TTL & `eligible_at`) |
+| **Live lists / running** | `10s` (`RADIANT_API_CACHE_TTL_LIVE_S`) | `public, max-age=10` | `GET /v1/campaigns/{id}/rounds`, `/rounds/latest`, running round scorecards & entry reports, `GET /v1/campaigns/{id}/submissions`, running `/score-progress`, terminal submission details, partial `/logs` |
+| **Metadata / slow** | `30s` (`RADIANT_API_CACHE_TTL_SHORT_S`) | `public, max-age=30` | `GET /v1/info` (no DB), `GET /v1/campaigns`, `/v1/campaigns/{id}`, `/leader`, `/leader-history`, idle `/score-progress`, `GET /v1/weights` |
+| **Settled immutable** | `300s` (`RADIANT_API_CACHE_TTL_SETTLED_S`) | `public, max-age=300` (`public, max-age=30` on `/evidence`) | Completed/void round scorecards & entry reports, settled `GET /v1/rounds/{id}/evidence`, complete `build`+`qualification` logs |
+| **Uncached** | `0s` | `no-store` | `POST /v1/uploads/solution`, `GET .../solution?raw=1`, all `4xx`/`5xx` responses |
 
 ### Rate Limiting
 Enforced per client IP in [`api/server.py`](../api/server.py) (rolling 60-second sliding window):
-- **Read (`GET`/`HEAD`/`OPTIONS`):** `180` requests/minute per IP (`RADIANT_API_RATE_LIMIT_READ_PER_MIN`).
+- **Read (`GET`/`HEAD`/`OPTIONS`):** `600` requests/minute per IP (`RADIANT_API_RATE_LIMIT_READ_PER_MIN`).
 - **Write (`POST`):** `30` requests/minute per IP (`RADIANT_API_RATE_LIMIT_WRITE_PER_MIN`), plus a per-hotkey database cap of **`10` upload authorizations/hour** on `POST /v1/uploads/solution`.
 - **`/health`:** Exempt from rate limiting.
 - **On limit exceeded:** HTTP `429 Too Many Requests` with `Retry-After: <seconds>` and `Cache-Control: no-store`.
 
-> **Frontend polling recommendation:** Use server-side caching/BFF (Next.js Route Handlers / ISR / Edge cache with 10–30 s TTL) or sensible client polling intervals (15–30 s) so many concurrent dashboard users behind a shared NAT/office IP don't exhaust the per-IP read budget.
+> **Frontend polling recommendation:** Pair this server-side cache with BFF caching (Next.js Data Cache / ISR) and 10–15 s client poll intervals (paused when tab is hidden) so 20+ concurrent dashboard users behind a shared Vercel/NAT egress IP stay well within the read budget while keeping Neon DB load flat.
 
 ### CORS Note for Browser Frontends
 `api/server.py` does not currently send `Access-Control-Allow-Origin` headers by default. For a browser web app hosted on a different origin (e.g. `https://app.phaosai.org` calling `https://api.phaosai.org`):
@@ -48,25 +55,25 @@ FastAPI validation errors (e.g. invalid query/body schema) return HTTP `422 Unpr
 
 | Group | Method & Path | Auth | Cache | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **System** | `GET /health` | Public | `no-store` | DB liveness & applied migration count |
-| **System** | `GET /v1/info` | Public | `no-store` | Active network, netuid, SDK versions, fee currency |
-| **Campaigns** | `GET /v1/campaigns` | Public | `no-store` | List campaigns (non-draft by default) |
-| **Campaigns** | `GET /v1/campaigns/{campaign_id}` | Public | `no-store` | Single campaign manifest, fees, visibility |
-| **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader` | Public | `no-store` | Current crown holder (or `null`) |
-| **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader-history` | Public | `no-store` | Chronological crown timeline |
-| **Campaigns** | `GET /v1/campaigns/{campaign_id}/score-progress` | Public | `no-store` | Per-round leader & entry score series for dashboard charts |
-| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions` | Public | `no-store` | Filterable, paginated list of campaign submissions |
-| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions/{sha256}` | Public | `no-store` | Campaign-scoped submission status, gate timeline, round scores & rejections |
-| **Submissions** | `GET /v1/submissions/{sha256}` | Public | `no-store` | Global submission lookup across campaigns by hash |
-| **Submissions** | `GET /v1/submissions/{sha256}/logs` | Public | `no-store` | Build & qualification logs only (never round output) |
-| **Reveal** | `GET /v1/campaigns/{campaign_id}/submissions/{sha256}/solution` | Public | `no-store` | Reveal status, presigned download URL, or `?raw=1` verified zip stream |
-| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds` | Public | `no-store` | Paginated round history + queued challenger progress |
-| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/latest` | Public | `no-store` | Full scorecard for campaign's latest round |
-| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}` | Public | `no-store` | Full scorecard for a campaign round by 1-based ordinal |
-| **Rounds** | `GET /v1/rounds/{round_id}` | Public | `no-store` | Full scorecard for any round by ID |
-| **Rounds** | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Public | `no-store` | Detailed single-entry report + two-factor quality breakdown |
-| **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` | Settled per-item opaque IDs, true labels, 3-decimal predictions & scoring rule |
-| **Emissions** | `GET /v1/weights` | Public | `no-store` | Latest owner weight vector & per-campaign emission breakdown |
+| **System** | `GET /health` | Public | `no-store` (5s server) | DB liveness & applied migration count |
+| **System** | `GET /v1/info` | Public | `max-age=30` | Active network, netuid, SDK versions, fee currency |
+| **Campaigns** | `GET /v1/campaigns` | Public | `max-age=30` | List campaigns (non-draft by default) |
+| **Campaigns** | `GET /v1/campaigns/{campaign_id}` | Public | `max-age=30` | Single campaign manifest, fees, visibility |
+| **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader` | Public | `max-age=30` | Current crown holder (or `null`) |
+| **Campaigns** | `GET /v1/campaigns/{campaign_id}/leader-history` | Public | `max-age=30` | Chronological crown timeline |
+| **Campaigns** | `GET /v1/campaigns/{campaign_id}/score-progress` | Public | `max-age=10..30` | Per-round leader & entry score series for dashboard charts |
+| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions` | Public | `max-age=10` | Filterable, paginated list of campaign submissions |
+| **Submissions** | `GET /v1/campaigns/{campaign_id}/submissions/{sha256}` | Public | `max-age=5..10` | Campaign-scoped submission status, gate timeline, round scores & rejections |
+| **Submissions** | `GET /v1/submissions/{sha256}` | Public | `max-age=5..10` | Global submission lookup across campaigns by hash |
+| **Submissions** | `GET /v1/submissions/{sha256}/logs` | Public | `max-age=10..300` | Build & qualification logs only (never round output) |
+| **Reveal** | `GET /v1/campaigns/{campaign_id}/submissions/{sha256}/solution` | Public | `no-store` (5s meta; raw uncached) | Reveal status, presigned download URL, or `?raw=1` verified zip stream |
+| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds` | Public | `max-age=10` | Paginated round history + queued challenger progress |
+| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/latest` | Public | `max-age=10` | Full scorecard for campaign's latest round |
+| **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}` | Public | `max-age=10..300` | Full scorecard for a campaign round by 1-based ordinal |
+| **Rounds** | `GET /v1/rounds/{round_id}` | Public | `max-age=10..300` | Full scorecard for any round by ID |
+| **Rounds** | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Public | `max-age=10..300` | Detailed single-entry report + two-factor quality breakdown |
+| **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` (300s server) | Settled per-item opaque IDs, true labels, 3-decimal predictions & scoring rule |
+| **Emissions** | `GET /v1/weights` | Public | `max-age=30` | Latest owner weight vector & per-campaign emission breakdown |
 | **Uploads** | `POST /v1/uploads/solution` | Hotkey sig | `no-store` | Request a presigned S3 PUT URL for a solution zip (used by `radiant-sdk submit`) |
 
 ---
