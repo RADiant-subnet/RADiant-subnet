@@ -87,7 +87,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 3. **Fill in the remaining required credentials in `.env`:**
 
    - **Chain identity:** `RADIANT_NETWORK` (`test` / `finney`), `RADIANT_NETUID`, `RADIANT_FEE_RECIPIENT`, `RADIANT_BURN_UID`, `RADIANT_BURN_HOTKEY` (required on `finney`), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`.
-   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging); if `radiant-round-worker` is already running, wait for any active round to settle before running `sudo systemctl restart radiant-round-worker` (restarting mid-round voids the round and consumes a daily `MAX_ROUNDS_PER_24H` slot).
+   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging). If `radiant-round-worker` is already running, first update `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` (or re-run `scripts.bootstrap_systemd_env --apply`), temporarily close open campaigns (`campaign.set_status <campaign_id> closed`, which prevents new rounds from starting without affecting an in-flight round), wait until the `rounds` table has no row with `status = 'running'`, run `sudo systemctl restart radiant-round-worker`, and reopen (`campaign.set_status <campaign_id> open`) so no in-flight round is voided against `MAX_ROUNDS_PER_24H`.
    - **Modal:** `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
    - **Solution storage & HF pins:** `RADIANT_S3_*`, `HF_PIN_ORG`, `HF_PIN_TOKEN`.
    - **Operator alerts (required for R8.2 rollout gate):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto`.
@@ -139,9 +139,12 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
    sudo ./ops/install_systemd.sh
    ```
 
-2. **Mount RAM-only `tmpfs` scratch directories** (keeps decoded evaluation CXRs and miner zips strictly in RAM, never touching persistent disk):
+2. **Mount RAM-only `tmpfs` scratch directories** (keeps decoded evaluation CXRs and miner zips strictly in RAM, never touching persistent disk or swap):
 
    ```bash
+   # Disable swap (and comment out any swap lines in /etc/fstab) so tmpfs pages never spill to unencrypted disk swap.
+   # On Linux 6.4+ kernels you may also append `,noswap` to the tmpfs mount options below.
+   sudo swapoff -a
    echo 'tmpfs /var/lib/radiant/scratch tmpfs size=4G,mode=0750,uid=radiant-worker,gid=radiant-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
    echo 'tmpfs /var/lib/radiant/round-scratch tmpfs size=4G,mode=0750,uid=radiant-round-worker,gid=radiant-round-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
    sudo mount /var/lib/radiant/scratch
@@ -161,17 +164,39 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
    sudo bash -c 'set -euo pipefail; set -a; source .env; set +a; /opt/radiant/.venv/bin/python -m scripts.bootstrap_systemd_env --api-site <your-api-domain> --apply'
    ```
 
-4. **Install ONLY the validator hotkey (never a coldkey) for `radiant-weights`:**
+4. **Regenerate ONLY the owner validator's `coldkeypub` (public key) and `hotkey` for `radiant-weights` (never put the private coldkey on this host):**
+
+   `ops/install_systemd.sh` installs `bittensor-cli` into `/opt/radiant/.venv/bin/btcli` (via the `chain` extra). Run both `btcli` commands as `radiant-weights` so keys are created directly under `/var/lib/radiant/weights/.bittensor/wallets` with the right ownership; `regen-hotkey` prompts interactively for the hotkey mnemonic so it never enters shell history:
 
    ```bash
-   sudo install -d -o radiant-weights -g radiant-weights -m 0700 \
+   # 4a. Regenerate coldkeypub.txt ONLY (public SS58 address — never the private coldkey)
+   sudo -u radiant-weights HOME=/var/lib/radiant/weights \
+     /opt/radiant/.venv/bin/btcli w regen-coldkeypub \
+       --wallet-name <wallet> \
+       --wallet-path /var/lib/radiant/weights/.bittensor/wallets \
+       --ss58 <owner-coldkey-ss58>
+
+   # 4b. Regenerate the validator hotkey (prompts interactively for mnemonic; unencrypted so systemd can sign set_weights)
+   sudo -u radiant-weights HOME=/var/lib/radiant/weights \
+     /opt/radiant/.venv/bin/btcli w regen-hotkey \
+       --wallet-name <wallet> \
+       --hotkey <hotkey> \
+       --wallet-path /var/lib/radiant/weights/.bittensor/wallets \
+       --no-use-password
+
+   # 4c. Lock down permissions and confirm ONLY coldkeypub.txt + hotkeys/ exist (NO private coldkey file)
+   sudo chmod 0700 \
+     /var/lib/radiant/weights/.bittensor \
+     /var/lib/radiant/weights/.bittensor/wallets \
+     /var/lib/radiant/weights/.bittensor/wallets/<wallet> \
      /var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys
-   sudo install -o radiant-weights -g radiant-weights -m 0600 \
-     ~/.bittensor/wallets/<wallet>/hotkeys/<hotkey> \
+   sudo chmod 0600 \
+     /var/lib/radiant/weights/.bittensor/wallets/<wallet>/coldkeypub.txt \
      /var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys/<hotkey>
+   sudo ls -la /var/lib/radiant/weights/.bittensor/wallets/<wallet>/
    ```
 
-5. **Run migrations, seed & open the campaign, and start all services & timers:**
+5. **Run migrations, verify/provision the S3 bucket, seed & open the campaign, and start all services & timers:**
 
    ```bash
    sudo bash -c '
@@ -179,6 +204,7 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
      set -a; source /etc/radiant/admin.env; set +a
      cd /opt/radiant
      .venv/bin/python -m db.migrate
+     .venv/bin/python -m storage.bucket
      .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
      .venv/bin/python -m campaign.set_status testnet-cxr-01 open
    ' && sudo systemctl enable --now \
@@ -208,7 +234,7 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | **Chain Watcher** | `radiant-watcher.service` (`radiant-watcher`) | `radiant_watcher` (pooled) | Hippius S3 creds | Modal, HF, DataHive, wallet |
 | **Gate & Reveal Worker** | `radiant-worker.service` (`radiant-worker`) | `radiant_worker` (pooled) | Hippius S3, Modal, `HF_PIN_TOKEN` | DataHive, wallet |
 | **Round Worker & Audit** | `radiant-round-worker.service` + `radiant-usage-audit.timer` (`radiant-round-worker`) | `radiant_round_worker` (pooled) | DataHive API key, Modal, HMAC & shuffle secrets, alert webhook | HF, S3, wallet |
-| **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` (pooled) | Validator **hotkey** only (never coldkey) | S3, Modal, HF, DataHive |
+| **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` (pooled) | Validator **coldkeypub** + **hotkey** only (never private coldkey) | S3, Modal, HF, DataHive |
 | **Daily Off-Neon Backup** | `radiant-db-backup.timer` (`radiant-backup`) | `radiant_readonly` (direct host) | Hippius S3 backup creds, alert webhook | `neondb_owner`, DataHive, Modal, HF, wallet |
 | **Failure Alerts** | `radiant-alert@.service` (`radiant-alert`) | None | Alert webhook URL only (`alerts.env`) | DB, S3, Modal, HF, DataHive, wallet |
 | **Admin CLIs** | Manual (`admin.env`, never a daemon) | `neondb_owner` (direct host) | Migrations, campaign seed/status, restore drill, `worker.admin` | DataHive, Modal, HF, wallet |

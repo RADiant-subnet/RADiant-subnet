@@ -117,7 +117,7 @@ uv run --extra validator python -m scripts.preflight \
 
 Confirm environment settings before starting `radiant-round-worker.service` and `radiant-weights.service`:
 
-- **Production DataHive pacing:** Set `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` when targeting production's `60 req/min` limit (`0` on staging's `600 req/min` limit); if the service is already running, wait for any active round to settle before running `sudo systemctl restart radiant-round-worker` (restarting mid-round voids the round and consumes a daily `MAX_ROUNDS_PER_24H` slot).
+- **Production DataHive pacing:** Set `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` when targeting production's `60 req/min` limit (`0` on staging's `600 req/min` limit). If `radiant-round-worker` is already running, temporarily close open campaigns (`python -m campaign.set_status <campaign_id> closed`, which stops new rounds from starting without interrupting an in-flight round), wait until the `rounds` table has no row with `status = 'running'`, run `sudo systemctl restart radiant-round-worker`, and reopen (`python -m campaign.set_status <campaign_id> open`) so no in-flight round is voided against `MAX_ROUNDS_PER_24H`.
 - **Egress IP audit:** Set `RADIANT_VALIDATOR_EGRESS_IP` to the allowlisted static IPv4 so `radiant-usage-audit.timer` reconciles DataHive `/usage` events accurately.
 - **Mainnet (`finney`) safety pins:**
   - `RADIANT_BURN_UID` set to the actual owner validator UID (never placeholder `0`) and `RADIANT_BURN_HOTKEY` pinned in `/etc/radiant/weights.env`.
