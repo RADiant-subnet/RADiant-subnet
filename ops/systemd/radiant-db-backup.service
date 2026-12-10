@@ -1,0 +1,32 @@
+[Unit]
+Description=RADiant Daily Off-Neon Postgres Backup (pg_dump -> S3)
+Documentation=file:///opt/radiant/ops/README.md
+Wants=network-online.target
+After=network-online.target
+OnFailure=radiant-alert@%n.service
+
+[Service]
+Type=oneshot
+User=radiant-backup
+Group=radiant-backup
+WorkingDirectory=/opt/radiant
+EnvironmentFile=/etc/radiant/backup.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/tmp
+ExecStart=/opt/radiant/.venv/bin/python -m scripts.backup_db backup
+
+# Service isolation: holds ONLY radiant_readonly direct DB URL + S3 backup creds.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077

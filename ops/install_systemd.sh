@@ -39,7 +39,7 @@ NOLOGIN="/usr/sbin/nologin"
 [[ -x "$NOLOGIN" ]] || NOLOGIN="/bin/false"
 
 echo "==> Ensuring dedicated service users"
-for svc_user in radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights; do
+for svc_user in radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights radiant-backup radiant-alert; do
     if ! id -u "$svc_user" >/dev/null 2>&1; then
         useradd --system --no-create-home --home-dir /nonexistent --shell "$NOLOGIN" "$svc_user"
     fi
@@ -107,7 +107,17 @@ for tmpl in "${INSTALL_DIR}"/ops/systemd/env/*.env.example; do
 done
 
 echo "==> Installing systemd unit files"
-for unit in radiant-api.service radiant-watcher.service radiant-worker.service radiant-round-worker.service radiant-weights.service radiant-usage-audit.service radiant-usage-audit.timer; do
+for unit in \
+    radiant-api.service \
+    radiant-watcher.service \
+    radiant-worker.service \
+    radiant-round-worker.service \
+    radiant-weights.service \
+    radiant-usage-audit.service \
+    radiant-usage-audit.timer \
+    radiant-db-backup.service \
+    radiant-db-backup.timer \
+    radiant-alert@.service; do
     install -o root -g root -m 0644 "${INSTALL_DIR}/ops/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
 done
 
@@ -126,13 +136,13 @@ systemctl daemon-reload
 cat <<EOF
 
 Done. Next steps:
-  1. Edit ${ETC_DIR}/{admin,api,watcher,worker,round-worker,weights,caddy}.env with your
-     Neon DB URLs, Hippius S3 keys, Modal/HF/DataHive tokens, RADIANT_BURN_UID (owner UID),
-     and public API domain.
+  1. Populate ${ETC_DIR}/{admin,api,watcher,worker,round-worker,weights,backup,alerts,caddy}.env
+     (either edit by hand or generate from a verified .env with:
+        sudo bash -c 'set -a; source .env; set +a; ${INSTALL_DIR}/.venv/bin/python -m scripts.bootstrap_systemd_env --apply').
   2. Run database migrations & least-privilege SQL role setup (using Neon's DIRECT URL):
        sudo bash -c 'set -a; source ${ETC_DIR}/admin.env; set +a; \\
          cd ${INSTALL_DIR} && .venv/bin/python -m db.migrate'
   3. Seed and open a campaign (see ${INSTALL_DIR}/ops/README.md).
-  4. Enable and start the services:
-       sudo systemctl enable --now radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights radiant-usage-audit.timer caddy
+  4. Enable and start the services and timers:
+       sudo systemctl enable --now radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights radiant-usage-audit.timer radiant-db-backup.timer caddy
 EOF

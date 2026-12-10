@@ -1,0 +1,136 @@
+"""Unit tests for scripts/bootstrap_systemd_env.py and R8.2 scripts/preflight.py additions."""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from db.connection import is_pooled_url
+from scripts import bootstrap_systemd_env, preflight
+
+
+def _sample_env() -> dict[str, str]:
+    return {
+        "RADIANT_NETWORK": "test",
+        "RADIANT_NETUID": "292",
+        "RADIANT_DB_READONLY_PASSWORD": "pw_ro",
+        "RADIANT_DB_API_PASSWORD": "pw_api",
+        "RADIANT_DB_WATCHER_PASSWORD": "pw_watcher",
+        "RADIANT_DB_WORKER_PASSWORD": "pw_worker",
+        "RADIANT_DB_ROUND_WORKER_PASSWORD": "pw_rw",
+        "RADIANT_DB_WEIGHTS_PASSWORD": "pw_weights",
+        "RADIANT_FEE_RECIPIENT": "5FeeRecipient11111111111111111111111111111111111",
+        "RADIANT_S3_ENDPOINT_URL": "https://s3.hippius.com",
+        "RADIANT_S3_REGION": "decentralized",
+        "RADIANT_S3_BUCKET": "radiant-subnet",
+        "RADIANT_S3_ACCESS_KEY": "s3_ak",
+        "RADIANT_S3_SECRET_KEY": "s3_sk",
+        "DATAHIVE_API_BASE": "https://api-stg.example.invalid/api",
+        "DATAHIVE_API_KEY": "dh_secret_key",
+        "DATAHIVE_API_MODE": "spec",
+        "RADIANT_VALIDATOR_EGRESS_IP": "203.0.113.10",
+        "RADIANT_AUDIT_HMAC_SECRET": "hmac_secret",
+        "RADIANT_SHUFFLE_SECRET": "shuffle_secret",
+        "MODAL_TOKEN_ID": "ak-modal",
+        "MODAL_TOKEN_SECRET": "as-modal",
+        "HF_PIN_ORG": "radiant-bittensor",
+        "HF_PIN_TOKEN": "hf_secret",
+        "RADIANT_BURN_UID": "7",
+        "RADIANT_BURN_HOTKEY": "5BurnHotkey1111111111111111111111111111111111111",
+        "RADIANT_VALIDATOR_WALLET": "val_wallet",
+        "RADIANT_VALIDATOR_HOTKEY": "val_hotkey",
+        "RADIANT_ALERT_WEBHOOK_URL": "https://hooks.slack.com/services/T/B/X",
+    }
+
+
+def test_bootstrap_systemd_env_isolation_and_bash_parseability(tmp_path: Path):
+    direct = "postgresql://neondb_owner:ownerpw@ep-test.eu-west-2.aws.neon.tech/neondb?channel_binding=require&sslmode=require"
+    pooled = "postgresql://neondb_owner:ownerpw@ep-test-pooler.eu-west-2.aws.neon.tech/neondb?channel_binding=require&sslmode=require"
+
+    files = bootstrap_systemd_env.build_systemd_envs(
+        _sample_env(),
+        owner_direct_url=direct,
+        owner_pooled_url=pooled,
+        api_site="api.radiant.example",
+    )
+    assert set(files.keys()) == {
+        "admin.env", "api.env", "watcher.env", "worker.env",
+        "round-worker.env", "weights.env", "backup.env", "alerts.env", "caddy.env",
+    }
+
+    by_file = {name: dict(pairs) for name, pairs in files.items()}
+
+    # Direct vs pooled DB URL guarantees
+    assert not is_pooled_url(by_file["admin.env"]["RADIANT_DATABASE_URL"])
+    assert "neondb_owner:ownerpw@" in by_file["admin.env"]["RADIANT_DATABASE_URL"]
+    assert not is_pooled_url(by_file["backup.env"]["RADIANT_DATABASE_URL"])
+    assert "radiant_readonly:pw_ro@" in by_file["backup.env"]["RADIANT_DATABASE_URL"]
+
+    for svc, role in (
+        ("api.env", "radiant_api"),
+        ("watcher.env", "radiant_watcher"),
+        ("worker.env", "radiant_worker"),
+        ("round-worker.env", "radiant_round_worker"),
+        ("weights.env", "radiant_weights"),
+    ):
+        url = by_file[svc]["RADIANT_DATABASE_URL"]
+        assert is_pooled_url(url), f"{svc} must use pooled Neon URL"
+        assert f"{role}:" in url
+
+    # Secret isolation: forbidden keys never present
+    for fname, forbidden in bootstrap_systemd_env.FORBIDDEN_KEYS.items():
+        assert not (set(by_file[fname].keys()) & forbidden), f"{fname} leaked forbidden keys"
+
+    # Write 0600 files and verify bash `source` parses every URL containing `&` cleanly
+    etc_dir = tmp_path / "etc-radiant"
+    written = bootstrap_systemd_env.write_env_files(etc_dir, files)
+    assert len(written) == 9
+    assert stat.S_IMODE(os.stat(etc_dir).st_mode) == 0o700
+    for path in written:
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        proc = subprocess.run(
+            ["bash", "-c", f"set -euo pipefail; set -a; source {path}; set +a"],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"{path.name} failed bash source: {proc.stderr}"
+
+
+def test_preflight_r8_2_datahive_and_systemd_checks():
+    bad = preflight.check_datahive_config({
+        "RADIANT_NETWORK": "finney",
+        "RADIANT_NETUID": "99",
+        "DATAHIVE_API_MODE": "demo",
+        "RADIANT_VALIDATOR_EGRESS_IP": "2001:db8::1",
+        "DATAHIVE_MAX_RPM": "0",
+    })
+    by_name = {r.name: r for r in bad}
+    assert by_name["datahive_mode"].ok is False
+    assert by_name["validator_egress_ip"].ok is False
+    assert by_name["datahive_max_rpm"].ok is False
+
+    good = preflight.check_datahive_config({
+        "RADIANT_NETWORK": "finney",
+        "RADIANT_NETUID": "99",
+        "DATAHIVE_API_MODE": "spec",
+        "RADIANT_VALIDATOR_EGRESS_IP": "203.0.113.10",
+        "DATAHIVE_MAX_RPM": "55",
+    })
+    assert all(r.ok for r in good)
+
+    sys_ok = preflight.check_systemd_units(
+        units=("radiant-api.service", "radiant-db-backup.timer"),
+        is_active_fn=lambda _u: (True, "active"),
+    )
+    assert all(r.ok for r in sys_ok)
+
+    sys_bad = preflight.check_systemd_units(
+        units=("radiant-api.service", "radiant-weights.service"),
+        is_active_fn=lambda u: (u == "radiant-api.service", "active" if u == "radiant-api.service" else "failed"),
+    )
+    assert sys_bad[0].ok is True
+    assert sys_bad[1].ok is False

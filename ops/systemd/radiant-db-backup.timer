@@ -1,0 +1,11 @@
+[Unit]
+Description=Run RADiant off-Neon Postgres backup daily (03:30 UTC)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=radiant-db-backup.service
+
+[Install]
+WantedBy=timers.target

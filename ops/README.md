@@ -37,6 +37,7 @@ Install prerequisites on any modern Linux distro (Ubuntu 24.04 / Debian 12+ / RH
 - `python3` (3.12)
 - [`uv`](https://docs.astral.sh/uv/)
 - [`caddy`](https://caddyserver.com/docs/install) (with ports `80/tcp` and `443/tcp` open to the internet)
+- `postgresql-client` (`pg_dump` / `pg_restore` 17+, required for off-Neon backups and restore drills)
 - `rsync` (recommended for clean upgrades)
 
 Ensure DNS for your API domain (e.g. `api.radiant.example`) points to the host's public IP before starting Caddy. Share the host's static egress IP with DataHive for API key & presigned URL allowlisting.
@@ -52,19 +53,21 @@ sudo ./ops/install_systemd.sh
 ```
 
 What this does (idempotently — safe to re-run on upgrades):
-- Creates isolated system users: `radiant-api`, `radiant-watcher`, `radiant-worker`, `radiant-round-worker`, `radiant-weights`.
+- Creates isolated system users: `radiant-api`, `radiant-watcher`, `radiant-worker`, `radiant-round-worker`, `radiant-weights`, `radiant-backup`, `radiant-alert`.
 - Syncs code into `/opt/radiant` and installs locked dependencies (`uv sync --frozen --extra validator --extra chain --extra sdk`).
 - Creates `/var/lib/radiant/scratch` (`0750`, `radiant-worker`), `/var/lib/radiant/round-scratch` (`0750`, `radiant-round-worker`), `/var/lib/radiant/weights` (`0700`, `radiant-weights`), and `/etc/radiant` (`0700`, `root:root`).
-- Copies missing templates into `/etc/radiant/{admin,api,watcher,worker,round-worker,weights,caddy}.env` (`0600 root:root`). Existing `.env` files are never overwritten.
-- Installs `radiant-{api,watcher,worker,round-worker,weights}.service`, `radiant-usage-audit.{service,timer}`, `/etc/caddy/Caddyfile`, and `/etc/systemd/system/caddy.service.d/override.conf`, then runs `systemctl daemon-reload`.
+- Copies missing templates into `/etc/radiant/{admin,api,watcher,worker,round-worker,weights,backup,alerts,caddy}.env` (`0600 root:root`). Existing `.env` files are never overwritten.
+- Installs `radiant-{api,watcher,worker,round-worker,weights}.service`, `radiant-usage-audit.{service,timer}`, `radiant-db-backup.{service,timer}`, `radiant-alert@.service`, `/etc/caddy/Caddyfile`, and `/etc/systemd/system/caddy.service.d/override.conf`, then runs `systemctl daemon-reload`.
 
-Fill in secrets in each `/etc/radiant/*.env` file (single-quote Neon URLs containing `&` so bash `source` never backgrounds them):
+Fill in secrets in each `/etc/radiant/*.env` file (either manually or automatically from your verified repo `.env` with `sudo bash -c 'set -a; source .env; set +a; /opt/radiant/.venv/bin/python -m scripts.bootstrap_systemd_env --apply'`; single-quote Neon URLs containing `&` so bash `source` never backgrounds them):
 - `/etc/radiant/admin.env` — Neon **direct** URL (`neondb_owner`), all six role passwords, `RADIANT_FEE_RECIPIENT`, Hippius S3 keys. Never loaded by daemons.
 - `/etc/radiant/api.env` — Neon pooled URL (`radiant_api`), Hippius S3 keys. **No** Modal, HF, DataHive, or wallet keys.
 - `/etc/radiant/watcher.env` — Neon pooled URL (`radiant_watcher`), Hippius S3 keys, fee-exempt hotkeys.
 - `/etc/radiant/worker.env` — Neon pooled URL (`radiant_worker`), Hippius S3 keys, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, `HF_PIN_ORG`/`HF_PIN_TOKEN`.
-- `/etc/radiant/round-worker.env` — Neon pooled URL (`radiant_round_worker`), `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, `RADIANT_VALIDATOR_EGRESS_IP`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`.
-- `/etc/radiant/weights.env` — Neon pooled URL (`radiant_weights`), `RADIANT_BURN_UID` (**CRITICAL: set to the actual owner validator UID once the subnet slot is registered!**), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`. Place **only** the hotkey file (never a coldkey) under `/var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys/<hotkey>` owned by `radiant-weights:radiant-weights` (`0600`).
+- `/etc/radiant/round-worker.env` — Neon pooled URL (`radiant_round_worker`), `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, `RADIANT_VALIDATOR_EGRESS_IP`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, optional `RADIANT_ALERT_WEBHOOK_URL`.
+- `/etc/radiant/weights.env` — Neon pooled URL (`radiant_weights`), `RADIANT_BURN_UID` (**CRITICAL: set to the actual owner validator UID once the subnet slot is registered!**), `RADIANT_BURN_HOTKEY` (required on `finney`), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`. Place **only** the hotkey file (never a coldkey) under `/var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys/<hotkey>` owned by `radiant-weights:radiant-weights` (`0600`).
+- `/etc/radiant/backup.env` — Neon **direct** URL (`radiant_readonly` — least-privilege read-only role!), Hippius S3 keys, `RADIANT_BACKUP_RETAIN_DAYS=30`, optional `RADIANT_ALERT_WEBHOOK_URL`.
+- `/etc/radiant/alerts.env` — `RADIANT_ALERT_WEBHOOK_URL` and `RADIANT_ALERT_WEBHOOK_FORMAT` (`auto|discord|slack|json`) for systemd `OnFailure=radiant-alert@%n.service` notifications. Zero DB/S3/Modal/HF/DataHive/wallet secrets.
 - `/etc/radiant/caddy.env` — `RADIANT_API_SITE=<your-domain>` and `RADIANT_API_UPSTREAM=127.0.0.1:8000`.
 
 ---
@@ -113,7 +116,7 @@ sudo bash -c '
 '
 ```
 
-Enable and start all services and the daily `/usage` audit timer:
+Enable and start all services and timers (daily `/usage` audit and daily off-Neon DB backup):
 
 ```bash
 sudo systemctl enable --now \
@@ -123,6 +126,7 @@ sudo systemctl enable --now \
   radiant-round-worker \
   radiant-weights \
   radiant-usage-audit.timer \
+  radiant-db-backup.timer \
   caddy
 ```
 
@@ -154,5 +158,27 @@ sudo systemctl restart radiant-api radiant-watcher radiant-worker radiant-round-
 ### Read-Only DB Inspection
 Use `psql` (or any SQL client over TLS) with the `radiant_readonly` Neon connection string — no Adminer container is needed in production.
 
-### Backups
-Neon provides built-in point-in-time recovery (PITR) and branch snapshots. Before mainnet launch, pair Neon PITR with a scheduled off-Neon `pg_dump` to object storage and a documented restore drill (tracked in `TODO.md`).
+### Backups, Restore Drill & Alerting
+
+Neon provides built-in point-in-time recovery (PITR) and branch snapshots. Pair Neon PITR with daily off-Neon `pg_dump` backups to private S3 (`radiant-db-backup.timer`, running under least-privilege `radiant_readonly`) and periodic isolated restore drills:
+
+```bash
+# Run an immediate off-Neon backup (uses radiant_readonly direct URL + S3)
+sudo systemctl start radiant-db-backup.service
+sudo journalctl -u radiant-db-backup.service -n 50 --no-pager
+
+# Run an isolated restore drill (downloads latest S3 dump, verifies SHA-256,
+# restores into a temporary Neon DB, checks tables & round_evidence_items, drops temp DB)
+sudo bash -c '
+  set -a; source /etc/radiant/admin.env; set +a
+  cd /opt/radiant
+  .venv/bin/python -m scripts.backup_db restore-drill --out /tmp/restore-drill.md
+'
+
+# Test operator webhook alerting (Discord, Slack, or generic JSON)
+sudo bash -c '
+  set -a; source /etc/radiant/alerts.env; set +a
+  cd /opt/radiant
+  .venv/bin/python -m ops.alerts --test
+'
+```
