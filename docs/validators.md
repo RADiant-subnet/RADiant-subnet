@@ -87,7 +87,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 3. **Fill in the remaining required credentials in `.env`:**
 
    - **Chain identity:** `RADIANT_NETWORK` (`test` / `finney`), `RADIANT_NETUID`, `RADIANT_FEE_RECIPIENT`, `RADIANT_BURN_UID`, `RADIANT_BURN_HOTKEY` (required on `finney`), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`.
-   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging). If `radiant-round-worker` is already running, first update `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` (or re-run `scripts.bootstrap_systemd_env --apply`), temporarily close open campaigns (`campaign.set_status <campaign_id> closed`, which prevents new rounds from starting without affecting an in-flight round), wait until the `rounds` table has no row with `status = 'running'`, run `sudo systemctl restart radiant-round-worker`, and reopen (`campaign.set_status <campaign_id> open`) so no in-flight round is voided against `MAX_ROUNDS_PER_24H`.
+   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging). If `radiant-round-worker` is already running, edit `DATAHIVE_MAX_RPM=55` directly in `/etc/radiant/round-worker.env` (do **not** run a bare `bootstrap_systemd_env --apply` without `--api-site`, as regenerating all files without your API site resets `caddy.env` to `:80`), then run `sudo systemctl restart radiant-round-worker`. `radiant-round-worker` drains any in-flight round cleanly on `SIGTERM` before exiting (`TimeoutStopSec=1800`), so do **not** close campaigns just to restart it.
    - **Modal:** `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
    - **Solution storage & HF pins:** `RADIANT_S3_*`, `HF_PIN_ORG`, `HF_PIN_TOKEN`.
    - **Operator alerts (required for R8.2 rollout gate):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto`.
@@ -209,8 +209,11 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
      .venv/bin/python -m campaign.set_status testnet-cxr-01 open
    ' && sudo systemctl enable --now \
      radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights \
-     radiant-usage-audit.timer radiant-db-backup.timer caddy
+     radiant-usage-audit.timer radiant-db-backup.timer caddy \
+     && sudo systemctl restart caddy
    ```
+
+   *(Restarting `caddy` ensures it reloads `/etc/caddy/Caddyfile` and `/etc/radiant/caddy.env` even when the Debian/Ubuntu `caddy` package auto-started during installation.)*
 
 6. **Verify the live stack end-to-end (R8.2 exit gate):**
 
@@ -223,6 +226,57 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
    ```
 
    *(Add `--cvm-id <hippius-vm-id>` on a Hippius AMD SEV-SNP CVM to verify hardware attestation, or `--skip-tmpfs` only on non-production scratch hosts without `tmpfs`. See [ops/README.md](../ops/README.md) for upgrades, log commands, and Day-2 operations.)*
+
+#### Optional: Fronting or Redirecting the Validator API via a Vercel App
+
+Normally, point your public API domain's DNS (`A` record) directly to the validator host so Caddy terminates TLS directly and sees each caller's real IP for per-IP rate limiting. If your primary domain is managed on **Vercel** and you want a Vercel app to redirect or proxy to your validator's Caddy HTTPS endpoint:
+
+1. **Keep HTTPS on the validator VM's Caddy** using a dedicated origin hostname (e.g. `origin-api.radiant.example` in `/etc/radiant/caddy.env` as `RADIANT_API_SITE=origin-api.radiant.example`) so traffic between Vercel and the validator stays TLS-encrypted.
+2. **Create a minimal Vercel redirect/proxy project** with `vercel.json`:
+
+   - **Option 1 — Permanent Redirect (`308`, recommended when using Vercel):** redirects every request from your Vercel domain (e.g. `api.radiant.example`) straight to Caddy while preserving HTTP methods & JSON bodies for `POST /v1/uploads/solution` **and** preserving each caller's real IP for `api/server.py` rate limiting:
+
+     ```json
+     {
+       "redirects": [
+         {
+           "source": "/(.*)",
+           "destination": "https://origin-api.radiant.example/$1",
+           "permanent": true
+         }
+       ]
+     }
+     ```
+
+   - **Option 2 — Transparent Reverse Proxy (`rewrites`):** keeps the Vercel domain in the URL bar and forwards requests to Caddy (note: Caddy's `X-Real-IP {remote_host}` then sees Vercel's edge IPs rather than individual callers, so prefer Option 1 or direct DNS if you expect heavy concurrent miner/auditor traffic):
+
+     ```json
+     {
+       "rewrites": [
+         {
+           "source": "/(.*)",
+           "destination": "https://origin-api.radiant.example/$1"
+         }
+       ]
+     }
+     ```
+
+3. **Deploy to Vercel and attach your domain:**
+
+   ```bash
+   mkdir radiant-api-edge && cd radiant-api-edge
+   # write vercel.json from Option 1 or Option 2 above
+   npx vercel --prod
+   ```
+
+   Attach your public API domain under **Vercel Project → Settings → Domains**, then verify both health and chain info (follow redirects with `-L` for Option 1):
+
+   ```bash
+   curl -fsSL https://<your-vercel-api-domain>/health
+   curl -fsSL https://<your-vercel-api-domain>/v1/info
+   ```
+
+   *(Large miner solution zips never transit Vercel — `POST /v1/uploads/solution` returns a presigned S3 PUT URL so miners upload directly to Hippius S3, well clear of Vercel's 4.5 MB request body cap.)*
 
 ### Service & Secret Isolation Matrix
 

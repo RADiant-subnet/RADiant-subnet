@@ -22,7 +22,9 @@ ExecStopPost=-+/opt/radiant/.venv/bin/python -m ops.alerts --env-file /etc/radia
 Restart=on-failure
 RestartSec=10
 KillMode=control-group
-TimeoutStopSec=180
+# Allow an in-flight multi-contender round to finish and settle cleanly on SIGTERM
+# (`systemctl restart radiant-round-worker`) without voiding a daily round slot.
+TimeoutStopSec=1800
 
 # Service isolation (portable across Hippius CVMs, regular cloud VMs, and bare-metal)
 NoNewPrivileges=yes

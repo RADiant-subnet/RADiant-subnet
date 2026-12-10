@@ -10,7 +10,9 @@ import argparse
 import hashlib
 import json
 import logging
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -47,7 +49,7 @@ def _seed_block_and_hash(s: config.Settings) -> tuple[int, str]:
                 pass
 
 
-def run_once(s: config.Settings) -> list[dict]:
+def run_once(s: config.Settings, *, stop_event: threading.Event | None = None) -> list[dict]:
     if not s.datahive_api_base or not s.datahive_api_key:
         raise RuntimeError("DATAHIVE_API_BASE and DATAHIVE_API_KEY must be set for round-worker")
     if not s.audit_hmac_secret or not s.shuffle_secret:
@@ -100,10 +102,16 @@ def run_once(s: config.Settings) -> list[dict]:
             ).fetchall()
         ]
         for cid in open_campaigns:
+            if stop_event is not None and stop_event.is_set():
+                logger.info("shutdown requested; skipping remaining campaigns")
+                break
             allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
             if not allowed:
                 break
             seed_block, seed_hash = _seed_block_and_hash(s)
+            if stop_event is not None and stop_event.is_set():
+                logger.info("shutdown requested before triggering round for %s; exiting cleanly", cid)
+                break
             with conn.transaction():
                 created = trigger_round(
                     conn,
@@ -163,9 +171,18 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     s = config.settings()
-    while True:
+    stop_event = threading.Event()
+
+    def _request_stop(signum: int, _frame: object) -> None:
+        logger.info("received signal %d; draining any in-flight round before exiting", signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+
+    while not stop_event.is_set():
         try:
-            done = run_once(s)
+            done = run_once(s, stop_event=stop_event)
             if args.once:
                 print(json.dumps(done, indent=2))
                 return 0
@@ -173,7 +190,10 @@ def main(argv: list[str] | None = None) -> int:
             logger.exception("round_worker cycle failed; retrying")
             if args.once:
                 return 1
-        time.sleep(s.poll_interval_s)
+        if stop_event.wait(s.poll_interval_s):
+            break
+    logger.info("round_worker exited cleanly")
+    return 0
 
 
 if __name__ == "__main__":
