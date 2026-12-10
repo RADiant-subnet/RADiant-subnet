@@ -23,6 +23,7 @@ import secrets
 import socket
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -30,10 +31,16 @@ from typing import Any, Iterator
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from .datahive_client import DataHiveClient
+
+AGREED_CONDITIONS = frozenset({"normal", "pneumonia", "tuberculosis", "silicosis", "fibrosis"})
+_MAX_USAGE_SPAN_S = 31 * 86400
+_MAX_USAGE_EVENTS = 10_000
+_MAX_FEEDBACK_ITEMS = 1_000
+_MAX_FEEDBACK_REASON_LEN = 500
 
 
 def _utc_now() -> datetime:
@@ -57,13 +64,14 @@ class StandInRecord:
     country: str = "ZA"
     sex: str = "U"
     radiologist_conclusion: str = ""
+    acquisition_date: str | None = None
     sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
         self.sha256 = hashlib.sha256(self.png_bytes).hexdigest()
 
     def file_entry(self) -> dict[str, Any]:
-        return {
+        entry: dict[str, Any] = {
             "filename": self.filename,
             "date": self.date,
             "country": self.country,
@@ -72,6 +80,9 @@ class StandInRecord:
             "sha256": self.sha256,
             "findings": self.findings,
         }
+        if self.acquisition_date is not None:
+            entry["acquisition_date"] = self.acquisition_date
+        return entry
 
 
 class StandInStore:
@@ -85,12 +96,14 @@ class StandInStore:
         daily_limit: int = 2000,
         retry_window_s: int = 3600,
         link_ttl_s: int = 900,
+        allowed_conditions: frozenset[str] | None = None,
     ) -> None:
         self.records: dict[str, StandInRecord] = {r.filename: r for r in sorted(records, key=lambda x: x.filename)}
         self.api_key = api_key
         self.daily_limit = daily_limit
         self.retry_window_s = retry_window_s
         self.link_ttl_s = link_ttl_s
+        self.allowed_conditions = allowed_conditions
         self._lock = threading.Lock()
         self.served_at: dict[str, datetime] = {}
         self.tokens: dict[str, tuple[str, datetime]] = {}
@@ -133,8 +146,18 @@ class StandInStore:
             records = list(pool.map(_load_one, names))
         return cls(records, api_key=standin_api_key)
 
-    def record_event(self, event_type: str, ip: str, filename: str | None = None, at: datetime | None = None) -> dict[str, Any]:
-        ev = {"at": _iso(at or _utc_now()), "type": event_type, "filename": filename, "ip": ip}
+    def record_event(
+        self,
+        event_type: str,
+        ip: str,
+        filename: str | None = None,
+        at: datetime | None = None,
+        *,
+        status: int | None = None,
+    ) -> dict[str, Any]:
+        ev: dict[str, Any] = {"at": _iso(at or _utc_now()), "type": event_type, "filename": filename, "ip": ip}
+        if status is not None:
+            ev["status"] = status
         with self._lock:
             self.events.append(ev)
         return ev
@@ -161,10 +184,43 @@ class _PlantEventBody(BaseModel):
     filename: str | None = None
     ip: str
     at: str | None = None
+    status: int | None = None
+
+
+def _resolve_request_id(raw: str | None) -> str:
+    if raw:
+        try:
+            return str(uuid.UUID(raw.strip()))
+        except ValueError:
+            pass
+    return str(uuid.uuid4())
+
+
+def _reject_unknown_params(req: Request, allowed: frozenset[str]) -> None:
+    unknown = [k for k in req.query_params.keys() if k not in allowed]
+    if unknown:
+        raise HTTPException(400, detail="Unknown query parameter.")
 
 
 def build_standin_app(store: StandInStore) -> FastAPI:
-    app = FastAPI(title="DataHive v1 Stand-In", version="1.0.0-draft")
+    app = FastAPI(title="DataHive v1 Stand-In", version="1.0.0-draft.3")
+
+    @app.middleware("http")
+    async def _attach_headers(req: Request, call_next):
+        rid = _resolve_request_id(req.headers.get("X-Request-Id"))
+        req.state.request_id = rid
+        resp = await call_next(req)
+        resp.headers["X-Request-Id"] = rid
+        resp.headers.setdefault("Cache-Control", "no-store")
+        return resp
+
+    @app.exception_handler(HTTPException)
+    async def _http_error_handler(req: Request, exc: HTTPException):
+        rid = getattr(req.state, "request_id", None) or _resolve_request_id(req.headers.get("X-Request-Id"))
+        headers = dict(exc.headers or {})
+        headers["X-Request-Id"] = rid
+        headers.setdefault("Cache-Control", "no-store")
+        return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)}, headers=headers)
 
     def _client_ip(req: Request) -> str:
         return req.client.host if req.client else "127.0.0.1"
@@ -172,8 +228,8 @@ def build_standin_app(store: StandInStore) -> FastAPI:
     def _auth(req: Request, x_api_key: str | None) -> str:
         ip = _client_ip(req)
         if not x_api_key or x_api_key != store.api_key:
-            store.record_event("auth_failed", ip, None)
-            raise HTTPException(401, detail="invalid api key")
+            store.record_event("auth_failed", ip, None, status=401)
+            raise HTTPException(401, detail="Missing or invalid API key.")
         return ip
 
     @app.get("/api/files")
@@ -187,7 +243,13 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         ip = _auth(req, x_api_key)
-        store.record_event("listed", ip, None)
+        _reject_unknown_params(req, frozenset({"date", "condition", "country", "page", "page_size"}))
+        if condition is not None:
+            cl = condition.strip().lower()
+            if store.allowed_conditions is not None and cl not in store.allowed_conditions:
+                store.record_event("listed", ip, None, status=400)
+                raise HTTPException(400, detail="Unknown condition.")
+        store.record_event("listed", ip, None, status=200)
         with store._lock:
             candidates = [r for name, r in store.records.items() if name not in store.served_at]
         if date:
@@ -213,29 +275,44 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         ip = _auth(req, x_api_key)
+        _reject_unknown_params(req, frozenset())
         now = _utc_now()
+        err: tuple[int, str, dict[str, str] | None] | None = None
+        token = ""
+        expires = now
+        sha256 = ""
         with store._lock:
             rec = store.records.get(filename)
             if rec is None:
-                raise HTTPException(404, detail="unknown filename")
-            first_served = store.served_at.get(filename)
-            if first_served is not None:
-                if (now - first_served).total_seconds() > store.retry_window_s:
-                    raise HTTPException(409, detail="retry window expired")
+                err = (404, "File not found.", None)
             else:
-                if len(store.served_at) >= store.daily_limit:
-                    raise HTTPException(429, detail="daily limit reached", headers={"Retry-After": "60"})
-                store.served_at[filename] = now
-            token = secrets.token_hex(16)
-            expires = now + timedelta(seconds=store.link_ttl_s)
-            store.tokens[token] = (filename, expires)
-        store.record_event("url_issued", ip, filename, at=now)
+                first_served = store.served_at.get(filename)
+                if first_served is not None:
+                    if (now - first_served).total_seconds() > store.retry_window_s:
+                        err = (409, "Download window has expired.", None)
+                else:
+                    if len(store.served_at) >= store.daily_limit:
+                        next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                        retry_after = max(1, int((next_midnight - now).total_seconds()))
+                        err = (429, "Daily download limit reached.", {"Retry-After": str(retry_after)})
+                    else:
+                        store.served_at[filename] = now
+                if err is None:
+                    token = secrets.token_hex(16)
+                    expires = now + timedelta(seconds=store.link_ttl_s)
+                    store.tokens[token] = (filename, expires)
+                    sha256 = rec.sha256
+        if err is not None:
+            status_code, detail, headers = err
+            store.record_event("url_issued", ip, filename, at=now, status=status_code)
+            raise HTTPException(status_code, detail=detail, headers=headers)
+        store.record_event("url_issued", ip, filename, at=now, status=200)
         base = str(req.base_url).rstrip("/")
         return {
             "filename": filename,
             "url": f"{base}/api/_blob/{token}",
             "expires_at": _iso(expires),
-            "sha256": rec.sha256,
+            "sha256": sha256,
         }
 
     @app.get("/api/_blob/{token}")
@@ -260,10 +337,12 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         ip = _auth(req, x_api_key)
+        _reject_unknown_params(req, frozenset())
         rec = store.records.get(filename)
         if rec is None:
-            raise HTTPException(404, detail="unknown filename")
-        store.record_event("metadata_read", ip, filename)
+            store.record_event("metadata_read", ip, filename, status=404)
+            raise HTTPException(404, detail="File not found.")
+        store.record_event("metadata_read", ip, filename, status=200)
         return {
             "image_file": rec.filename,
             "findings": rec.findings,
@@ -272,7 +351,9 @@ def build_standin_app(store: StandInStore) -> FastAPI:
 
     @app.get("/api/dates")
     def list_dates(req: Request, x_api_key: str | None = Header(default=None)) -> list[dict[str, Any]]:
-        _auth(req, x_api_key)
+        ip = _auth(req, x_api_key)
+        _reject_unknown_params(req, frozenset())
+        store.record_event("dates_listed", ip, None, status=200)
         counts: dict[str, int] = {}
         with store._lock:
             for name, r in store.records.items():
@@ -287,7 +368,11 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         to_ts: str | None = Query(default=None, alias="to"),
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _auth(req, x_api_key)
+        ip = _auth(req, x_api_key)
+        _reject_unknown_params(req, frozenset({"from", "to"}))
+        if (from_ts is None) != (to_ts is None):
+            store.record_event("usage_read", ip, None, status=400)
+            raise HTTPException(400, detail="from and to must be given together.")
         now = _utc_now()
         resets = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         with store._lock:
@@ -300,8 +385,20 @@ def build_standin_app(store: StandInStore) -> FastAPI:
             "resets_at": _iso(resets),
         }
         if from_ts is not None and to_ts is not None:
-            dt_from, dt_to = _parse_iso(from_ts), _parse_iso(to_ts)
-            out["events"] = [e for e in all_events if dt_from <= _parse_iso(e["at"]) <= dt_to]
+            try:
+                dt_from, dt_to = _parse_iso(from_ts), _parse_iso(to_ts)
+            except ValueError:
+                store.record_event("usage_read", ip, None, status=400)
+                raise HTTPException(400, detail="Invalid query parameter: from/to.") from None
+            if dt_from >= dt_to or (dt_to - dt_from).total_seconds() > _MAX_USAGE_SPAN_S:
+                store.record_event("usage_read", ip, None, status=400)
+                raise HTTPException(400, detail="Invalid query parameter: from/to.")
+            matched = [e for e in all_events if dt_from <= _parse_iso(e["at"]) < dt_to]
+            if len(matched) > _MAX_USAGE_EVENTS:
+                store.record_event("usage_read", ip, None, status=400)
+                raise HTTPException(400, detail="Too many events in interval; ask for a smaller interval.")
+            out["events"] = matched
+        store.record_event("usage_read", ip, None, status=200)
         return out
 
     @app.post("/api/feedback")
@@ -310,22 +407,46 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         req: Request,
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, int]:
-        _auth(req, x_api_key)
-        if not body.files:
-            raise HTTPException(400, detail="files must not be empty")
-        accepted = 0
+        ip = _auth(req, x_api_key)
+        _reject_unknown_params(req, frozenset())
+        if not body.files or len(body.files) > _MAX_FEEDBACK_ITEMS:
+            store.record_event("feedback_sent", ip, None, status=400)
+            raise HTTPException(400, detail="Invalid request body.")
+        err_detail: str | None = None
+        validated: list[dict[str, Any]] = []
         with store._lock:
-            for item in body.files:
+            seen: set[str] = set()
+            for idx, item in enumerate(body.files):
                 if item.status not in ("used", "unused", "invalid"):
-                    raise HTTPException(400, detail=f"invalid status: {item.status}")
-                store.feedback.append(item.model_dump())
-                accepted += 1
-        return {"accepted": accepted}
+                    err_detail = f"files[{idx}]: invalid status: {item.status}"
+                    break
+                if item.filename in seen:
+                    err_detail = f"files[{idx}]: duplicate filename."
+                    break
+                seen.add(item.filename)
+                if item.filename not in store.served_at:
+                    err_detail = f"files[{idx}]: filename not served to this client: {item.filename}"
+                    break
+                if item.status == "invalid":
+                    reason = (item.reason or "").strip()
+                    if not reason or len(reason) > _MAX_FEEDBACK_REASON_LEN:
+                        err_detail = f"files[{idx}]: reason is required when status is invalid."
+                        break
+                validated.append(item.model_dump())
+            if err_detail is None:
+                store.feedback.extend(validated)
+        if err_detail is not None:
+            store.record_event("feedback_sent", ip, None, status=400)
+            raise HTTPException(400, detail=err_detail)
+        store.record_event("feedback_sent", ip, None, status=200)
+        return {"accepted": len(validated)}
 
     @app.post("/api/reset")
     def reset_served(req: Request, x_api_key: str | None = Header(default=None)) -> dict[str, bool]:
-        _auth(req, x_api_key)
+        ip = _auth(req, x_api_key)
+        _reject_unknown_params(req, frozenset())
         store.reset()
+        store.record_event("reset", ip, None, status=200)
         return {"reset": True}
 
     @app.post("/api/_test/plant_event")
@@ -336,7 +457,7 @@ def build_standin_app(store: StandInStore) -> FastAPI:
     ) -> dict[str, Any]:
         _auth(req, x_api_key)
         at_dt = _parse_iso(body.at) if body.at else _utc_now()
-        return store.record_event(body.type, body.ip, body.filename, at=at_dt)
+        return store.record_event(body.type, body.ip, body.filename, at=at_dt, status=body.status)
 
     return app
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: DataHive API for RADiant
-  version: 1.0.0-draft
+  version: 1.0.0-draft.3
   description: |
     Draft proposed by RADiant on 2026-11-27. It keeps the demo API's shape
     (https://demo-radiology-api-12345.azurewebsites.net/api): the same /api base URL,
@@ -13,6 +13,19 @@ info:
       GET /files/{filename}, which returned the PNG directly.
     - GET /usage and POST /feedback are new.
 
+    Changes in 1.0.0-draft.2 (DataHive, 2026-12-08; proposed, see
+    docs/contract-changes-1.0.0-draft.2.md):
+    - 400, 403 and 429 are documented on every endpoint, with the order of checks.
+    - The two 429 cases (per-minute, daily) are told apart by fixed messages.
+    - /usage documents its from/to rules; usage figures are per client.
+    - /usage events gain four types and an optional status.
+    - /feedback documents its item, reason and body size limits.
+    - FileEntry gains an optional acquisition_date.
+
+    Changes in 1.0.0-draft.3 (DataHive, 2026-12-08; proposed, see
+    docs/contract-changes-1.0.0-draft.3.md):
+    - Every response carries an X-Request-Id header.
+
     Rules:
     - Each image is unique per DICOM instance and is served to RADiant at most once.
     - The first /files/{filename}/url call serves an image. Listing never does.
@@ -23,6 +36,7 @@ info:
     - RADiant counts certainty definite or probable as positive, possible as not (proposed).
     - Staging behaves like production, but holds at least 1,000 images with the same
       mix of conditions, allows 2,000 images a day, and adds POST /reset (proposed).
+    - Unknown query parameters are rejected with 400 on every endpoint.
     - Values marked "proposed" are open to change.
 servers:
   - url: https://{stagingHost}/api
@@ -41,8 +55,11 @@ paths:
   /files:
     get:
       operationId: listFiles
-      summary: List images not yet served to RADiant under any of its keys, with their metadata
-      description: Never serves an image and never uses the daily limit. Results are sorted by filename so that pages stay stable.
+      summary: List images not yet served, with their metadata
+      description: |
+        Never serves an image and never uses the daily limit. Results are sorted by
+        filename so that pages stay stable. A page past the last returns an empty
+        files array with the real total.
       parameters:
         - name: date
           in: query
@@ -50,7 +67,9 @@ paths:
           schema: {type: string, format: date}
         - name: condition
           in: query
-          description: Only images with this finding, such as tuberculosis.
+          description: |
+            Only images with this finding, such as tuberculosis. Case-insensitive.
+            A condition that is not on the agreed list returns 400.
           schema: {type: string}
         - name: country
           in: query
@@ -65,6 +84,8 @@ paths:
       responses:
         '200':
           description: A page of available images.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -77,6 +98,7 @@ paths:
                   files:
                     type: array
                     items: {$ref: '#/components/schemas/FileEntry'}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
@@ -87,13 +109,17 @@ paths:
       description: |
         The first call serves the image: it leaves /files for good and counts toward
         the daily limit. Calling again within 1 hour returns a new link without counting
-        again (proposed). The link expires after 15 minutes (proposed) and, where the
-        storage allows it, works only from RADiant's server IP.
+        again, even when the daily limit has been reached (proposed). The link expires
+        after 15 minutes (proposed) and, where the storage allows it, works only from
+        RADiant's server IP. A filename that is not available returns 404; an image
+        already served to RADiant, requested after the retry window, returns 409.
       parameters:
         - $ref: '#/components/parameters/Filename'
       responses:
         '200':
           description: A presigned download link.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -104,11 +130,14 @@ paths:
                   url: {type: string, format: uri}
                   expires_at: {type: string, format: date-time}
                   sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '409':
           description: Requested again after the 1-hour retry window.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -117,11 +146,16 @@ paths:
     get:
       operationId: getMetadata
       summary: Structured findings for one image, unchanged from the demo
+      description: |
+        Available for images still listed in /files and for images served to RADiant,
+        including after the image file has been deleted.
       parameters:
         - $ref: '#/components/parameters/Filename'
       responses:
         '200':
           description: The image's findings and conclusion.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -133,8 +167,11 @@ paths:
                     type: array
                     items: {$ref: '#/components/schemas/Finding'}
                   radiologist_conclusion: {type: string}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
   /dates:
     get:
       operationId: listDates
@@ -142,6 +179,8 @@ paths:
       responses:
         '200':
           description: One entry per day.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -152,7 +191,10 @@ paths:
                   properties:
                     date: {type: string, format: date}
                     available: {type: integer, minimum: 0}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
   /usage:
     get:
       operationId: getUsage
@@ -160,13 +202,24 @@ paths:
       parameters:
         - name: from
           in: query
+          description: |
+            Start of the interval, inclusive, with a UTC offset (e.g. 2026-12-01T00:00:00Z).
+            from and to must be given together, from must be before to, and the span
+            must be at most 31 days. If the interval holds more than 10,000 events the
+            response is 400; ask for a smaller interval.
           schema: {type: string, format: date-time}
         - name: to
           in: query
+          description: End of the interval, exclusive, with a UTC offset. See from.
           schema: {type: string, format: date-time}
       responses:
         '200':
-          description: Usage for this key. events is present when from and to are given.
+          description: |
+            Usage for this client (all its keys). events is present when from and to
+            are given. downloaded events come from the storage access log and can
+            arrive several minutes late.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -186,18 +239,46 @@ paths:
                         at: {type: string, format: date-time}
                         type:
                           type: string
-                          description: downloaded comes from the storage access log.
-                          enum: [listed, url_issued, downloaded, metadata_read, auth_failed]
+                          description: |
+                            The action. downloaded comes from the storage access log.
+                            Every other type is one API request.
+                          enum:
+                            - listed
+                            - url_issued
+                            - downloaded
+                            - metadata_read
+                            - auth_failed
+                            - dates_listed
+                            - usage_read
+                            - feedback_sent
+                            - reset
+                        status:
+                          type: integer
+                          description: |
+                            HTTP status returned for the request, e.g. url_issued with
+                            409 means requested after the retry window. Absent for
+                            downloaded.
+                          examples: [200, 409, 429]
                         filename: {type: [string, 'null']}
                         ip: {type: string}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
   /feedback:
     post:
       operationId: postFeedback
       summary: Report what happened to each served image after a round
-      description: If no report arrives for an image within 72 hours of serving it (proposed), DataHive records it as used.
+      description: |
+        If no report arrives for an image within 72 hours of serving it (proposed),
+        DataHive records it as used. The request is all-or-nothing: if any item is
+        invalid, nothing is recorded and the 400 message names the first bad item,
+        e.g. "files[3]: filename not served to this client: 1.2.840.99999.1.467.png".
       requestBody:
         required: true
+        description: |
+          At most 1,000 items and 1 MiB. Split larger reports into several requests.
+          Each filename may appear once per request.
         content:
           application/json:
             schema:
@@ -207,21 +288,28 @@ paths:
                 files:
                   type: array
                   minItems: 1
+                  maxItems: 1000
                   items:
                     type: object
                     required: [filename, status]
                     properties:
-                      filename: {type: string}
+                      filename:
+                        type: string
+                        maxLength: 68
+                        pattern: '^[0-9]+(\.[0-9]+)*\.png$'
                       status:
                         type: string
                         description: used = scored; unused = served but not scored, e.g. a cancelled round; invalid = couldn't be used.
                         enum: [used, unused, invalid]
                       reason:
                         type: string
-                        description: Short reason, for status invalid.
+                        maxLength: 500
+                        description: Short reason. Required for status invalid; ignored otherwise.
       responses:
         '200':
           description: Reports accepted.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -231,6 +319,8 @@ paths:
                   accepted: {type: integer}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
   /reset:
     post:
       operationId: resetServed
@@ -239,6 +329,8 @@ paths:
       responses:
         '200':
           description: The record was cleared.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
               schema:
@@ -246,8 +338,11 @@ paths:
                 required: [reset]
                 properties:
                   reset: {type: boolean, const: true}
+        '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
 components:
   securitySchemes:
     ApiKey:
@@ -259,7 +354,17 @@ components:
       name: filename
       in: path
       required: true
+      description: |
+        Image filename. Deliberately has no pattern here: a malformed filename returns
+        404, the same as an unknown one.
       schema: {type: string, examples: [1.2.840.99999.1.467.png]}
+  headers:
+    XRequestId:
+      description: |
+        Identifies the request in DataHive's logs and usage records. If the request
+        carried an X-Request-Id that is a UUID, the same value is returned; otherwise
+        DataHive generates one. Quote it when reporting a problem.
+      schema: {type: string, format: uuid}
   schemas:
     Error:
       type: object
@@ -286,6 +391,10 @@ components:
       properties:
         filename: {type: string}
         date: {type: string, format: date, description: The UTC day the image was added to the list.}
+        acquisition_date:
+          type: [string, 'null']
+          format: date
+          description: The day the study was acquired, if known. Not the same as date (the day added to the list).
         country: {type: string, pattern: '^[A-Z]{2}$'}
         sex: {type: string, enum: [F, M, U]}
         size_bytes: {type: integer}
@@ -296,13 +405,26 @@ components:
           items: {$ref: '#/components/schemas/Finding'}
   responses:
     Error:
-      description: An error (401 missing or wrong key, 403 IP not allowed, 404 unknown filename, 400 bad request).
+      description: |
+        An error: 400 bad request, 401 missing or wrong key, 403 IP not allowed for
+        this key, 404 not found. Checks run in this order and the first failure is
+        returned: 401, then 403, then the per-minute limit (429), then
+        endpoint-specific checks (400, 404, 409, daily limit 429).
+      headers:
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
     TooManyRequests:
-      description: The daily or per-minute limit is reached.
+      description: |
+        A limit is reached. The error message says which:
+        - "Per-minute request limit reached." Any endpoint. Retry-After is seconds to
+          the start of the next minute.
+        - "Daily download limit reached." Only the first /files/{filename}/url call
+          for an image. Retry-After is seconds to the next 00:00 UTC. Repeat calls
+          within the retry window are not affected.
       headers:
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
         Retry-After:
           description: Seconds to wait before retrying.
           schema: {type: integer}
