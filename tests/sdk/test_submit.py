@@ -97,3 +97,75 @@ def test_submit_rejects_zip_replaced_after_check_receipt(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="zip changed"):
         submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=292,
                wallet_name="w", wallet_hotkey="h", dry_run=True)
+
+
+def test_resolve_api_url_precedence_and_validation(monkeypatch):
+    from radiant_sdk import DEFAULT_API_URL
+    from radiant_sdk.validate import resolve_api_url
+
+    assert DEFAULT_API_URL == "https://api.phaosai.org"
+
+    monkeypatch.delenv("RADIANT_API_URL", raising=False)
+    assert resolve_api_url() == DEFAULT_API_URL
+    assert resolve_api_url(None) == DEFAULT_API_URL
+
+    monkeypatch.setenv("RADIANT_API_URL", "   ")
+    assert resolve_api_url() == DEFAULT_API_URL
+
+    monkeypatch.setenv("RADIANT_API_URL", "https://custom.example.org/ ")
+    assert resolve_api_url() == "https://custom.example.org"
+    assert resolve_api_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
+
+    for bad in ("http://api.phaosai.org", "https://", "ftp://api.phaosai.org"):
+        with pytest.raises(ValueError, match="RADIANT_API_URL must be https"):
+            resolve_api_url(bad)
+
+
+def test_cli_status_and_rounds_default_to_production_api_url(tmp_path, monkeypatch, capsys):
+    from radiant_sdk import DEFAULT_API_URL
+    from radiant_sdk import submit as sub_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RADIANT_API_URL", raising=False)
+    seen: list[str] = []
+
+    def fake_http(method, url, body=None):
+        seen.append(url)
+        if "/rounds" in url:
+            return {"campaign_id": "c1", "round_size": 10, "queued_challengers": 0, "rounds": []}
+        return {"sha256": "sha256:" + "a" * 64, "submissions": [], "rejections": []}
+
+    monkeypatch.setattr(sub_mod, "_http", fake_http)
+    assert cli.main(["status", "a" * 64]) == 0
+    assert cli.main(["rounds", "--campaign", "c1"]) == 0
+    assert seen == [
+        f"{DEFAULT_API_URL}/v1/submissions/sha256:{'a' * 64}",
+        f"{DEFAULT_API_URL}/v1/campaigns/c1/rounds?limit=20",
+    ]
+    capsys.readouterr()
+
+
+def test_fork_revealed_defaults_to_production_api_url_and_requires_https(tmp_path, monkeypatch):
+    from radiant_sdk import DEFAULT_API_URL
+    from radiant_sdk.packaging import fork_revealed
+
+    monkeypatch.delenv("RADIANT_API_URL", raising=False)
+    seen: list[str] = []
+
+    def fake_json(url: str) -> dict:
+        seen.append(url)
+        return {"revealed": False}
+
+    with pytest.raises(ValueError, match="not revealed yet"):
+        fork_revealed("a" * 64, "c1", tmp_path / "out", fetch_json_fn=fake_json)
+    assert seen == [f"{DEFAULT_API_URL}/v1/campaigns/c1/submissions/sha256:{'a' * 64}/solution"]
+
+    with pytest.raises(ValueError, match="RADIANT_API_URL must be https"):
+        fork_revealed("a" * 64, "c1", tmp_path / "out", api_url="http://api.phaosai.org", fetch_json_fn=fake_json)
+
+
+def test_miner_env_template_uses_default_api_url():
+    from radiant_sdk import DEFAULT_API_URL
+
+    tpl = Path(__file__).resolve().parents[2] / "radiant_sdk" / "reference_miner" / "miner.env.template"
+    assert f"RADIANT_API_URL={DEFAULT_API_URL}" in tpl.read_text().splitlines()
