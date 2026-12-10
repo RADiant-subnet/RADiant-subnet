@@ -57,14 +57,25 @@ def reconcile_usage_events(
         ev_type = str(ev.get("type", ""))
         fname = ev.get("filename")
         ip = str(ev.get("ip", "")).strip()
+        status = ev.get("status")
 
         if ev_type == "auth_failed":
             findings.append(BreachFinding("AUTH_FAILED", f"failed API authentication from {ip or 'unknown'}", dict(ev)))
             continue
 
-        if expected_ip and ip and ip != expected_ip:
+        foreign_ip = bool(expected_ip and ip and ip != expected_ip)
+        if foreign_ip:
             findings.append(
                 BreachFinding("FOREIGN_IP", f"{ev_type} from unexpected IP {ip} (expected {expected_ip})", dict(ev))
+            )
+
+        if status == 403 and not foreign_ip:
+            findings.append(
+                BreachFinding(
+                    "FORBIDDEN_ACCESS",
+                    f"{ev_type} rejected with HTTP 403 from {ip or 'unknown'}",
+                    dict(ev),
+                )
             )
 
         if ev_type in ("url_issued", "downloaded", "metadata_read"):
@@ -72,10 +83,11 @@ def reconcile_usage_events(
             remote_seen[key] += 1
             if remote_seen[key] > local_counts[key]:
                 code = "UNEXPECTED_DOWNLOAD" if ev_type == "downloaded" else "UNEXPECTED_ACCESS"
+                status_note = f" (status {status})" if status is not None else ""
                 findings.append(
                     BreachFinding(
                         code,
-                        f"{ev_type} for {fname!r} from {ip or 'unknown'} exceeds validator fetch log "
+                        f"{ev_type}{status_note} for {fname!r} from {ip or 'unknown'} exceeds validator fetch log "
                         f"({remote_seen[key]} remote vs {local_counts[key]} local)",
                         dict(ev),
                     )
@@ -84,10 +96,11 @@ def reconcile_usage_events(
             key = ("listed", None)
             remote_seen[key] += 1
             if remote_seen[key] > local_counts[key]:
+                status_note = f" (status {status})" if status is not None else ""
                 findings.append(
                     BreachFinding(
                         "UNEXPECTED_LISTING",
-                        f"listed call from {ip or 'unknown'} exceeds validator fetch log "
+                        f"listed{status_note} call from {ip or 'unknown'} exceeds validator fetch log "
                         f"({remote_seen[key]} remote vs {local_counts[key]} local)",
                         dict(ev),
                     )
