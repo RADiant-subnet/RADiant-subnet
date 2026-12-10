@@ -22,7 +22,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import SDK_VERSION
+from . import DEFAULT_API_URL, SDK_VERSION
 from . import reasons as R
 
 
@@ -44,12 +44,12 @@ def cmd_prepare(args) -> int:
     from dataclasses import asdict
 
     from .packaging import fork_revealed, prepare
-    from .validate import _check_url
+    from .validate import resolve_api_url
 
     if args.from_sha256:
         if not args.campaign:
             raise ValueError("prepare --from requires --campaign <campaign_id>")
-        base = _check_url(args.api_url or os.environ.get("RADIANT_API_URL", ""))
+        base = resolve_api_url(args.api_url)
         short = args.from_sha256.removeprefix("sha256:")[:12]
         out_dir = Path(args.out or args.src or f"fork-{short}")
         forked = fork_revealed(
@@ -214,9 +214,9 @@ def format_round_detail(payload: dict) -> str:
 
 def cmd_rounds(args) -> int:
     from .submit import _http
-    from .validate import _check_url
+    from .validate import resolve_api_url
 
-    base = _check_url(args.api_url or os.environ.get("RADIANT_API_URL", ""))
+    base = resolve_api_url(args.api_url)
     try:
         if args.round:
             if args.round == "latest":
@@ -241,9 +241,9 @@ def cmd_rounds(args) -> int:
 
 def cmd_status(args) -> int:
     from .submit import _http
-    from .validate import _check_url
+    from .validate import resolve_api_url
 
-    base = _check_url(args.api_url or os.environ.get("RADIANT_API_URL", ""))
+    base = resolve_api_url(args.api_url)
     sha = args.sha256 if args.sha256.startswith("sha256:") else "sha256:" + args.sha256
     try:
         print(json.dumps(_http("GET", f"{base}/v1/submissions/{sha}"), indent=2))
@@ -266,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--from", dest="from_sha256", default=None,
                     help="fork a revealed submission sha256 into --out with pre-filled .env.template")
     sp.add_argument("--campaign", default=None, help="campaign id (required with --from)")
-    sp.add_argument("--api-url", default=None, help="default: RADIANT_API_URL (used with --from)")
+    sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL} (used with --from)")
     sp.add_argument("--force", action="store_true", help="overwrite non-empty --out when forking")
     sp.set_defaults(fn=cmd_prepare)
 
@@ -280,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         sp = sub.add_parser(name, help=helptext)
         sp.add_argument("zip")
         sp.add_argument("--campaign", required=True)
-        sp.add_argument("--api-url", default=None, help="default: RADIANT_API_URL")
+        sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
         sp.add_argument("--manifest", help="a saved GET /v1/campaigns/{id} response, instead of the API")
         if name == "submit":
             sp.add_argument("--network", help="default: RADIANT_NETWORK from miner.env (test)")
@@ -303,14 +303,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser("status", help="submission state, gate log, and round scores")
     sp.add_argument("sha256")
-    sp.add_argument("--api-url", default=None)
+    sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
     sp.set_defaults(fn=cmd_status)
 
     sp = sub.add_parser("rounds", help="monitor campaign rounds and inspect per-round scorecards")
     sp.add_argument("--campaign", default=None, help="campaign id (required for listing rounds or --round latest)")
     sp.add_argument("--round", default=None, help="'latest' or numeric round id to show full scorecard")
     sp.add_argument("--limit", type=int, default=20, help="number of recent rounds to list (default 20)")
-    sp.add_argument("--api-url", default=None, help="default: RADIANT_API_URL")
+    sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
     sp.add_argument("--json", action="store_true", help="print raw JSON instead of formatted tables")
     sp.set_defaults(fn=cmd_rounds)
 

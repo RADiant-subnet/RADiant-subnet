@@ -99,7 +99,7 @@ def fork_revealed(
     campaign_id: str,
     out_dir: Path,
     *,
-    api_url: str,
+    api_url: str | None = None,
     force: bool = False,
     fetch_json_fn=None,
     fetch_bytes_fn=None,
@@ -110,13 +110,12 @@ def fork_revealed(
     import urllib.request
 
     from .checks import read_zip
+    from .validate import resolve_api_url
 
     norm_sha = sha256 if sha256.startswith("sha256:") else "sha256:" + sha256
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", norm_sha):
         raise ValueError(f"expected sha256:<64 hex>, got {sha256!r}")
-    base = api_url.rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        raise ValueError(f"api_url must start with http:// or https://: {api_url!r}")
+    base = resolve_api_url(api_url)
 
     def _default_json(url: str) -> dict:
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "radiant-sdk"})
