@@ -135,7 +135,7 @@ def test_restore_drill_detects_sha256_mismatch(tmp_path: Path):
     assert "**FAILED**" in md
 
 
-def test_find_latest_backup_key_skips_incomplete_and_unverified_local_fails(tmp_path: Path):
+def test_find_latest_backup_key_skips_incomplete_and_unverified_local_fails(monkeypatch, tmp_path: Path):
     s = _test_settings()
     fake_s3 = _FakeS3Client()
     prefix = backup_db.backup_prefix_for(s)
@@ -166,16 +166,50 @@ def test_find_latest_backup_key_skips_incomplete_and_unverified_local_fails(tmp_
     assert res_empty.sha256_verified is False
     assert "missing a non-empty sha256" in (res_empty.error or "")
 
-    # Local dump without .meta.json sidecar never reports sha256_verified=True or PASSED.
+    # Local dump without .meta.json sidecar runs restore path but never reports sha256_verified=True or PASSED.
+    expected_migs = [{"version": v} for v, _, _ in db_migrate.migration_files()]
+
+    class _FakeCursor:
+        def __init__(self, rows=None, one=None):
+            self._rows = rows or []
+            self._one = one
+
+        def fetchall(self):
+            return self._rows
+
+        def fetchone(self):
+            return self._one
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, query, *_args):
+            q = str(query)
+            if "schema_migrations" in q and "SELECT version" in q:
+                return _FakeCursor(rows=expected_migs)
+            if "to_regclass('round_evidence_items')" in q:
+                return _FakeCursor(one={"v": "round_evidence_items"})
+            if "SELECT count(*)" in q:
+                return _FakeCursor(one={"n": 0})
+            return _FakeCursor()
+
+    monkeypatch.setattr(backup_db.connection, "connect", lambda *a, **k: _FakeConn())
     unverified_dump = tmp_path / "no-sidecar.dump"
     unverified_dump.write_bytes(b"raw")
     res_local = backup_db.perform_restore_drill(
         admin_database_url="postgresql://neondb_owner:pw@127.0.0.1:5432/neondb",
         s=s,
         local_file=unverified_dump,
+        restore_fn=lambda *_a, **_k: None,
     )
     assert res_local.ok is False
     assert res_local.sha256_verified is False
+    assert res_local.temp_db_dropped is True
+    assert res_local.error == "checksum unverified: no .meta.json sidecar with expected sha256"
 
 
 def test_backup_and_restore_drill_e2e_postgres(db_url: str, tmp_path: Path):
