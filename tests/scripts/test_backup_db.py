@@ -62,26 +62,44 @@ def _test_settings() -> config.Settings:
 
 
 def test_pg_env_rejects_pooled_url_and_extracts_libpq_vars(monkeypatch):
+    from db import connection
+
     with pytest.raises(ValueError, match="unpooled"):
         backup_db._pg_env_from_url("postgresql://u:secret@ep-x-pooler.us-east-2.aws.neon.tech/neondb?sslmode=verify-full")
 
-    with pytest.raises(ValueError, match="sslmode=verify-full"):
-        backup_db._pg_env_from_url("postgresql://u:secret@ep-x.us-east-2.aws.neon.tech/neondb?sslmode=require")
-
-    # Inherited PGSSLMODE is stripped before spawning pg_dump, so URL itself must carry verify-full.
+    # Plaintext / unset remote URLs are rejected even if PGSSLMODE=verify-full is in os.environ.
     monkeypatch.setenv("PGSSLMODE", "verify-full")
     with pytest.raises(ValueError, match="sslmode=verify-full"):
         backup_db._pg_env_from_url("postgresql://u:secret@ep-x.us-east-2.aws.neon.tech/neondb")
+    with pytest.raises(ValueError, match="sslmode=verify-full"):
+        backup_db._pg_env_from_url("postgresql://u:secret@ep-x.us-east-2.aws.neon.tech/neondb?sslmode=disable")
 
+    # Legacy sslmode=require is transparently upgraded to verify-full + concrete CA bundle file.
+    legacy_env, _ = backup_db._pg_env_from_url(
+        "postgresql://radiant_readonly:s3cr3t@ep-x.us-east-2.aws.neon.tech:5432/neondb?sslmode=require&channel_binding=require"
+    )
+    assert legacy_env["PGSSLMODE"] == "verify-full"
+    assert legacy_env["PGSSLROOTCERT"] == connection.default_sslrootcert()
+
+    # verify-full + sslrootcert=system resolves to concrete CA bundle file (libpq 12-18 compatible).
     env, dbname = backup_db._pg_env_from_url(
-        "postgresql://radiant_readonly:s3cr3t@ep-x.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full&channel_binding=require"
+        "postgresql://radiant_readonly:s3cr3t@ep-x.us-east-2.aws.neon.tech:5432/neondb"
+        "?sslmode=verify-full&sslrootcert=system&channel_binding=require"
     )
     assert dbname == "neondb"
     assert env["PGHOST"] == "ep-x.us-east-2.aws.neon.tech"
     assert env["PGUSER"] == "radiant_readonly"
     assert env["PGPASSWORD"] == "s3cr3t"
     assert env["PGSSLMODE"] == "verify-full"
+    assert env["PGSSLROOTCERT"] == connection.default_sslrootcert()
     assert env["PGCHANNELBINDING"] == "require"
+
+    # Explicit custom sslrootcert path is preserved untouched.
+    custom_env, _ = backup_db._pg_env_from_url(
+        "postgresql://radiant_readonly:s3cr3t@ep-x.us-east-2.aws.neon.tech:5432/neondb"
+        "?sslmode=verify-full&sslrootcert=/etc/ssl/custom%20ca.pem"
+    )
+    assert custom_env["PGSSLROOTCERT"] == "/etc/ssl/custom ca.pem"
 
 
 def test_perform_backup_uploads_checksummed_dump_and_prunes_old_objects(tmp_path: Path):

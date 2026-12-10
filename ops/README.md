@@ -148,9 +148,13 @@ sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -u radiant-r
 ```
 
 ### Upgrades
+`ops/install_systemd.sh` intentionally preserves existing `/etc/radiant/*.env` files. If upgrading an older installation whose `/etc/radiant/*.env` URLs still use `sslmode=require`, update them to `sslmode=verify-full&sslrootcert=system` (runtime `db/connection.py` and `scripts/backup_db.py` also auto-upgrade legacy `sslmode=require` to `verify-full` with the system/certifi CA bundle for zero-downtime upgrades, while `scripts.preflight` flags legacy `sslmode=require` configs):
+
 ```bash
 git pull
 sudo ./ops/install_systemd.sh
+# Migrate any legacy sslmode=require URLs in installed /etc/radiant/*.env files:
+sudo sed -i 's/sslmode=require/sslmode=verify-full\&sslrootcert=system/g' /etc/radiant/*.env
 sudo bash -c 'set -a; source /etc/radiant/admin.env; set +a; cd /opt/radiant && .venv/bin/python -m db.migrate'
 sudo systemctl restart radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights
 ```

@@ -66,10 +66,21 @@ def test_neon_enforce_verify_full_and_connection_uri(monkeypatch):
     )
     assert "channel_binding=require" in upgraded
     assert "sslmode=verify-full" in upgraded
+    assert "sslrootcert=system" in upgraded
     assert "sslmode=require" not in upgraded
 
     added = check_neon.enforce_verify_full("postgresql://neondb_owner:pw@ep-cool.us-east-2.aws.neon.tech/neondb")
-    assert added.endswith("?sslmode=verify-full")
+    assert added.endswith("?sslmode=verify-full&sslrootcert=system")
+
+    # Preserves PostgreSQL URI percent-encoding (%20) and literal '+' in other params.
+    preserved = check_neon.enforce_verify_full(
+        "postgresql://neondb_owner:pw@ep-cool.us-east-2.aws.neon.tech/neondb"
+        "?sslrootcert=/etc/ssl/custom%20ca+1.pem&sslmode=require"
+    )
+    assert "sslrootcert=/etc/ssl/custom%20ca+1.pem" in preserved
+    assert "sslrootcert=system" not in preserved
+    assert "custom+ca" not in preserved
+    assert "sslmode=verify-full" in preserved
 
     def fake_request(self, method, path, payload=None):
         return {
@@ -80,4 +91,5 @@ def test_neon_enforce_verify_full_and_connection_uri(monkeypatch):
     cli = check_neon.NeonClient("neon-key")
     uri = cli.connection_uri("proj-1", branch_id="br-1", database_name="neondb", role_name="neondb_owner", pooled=False)
     assert "sslmode=verify-full" in uri
+    assert "sslrootcert=system" in uri
     assert "channel_binding=require" in uri

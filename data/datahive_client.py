@@ -32,6 +32,7 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
 from urllib3.poolmanager import PoolManager
 from urllib3.util import connection as urllib3_conn
+from urllib3.util.url import parse_url as urllib3_parse_url
 
 
 def _create_ipv4_connection(
@@ -190,6 +191,24 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _transport_host(url: str, *, label: str = "URL") -> str:
+    """Resolve and cross-check the target host across stdlib, requests, and urllib3 parsers.
+
+    Rejects backslashes, whitespace, control characters, and any parser disagreement
+    (e.g. ``https://evil.example\\@good.example/``) so allowlist checks always match
+    the exact host Requests/urllib3 will connect to.
+    """
+    if any(ch == "\\" or ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"{label} contains forbidden characters: {url!r}")
+    split_host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    prepared = requests.Request("GET", url).prepare().url or ""
+    prep_split_host = (urlsplit(prepared).hostname or "").lower().rstrip(".")
+    u3_host = (urllib3_parse_url(prepared).host or "").strip("[]").lower().rstrip(".")
+    if not split_host or split_host != prep_split_host or split_host != u3_host:
+        raise ValueError(f"{label} host is ambiguous: {url!r}")
+    return u3_host
 
 
 def _validate_url(url: str, *, label: str = "URL", allow_loopback_http: bool = True) -> None:
@@ -500,8 +519,8 @@ class DataHiveClient:
                 label="presigned download URL",
                 allow_loopback_http=self._allow_loopback_http,
             )
+            host = _transport_host(cur_url, label="presigned download URL")
             if self.allowed_blob_hosts:
-                host = (urlsplit(cur_url).hostname or "").lower()
                 if not (self._allow_loopback_http and _is_loopback_host(host)):
                     if not _host_matches_allowlist(host, self.allowed_blob_hosts):
                         raise ValueError(

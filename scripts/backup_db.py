@@ -94,8 +94,9 @@ def _pg_env_from_url(url: str, *, dbname_override: str | None = None) -> tuple[d
             "backup_db requires a direct (unpooled) Postgres URL without '-pooler.' in the hostname"
         )
     # _pg_env_from_url strips inherited PG* env vars before spawning pg_dump/pg_restore,
-    # so remote URLs must declare sslmode=verify-full explicitly in the URL itself.
-    connection.validate_database_tls(url, env={})
+    # so validate against env={}; legacy sslmode=require is transparently upgraded to
+    # verify-full and paired with a concrete CA bundle path (works across libpq 12–18).
+    tls_kwargs = connection.resolve_database_tls_kwargs(url, env={}, allow_upgrade=True)
     params = conninfo_to_dict(url)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
     mapping = {
@@ -112,6 +113,10 @@ def _pg_env_from_url(url: str, *, dbname_override: str | None = None) -> tuple[d
         val = params.get(src)
         if val is not None and str(val) != "":
             env[dst] = str(val)
+    if "sslmode" in tls_kwargs:
+        env["PGSSLMODE"] = tls_kwargs["sslmode"]
+    if "sslrootcert" in tls_kwargs:
+        env["PGSSLROOTCERT"] = tls_kwargs["sslrootcert"]
     if dbname_override:
         env["PGDATABASE"] = dbname_override
     dbname = env.get("PGDATABASE", "")

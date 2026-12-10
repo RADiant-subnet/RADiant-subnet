@@ -14,7 +14,7 @@ EnvironmentFile=/etc/radiant/api.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
 # Prevent proxy or custom CA bundle injection (S3, libpq).
-UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
 Environment=RADIANT_API_HOST=127.0.0.1
 Environment=RADIANT_API_PORT=8000
 ExecStart=/opt/radiant/.venv/bin/python -m api

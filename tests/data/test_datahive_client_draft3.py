@@ -235,6 +235,39 @@ def test_datahive_client_allowed_blob_hosts_enforced_across_redirects_and_clones
         c_redir.download_image("a.png")
     assert blob_redir.urls == ["https://radiantdata.blob.core.windows.net/scans/a.png?sig=1"]
 
+    # Parser-mismatch SSRF attempts (backslash / whitespace / control chars) are rejected before any request.
+    for tricky_url in (
+        "https://evil.example\\@radiantdata.blob.core.windows.net/a.png?sig=1",
+        "https://radiantdata.blob.core.windows.net/a.png\r\nX-Injected: 1",
+        "https://radiantdata.blob.core.windows.net/a b.png",
+    ):
+        blob_tricky = _BlobSession([_FakeResp(200, content=png_bytes)])
+        c_tricky = DataHiveClient(
+            "https://api.example.invalid/api",
+            "k",
+            allowed_blob_hosts=(".blob.core.windows.net",),
+            session=_ApiSession(tricky_url),
+            blob_session=blob_tricky,
+        )
+        with pytest.raises(ValueError, match="forbidden characters"):
+            c_tricky.download_image("a.png")
+        assert blob_tricky.urls == []
+
+    # Same parser-mismatch payload via redirect Location is blocked before contacting the next hop.
+    blob_tricky_redir = _BlobSession([
+        _FakeResp(302, headers={"Location": "https://evil.example\\@radiantdata.blob.core.windows.net/a.png"}),
+    ])
+    c_tricky_redir = DataHiveClient(
+        "https://api.example.invalid/api",
+        "k",
+        allowed_blob_hosts=(".blob.core.windows.net",),
+        session=_ApiSession("https://radiantdata.blob.core.windows.net/scans/a.png?sig=1"),
+        blob_session=blob_tricky_redir,
+    )
+    with pytest.raises(ValueError, match="forbidden characters"):
+        c_tricky_redir.download_image("a.png")
+    assert blob_tricky_redir.urls == ["https://radiantdata.blob.core.windows.net/scans/a.png?sig=1"]
+
     # Wildcard entries are rejected in both DataHiveClient and Settings.
     for invalid in ("*", "*.blob.core.windows.net", "."):
         with pytest.raises(ValueError, match="allowed_blob_hosts"):

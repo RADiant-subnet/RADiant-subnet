@@ -14,7 +14,7 @@ EnvironmentFile=/etc/radiant/round-worker.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
 # Prevent proxy or custom CA bundle injection (requests, libpq).
-UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
 ExecStart=/opt/radiant/.venv/bin/python -m data.usage_audit --hours 25
 
 # Service isolation (portable across regular VMs, bare-metal, and Confidential VMs)

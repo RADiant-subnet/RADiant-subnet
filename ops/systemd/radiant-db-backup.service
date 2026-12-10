@@ -14,7 +14,7 @@ EnvironmentFile=/etc/radiant/backup.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
 # Prevent proxy or custom CA bundle injection (pg_dump, S3, webhook).
-UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
 ExecStart=/opt/radiant/.venv/bin/python -m scripts.backup_db backup
 
 # Service isolation: holds ONLY radiant_readonly direct DB URL + S3 backup creds.

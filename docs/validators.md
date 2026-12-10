@@ -77,9 +77,9 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
      NEON_DATABASE=neondb
      NEON_OWNER_ROLE=neondb_owner
      ```
-   - **Option B (Direct connection string only):** In **Neon Console → Connect**, turn **OFF** *Connection pooling* (the host must **not** contain `-pooler.`), select `neondb` / `neondb_owner`, and single-quote the URI in `.env` so `&` query parameters are not interpreted by bash:
+   - **Option B (Direct connection string only):** In **Neon Console → Connect**, turn **OFF** *Connection pooling* (the host must **not** contain `-pooler.`), select `neondb` / `neondb_owner`, and single-quote the URI in `.env` with `sslmode=verify-full&sslrootcert=system` so `&` query parameters are not interpreted by bash and TLS verifies Neon's certificate against the OS CA bundle (installed via `ca-certificates`; `db/connection.py` and `scripts/backup_db.py` automatically resolve the system/certifi CA bundle path even under `systemd` units where `HOME=/tmp`; for manual `psql` on `libpq < 16`, pass `PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt`):
      ```bash
-     RADIANT_DATABASE_URL='postgresql://neondb_owner:<password>@ep-xxxx.<region>.aws.neon.tech/neondb?channel_binding=require&sslmode=verify-full'
+     RADIANT_DATABASE_URL='postgresql://neondb_owner:<password>@ep-xxxx.<region>.aws.neon.tech/neondb?channel_binding=require&sslmode=verify-full&sslrootcert=system'
      ```
 
    > **Do NOT create `radiant_*` roles in the Neon Console or API.** Neon grants `neon_superuser` to Console/API-created roles, which bypasses table-level RBAC and is rejected by `db.migrate`. Let `scripts/check_neon.py` or `python -m db.migrate` create those six roles via SQL.

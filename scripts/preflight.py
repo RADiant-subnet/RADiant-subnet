@@ -107,10 +107,11 @@ def check_config_safety(
 
     if s.database_url:
         try:
-            connection.validate_database_tls(s.database_url, env=env)
+            connection.validate_database_tls(s.database_url, env=env, allow_upgrade=False)
             results.append(CheckResult("database_tls", True, "verified TLS policy satisfied"))
-        except ValueError as exc:
-            results.append(CheckResult("database_tls", False, str(exc)))
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, ValueError) else "invalid Postgres connection string"
+            results.append(CheckResult("database_tls", False, msg))
     return results
 
 

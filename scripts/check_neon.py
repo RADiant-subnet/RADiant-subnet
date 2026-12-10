@@ -100,15 +100,29 @@ def _reject_query_credentials(url: str) -> None:
 
 
 def enforce_verify_full(url: str) -> str:
-    """Return ``url`` with ``sslmode=verify-full`` set (upgrading weaker/missing sslmode)."""
+    """Return ``url`` with ``sslmode=verify-full`` (and ``sslrootcert=system`` if unset).
+
+    Preserves all non-``sslmode`` query segments verbatim so PostgreSQL URI encodings
+    such as ``%20`` and literal ``+`` characters are never rewritten into form-encoding.
+    """
     parsed = urllib.parse.urlsplit(url)
-    pairs = [
-        (k, v)
-        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-        if k.lower() != "sslmode"
-    ]
-    pairs.append(("sslmode", "verify-full"))
-    query = urllib.parse.urlencode(pairs)
+    kept: list[str] = []
+    has_sslrootcert = False
+    if parsed.query:
+        for segment in parsed.query.split("&"):
+            if not segment:
+                continue
+            raw_key = segment.split("=", 1)[0]
+            key_lower = urllib.parse.unquote(raw_key).lower()
+            if key_lower == "sslmode":
+                continue
+            if key_lower == "sslrootcert":
+                has_sslrootcert = True
+            kept.append(segment)
+    kept.append("sslmode=verify-full")
+    if not has_sslrootcert:
+        kept.append("sslrootcert=system")
+    query = "&".join(kept)
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
 
 

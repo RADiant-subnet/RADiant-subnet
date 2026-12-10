@@ -14,7 +14,7 @@ EnvironmentFile=/etc/radiant/worker.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
 # Prevent proxy or custom CA bundle injection (Modal SDK, Hugging Face, S3, libpq).
-UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
 Environment=RADIANT_WORKER_SCRATCH=/var/lib/radiant/scratch
 Environment=HF_HOME=/var/lib/radiant/scratch/hf-cache
 ExecStart=/opt/radiant/.venv/bin/python -m worker
