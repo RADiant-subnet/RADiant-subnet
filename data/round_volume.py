@@ -43,6 +43,9 @@ VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.npy$")
 # Modal Volumes v2 is required for HIPAA-scoped medical workloads (v1 is out of scope
 # and does not guarantee purge-on-delete). Passing version=2 enforces v2 on create & open.
 MODAL_VOLUME_VERSION = 2
+FEEDBACK_MAX_BATCH_ITEMS = 1000
+FEEDBACK_REASON_MAX_LEN = 500
+_UNSERVED_HTTP_STATUSES = frozenset({400, 401, 403, 404, 409, 429})
 
 
 class _DrawTornDownError(RuntimeError):
@@ -224,10 +227,14 @@ def prepare_and_upload_round_volume(
     countries = tuple(data_pool.get("countries") or ())
     pos_cert = tuple(data_pool.get("positive_certainty") or ("definite", "probable"))
 
-    # 1. List unserved images from DataHive and record one fetch-log entry per HTTP page listed.
+    # 1. List unserved images from DataHive and record one fetch-log entry per HTTP attempt.
     listing = client.list_all_files(date=date)
-    for page_idx in range(max(1, getattr(client, "last_list_pages", 1))):
-        _log_fetch(conn, "listed", detail={"count": len(listing), "page": page_idx + 1, "date": date, "mode": client.mode})
+    list_attempts = max(
+        1,
+        getattr(client, "last_list_http_attempts", 0) or getattr(client, "last_list_pages", 1),
+    )
+    for page_idx in range(list_attempts):
+        _log_fetch(conn, "listed", detail={"count": len(listing), "attempt": page_idx + 1, "date": date, "mode": client.mode})
 
     # 2. Load validator-side seen image hashes as duplicate backstop and snapshot the
     #    subset intersecting this listing alongside effective draw inputs for exact replay.
@@ -313,25 +320,49 @@ def prepare_and_upload_round_volume(
                 _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id)
             _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"intent": True})
 
-        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None, int]:
+        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None, int, int, bool]:
             fname = str(cand.entry["filename"])
             exp_sha = cand.entry.get("sha256") or None
             c = client.clone()
             try:
                 dl = c.download_image(fname, expected_sha256=exp_sha)
-                return cand, dl.data, dl.sha256, None, max(1, getattr(c, "last_download_attempts", 1))
+                url_attempts = max(1, getattr(c, "last_url_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
+                blob_attempts = max(1, getattr(c, "last_blob_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
+                return cand, dl.data, dl.sha256, None, url_attempts, blob_attempts, True
             except (ChecksumMismatchError, DataHiveError, requests.RequestException, KeyError, ValueError) as exc:
-                return cand, None, None, str(exc), max(1, getattr(c, "last_download_attempts", 1))
+                url_served = getattr(c, "last_url_served", None)
+                if url_served is None:
+                    served = not (isinstance(exc, DataHiveError) and exc.status in _UNSERVED_HTTP_STATUSES)
+                else:
+                    served = bool(url_served)
+                url_attempts = max(1, getattr(c, "last_url_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
+                blob_attempts = max(
+                    0 if not served else 1,
+                    getattr(c, "last_blob_http_attempts", 0) or (getattr(c, "last_download_attempts", 1) if served else 0),
+                )
+                return cand, None, None, str(exc), url_attempts, blob_attempts, served
 
         with ThreadPoolExecutor(max_workers=min(max(1, concurrency), len(selection.candidates))) as pool:
-            for cand, raw_bytes, actual_sha, err, attempts in pool.map(_download_one, selection.candidates):
+            for cand, raw_bytes, actual_sha, err, url_attempts, blob_attempts, served in pool.map(
+                _download_one, selection.candidates
+            ):
                 fname = str(cand.entry["filename"])
-                for _ in range(max(0, attempts - 1)):
-                    if client.mode == "spec":
+                if client.mode == "spec":
+                    for _ in range(max(0, url_attempts - 1)):
                         _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id, detail={"retry": True})
+                for _ in range(max(0, blob_attempts - 1)):
                     _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"retry": True})
                 if err or raw_bytes is None or actual_sha is None:
-                    invalid_files.append({"filename": fname, "status": "invalid", "reason": (err or "download failed")[:180]})
+                    if served:
+                        reason = ((err or "").strip() or "download failed")[:FEEDBACK_REASON_MAX_LEN]
+                        invalid_files.append({"filename": fname, "status": "invalid", "reason": reason})
+                    else:
+                        logger.warning(
+                            "skipping unserved DataHive image %s for draw %d (omitted from /feedback): %s",
+                            fname,
+                            draw_id,
+                            err,
+                        )
                     continue
 
                 # Duplicate hash backstop (even if DataHive served an identical image under a new filename).
@@ -342,7 +373,8 @@ def prepare_and_upload_round_volume(
                 try:
                     pixels, npy_bytes = decode_strip_uint16(raw_bytes)
                 except InvalidImageError as exc:
-                    invalid_files.append({"filename": fname, "status": "invalid", "reason": str(exc)[:180]})
+                    reason = ((str(exc) or "").strip() or "invalid image")[:FEEDBACK_REASON_MAX_LEN]
+                    invalid_files.append({"filename": fname, "status": "invalid", "reason": reason})
                     continue
 
                 seen_in_round.add(actual_sha)
@@ -378,11 +410,11 @@ def prepare_and_upload_round_volume(
                 SET volume_state = 'failed',
                     eligible_labels = '[]'::jsonb,
                     skipped_labels = %s,
-                    feedback_status = CASE WHEN feedback_sent_at IS NULL THEN 'unused' ELSE feedback_status END,
-                    feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL THEN %s ELSE feedback_invalid_json END
+                    feedback_status = CASE WHEN feedback_sent_at IS NULL AND %s THEN 'unused' ELSE feedback_status END,
+                    feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
                 WHERE id = %s
                 """,
-                (Json(list(labels)), Json(invalid_files), draw_id),
+                (Json(list(labels)), bool(invalid_files), bool(invalid_files), Json(invalid_files), draw_id),
             )
             raise RuntimeError(f"all {len(selection.candidates)} downloaded images were invalid for draw {draw_id}")
 
@@ -543,19 +575,45 @@ def report_round_feedback(
     status: str,
     invalid_files: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
 ) -> dict[str, Any]:
-    """Send POST /feedback for every served image in ``draw_id`` ('used' or 'unused') plus any invalid ones."""
+    """Send POST /feedback for every served image in ``draw_id`` ('used' or 'unused') plus any invalid ones.
+
+    Deduplicates filenames, guarantees a non-empty reason <= 500 chars on every ``invalid``
+    entry, and chunks batches to DataHive's 1,000-item per-request ceiling.
+    """
     if status not in ("used", "unused"):
         raise ValueError("status must be 'used' or 'unused'")
     rows = conn.execute(
         "SELECT filename FROM round_data_items WHERE draw_id = %s ORDER BY item_index",
         (draw_id,),
     ).fetchall()
-    payload = [{"filename": r["filename"], "status": status} for r in rows]
-    payload.extend(dict(item) for item in invalid_files)
-    resp = client.post_feedback(payload)
+    payload: list[dict[str, str]] = []
+    seen_filenames: set[str] = set()
+    for r in rows:
+        fname = str(r["filename"])
+        if fname in seen_filenames:
+            continue
+        seen_filenames.add(fname)
+        payload.append({"filename": fname, "status": status})
+    for raw_item in invalid_files:
+        fname = str(raw_item["filename"])
+        if fname in seen_filenames:
+            continue
+        seen_filenames.add(fname)
+        item_status = str(raw_item.get("status", "invalid"))
+        entry: dict[str, str] = {"filename": fname, "status": item_status}
+        if item_status == "invalid":
+            reason = str(raw_item.get("reason") or "").strip() or "invalid image"
+            entry["reason"] = reason[:FEEDBACK_REASON_MAX_LEN]
+        payload.append(entry)
+
+    total_accepted = 0
+    for start in range(0, len(payload), FEEDBACK_MAX_BATCH_ITEMS):
+        batch = payload[start : start + FEEDBACK_MAX_BATCH_ITEMS]
+        resp = client.post_feedback(batch)
+        total_accepted += int(resp.get("accepted", 0))
     conn.execute(
         "UPDATE round_data_items SET feedback_status = %s WHERE draw_id = %s",
         (status, draw_id),
     )
     _log_fetch(conn, "feedback", draw_id=draw_id, detail={"status": status, "count": len(payload)})
-    return resp
+    return {"accepted": total_accepted}
