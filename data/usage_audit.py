@@ -21,6 +21,7 @@ from psycopg.types.json import Json
 
 import config
 from db.connection import connect
+from ops import alerts as ops_alerts
 
 from .datahive_client import DataHiveClient
 
@@ -166,6 +167,17 @@ def main(argv: list[str] | None = None) -> int:
     if findings:
         print(f"BREACH ALERT: {len(findings)} unauthorized DataHive usage finding(s):", file=sys.stderr)
         print(json.dumps([f.to_dict() for f in findings], indent=2), file=sys.stderr)
+        code_counts = Counter(f.code for f in findings)
+        codes_summary = ", ".join(f"{k}={v}" for k, v in sorted(code_counts.items()))
+        alert_res = ops_alerts.send_alert(
+            severity="critical",
+            source="data.usage_audit",
+            title=f"DataHive /usage breach audit detected {len(findings)} finding(s)",
+            detail=f"window={window_from.isoformat()}..{now.isoformat()} codes=({codes_summary})",
+            extra={"findings_count": len(findings), "codes": dict(code_counts)},
+        )
+        if not alert_res.sent and "not configured" not in alert_res.detail:
+            print(f"usage_audit: warning: alert webhook {alert_res.detail}", file=sys.stderr)
         return 2
     print(f"usage_audit: OK (0 findings for {window_from.isoformat()} .. {now.isoformat()})")
     return 0

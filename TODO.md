@@ -19,12 +19,12 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] **Compliance-backed static-IP Docker GPU sandbox backend (optional alternative to Modal):** if GPU selection or pricing ever requires moving beyond Modal (`radiant-subnet` org + Volumes v2), add a pluggable offline Docker GPU sandbox runner on a **first-party, compliance-backed / hardware-attested GPU host** (e.g. GCP/AWS Confidential GPU VM, SOC 2 / BAA-capable bare-metal GPU host, or attested Confidential GPU CVM) — **never** an untrusted P2P GPU marketplace (such as Lium) where third-party operators hold host root access over sensitive medical data.
 - [ ] **Post-mainnet VLM / MedGemma 2 campaigns (SDK `2.0.0`):** see `radiant_sdk/docs/medgemma2-and-vlm-campaigns.md` for MedGemma 2 E4B benchmarks vs. TorchXRayVision, current SDK 1.0.0 / manifest blockers (2 GB weight cap, `torch==2.5.1`, T4 BF16, HAI-DEF gated reveal), adapter-only/LoRA reveal design, and the SDK 2.0.0 roadmap.
 
-## DataHive checks (deferred to R8; R5–R7 run on Demo API + v1 stand-in)
+## DataHive checks (R8.1 staging complete; R8.3 production pending)
 
-- [ ] Provision a fresh production Hippius CVM (the R4.5 test CVM `hipc-1580-314e1fd3` / `5.135.232.93` was deleted after verification to avoid idle billing) and share its new static IP with DataHive for `x-api-key` and presigned-link allowlisting.
-- [ ] Run the DataHive reachability probe from the production validator host once staging exists (`python -m scripts.r0 datahive`), with `DATAHIVE_API_MODE=spec`.
-- [ ] Run the DataHive fetch-time and rate-limit probe against staging, sized for 3 rounds of 100 studies a day, then run full 100-study stratified rounds on staging.
-- [ ] Re-run the DataHive probe against production before launch.
+- [x] Provision validator host and share its static IPv4 with DataHive for `x-api-key` and presigned-link allowlisting.
+- [x] Run DataHive reachability, fetch-time, and 3×100/day rate-limit probes + automated UAT + `balanced-v2` Campaign Draw UAC + full 100-study stratified round on staging (`scripts/r8_1_exit_gate.sh` passed 10 Dec 2026 — see `docs/implementation/R8.1.md`).
+- [ ] Run `scripts/r8_2_exit_gate.sh` on the live `systemd` + Neon + Caddy validator host (preflight, live off-Neon backup + restore drill, webhook alert test, auditor dry-run) and complete testnet-292 campaign rollout (`docs/implementation/R8.2.md`).
+- [ ] Re-run the read-only DataHive reachability probe against production (`python -m scripts.r0 datahive --mode spec --serve 0`), set `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` for production's 60 req/min limit, and run `sudo systemctl restart radiant-round-worker` before mainnet launch.
 
 ## R5 Live data fetch (Demo API + v1 stand-in)
 
@@ -68,10 +68,10 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] R3: a public API domain behind Caddy for miners on other machines.
 - [ ] R3: point the app's `RADIANT_S3_*` at whichever store the storage probe passes (Hippius or MinIO); the R0 probe uses `R0_HIPPIUS_S3_*`.
 - [x] R7: `radiant-sdk prepare --from <hash>` to fork a revealed solution (`scripts/r7_exit_gate.sh` passed on 29 Nov against Neon 6-role RBAC, Hippius S3, real `radiant-bittensor` HF private→public reveal, live API, and `scripts/auditor.py`).
-- [ ] R8: verify Neon PITR retention plus scheduled off-Neon `pg_dump` backups to object storage and a restore drill in `ops/README.md`; the database holds fee history, leader history and round evidence.
+- [x] R8.2: scheduled off-Neon `pg_dump` backups (`radiant-db-backup.timer`, `scripts/backup_db.py`), isolated restore drill, `ops/alerts.py` + `radiant-alert@.service` `OnFailure` webhook hooks, and `scripts/bootstrap_systemd_env.py` documented in `ops/README.md` & `docs/implementation/R8.2.md`. (Verify Neon PITR retention + run live restore drill on validator host via `scripts/r8_2_exit_gate.sh`.)
 - [x] Production deployment runbook (`ops/README.md`, `ops/systemd/`, `ops/install_systemd.sh`) using Neon Postgres + Hippius S3 + portable `systemd` units (regular VM, bare-metal, or Confidential CPU VM); keep `docker-compose.yml` for local dev/CI.
-- [ ] R8: extend `ops/README.md` with DataHive, weights/wallet, and alerting sections as R5–R8 land, alongside `docs/miners.md`.
-- [ ] Push the repo and confirm `.github/workflows/ci.yml` runs green (not yet run on GitHub).
+- [x] R8.2: extended `ops/README.md` and `docs/validators.md` with `.env`/Neon setup, DataHive, weights/wallet, off-Neon backups, and alerting sections.
+- [x] GitHub Actions CI (`.github/workflows/ci.yml`) running green on `main` (Postgres 17 + full pytest suite).
 
 ## Carried from R3
 

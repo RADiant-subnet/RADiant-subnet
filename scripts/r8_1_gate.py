@@ -203,6 +203,7 @@ def run_r8_1_gate(
     skip_probe: bool = False,
     no_reset: bool = False,
     dry_sandbox: bool = False,
+    allow_production: bool = False,
     volume_backend: round_volume.VolumeBackend | None = None,
     eval_entry_fn: EvalEntryFn | None = None,
     r0_runner: Callable[..., list[Any]] = r0_datahive.run,
@@ -220,21 +221,24 @@ def run_r8_1_gate(
     else:
         p = argparse.ArgumentParser()
         r0_datahive.add_arguments(p)
-        probe_args = p.parse_args(
-            [
-                "--base",
-                base_url,
-                "--mode",
-                "spec",
-                "--serve",
-                str(probe_serve),
-                "--round-size",
-                str(sample_size),
-                "--rounds-per-day",
-                str(rounds_per_day),
-                "--reset-after",
-            ]
-        )
+        probe_argv = [
+            "--base",
+            base_url,
+            "--mode",
+            "spec",
+            "--serve",
+            str(probe_serve),
+            "--round-size",
+            str(sample_size),
+            "--rounds-per-day",
+            str(rounds_per_day),
+            "--concurrency",
+            str(fetch_concurrency),
+            "--reset-after",
+        ]
+        if allow_production:
+            probe_argv.append("--i-know-this-is-production")
+        probe_args = p.parse_args(probe_argv)
         old_key = os.environ.get("DATAHIVE_API_KEY")
         os.environ["DATAHIVE_API_KEY"] = api_key
         try:
@@ -393,7 +397,7 @@ def run_r8_1_gate(
         ).fetchall()
         entry_row = conn.execute(
             """
-            SELECT submission_id, status, quality_score, per_label_metrics, predictions_json,
+            SELECT submission_id, status, reason_code, quality_score, per_label_metrics, predictions_json,
                    host_load_s, host_eval_s, sandbox_wall_s, cost_usd, gpu_observed
             FROM round_entries
             WHERE round_id = %s AND submission_id = %s
@@ -412,17 +416,28 @@ def run_r8_1_gate(
         draw_replay_ok = [c.entry["filename"] for c in replayed_draw.candidates] == [r["filename"] for r in item_rows]
 
         # 2) Replay quality score bit-for-bit from stored opaque_item_id evidence
-        replayed_q = compute_entry_quality(
-            items=item_rows,
-            predictions_by_key=entry_row["predictions_json"],
-            key_field="opaque_item_id",
-            manifest=gate_mf.pinned,
-            eligible_labels=list(draw_row["eligible_labels"]),
+        entry_scored = (
+            entry_row is not None
+            and entry_row["status"] == "scored"
+            and isinstance(entry_row["predictions_json"], dict)
+            and entry_row["quality_score"] is not None
         )
-        score_replay_ok = (
-            abs(replayed_q.quality - float(entry_row["quality_score"])) <= 1e-9
-            and replayed_q.per_label == entry_row["per_label_metrics"]
-        )
+        if entry_scored:
+            replayed_q = compute_entry_quality(
+                items=item_rows,
+                predictions_by_key=entry_row["predictions_json"],
+                key_field="opaque_item_id",
+                manifest=gate_mf.pinned,
+                eligible_labels=list(draw_row["eligible_labels"]),
+            )
+            score_replay_ok = (
+                abs(replayed_q.quality - float(entry_row["quality_score"])) <= 1e-9
+                and replayed_q.per_label == entry_row["per_label_metrics"]
+            )
+            baseline_q = float(entry_row["quality_score"])
+        else:
+            score_replay_ok = False
+            baseline_q = 0.0
 
         # 3) Verify volume deleted & feedback acknowledged
         vol_deleted = draw_row["volume_state"] == "deleted" and not resolved_backend.volume_exists(
@@ -438,6 +453,7 @@ def run_r8_1_gate(
         )
         round_ok = (
             settlement.status == "completed"
+            and entry_scored
             and len(item_rows) == sample_size
             and all_labels_eligible
             and vol_deleted
@@ -445,8 +461,12 @@ def run_r8_1_gate(
             and draw_replay_ok
             and score_replay_ok
         )
+        entry_status = entry_row["status"] if entry_row is not None else "missing"
+        entry_reason = entry_row["reason_code"] if entry_row is not None else "ENTRY_MISSING"
         stage3_metrics = {
             "round_status": settlement.status,
+            "entry_status": entry_status,
+            "entry_reason_code": entry_reason,
             "item_count": len(item_rows),
             "eligible_labels": list(draw_row["eligible_labels"]),
             "skipped_labels": list(draw_row["skipped_labels"]),
@@ -455,15 +475,16 @@ def run_r8_1_gate(
             "volume_deleted": vol_deleted,
             "draw_replay_exact": draw_replay_ok,
             "score_replay_exact": score_replay_ok,
-            "baseline_quality": float(entry_row["quality_score"]),
-            "baseline_per_label": entry_row["per_label_metrics"],
-            "gpu_observed": entry_row["gpu_observed"],
-            "host_load_s": entry_row["host_load_s"],
-            "host_eval_s": entry_row["host_eval_s"],
-            "sandbox_wall_s": entry_row["sandbox_wall_s"],
-            "cost_usd": entry_row["cost_usd"],
+            "baseline_quality": baseline_q,
+            "baseline_per_label": entry_row["per_label_metrics"] if entry_row is not None else {},
+            "gpu_observed": entry_row["gpu_observed"] if entry_row is not None else None,
+            "host_load_s": entry_row["host_load_s"] if entry_row is not None else None,
+            "host_eval_s": entry_row["host_eval_s"] if entry_row is not None else None,
+            "sandbox_wall_s": entry_row["sandbox_wall_s"] if entry_row is not None else None,
+            "cost_usd": entry_row["cost_usd"] if entry_row is not None else None,
             "dry_sandbox": dry_sandbox,
         }
+        entry_note = f"Q={baseline_q:.4f}" if entry_scored else f"entry={entry_status}({entry_reason})"
         stages.append(
             StageOutcome(
                 "3",
@@ -472,7 +493,7 @@ def run_r8_1_gate(
                 f"status={settlement.status}, items={len(item_rows)}/{sample_size}, "
                 f"skipped={draw_row['skipped_labels'] or 'none'}, feedback={settlement.feedback_accepted}, "
                 f"vol_deleted={vol_deleted}, draw_replay={draw_replay_ok}, score_replay={score_replay_ok}, "
-                f"Q={float(entry_row['quality_score']):.4f}",
+                f"{entry_note}",
                 stage3_metrics,
             )
         )
@@ -636,6 +657,8 @@ def main(argv: list[str] | None = None) -> int:
     db_url = admin_owner_url if args.use_current_db else _provision_dedicated_db(admin_owner_url, dedicated_dbname)
     scratch_root = Path(tempfile.mkdtemp(prefix="radiant-r81scratch-"))
 
+    report: dict[str, Any] | None = None
+    db_drop_error: str | None = None
     try:
         with connect(db_url, autocommit=True) as conn:
             report = run_r8_1_gate(
@@ -659,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_probe=args.skip_probe,
                 no_reset=args.no_reset,
                 dry_sandbox=args.dry_sandbox,
+                allow_production=args.i_know_this_is_production,
             )
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
@@ -666,7 +690,29 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 _drop_dedicated_db(admin_owner_url, dedicated_dbname)
             except Exception as exc:
-                print(f"[r8_1_gate] warning: failed to drop temporary DB {dedicated_dbname}: {exc}", file=sys.stderr)
+                db_drop_error = f"failed to drop temporary DB {dedicated_dbname}: {exc}"
+                print(f"[r8_1_gate] error: {db_drop_error}", file=sys.stderr)
+
+    if db_drop_error is not None and report is not None:
+        stage5 = next((st for st in report["stages"] if st["stage"] == "5"), None)
+        if stage5 is not None:
+            stage5["status"] = "FAIL"
+            stage5["detail"] = f"{stage5['detail']}; {db_drop_error}"
+            stage5.setdefault("metrics", {})["temp_db_dropped"] = False
+            stage5["metrics"]["remaining_dbname"] = dedicated_dbname
+        else:
+            report["stages"].append(
+                asdict(
+                    StageOutcome(
+                        "5",
+                        "Staging POST /reset & temp DB cleanup",
+                        "FAIL",
+                        db_drop_error,
+                        {"temp_db_dropped": False, "remaining_dbname": dedicated_dbname},
+                    )
+                )
+            )
+        report["passed"] = False
 
     md = render_markdown_report(report)
     print(md, end="")

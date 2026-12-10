@@ -3,6 +3,7 @@ Description=RADiant Daily DataHive /usage Breach Audit
 Documentation=file:///opt/radiant/ops/README.md
 Wants=network-online.target
 After=network-online.target
+OnFailure=radiant-alert@%n.service
 
 [Service]
 Type=oneshot

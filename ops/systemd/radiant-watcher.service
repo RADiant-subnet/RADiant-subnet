@@ -3,6 +3,7 @@ Description=RADiant Validator Chain Watcher
 Documentation=file:///opt/radiant/ops/README.md
 Wants=network-online.target
 After=network-online.target
+OnFailure=radiant-alert@%n.service
 
 [Service]
 Type=simple
@@ -13,6 +14,8 @@ EnvironmentFile=/etc/radiant/watcher.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
 ExecStart=/opt/radiant/.venv/bin/python -m worker.watcher
+# Notify on every failed stop (including crash loops under Restart=on-failure on systemd 252).
+ExecStopPost=-+/opt/radiant/.venv/bin/python -m ops.alerts --env-file /etc/radiant/alerts.env --systemd-unit %n --on-failure-only
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

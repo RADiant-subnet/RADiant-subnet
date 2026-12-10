@@ -1,0 +1,31 @@
+[Unit]
+Description=RADiant Operator Failure Alert for %i
+Documentation=file:///opt/radiant/ops/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=radiant-alert
+Group=radiant-alert
+WorkingDirectory=/opt/radiant
+EnvironmentFile=-/etc/radiant/alerts.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/tmp
+ExecStart=/opt/radiant/.venv/bin/python -m ops.alerts --systemd-unit %i
+
+# Service isolation: holds ONLY webhook URL, zero DB/S3/Modal/HF/DataHive/wallet access.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+UMask=0077

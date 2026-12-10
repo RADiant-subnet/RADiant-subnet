@@ -17,19 +17,31 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
+import subprocess
 import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import config
 from db import connection, migrate
 from scripts.hippius_vm import DEFAULT_API_BASE, HippiusClient, is_attested
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SYSTEMD_UNITS = (
+    "radiant-api.service",
+    "radiant-watcher.service",
+    "radiant-worker.service",
+    "radiant-round-worker.service",
+    "radiant-weights.service",
+    "radiant-usage-audit.timer",
+    "radiant-db-backup.timer",
+    "caddy.service",
+)
 
 
 @dataclass(frozen=True)
@@ -152,6 +164,74 @@ def check_tmpfs_mount(scratch_dir: str, *, proc_mounts_path: Path = Path("/proc/
     return CheckResult("tmpfs_scratch", True, f"{target} is mounted on tmpfs")
 
 
+def check_datahive_config(env: Mapping[str, str] | None = None) -> list[CheckResult]:
+    """Verify DataHive v1 spec mode, IPv4 egress IP, and mainnet RPM pacing."""
+    e = os.environ if env is None else env
+    s = config.Settings.from_env(e)
+    results: list[CheckResult] = []
+    if s.datahive_api_mode != "spec":
+        results.append(CheckResult("datahive_mode", False, f"expected DATAHIVE_API_MODE=spec, got {s.datahive_api_mode!r}"))
+    else:
+        results.append(CheckResult("datahive_mode", True, "DATAHIVE_API_MODE=spec"))
+
+    if not s.validator_egress_ip:
+        results.append(CheckResult("validator_egress_ip", False, "RADIANT_VALIDATOR_EGRESS_IP is not set"))
+    else:
+        try:
+            ip_obj = ipaddress.ip_address(s.validator_egress_ip)
+            if ip_obj.version != 4:
+                results.append(
+                    CheckResult(
+                        "validator_egress_ip",
+                        False,
+                        f"RADIANT_VALIDATOR_EGRESS_IP={s.validator_egress_ip!r} is IPv{ip_obj.version}; DataHive requires IPv4",
+                    )
+                )
+            else:
+                results.append(CheckResult("validator_egress_ip", True, f"IPv4 {s.validator_egress_ip}"))
+        except ValueError:
+            results.append(
+                CheckResult("validator_egress_ip", False, f"invalid IP address: {s.validator_egress_ip!r}")
+            )
+
+    if s.network == "finney":
+        if s.datahive_max_rpm <= 0 or s.datahive_max_rpm > 60:
+            results.append(
+                CheckResult(
+                    "datahive_max_rpm",
+                    False,
+                    f"finney requires 1 <= DATAHIVE_MAX_RPM <= 60 (production limit is 60/min), got {s.datahive_max_rpm}",
+                )
+            )
+        else:
+            results.append(CheckResult("datahive_max_rpm", True, f"{s.datahive_max_rpm} req/min"))
+    else:
+        results.append(CheckResult("datahive_max_rpm", True, f"{s.datahive_max_rpm} req/min (network={s.network})"))
+    return results
+
+
+def check_systemd_units(
+    units: Sequence[str] = DEFAULT_SYSTEMD_UNITS,
+    *,
+    is_active_fn: Callable[[str], tuple[bool, str]] | None = None,
+) -> list[CheckResult]:
+    """Verify required RADiant systemd services and timers are active."""
+    def _default_check(unit: str) -> tuple[bool, str]:
+        try:
+            proc = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=10)
+            state = (proc.stdout or proc.stderr).strip() or f"rc={proc.returncode}"
+            return proc.returncode == 0 and state == "active", state
+        except Exception as exc:
+            return False, str(exc)
+
+    checker = is_active_fn or _default_check
+    results: list[CheckResult] = []
+    for unit in units:
+        ok, state = checker(unit)
+        results.append(CheckResult(f"systemd:{unit}", ok, state))
+    return results
+
+
 def check_database(database_url: str) -> CheckResult:
     if not database_url:
         return CheckResult("database", False, "RADIANT_DATABASE_URL is not set")
@@ -207,7 +287,10 @@ def run_preflight(
     env: Mapping[str, str] | None = None,
     cvm_id: str = "",
     require_tmpfs_scratch: bool = False,
+    scratch_dirs: Sequence[str] | None = None,
     check_db: bool = False,
+    check_datahive: bool = False,
+    check_systemd: bool = False,
     api_url: str = "",
     allow_default_burn_uid: bool = False,
     caddyfile_path: Path | None = None,
@@ -234,10 +317,21 @@ def run_preflight(
         )
 
     if require_tmpfs_scratch and s is not None:
-        results.append(check_tmpfs_mount(s.worker_scratch))
+        dirs = list(scratch_dirs) if scratch_dirs else [s.worker_scratch]
+        for d in dirs:
+            res = check_tmpfs_mount(d)
+            if len(dirs) > 1:
+                res = CheckResult(f"tmpfs_scratch:{d}", res.ok, res.detail)
+            results.append(res)
+
+    if check_datahive and s is not None:
+        results.extend(check_datahive_config(e))
 
     if check_db and s is not None:
         results.append(check_database(s.database_url))
+
+    if check_systemd:
+        results.extend(check_systemd_units())
 
     if api_url and s is not None:
         results.append(check_api(api_url, expected_network=s.network, expected_netuid=s.netuid))
@@ -248,8 +342,17 @@ def run_preflight(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m scripts.preflight")
     p.add_argument("--cvm-id", default="", help="Hippius CVM id to verify AMD SEV-SNP attestation")
-    p.add_argument("--require-tmpfs-scratch", action="store_true", help="require worker scratch to be mounted on tmpfs")
+    p.add_argument("--require-tmpfs-scratch", action="store_true", help="require scratch directories to be mounted on tmpfs")
+    p.add_argument(
+        "--scratch-dir",
+        action="append",
+        dest="scratch_dirs",
+        default=None,
+        help="Scratch dir to verify on tmpfs (repeatable; default: RADIANT_WORKER_SCRATCH)",
+    )
     p.add_argument("--check-db", action="store_true", help="verify DB migrations and round_evidence_items view")
+    p.add_argument("--check-datahive", action="store_true", help="verify DataHive spec mode, IPv4 egress IP, and RPM pacing")
+    p.add_argument("--check-systemd", action="store_true", help="verify RADiant systemd daemons, timers, and Caddy are active")
     p.add_argument("--api-url", default="", help="verify live API /health and /v1/info")
     p.add_argument("--allow-default-burn-uid", action="store_true", help="allow RADIANT_BURN_UID=0 on finney")
     p.add_argument("--json", action="store_true", dest="as_json", help="emit JSON report")
@@ -258,7 +361,10 @@ def main(argv: list[str] | None = None) -> int:
     results = run_preflight(
         cvm_id=args.cvm_id,
         require_tmpfs_scratch=args.require_tmpfs_scratch,
+        scratch_dirs=args.scratch_dirs,
         check_db=args.check_db,
+        check_datahive=args.check_datahive,
+        check_systemd=args.check_systemd,
         api_url=args.api_url,
         allow_default_burn_uid=args.allow_default_burn_uid,
     )

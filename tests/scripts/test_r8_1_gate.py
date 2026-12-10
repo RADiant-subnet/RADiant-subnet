@@ -182,6 +182,67 @@ def test_r8_1_dry_eval_fn_returns_valid_sandbox_outcome(tmp_path: Path):
     assert set(outcome.predictions["tok_a"].keys()) == set(LABELS)
 
 
+def test_r8_1_stage1_forwards_concurrency_and_allow_production(tmp_path: Path):
+    captured: list[object] = []
+
+    def _capture_r0(args):
+        captured.append(args)
+        return [GateResult("datahive_reachability", GateStatus.FAILED, "stop")]
+
+    r8_1_gate.run_r8_1_gate(
+        base_url="https://api.example.invalid/api",
+        api_key="k",
+        manifest_path=TESTNET_MANIFEST,
+        conn=None,
+        scratch_root=tmp_path,
+        fetch_concurrency=2,
+        allow_production=True,
+        r0_runner=_capture_r0,
+    )
+    assert len(captured) == 1
+    assert captured[0].concurrency == 2
+    assert captured[0].i_know_this_is_production is True
+
+
+def test_r8_1_main_fails_gate_and_writes_report_when_temp_db_drop_fails(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("DATAHIVE_API_BASE", "https://api-stg.example.invalid/api")
+    monkeypatch.setenv("DATAHIVE_API_KEY", "test-key")
+    monkeypatch.setenv("RADIANT_DATABASE_URL", "postgresql://u:p@127.0.0.1/db")
+
+    class _DummyConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(r8_1_gate, "_provision_dedicated_db", lambda _url, db: f"postgresql://u:p@127.0.0.1/{db}")
+    monkeypatch.setattr(r8_1_gate, "connect", lambda *a, **k: _DummyConn())
+    monkeypatch.setattr(
+        r8_1_gate,
+        "run_r8_1_gate",
+        lambda **kw: {
+            "gate": "R8.1",
+            "ran_at": "2026-12-10T18:00:00Z",
+            "passed": True,
+            "stages": [{"stage": "5", "title": "Staging POST /reset", "status": "PASS", "detail": "reset=True", "metrics": {}}],
+        },
+    )
+
+    def _fail_drop(_url, dbname):
+        raise RuntimeError(f"cannot drop {dbname}")
+
+    monkeypatch.setattr(r8_1_gate, "_drop_dedicated_db", _fail_drop)
+
+    md_out = tmp_path / "r81.md"
+    json_out = tmp_path / "r81.json"
+    rc = r8_1_gate.main(["--out", str(md_out), "--json-out", str(json_out)])
+    assert rc == 1
+    assert "**FAILED**" in md_out.read_text(encoding="utf-8")
+    assert "radiant_r81gate_" in md_out.read_text(encoding="utf-8")
+    assert '"passed": false' in json_out.read_text(encoding="utf-8").lower()
+
+
 def test_r8_1_gate_full_e2e_against_standin_and_postgres(db_url: str, tmp_path: Path):
     db_migrate.migrate(db_url)
     store = _build_standin_store(normals=28, singles_per_label=12, pairs_per_combo=4)
