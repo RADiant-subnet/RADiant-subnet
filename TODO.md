@@ -24,7 +24,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [x] Provision validator host and share its static IPv4 with DataHive for `x-api-key` and presigned-link allowlisting.
 - [x] Run DataHive reachability, fetch-time, and 3×100/day rate-limit probes + automated UAT + `balanced-v2` Campaign Draw UAC + full 100-study stratified round on staging (`scripts/r8_1_exit_gate.sh` passed 10 Dec 2026 — see `docs/implementation/R8.1.md`).
 - [ ] Run `scripts/r8_2_exit_gate.sh` on the live `systemd` + Neon + Caddy validator host (preflight, live off-Neon backup + restore drill, webhook alert test, auditor dry-run) and complete testnet-292 campaign rollout (`docs/implementation/R8.2.md`).
-- [ ] Re-run the read-only DataHive reachability probe against production (`python -m scripts.r0 datahive --mode spec --serve 0`), set `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` for production's 60 req/min limit, and run `sudo systemctl restart radiant-round-worker` before mainnet launch.
+- [ ] Re-run the read-only DataHive reachability probe against production (`python -m scripts.r0 datahive --mode spec --serve 0`), set `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` for production's 60 req/min limit, and—after confirming no round is active—run `sudo systemctl restart radiant-round-worker` before mainnet launch.
 
 ## R5 Live data fetch (Demo API + v1 stand-in)
 

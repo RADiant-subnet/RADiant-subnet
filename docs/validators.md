@@ -86,10 +86,11 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 
 3. **Fill in the remaining required credentials in `.env`:**
 
-   - **Chain identity:** `RADIANT_NETWORK` (`test` / `finney`), `RADIANT_NETUID`, `RADIANT_FEE_RECIPIENT`, `RADIANT_BURN_UID`, `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`.
-   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging), and restart `radiant-round-worker` (`sudo systemctl restart radiant-round-worker`) after updating `/etc/radiant/round-worker.env`.
+   - **Chain identity:** `RADIANT_NETWORK` (`test` / `finney`), `RADIANT_NETUID`, `RADIANT_FEE_RECIPIENT`, `RADIANT_BURN_UID`, `RADIANT_BURN_HOTKEY` (required on `finney`), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`.
+   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging); if `radiant-round-worker` is already running, wait for any active round to settle before running `sudo systemctl restart radiant-round-worker` (restarting mid-round voids the round and consumes a daily `MAX_ROUNDS_PER_24H` slot).
    - **Modal:** `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
    - **Solution storage & HF pins:** `RADIANT_S3_*`, `HF_PIN_ORG`, `HF_PIN_TOKEN`.
+   - **Operator alerts (required for R8.2 rollout gate):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto`.
 
 4. **Load `.env` and verify Neon & DataHive before launching:**
 
@@ -110,7 +111,92 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
    ./scripts/r8_1_exit_gate.sh --out /tmp/r8-1-report.md
    ```
 
-   For production `systemd` deployment, split these values into the per-service `/etc/radiant/<service>.env` files described below and in [ops/README.md](../ops/README.md) (where runtime daemons use the **pooled** `-pooler.` Neon URL with their dedicated least-privilege role, and only `admin.env` keeps the **direct** `neondb_owner` URL).
+   For production `systemd` deployment, split these values into the per-service `/etc/radiant/<service>.env` files using the step-by-step walkthrough below (runtime daemons use the **pooled** `-pooler.` Neon URL with their dedicated least-privilege role, while `admin.env` and `backup.env` use the **direct** host).
+
+### Stand Up the Full Isolated `systemd` Stack
+
+Once `.env` is verified above, run these steps on your Linux validator host (Ubuntu 24.04 / Debian 12+ / Hippius AMD SEV-SNP CVM) to deploy the full production `systemd` + Caddy stack. Ensure DNS for your public API domain (e.g. `api.radiant.example`) points to this host's public IPv4 and ports `80/tcp` and `443/tcp` are open for Let's Encrypt TLS.
+
+1. **Install prerequisites (`postgresql-client-17`, `uv`, Caddy, `rsync`) and install `systemd` units:**
+
+   ```bash
+   # Base tools + PGDG PostgreSQL 17 client (matches Neon Postgres 17 for pg_dump/pg_restore)
+   sudo apt-get update && sudo apt-get install -y curl gnupg rsync ca-certificates lsb-release
+   curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
+   echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+   sudo apt-get update && sudo apt-get install -y postgresql-client-17
+
+   # uv (https://docs.astral.sh/uv/) and Caddy (https://caddyserver.com/docs/install)
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   source "$HOME/.local/bin/env"
+   sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
+   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+   sudo apt-get update && sudo apt-get install -y caddy
+
+   # Sync code into /opt/radiant, create dedicated OS users, and install systemd units
+   cd ~/RADiant-subnet && git checkout main && git pull origin main
+   sudo ./ops/install_systemd.sh
+   ```
+
+2. **Mount RAM-only `tmpfs` scratch directories** (keeps decoded evaluation CXRs and miner zips strictly in RAM, never touching persistent disk):
+
+   ```bash
+   echo 'tmpfs /var/lib/radiant/scratch tmpfs size=4G,mode=0750,uid=radiant-worker,gid=radiant-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
+   echo 'tmpfs /var/lib/radiant/round-scratch tmpfs size=4G,mode=0750,uid=radiant-round-worker,gid=radiant-round-worker,noexec,nosuid,nodev 0 0' | sudo tee -a /etc/fstab
+   sudo mount /var/lib/radiant/scratch
+   sudo mount /var/lib/radiant/round-scratch
+   ```
+
+3. **Generate all nine isolated `0600` `/etc/radiant/*.env` files from `.env`:**
+
+   `scripts.bootstrap_systemd_env` needs `NEON_API_KEY` + `NEON_PROJECT_ID` (Option A), or both `NEON_OWNER_DIRECT_URL` + `NEON_OWNER_POOLED_URL`, or explicit `--direct-url` + `--pooled-url` flags (`RADIANT_DATABASE_URL` alone is insufficient because services need both direct and `-pooler.` URLs).
+
+   ```bash
+   # Preview first (prints only file paths, key counts, and any blank keys — never secrets)
+   set -a; source .env; set +a
+   uv run --extra validator python -m scripts.bootstrap_systemd_env --api-site <your-api-domain>
+
+   # Write atomic 0600 root:root env files under /etc/radiant/
+   sudo bash -c 'set -euo pipefail; set -a; source .env; set +a; /opt/radiant/.venv/bin/python -m scripts.bootstrap_systemd_env --api-site <your-api-domain> --apply'
+   ```
+
+4. **Install ONLY the validator hotkey (never a coldkey) for `radiant-weights`:**
+
+   ```bash
+   sudo install -d -o radiant-weights -g radiant-weights -m 0700 \
+     /var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys
+   sudo install -o radiant-weights -g radiant-weights -m 0600 \
+     ~/.bittensor/wallets/<wallet>/hotkeys/<hotkey> \
+     /var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys/<hotkey>
+   ```
+
+5. **Run migrations, seed & open the campaign, and start all services & timers:**
+
+   ```bash
+   sudo bash -c '
+     set -euo pipefail
+     set -a; source /etc/radiant/admin.env; set +a
+     cd /opt/radiant
+     .venv/bin/python -m db.migrate
+     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
+     .venv/bin/python -m campaign.set_status testnet-cxr-01 open
+   ' && sudo systemctl enable --now \
+     radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights \
+     radiant-usage-audit.timer radiant-db-backup.timer caddy
+   ```
+
+6. **Verify the live stack end-to-end (R8.2 exit gate):**
+
+   Requires `RADIANT_ALERT_WEBHOOK_URL` configured in `/etc/radiant/alerts.env` so `--test-alert` verifies live webhook delivery:
+
+   ```bash
+   sudo ./scripts/r8_2_exit_gate.sh \
+     --api-url https://<your-api-domain> \
+     --test-alert
+   ```
+
+   *(Add `--cvm-id <hippius-vm-id>` on a Hippius AMD SEV-SNP CVM to verify hardware attestation, or `--skip-tmpfs` only on non-production scratch hosts without `tmpfs`. See [ops/README.md](../ops/README.md) for upgrades, log commands, and Day-2 operations.)*
 
 ### Service & Secret Isolation Matrix
 
@@ -118,13 +204,15 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 
 | Service | Systemd Unit / User | Neon SQL Role | Holds Secrets | Must NEVER Hold |
 | :--- | :--- | :--- | :--- | :--- |
-| **Public API** | `radiant-api.service` (`radiant-api`) | `radiant_api` | Hippius S3 creds | Modal, HF, DataHive, wallet |
-| **Chain Watcher** | `radiant-watcher.service` (`radiant-watcher`) | `radiant_watcher` | Hippius S3 creds | Modal, HF, DataHive, wallet |
-| **Gate & Reveal Worker** | `radiant-worker.service` (`radiant-worker`) | `radiant_worker` | Hippius S3, Modal, `HF_PIN_TOKEN` | DataHive, wallet |
-| **Round Worker & Audit** | `radiant-round-worker.service` + `radiant-usage-audit.timer` (`radiant-round-worker`) | `radiant_round_worker` | DataHive API key, Modal, HMAC & shuffle secrets | HF, S3, wallet |
-| **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` | Validator **hotkey** only (never coldkey) | S3, Modal, HF, DataHive |
-| **Admin CLIs** | Manual (`admin.env`, never a daemon) | `neondb_owner` (direct host) | Migrations, campaign seed/status, `worker.admin` | — |
-| **Read-only inspection** | Manual (`psql` over TLS) | `radiant_readonly` | Read-only SELECT on all tables | Any write |
+| **Public API** | `radiant-api.service` (`radiant-api`) | `radiant_api` (pooled) | Hippius S3 creds | Modal, HF, DataHive, wallet |
+| **Chain Watcher** | `radiant-watcher.service` (`radiant-watcher`) | `radiant_watcher` (pooled) | Hippius S3 creds | Modal, HF, DataHive, wallet |
+| **Gate & Reveal Worker** | `radiant-worker.service` (`radiant-worker`) | `radiant_worker` (pooled) | Hippius S3, Modal, `HF_PIN_TOKEN` | DataHive, wallet |
+| **Round Worker & Audit** | `radiant-round-worker.service` + `radiant-usage-audit.timer` (`radiant-round-worker`) | `radiant_round_worker` (pooled) | DataHive API key, Modal, HMAC & shuffle secrets, alert webhook | HF, S3, wallet |
+| **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` (pooled) | Validator **hotkey** only (never coldkey) | S3, Modal, HF, DataHive |
+| **Daily Off-Neon Backup** | `radiant-db-backup.timer` (`radiant-backup`) | `radiant_readonly` (direct host) | Hippius S3 backup creds, alert webhook | `neondb_owner`, DataHive, Modal, HF, wallet |
+| **Failure Alerts** | `radiant-alert@.service` (`radiant-alert`) | None | Alert webhook URL only (`alerts.env`) | DB, S3, Modal, HF, DataHive, wallet |
+| **Admin CLIs** | Manual (`admin.env`, never a daemon) | `neondb_owner` (direct host) | Migrations, campaign seed/status, restore drill, `worker.admin` | DataHive, Modal, HF, wallet |
+| **Read-only inspection** | Manual (`psql` over TLS) | `radiant_readonly` | Read-only SELECT on all tables & sequences | Any write |
 
 > **CRITICAL BEFORE MAINNET LAUNCH — `RADIANT_BURN_UID`:**
 > `RADIANT_BURN_UID` defaults to `0` as a placeholder only. Once the mainnet subnet slot is registered and the owner validator's actual UID is known, set `RADIANT_BURN_UID=<owner_uid>` in `/etc/radiant/weights.env` before starting `radiant-weights.service`. Residual emissions (vacant crowns, seed leaders, deregistered/disqualified leaders, and linear decay remainder) are directed to `RADIANT_BURN_UID`.
