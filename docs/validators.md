@@ -55,6 +55,63 @@ uv run python -m scripts.auditor \
 
 For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hippius S3), see [ops/README.md](../ops/README.md).
 
+### Environment Setup (`.env` & Neon Postgres)
+
+[`.env.example`](../.env.example) is segmented into **Required** settings at the top and **Optional** sections at the bottom (runtime tuning, local Docker Compose only, and provisioning / legacy R0 probes).
+
+1. **Generate `.env` with fresh random secrets (`0600`):**
+
+   ```bash
+   ./scripts/init_env.sh
+   ```
+
+   This creates `.env` (never overwriting an existing one) with random values for `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, and all six `RADIANT_DB_*_PASSWORD` SQL role passwords.
+
+2. **Configure Neon Postgres in `.env` (choose Option A or Option B):**
+
+   - **Option A (Recommended — Neon API):** In the Neon Console, create an API key (**Account Settings → API Keys**) and copy the **Project ID** from **Project Settings → General** (it has the form `calm-pine-12345678`, **not** the human-readable project display name). Set these in `.env` and leave `RADIANT_DATABASE_URL` blank:
+     ```bash
+     NEON_API_KEY='<your-neon-api-key>'
+     NEON_PROJECT_ID='calm-pine-12345678'
+     NEON_BRANCH=r8-staging          # or `production` for live launch
+     NEON_DATABASE=neondb
+     NEON_OWNER_ROLE=neondb_owner
+     ```
+   - **Option B (Direct connection string only):** In **Neon Console → Connect**, turn **OFF** *Connection pooling* (the host must **not** contain `-pooler.`), select `neondb` / `neondb_owner`, and single-quote the URI in `.env` so `&` query parameters are not interpreted by bash:
+     ```bash
+     RADIANT_DATABASE_URL='postgresql://neondb_owner:<password>@ep-xxxx.<region>.aws.neon.tech/neondb?sslmode=require'
+     ```
+
+   > **Do NOT create `radiant_*` roles in the Neon Console or API.** Neon grants `neon_superuser` to Console/API-created roles, which bypasses table-level RBAC and is rejected by `db.migrate`. Let `scripts/check_neon.py` or `python -m db.migrate` create those six roles via SQL.
+
+3. **Fill in the remaining required credentials in `.env`:**
+
+   - **Chain identity:** `RADIANT_NETWORK` (`test` / `finney`), `RADIANT_NETUID`, `RADIANT_FEE_RECIPIENT`, `RADIANT_BURN_UID`, `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`.
+   - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging).
+   - **Modal:** `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
+   - **Solution storage & HF pins:** `RADIANT_S3_*`, `HF_PIN_ORG`, `HF_PIN_TOKEN`.
+
+4. **Load `.env` and verify Neon & DataHive before launching:**
+
+   > Always re-run `set -a; source .env; set +a` after editing `.env` so stale exported variables in your shell do not override your edits.
+
+   ```bash
+   chmod 600 .env
+   set -a; source .env; set +a
+
+   # Verify Neon branch, migrations, pooled queries, and 6-role RBAC (Option A)
+   uv run --extra validator python -m scripts.check_neon --ensure-branch --ensure-roles --verbose
+
+   # Pre-launch DataHive API UAT & Campaign Draw UAC (balanced-v2)
+   uv run --extra validator python -m scripts.datahive_uat --out /tmp/uat-report.md
+   uv run --extra validator python -m scripts.campaign_draw_uac --out /tmp/draw-uac.md
+
+   # Full R8.1 staging cutover gate (sources .env automatically; add --dry-sandbox to skip Modal GPU)
+   ./scripts/r8_1_exit_gate.sh --out /tmp/r8-1-report.md
+   ```
+
+   For production `systemd` deployment, split these values into the per-service `/etc/radiant/<service>.env` files described below and in [ops/README.md](../ops/README.md) (where runtime daemons use the **pooled** `-pooler.` Neon URL with their dedicated least-privilege role, and only `admin.env` keeps the **direct** `neondb_owner` URL).
+
 ### Service & Secret Isolation Matrix
 
 Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `/etc/radiant/<service>.env` file, and its own least-privilege Postgres SQL role:
