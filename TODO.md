@@ -10,7 +10,9 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [x] Make the production API domain the SDK's default `RADIANT_API_URL` (`DEFAULT_API_URL = "https://api.phaosai.org"` in `radiant_sdk`, mirrored in `miner.env.template`).
 - [x] The fee recipient is the owner coldkey in `.env` (`RADIANT_FEE_RECIPIENT`); seeding refuses without it.
 - [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
+- [ ] **Set up API and subnet dashboard on Vercel (`phaosai.org`):** after the `phaosai.org` domain is set up on Vercel, configure the validator API (see the Vercel redirect/proxy section in `docs/validators.md`) and deploy the subnet dashboard on Vercel.
 - [x] **Refresh locked Modal GPU/CPU pricing:** verified and updated `LOCKED_GPU_USD_PER_S` / `LOCKED_CPU_USD_PER_S` in `sandbox/pricing.py`, `APPROX_USD_PER_S` in `radiant_sdk/validate.py`, and `scripts/r0/modal_sandbox.py` against `https://modal.com/pricing` (Dec 2026).
+- [ ] **Upgrade to Modal Team plan (before testnet & mainnet campaign launch):** upgrade the Modal workspace to the **Modal Team plan** before launching the testnet and mainnet campaigns.
 - [ ] **Modal medical-data privacy / compliance sign-off:** code now enforces **Modal Volumes v2 (`version=2`)** (HIPAA-scoped with guaranteed purge-on-delete), zero medical data in Images/Snapshots/User code, and bare metadata-stripped `uint16` arrays under random tokens. Before running real clinical DataHive studies on Modal, confirm with DataHive & legal whether Modal's **Enterprise plan + signed HIPAA BAA** (`security@modal.com`) and/or GDPR DPA is required for the de-identified study tier (and do the same check for Neon Postgres).
 - [ ] Re-pin the Chainguard MinIO digest (`docker-compose.yml`, local dev only) as needed.
 
