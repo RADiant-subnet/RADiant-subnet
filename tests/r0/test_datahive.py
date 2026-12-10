@@ -136,12 +136,47 @@ def test_round_projection_uses_p90_and_waves():
 
 @pytest.mark.parametrize("base,prod", [
     ("https://api.datahive.ai/api", True),
+    ("https://fastgateway.datahive.ai/api", True),
     ("https://staging.datahive.ai/api", False),
+    ("https://api-stg.example.invalid/api", False),
     ("https://demo-radiology-api-12345.azurewebsites.net/api", False),
     ("http://localhost:8080/api", False),
+    ("http://127.0.0.1:8080/api", False),
 ])
 def test_production_detection(base, prod):
     assert datahive.looks_like_production(base) is prod
+
+
+def test_r0_client_captures_x_request_id_on_error(monkeypatch):
+    class FakeResp:
+        status_code = 403
+        text = '{"error":"Access from this IP address is not allowed."}'
+        headers = {"X-Request-Id": "11111111-2222-3333-4444-555555555555"}
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, *_a, **_kw):
+            return FakeResp()
+
+    client = datahive.DataHiveClient("https://api-stg.example.invalid/api", "test-key", session=FakeSession())
+    with pytest.raises(datahive.DataHiveError) as exc_info:
+        client.list_page()
+    assert exc_info.value.status == 403
+    assert exc_info.value.request_id == "11111111-2222-3333-4444-555555555555"
+    assert "11111111-2222-3333-4444-555555555555" in str(exc_info.value)
+
+    monkeypatch.setenv("DATAHIVE_API_KEY", "test-key")
+    res = {
+        r.gate: r
+        for r in datahive.run(
+            make_args(base="https://api-stg.example.invalid/api"),
+            client_factory=lambda base, key, mode: datahive.DataHiveClient(base, key, mode, session=FakeSession()),
+        )
+    }
+    assert res["datahive_reachability"].status is GateStatus.FAILED
+    assert res["datahive_reachability"].details["request_id"] == "11111111-2222-3333-4444-555555555555"
 
 
 def test_client_rejects_plain_http_before_attaching_key():
