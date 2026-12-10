@@ -107,6 +107,7 @@ class Settings:
     api_cache_ttl_live_s: int = 10
     api_cache_ttl_short_s: int = 30
     api_cache_ttl_settled_s: int = 300
+    datahive_max_rpm: int = 0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -147,6 +148,7 @@ class Settings:
             datahive_demo_api_base=e.get("DATAHIVE_DEMO_API_BASE", "https://demo-radiology-api-12345.azurewebsites.net/api"),
             datahive_demo_api_key=e.get("DATAHIVE_DEMO_API_KEY", ""),
             datahive_fetch_concurrency=_int(e, "DATAHIVE_FETCH_CONCURRENCY", 8),
+            datahive_max_rpm=_int(e, "DATAHIVE_MAX_RPM", 0),
             validator_egress_ip=e.get("RADIANT_VALIDATOR_EGRESS_IP", "").strip(),
             audit_hmac_secret=e.get("RADIANT_AUDIT_HMAC_SECRET", ""),
             shuffle_secret=e.get("RADIANT_SHUFFLE_SECRET", ""),
@@ -186,6 +188,8 @@ class Settings:
             raise ValueError("DATAHIVE_API_MODE must be 'spec' or 'demo'")
         if s.datahive_fetch_concurrency < 1:
             raise ValueError("DATAHIVE_FETCH_CONCURRENCY must be at least 1")
+        if s.datahive_max_rpm < 0:
+            raise ValueError("DATAHIVE_MAX_RPM must be non-negative")
         if s.max_payment_age_blocks < 0:
             raise ValueError("RADIANT_MAX_PAYMENT_AGE_BLOCKS must be non-negative")
         if s.infra_failed_retention_s < 0:

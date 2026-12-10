@@ -53,7 +53,12 @@ def run_once(s: config.Settings) -> list[dict]:
     if not s.audit_hmac_secret or not s.shuffle_secret:
         raise RuntimeError("RADIANT_AUDIT_HMAC_SECRET and RADIANT_SHUFFLE_SECRET must be set for round-worker")
 
-    client = DataHiveClient(s.datahive_api_base, s.datahive_api_key, mode=s.datahive_api_mode)
+    client = DataHiveClient(
+        s.datahive_api_base,
+        s.datahive_api_key,
+        mode=s.datahive_api_mode,
+        max_rpm=s.datahive_max_rpm,
+    )
     settled: list[dict] = []
 
     with connect(s.require_database(), autocommit=True) as conn:
