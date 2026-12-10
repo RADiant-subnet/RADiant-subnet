@@ -7,7 +7,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] **CRITICAL — Set `RADIANT_BURN_UID` to the actual owner validator UID:** `RADIANT_BURN_UID` currently defaults to `0` as a placeholder. Once the mainnet subnet slot is registered and the owner validator's actual UID is known, set `RADIANT_BURN_UID=<owner_uid>` in `/etc/radiant/weights.env` (and verify on `/v1/weights` before starting live emissions).
 - [ ] **Payment address for mainnet:** set `RADIANT_FEE_RECIPIENT` in the mainnet validator's `.env` to the mainnet owner coldkey, and add that address to `TRUSTED_FEE_RECIPIENTS["finney"]` in `radiant_sdk/submit.py` (empty today, so `submit` refuses to pay on finney). Release the SDK with it before the first mainnet campaign opens.
 - [ ] Point `DATAHIVE_API_BASE` from DataHive's staging API to its production API.
-- [ ] Make the production API domain the SDK's default `RADIANT_API_URL`.
+- [x] Make the production API domain the SDK's default `RADIANT_API_URL` (`DEFAULT_API_URL = "https://api.phaosai.org"` in `radiant_sdk`, mirrored in `miner.env.template`).
 - [x] The fee recipient is the owner coldkey in `.env` (`RADIANT_FEE_RECIPIENT`); seeding refuses without it.
 - [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
 - [x] **Refresh locked Modal GPU/CPU pricing:** verified and updated `LOCKED_GPU_USD_PER_S` / `LOCKED_CPU_USD_PER_S` in `sandbox/pricing.py`, `APPROX_USD_PER_S` in `radiant_sdk/validate.py`, and `scripts/r0/modal_sandbox.py` against `https://modal.com/pricing` (Dec 2026).

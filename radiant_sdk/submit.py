@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .validate import _check_url, check_receipt, fetch_campaign
+from .validate import check_receipt, fetch_campaign, resolve_api_url
 
 # Owner addresses this SDK trusts as fee recipients, per network. A campaign
 # sets its own recipient in its manifest (submission_fee.recipient, outside
@@ -106,7 +106,7 @@ def _check_fee_at_block(base: str, campaign_id: str, block: int, paid: dict[str,
                          f"{entry['recipient']}). Nothing was committed; don't reuse this payment for this campaign.")
 
 
-def submit(zip_path: Path, campaign_id: str, *, api_url: str | None, network: str, netuid: int, wallet_name: str,
+def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, network: str, netuid: int, wallet_name: str,
            wallet_hotkey: str, yes: bool = False, dry_run: bool = False, max_fee_tao: str | None = None,
            payment_block: int | None = None, payment_tx: int | None = None,
            wait_s: float = 0) -> dict[str, Any]:
@@ -120,7 +120,7 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None, network: st
     from .commitment import encode, plaintext_fields
     from .upload import upload_message
 
-    base = _check_url(api_url or os.environ.get("RADIANT_API_URL", ""))
+    base = resolve_api_url(api_url)
     campaign = fetch_campaign(campaign_id, api_url=base)
     receipt = check_receipt(zip_path, campaign_id, campaign["manifest_hash"])  # before anything else
     say(f"receipt OK ({receipt['validated_at']})")

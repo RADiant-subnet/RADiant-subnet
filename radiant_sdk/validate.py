@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
 
-from . import SDK_VERSION
+from . import DEFAULT_API_URL, SDK_VERSION
 from . import reasons as R
 from .checks import StaticReport, check_weight_files, read_zip, run_static_checks
 from .harness import HARNESS_PYTHON, HARNESS_VENV, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
@@ -80,9 +80,15 @@ def manifest_hash(manifest: dict[str, Any]) -> str:
 
 def _check_url(url: str) -> str:
     p = urlparse(url)
-    if p.scheme == "https" or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1", "::1")):
+    if (p.scheme == "https" and p.netloc) or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1", "::1")):
         return url.rstrip("/")
     raise ValueError(f"RADIANT_API_URL must be https (http only for localhost): {url}")
+
+
+def resolve_api_url(api_url: str | None = None) -> str:
+    """Resolve the validator API base URL: explicit arg > RADIANT_API_URL env > DEFAULT_API_URL."""
+    raw = (api_url or "").strip() or os.environ.get("RADIANT_API_URL", "").strip() or DEFAULT_API_URL
+    return _check_url(raw)
 
 
 def _get_checked(url: str, *, timeout: float = 20, max_redirects: int = 5):
@@ -112,7 +118,7 @@ def fetch_campaign(campaign_id: str, *, api_url: str | None = None, manifest_fil
     if manifest_file is not None:
         body = json.loads(Path(manifest_file).read_text())
     else:
-        url = f"{_check_url(api_url or os.environ.get('RADIANT_API_URL', ''))}/v1/campaigns/{campaign_id}"
+        url = f"{resolve_api_url(api_url)}/v1/campaigns/{campaign_id}"
         r = _get_checked(url, timeout=20)
         r.raise_for_status()
         body = r.json()
