@@ -10,9 +10,13 @@ import argparse
 import hashlib
 import json
 import logging
+import os
+import select
+import signal
 import sys
 import time
 from pathlib import Path
+from typing import Protocol
 
 import config
 from data import round_volume
@@ -47,7 +51,59 @@ def _seed_block_and_hash(s: config.Settings) -> tuple[int, str]:
                 pass
 
 
-def run_once(s: config.Settings) -> list[dict]:
+class _StopCheck(Protocol):
+    def is_set(self) -> bool: ...
+
+
+class _SignalStopper:
+    """Lock-free, signal-safe shutdown flag backed by a non-blocking wakeup pipe."""
+
+    def __init__(self) -> None:
+        self._stopped = False
+        self._r_fd, self._w_fd = os.pipe()
+        os.set_blocking(self._r_fd, False)
+        os.set_blocking(self._w_fd, False)
+        self._prev_wakeup_fd = signal.set_wakeup_fd(self._w_fd, warn_on_full_buffer=False)
+
+    def is_set(self) -> bool:
+        return self._stopped
+
+    def request_stop(self, _signum: int = 0, _frame: object = None) -> None:
+        # Pure attribute write only — never acquires locks or logs inside a signal handler.
+        self._stopped = True
+
+    def wait(self, timeout_s: float) -> bool:
+        if self._stopped:
+            return True
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while not self._stopped:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                ready, _, _ = select.select([self._r_fd], [], [], remaining)
+            except InterruptedError:
+                continue
+            if ready:
+                try:
+                    os.read(self._r_fd, 4096)
+                except BlockingIOError:
+                    pass
+        return True
+
+    def close(self) -> None:
+        try:
+            signal.set_wakeup_fd(self._prev_wakeup_fd)
+        except Exception:
+            pass
+        for fd in (self._r_fd, self._w_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> list[dict]:
     if not s.datahive_api_base or not s.datahive_api_key:
         raise RuntimeError("DATAHIVE_API_BASE and DATAHIVE_API_KEY must be set for round-worker")
     if not s.audit_hmac_secret or not s.shuffle_secret:
@@ -100,10 +156,16 @@ def run_once(s: config.Settings) -> list[dict]:
             ).fetchall()
         ]
         for cid in open_campaigns:
+            if stop_event is not None and stop_event.is_set():
+                logger.info("shutdown requested; skipping remaining campaigns")
+                break
             allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
             if not allowed:
                 break
             seed_block, seed_hash = _seed_block_and_hash(s)
+            if stop_event is not None and stop_event.is_set():
+                logger.info("shutdown requested before triggering round for %s; exiting cleanly", cid)
+                break
             with conn.transaction():
                 created = trigger_round(
                     conn,
@@ -163,17 +225,28 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     s = config.settings()
-    while True:
-        try:
-            done = run_once(s)
-            if args.once:
-                print(json.dumps(done, indent=2))
-                return 0
-        except Exception:
-            logger.exception("round_worker cycle failed; retrying")
-            if args.once:
-                return 1
-        time.sleep(s.poll_interval_s)
+    stopper = _SignalStopper()
+    prev_term = signal.signal(signal.SIGTERM, stopper.request_stop)
+    prev_int = signal.signal(signal.SIGINT, stopper.request_stop)
+    try:
+        while not stopper.is_set():
+            try:
+                done = run_once(s, stop_event=stopper)
+                if args.once:
+                    print(json.dumps(done, indent=2))
+                    return 0
+            except Exception:
+                logger.exception("round_worker cycle failed; retrying")
+                if args.once:
+                    return 1
+            if stopper.wait(s.poll_interval_s):
+                break
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        stopper.close()
+    logger.info("round_worker exited cleanly after shutdown signal")
+    return 0
 
 
 if __name__ == "__main__":
