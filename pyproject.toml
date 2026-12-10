@@ -17,7 +17,7 @@ radiant-sdk = "radiant_sdk.cli:main"
 
 [project.optional-dependencies]
 # Chain access (watcher, round-worker, weights, auditor, and `radiant-sdk submit`).
-chain = ["bittensor==11.0.2"]
+chain = ["bittensor==11.0.2", "bittensor-cli==9.23.2"]
 # What `radiant-sdk validate` and `submit` need on a miner's machine.
 sdk = [
     "bittensor==11.0.2",
