@@ -1,0 +1,156 @@
+# Campaign Launch Guide
+
+This runbook covers the end-to-end procedure for validating, seeding, and launching a RADiant evaluation campaign (testnet or mainnet) against DataHive API v1 (`1.0.0-draft.3`) using the `balanced-v2` stratified draw policy.
+
+---
+
+## 1. Prerequisites & Pre-Launch Checklist
+
+Before opening any new campaign, verify these four layers in order:
+
+1. **Manifest pinned & validated** (`campaign/fixtures/<campaign-id>.json`)
+2. **DataHive API UAT & R0 probe green** from the validator's allowlisted static IPv4 (`scripts/datahive_uat.py`, `scripts/r0/datahive.py`)
+3. **Campaign Draw UAC (`balanced-v2`) green** on the target manifest + live unserved pool (`scripts/campaign_draw_uac.py`)
+4. **Host, DB, Caddy, and chain preflight green** (`scripts/preflight.py`, burn UID/hotkey, fee recipient, rate pacing)
+
+---
+
+## 2. Manifest Design & Pinning
+
+Create or review the campaign manifest (see [`campaign/fixtures/testnet-cxr-01.json`](../campaign/fixtures/testnet-cxr-01.json)):
+
+- **`labels`**: Exact lowercase condition names matching DataHive's agreed taxonomy (e.g. `["tuberculosis", "silicosis", "pneumonia", "fibrosis"]`). Matching is exact after `.strip().lower()`.
+- **`data_pool`**:
+  - `source: "datahive"`, `api_version: "v1"`
+  - `countries`: `[]` for any country, or ISO 3166-1 alpha-2 codes (e.g. `["ZA"]`).
+  - `positive_certainty`: Default `["definite", "probable"]` — both count as positive (`1.0`) for pre-screening, while `possible` and `normal` / `no finding` count as negative (`0.0`).
+- **`rounds`**:
+  - `round_sample_size`: Studies per round (default `100`).
+  - `min_positives_per_label` / `min_negatives_per_label`: Hard per-label eligibility floors (default `15` / `20`). Any label falling short after download/decode is skipped for that round; if all labels skip, the round voids and reports served images `unused`.
+  - `round_size` / `round_max_size` / `round_max_wait_s`: Challenger batch trigger thresholds (default `10` / `15` / `129600`s = 36 h).
+- **`scoring_rule` & `emission_rule`**: Pinned inside `manifest_hash` (`sha256` of canonical JSON); `title`, `submission_fee`, and `visibility` sit outside the hash so fees and visibility can be managed operationally.
+
+---
+
+## 3. DataHive API UAT & R0 Probe
+
+Run these from the validator host whose static IPv4 is allowlisted by DataHive:
+
+```bash
+export DATAHIVE_API_BASE="https://<datahive-host>/api"
+# Leave DATAHIVE_API_KEY unset on an interactive TTY to be prompted securely
+uv run python -m scripts.datahive_uat --verbose --out /tmp/datahive-uat.md
+```
+
+- On **staging**: run the full UAT (serves 1 synthetic image, downloads + checks SHA-256 & 16-bit grayscale PNG, tests `/feedback`, then runs `POST /reset`).
+- On **production**: pass `--read-only` so zero clinical images are consumed during reachability verification.
+- Run the R0 timing & rate-limit probe on staging (`--serve 10 --reset-after`) to confirm projected 100-study fetch time fits within budget and `daily_limit` covers `MAX_ROUNDS_PER_24H * round_sample_size`:
+
+```bash
+uv run python -m scripts.r0 datahive \
+  --base "$DATAHIVE_API_BASE" \
+  --serve 10 \
+  --round-size 100 \
+  --rounds-per-day 1 \
+  --reset-after
+```
+
+---
+
+## 4. Campaign Pre-Launch Draw UAC (`balanced-v2`)
+
+RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) stratifies every round across three study subpopulations so miners cannot game co-occurrence correlations or over-predict prevalence:
+
+| Subpopulation | Default Policy Parameter | Meaning (100-study round, `min_positives=15`) |
+| --- | --- | --- |
+| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share = 0.15` | Soft reserve of ~15 all-zero studies, prioritizing explicitly finding-free `normal` scans (zero active or `possible` pathology). |
+| **(ii) Single-condition X-rays** | `single_label_share = 0.50` | Isolated single-label floor of `floor(0.50 * 15) = 7` studies per condition (`cardinality == 1`). |
+| **(iii) Multi-condition co-occurring X-rays** | `multi_label_share = 0.20` | Bounded uniform co-occurrence slice of `floor(0.20 * 15) = 3` studies per condition (`cardinality >= 2`). |
+
+### Running the Draw UAC
+
+`scripts/campaign_draw_uac.py` is **100% read-only** — it fetches `GET /files` (paginated at `page_size=1000`), never calls `/files/{filename}/url`, serves **0 images**, and uses **0 daily quota**:
+
+```bash
+export DATAHIVE_API_BASE="https://<datahive-host>/api"
+# Prompts securely for DATAHIVE_API_KEY if unset on a TTY
+uv run python -m scripts.campaign_draw_uac \
+  --manifest campaign/fixtures/testnet-cxr-01.json \
+  --simulate-rounds 3 \
+  --out /tmp/testnet-cxr-01-draw-uac.md \
+  --json-out /tmp/testnet-cxr-01-draw-uac.json
+```
+
+Useful flags:
+- `--date YYYY-MM-DD`: Scope the check to a single UTC day's listing batch.
+- `--save-listing-json /tmp/listing.json` / `--listing-json /tmp/listing.json`: Save a listing snapshot and rerun offline without hitting the API again.
+- `--simulate-rounds N`: Number of consecutive **disjoint** rounds to simulate without replacement (default `3`, verifying a full day's headroom at 300 images/day).
+- `--require-multi-label`: Upgrade multi-label scarcity in `C4`/`C6` from `WARN` to `FAIL` when co-occurring studies are a hard launch requirement for the campaign.
+
+### Reading the 7 UAC Gates (`C1`–`C7`)
+
+| Gate | What It Checks | Action on `FAIL` / `WARN` |
+| --- | --- | --- |
+| **C1** | Manifest validates via `normalise_pins()` and prints canonical `manifest_hash` + warnings. | Fix manifest schema or review warnings before seeding. |
+| **C2** | Usable unserved studies (after country filter & `sha256` dedup) `>= round_sample_size`. | Wait for DataHive pool ingestion or widen `data_pool.countries`. |
+| **C3** | Pool has `>= min_positives_per_label` and `>= min_negatives_per_label` for every manifest label. | Lower `min_positives_per_label` or confirm DataHive condition volume/naming. |
+| **C4** | Pool has enough explicitly `normal`, isolated single-condition, and multi-condition studies for `balanced-v2` targets. | `FAIL` if normals or isolated singles are short; `WARN` (or `FAIL` with `--require-multi-label`) if multi-label co-occurrences are scarce. |
+| **C5** | Order-invariance & determinism: reversed listing yields bit-for-bit identical Round 1 selection and `listing_sha256`. | Must always be `PASS`; investigate any regression in `data/draw.py`. |
+| **C6** | Round 1 `balanced-v2` draw hits 100% `eligible_labels` (0 `skipped_labels`), meets all hard quotas, and achieves normal / single / multi targets where pool supply allows. | Inspect Round 1 per-label table and adjust `round_sample_size` or quotas if tight. |
+| **C7** | All `--simulate-rounds N` consecutive non-overlapping rounds achieve 0 `skipped_labels`. | Confirms the pool won't deplete a rare condition after round 1; coordinate daily replenishment with DataHive if short. |
+
+Archive the generated Markdown & JSON reports as part of the campaign's launch sign-off record.
+
+---
+
+## 5. Infrastructure & Safety Preflight
+
+Before seeding or opening a campaign on a live validator host, verify host and chain invariants:
+
+```bash
+uv run --extra validator python -m scripts.preflight \
+  --cvm-id "$HIPPIUS_VM_ID" \
+  --require-tmpfs-scratch \
+  --check-db \
+  --api-url https://<your-api-domain>
+```
+
+Confirm environment settings before starting `radiant-round-worker.service` and `radiant-weights.service`:
+
+- **Production DataHive pacing:** Set `DATAHIVE_MAX_RPM=55` in `/etc/radiant/round-worker.env` when targeting production's `60 req/min` limit (`0` on staging's `600 req/min` limit).
+- **Egress IP audit:** Set `RADIANT_VALIDATOR_EGRESS_IP` to the allowlisted static IPv4 so `radiant-usage-audit.timer` reconciles DataHive `/usage` events accurately.
+- **Mainnet (`finney`) safety pins:**
+  - `RADIANT_BURN_UID` set to the actual owner validator UID (never placeholder `0`) and `RADIANT_BURN_HOTKEY` pinned in `/etc/radiant/weights.env`.
+  - `RADIANT_FEE_RECIPIENT` set to the owner coldkey and mirrored in `TRUSTED_FEE_RECIPIENTS["finney"]` in `radiant_sdk/submit.py` before releasing the SDK.
+  - Confirm Neon PITR + scheduled off-Neon `pg_dump` backups and a recent restore drill (see [`ops/README.md`](../ops/README.md)).
+
+---
+
+## 6. Seeding, Baseline Verification & Go-Live
+
+1. **Seed the campaign** (using `/etc/radiant/admin.env` with `neondb_owner` on the direct Neon host):
+
+   ```bash
+   uv run --extra validator python -m campaign.seed \
+     campaign/fixtures/testnet-cxr-01.json \
+     --status open
+   ```
+
+   *(To seed privately for a dry-run before miners submit, omit `--status open` or pause immediately via `python -m campaign.set_status <campaign-id> paused`.)*
+
+2. **Verify API & manifest hash:**
+   - Check `GET /v1/campaigns/<campaign-id>` matches the `manifest_hash` printed by `scripts/campaign_draw_uac.py`.
+3. **Seed leader (optional):**
+   - Submit the reference baseline miner from a fee-exempt hotkey (`RADIANT_FEE_EXEMPT_HOTKEYS`), verify it qualifies (`queued`), and confirm its baseline quality on a live round.
+4. **Post-first-round audit:**
+   - Confirm `POST /feedback` succeeded (`round_data_draws.feedback_sent_at IS NOT NULL`) and the ephemeral Modal Volume v2 was deleted (`volume_state = 'deleted'`).
+   - Run `uv run --extra validator python -m data.usage_audit --hours 24` and verify exit code `0` (0 breach findings).
+   - Run `uv run python -m scripts.auditor --api-url https://<your-api-domain> --network <test|finney> --netuid <id> --once --dry-run` to confirm bit-for-bit score and weight recomputation from public evidence.
+
+---
+
+## 7. Operational Lifecycle Controls
+
+- **Pause / reopen / close a campaign:** `uv run --extra validator python -m campaign.set_status <campaign-id> <open|paused|closed>`
+- **Adjust submission fee (effective at a future block):** `uv run --extra validator python -m campaign.set_fee <campaign-id> --amount-tao <tao> --effective-block <block>`
+- **Disqualify or requeue a submission:** See `python -m worker.admin --help`.
