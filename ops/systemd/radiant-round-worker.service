@@ -17,6 +17,8 @@ Environment=HOME=/tmp
 # if you require RAM-only staging so decoded evaluation images never touch disk.
 Environment=RADIANT_WORKER_SCRATCH=/var/lib/radiant/round-scratch
 ExecStart=/opt/radiant/.venv/bin/python -m worker.round_job
+# Notify on every failed stop (including crash loops under Restart=on-failure on systemd 252).
+ExecStopPost=-+/opt/radiant/.venv/bin/python -m ops.alerts --env-file /etc/radiant/alerts.env --systemd-unit %n --on-failure-only
 Restart=on-failure
 RestartSec=10
 KillMode=control-group

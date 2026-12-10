@@ -16,6 +16,8 @@ Environment=HOME=/tmp
 Environment=RADIANT_WORKER_SCRATCH=/var/lib/radiant/scratch
 Environment=HF_HOME=/var/lib/radiant/scratch/hf-cache
 ExecStart=/opt/radiant/.venv/bin/python -m worker
+# Notify on every failed stop (including crash loops under Restart=on-failure on systemd 252).
+ExecStopPost=-+/opt/radiant/.venv/bin/python -m ops.alerts --env-file /etc/radiant/alerts.env --systemd-unit %n --on-failure-only
 Restart=on-failure
 RestartSec=5
 # Reap the entire cgroup on stop/restart so g7 Modal image build subprocesses cannot linger.

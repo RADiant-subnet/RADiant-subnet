@@ -16,6 +16,8 @@ Environment=HOME=/tmp
 Environment=RADIANT_API_HOST=127.0.0.1
 Environment=RADIANT_API_PORT=8000
 ExecStart=/opt/radiant/.venv/bin/python -m api
+# Notify on every failed stop (including crash loops under Restart=on-failure on systemd 252).
+ExecStopPost=-+/opt/radiant/.venv/bin/python -m ops.alerts --env-file /etc/radiant/alerts.env --systemd-unit %n --on-failure-only
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

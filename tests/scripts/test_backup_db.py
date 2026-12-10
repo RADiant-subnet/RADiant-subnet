@@ -129,9 +129,53 @@ def test_restore_drill_detects_sha256_mismatch(tmp_path: Path):
         local_file=dump,
     )
     assert res.ok is False
+    assert res.sha256_verified is False
     assert "SHA-256 mismatch" in (res.error or "")
     md = backup_db.render_restore_drill_markdown(res)
     assert "**FAILED**" in md
+
+
+def test_find_latest_backup_key_skips_incomplete_and_unverified_local_fails(tmp_path: Path):
+    s = _test_settings()
+    fake_s3 = _FakeS3Client()
+    prefix = backup_db.backup_prefix_for(s)
+
+    complete_key = f"{prefix}/2026-12-09/radiant-test-20261209T033000Z.dump"
+    incomplete_key = f"{prefix}/2026-12-10/radiant-test-20261210T033000Z.dump"
+    empty_meta_key = f"{prefix}/2026-12-10/radiant-test-20261210T043000Z.dump"
+    fake_s3.put_object(Bucket=s.s3_bucket, Key=complete_key, Body=b"ok")
+    fake_s3.put_object(
+        Bucket=s.s3_bucket,
+        Key=f"{complete_key}.meta.json",
+        Body=json.dumps({"sha256": "sha256:" + "a" * 64}).encode("utf-8"),
+    )
+    fake_s3.put_object(Bucket=s.s3_bucket, Key=incomplete_key, Body=b"orphan")
+    fake_s3.put_object(Bucket=s.s3_bucket, Key=empty_meta_key, Body=b"empty-sha")
+    fake_s3.put_object(Bucket=s.s3_bucket, Key=f"{empty_meta_key}.meta.json", Body=b'{"sha256": ""}')
+
+    assert backup_db.find_latest_backup_key(fake_s3, bucket=s.s3_bucket, prefix=prefix) == complete_key
+
+    # Explicit S3 sidecar with empty sha256 fails cleanly as unverified.
+    res_empty = backup_db.perform_restore_drill(
+        admin_database_url="postgresql://neondb_owner:pw@127.0.0.1:5432/neondb",
+        s=s,
+        s3_key=empty_meta_key,
+        s3_client=fake_s3,
+    )
+    assert res_empty.ok is False
+    assert res_empty.sha256_verified is False
+    assert "missing a non-empty sha256" in (res_empty.error or "")
+
+    # Local dump without .meta.json sidecar never reports sha256_verified=True or PASSED.
+    unverified_dump = tmp_path / "no-sidecar.dump"
+    unverified_dump.write_bytes(b"raw")
+    res_local = backup_db.perform_restore_drill(
+        admin_database_url="postgresql://neondb_owner:pw@127.0.0.1:5432/neondb",
+        s=s,
+        local_file=unverified_dump,
+    )
+    assert res_local.ok is False
+    assert res_local.sha256_verified is False
 
 
 def test_backup_and_restore_drill_e2e_postgres(db_url: str, tmp_path: Path):

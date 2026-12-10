@@ -215,17 +215,29 @@ def prune_old_backups(
 
 
 def find_latest_backup_key(cli: Any, *, bucket: str, prefix: str) -> str:
-    """Return the lexicographically newest ``.dump`` key under ``prefix``."""
+    """Return the lexicographically newest complete ``.dump`` key with a valid ``.meta.json`` sidecar."""
     dumps: list[str] = []
+    metas: set[str] = set()
     paginator = cli.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix.rstrip("/") + "/"):
         for obj in page.get("Contents") or []:
             key = str(obj["Key"])
             if key.endswith(".dump"):
                 dumps.append(key)
-    if not dumps:
-        raise FileNotFoundError(f"no .dump backups found in s3://{bucket}/{prefix}")
-    return sorted(dumps)[-1]
+            elif key.endswith(".dump.meta.json"):
+                metas.add(key)
+    for key in sorted(dumps, reverse=True):
+        meta_key = f"{key}.meta.json"
+        if meta_key not in metas:
+            continue
+        try:
+            meta_bytes = cli.get_object(Bucket=bucket, Key=meta_key)["Body"].read()
+            meta = json.loads(meta_bytes.decode("utf-8"))
+            if isinstance(meta, dict) and str(meta.get("sha256", "")).strip():
+                return key
+        except Exception:
+            continue
+    raise FileNotFoundError(f"no complete .dump backups with valid .meta.json found in s3://{bucket}/{prefix}")
 
 
 def perform_backup(
@@ -357,7 +369,7 @@ def perform_restore_drill(
             source_label = str(local_file)
             meta_path = Path(f"{local_file}.meta.json")
             if meta_path.is_file():
-                expected_sha = str(json.loads(meta_path.read_text(encoding="utf-8")).get("sha256", "") or "") or None
+                expected_sha = str(json.loads(meta_path.read_text(encoding="utf-8")).get("sha256", "") or "").strip() or None
         else:
             cli = s3_client or s3_mod.client(s, timeout_s=120)
             prefix = backup_prefix_for(s, custom_prefix=custom_prefix)
@@ -368,14 +380,19 @@ def perform_restore_drill(
             dump_path.write_bytes(dump_bytes)
             try:
                 meta_bytes = cli.get_object(Bucket=s.s3_bucket, Key=f"{key}.meta.json")["Body"].read()
-                expected_sha = str(json.loads(meta_bytes.decode("utf-8")).get("sha256", "") or "") or None
+                expected_sha = str(json.loads(meta_bytes.decode("utf-8")).get("sha256", "") or "").strip() or None
             except Exception as exc:
                 raise RuntimeError(f"missing or unreadable backup metadata sidecar {key}.meta.json: {exc}") from exc
+            if not expected_sha:
+                raise RuntimeError(f"backup metadata sidecar {key}.meta.json is missing a non-empty sha256 digest")
 
         actual_sha = sha256_file(dump_path)
-        if expected_sha is not None and actual_sha != expected_sha:
-            raise RuntimeError(f"backup SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
-        sha_ok = expected_sha is None or actual_sha == expected_sha
+        if expected_sha is not None:
+            if actual_sha != expected_sha:
+                raise RuntimeError(f"backup SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+            sha_ok = True
+        else:
+            sha_ok = False
 
         with connection.connect(admin_database_url, autocommit=True) as conn:
             conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(temp_dbname)))
@@ -410,6 +427,8 @@ def perform_restore_drill(
                 drop_err = f"failed to drop temporary DB {temp_dbname}: {exc}"
                 error_msg = f"{error_msg}; {drop_err}" if error_msg else drop_err
 
+    if error_msg is None and not sha_ok:
+        error_msg = "checksum unverified: no .meta.json sidecar with expected sha256"
     ok = error_msg is None and sha_ok and view_ok and migrations_count > 0 and (db_dropped or not db_created)
     return RestoreDrillResult(
         ok=ok,

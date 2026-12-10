@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import argparse
 import os
-import shlex
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -38,6 +38,8 @@ from typing import Mapping
 
 from db.connection import is_pooled_url
 from scripts.check_neon import NeonClient, with_credentials
+
+_SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
 
 # Forbidden keys per service env file — enforced at render time as a hard invariant.
 FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
@@ -87,16 +89,33 @@ FORBIDDEN_KEYS: dict[str, frozenset[str]] = {
 
 
 def _get(env: Mapping[str, str], key: str, default: str = "") -> str:
-    val = env.get(key, "")
-    return val.strip() if val is not None else default
+    val = env.get(key)
+    if val is None:
+        return default
+    stripped = val.strip()
+    return stripped if stripped else default
 
 
 def _quote_env_value(val: str) -> str:
     if val == "":
         return ""
-    if any(ch in val for ch in (" ", "\t", "&", "$", "'", '"', "#", ";", "?", "*", "(", ")", "|", "<", ">")):
-        return shlex.quote(val)
-    return val
+    if "\n" in val or "\r" in val or "\x00" in val:
+        raise ValueError("environment values must be single-line strings without NUL or newline characters")
+    if _SAFE_UNQUOTED_RE.match(val):
+        return val
+    # When no backslash or single quote is present, single-quoting is parsed identically
+    # by both Bash `source` and systemd `EnvironmentFile=` (e.g. Neon URLs containing `&`).
+    if "\\" not in val and "'" not in val:
+        return f"'{val}'"
+    # Double-quoted escapes (`\\`, `\"`, `\$`, `` \` ``) preserve backslashes, backticks,
+    # single quotes, and shell metacharacters identically in both Bash and systemd.
+    escaped = (
+        val.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
 
 
 def render_env_file(header: str, entries: list[tuple[str, str]]) -> str:

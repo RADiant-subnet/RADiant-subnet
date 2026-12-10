@@ -17,7 +17,7 @@ fi
 
 API_URL=""
 CVM_ID=""
-REPORT_DIR="/tmp/r8-2-reports"
+REPORT_DIR=""
 SKIP_TMPFS=0
 TEST_ALERT=0
 ALLOW_DEFAULT_BURN_UID=0
@@ -34,8 +34,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-mkdir -p "$REPORT_DIR"
+if [[ -z "$REPORT_DIR" ]]; then
+  REPORT_DIR="$(mktemp -d /tmp/r8-2-reports.XXXXXX)"
+else
+  mkdir -p "$REPORT_DIR"
+fi
+if [[ ! -d "$REPORT_DIR" || -L "$REPORT_DIR" ]]; then
+  echo "error: ${REPORT_DIR} must be a plain directory (not a symlink)" >&2
+  exit 1
+fi
+if [[ "$(stat -c %u "$REPORT_DIR")" != "0" ]]; then
+  echo "error: ${REPORT_DIR} must be owned by root" >&2
+  exit 1
+fi
 chmod 0700 "$REPORT_DIR"
+for report_file in preflight.txt backup.json restore-drill.md; do
+  if [[ -L "${REPORT_DIR}/${report_file}" ]]; then
+    echo "error: refusing to follow symlink ${REPORT_DIR}/${report_file}" >&2
+    exit 1
+  fi
+done
 
 if [[ -z "$API_URL" && -f "${ETC_DIR}/caddy.env" ]]; then
   SITE="$(grep -E '^RADIANT_API_SITE=' "${ETC_DIR}/caddy.env" | head -n1 | cut -d= -f2- | tr -d "'\"")"
@@ -61,7 +79,7 @@ fi
 
 (
   set -a
-  source "${ETC_DIR}/admin.env"
+  source "${ETC_DIR}/api.env"
   source "${ETC_DIR}/round-worker.env"
   source "${ETC_DIR}/weights.env"
   # Re-apply admin.env RADIANT_DATABASE_URL for direct DB inspection

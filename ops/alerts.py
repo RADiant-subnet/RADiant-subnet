@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -27,10 +28,39 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 VALID_SEVERITIES = ("info", "warning", "critical")
 VALID_FORMATS = ("auto", "discord", "slack", "json")
+_ALERT_ENV_KEYS = frozenset({
+    "RADIANT_ALERT_WEBHOOK_URL",
+    "RADIANT_ALERT_WEBHOOK_FORMAT",
+    "RADIANT_NETWORK",
+    "RADIANT_NETUID",
+})
+
+
+def load_alert_env_file(path: Path) -> dict[str, str]:
+    """Read only alert-related keys from a systemd EnvironmentFile (e.g. /etc/radiant/alerts.env)."""
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k not in _ALERT_ENV_KEYS:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+            v = v[1:-1]
+        elif len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = re.sub(r'\\([\\"$`])', r"\1", v[1:-1])
+        out[k] = v
+    return out
 
 
 @dataclass(frozen=True)
@@ -181,9 +211,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--source", default="operator", help="Component or service name")
     p.add_argument("--title", default="", help="Short alert headline")
     p.add_argument("--detail", default="", help="Sanitized alert details (no secrets)")
-    p.add_argument("--systemd-unit", default="", help="Shortcut for systemd OnFailure=radiant-alert@%%n.service")
+    p.add_argument("--systemd-unit", default="", help="Shortcut for systemd OnFailure / ExecStopPost notifications")
+    p.add_argument(
+        "--on-failure-only",
+        action="store_true",
+        help="For ExecStopPost=: skip notification when SERVICE_RESULT=success (clean stop)",
+    )
+    p.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Optional EnvironmentFile (e.g. /etc/radiant/alerts.env) providing webhook URL/format",
+    )
     p.add_argument("--test", action="store_true", help="Send an info test alert and fail nonzero if delivery fails")
     args = p.parse_args(argv)
+
+    merged_env: dict[str, str] = dict(os.environ)
+    if args.env_file is not None:
+        merged_env.update(load_alert_env_file(args.env_file))
 
     if args.test:
         res = send_alert(
@@ -191,17 +236,28 @@ def main(argv: list[str] | None = None) -> int:
             source="ops.alerts",
             title="RADiant webhook alert test",
             detail="Test notification from validator host.",
+            env=merged_env,
         )
         print(f"ops.alerts: {res.detail}", file=sys.stdout if res.sent else sys.stderr)
         return 0 if res.sent else 1
 
     if args.systemd_unit:
+        service_result = merged_env.get("SERVICE_RESULT", "").strip().lower()
+        if args.on_failure_only and service_result == "success":
+            return 0
         unit = args.systemd_unit.strip()
+        exit_code = merged_env.get("EXIT_CODE", "").strip()
+        exit_status = merged_env.get("EXIT_STATUS", "").strip()
+        meta_parts = [f"result={service_result}" if service_result else ""]
+        if exit_code or exit_status:
+            meta_parts.append(f"exit={exit_code}:{exit_status}")
+        meta_note = f" ({', '.join(p for p in meta_parts if p)})" if any(meta_parts) else ""
         res = send_alert(
             severity="critical",
             source="systemd",
-            title=f"Unit failed: {unit}",
-            detail=f"systemd triggered OnFailure for {unit}. Inspect with: sudo journalctl -u {unit} -n 100 --no-pager",
+            title=f"Unit failed: {unit}{meta_note}",
+            detail=f"systemd failure hook triggered for {unit}{meta_note}. Inspect with: sudo journalctl -u {unit} -n 100 --no-pager",
+            env=merged_env,
         )
         print(f"ops.alerts: {res.detail}", file=sys.stdout if res.sent else sys.stderr)
         return 0
@@ -210,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --title is required (or pass --test / --systemd-unit)", file=sys.stderr)
         return 2
 
-    res = send_alert(severity=args.severity, source=args.source, title=args.title, detail=args.detail)
+    res = send_alert(severity=args.severity, source=args.source, title=args.title, detail=args.detail, env=merged_env)
     print(f"ops.alerts: {res.detail}", file=sys.stdout if res.sent else sys.stderr)
     return 0 if res.sent or "not configured" in res.detail else 1
 

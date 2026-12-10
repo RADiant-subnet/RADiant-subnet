@@ -100,6 +100,41 @@ def test_bootstrap_systemd_env_isolation_and_bash_parseability(tmp_path: Path):
         assert proc.returncode == 0, f"{path.name} failed bash source: {proc.stderr}"
 
 
+def test_bootstrap_get_defaults_and_exact_roundtrip_escaping(tmp_path: Path):
+    # _get returns the declared default when the variable is absent or blank.
+    assert bootstrap_systemd_env._get({}, "NEON_BRANCH", "r8-staging") == "r8-staging"
+    assert bootstrap_systemd_env._get({"NEON_BRANCH": "   "}, "NEON_BRANCH", "r8-staging") == "r8-staging"
+    assert bootstrap_systemd_env._get({"NEON_BRANCH": "prod"}, "NEON_BRANCH", "r8-staging") == "prod"
+
+    # Tricky credentials with backslashes, backticks, quotes, $, and & round-trip
+    # identically through both Bash `source` and systemd EnvironmentFile= parsing.
+    from ops.alerts import load_alert_env_file
+
+    tricky_values = {
+        "RADIANT_ALERT_WEBHOOK_URL": 'https://hooks.example.invalid/a\\b`id`$\'q\'"d"\\"e\\$&x=1',
+        "RADIANT_NETWORK": r"abc\def",
+        "RADIANT_NETUID": "a`uname`b",
+        "RADIANT_ALERT_WEBHOOK_FORMAT": "auto&strict",
+    }
+    env_path = tmp_path / "tricky.env"
+    env_path.write_text(
+        bootstrap_systemd_env.render_env_file("# test", list(tricky_values.items())),
+        encoding="utf-8",
+    )
+
+    # 1) Verify exact values via Bash `source`
+    for key, expected in tricky_values.items():
+        out = subprocess.check_output(
+            ["bash", "-c", f"set -euo pipefail; set -a; source {env_path}; printf '%s' \"${{{key}}}\""],
+            text=True,
+        )
+        assert out == expected, f"Bash round-trip mismatch for {key}: got {out!r}, expected {expected!r}"
+
+    # 2) Verify exact values via systemd EnvironmentFile= unescaping rules
+    parsed_systemd = load_alert_env_file(env_path)
+    assert parsed_systemd == tricky_values
+
+
 def test_preflight_r8_2_datahive_and_systemd_checks():
     bad = preflight.check_datahive_config({
         "RADIANT_NETWORK": "finney",

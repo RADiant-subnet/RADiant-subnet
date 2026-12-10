@@ -99,11 +99,38 @@ def test_send_alert_noop_scheme_guard_and_retry():
     assert "content" in seen[0]
 
 
-def test_alerts_cli_paths(monkeypatch):
+def test_alerts_cli_paths(monkeypatch, tmp_path):
     monkeypatch.delenv("RADIANT_ALERT_WEBHOOK_URL", raising=False)
     assert alerts.main(["--test"]) == 1
     assert alerts.main(["--systemd-unit", "radiant-api.service"]) == 0
     assert alerts.main([]) == 2
+
+    # ExecStopPost= --on-failure-only skips clean stops (SERVICE_RESULT=success)
+    # and fires via --env-file on crashes (SERVICE_RESULT=exit-code).
+    env_file = tmp_path / "alerts.env"
+    env_file.write_text(
+        "RADIANT_NETWORK=test\nRADIANT_NETUID=292\n"
+        "RADIANT_ALERT_WEBHOOK_URL='https://hooks.slack.com/services/T/B/X'\n",
+        encoding="utf-8",
+    )
+    sent: list[dict] = []
+
+    def fake_send(**kw):
+        sent.append(kw)
+        return alerts.AlertResult(sent=True, status_code=200, detail="ok")
+
+    monkeypatch.setattr(alerts, "send_alert", fake_send)
+    monkeypatch.setenv("SERVICE_RESULT", "success")
+    assert alerts.main(["--env-file", str(env_file), "--systemd-unit", "radiant-api.service", "--on-failure-only"]) == 0
+    assert sent == []
+
+    monkeypatch.setenv("SERVICE_RESULT", "exit-code")
+    monkeypatch.setenv("EXIT_CODE", "exited")
+    monkeypatch.setenv("EXIT_STATUS", "1")
+    assert alerts.main(["--env-file", str(env_file), "--systemd-unit", "radiant-api.service", "--on-failure-only"]) == 0
+    assert len(sent) == 1
+    assert "exit-code" in sent[0]["title"]
+    assert sent[0]["env"]["RADIANT_ALERT_WEBHOOK_URL"] == "https://hooks.slack.com/services/T/B/X"
 
 
 def test_usage_audit_main_fires_critical_alert_on_breach(monkeypatch):
