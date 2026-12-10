@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from data import standin
+from data import round_volume, standin
 from db import migrate as db_migrate
 from db.connection import connect
 from scripts import r8_1_gate
@@ -159,6 +159,27 @@ def test_r8_1_render_markdown_includes_baseline_table():
     assert "**PASSED**" in md
     assert "Stage 3 Reference Miner Baseline on Staging" in md
     assert "| `tuberculosis` |" in md
+
+
+def test_r8_1_dry_eval_fn_returns_valid_sandbox_outcome(tmp_path: Path):
+    backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols")
+    vol_name = "radiant-test-vol"
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    tok_a = src_dir / "tok_a.npy"
+    tok_b = src_dir / "tok_b.npy"
+    tok_a.write_bytes(b"a")
+    tok_b.write_bytes(b"b")
+    backend.upload_files(vol_name, {"tok_a.npy": tok_a, "tok_b.npy": tok_b})
+
+    eval_fn = r8_1_gate._make_dry_eval_fn(backend)
+    outcome = eval_fn(volume_name=vol_name, gpu="L4", manifest={"labels": list(LABELS)})
+    assert outcome.status == "scored"
+    assert outcome.gpu_requested == "L4"
+    assert outcome.gpu_observed == "L4"
+    assert outcome.failed_items == 0
+    assert set(outcome.predictions.keys()) == {"tok_a", "tok_b"}
+    assert set(outcome.predictions["tok_a"].keys()) == set(LABELS)
 
 
 def test_r8_1_gate_full_e2e_against_standin_and_postgres(db_url: str, tmp_path: Path):

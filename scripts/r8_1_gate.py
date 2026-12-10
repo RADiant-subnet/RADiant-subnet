@@ -140,15 +140,18 @@ def _make_dry_eval_fn(backend: round_volume.VolumeBackend) -> EvalEntryFn:
                 lbl: round(0.15 + 0.70 * (h[idx % len(h)] / 255.0), 3)
                 for idx, lbl in enumerate(labels)
             }
+        gpu = str(kw.get("gpu", "T4"))
         return SandboxEvalOutcome(
             status="scored",
             reason_code=None,
-            gpu_observed=str(kw.get("gpu", "T4")),
+            gpu_requested=gpu,
+            gpu_observed=gpu,
             host_load_s=0.1,
             host_eval_s=0.2,
             sandbox_wall_s=0.3,
             cost_usd=0.0001,
             predictions=preds,
+            failed_items=0,
         )
 
     return _eval
