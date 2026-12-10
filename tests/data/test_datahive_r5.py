@@ -254,7 +254,13 @@ class _FakeDB:
             did = params[-1]
             self.draws[did]["volume_state"] = "failed"
             if "feedback_invalid_json" in q:
-                if len(params) == 3:
+                if len(params) == 5:
+                    self.draws[did]["eligible_labels"] = []
+                    self.draws[did]["skipped_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                    if params[1]:
+                        self.draws[did]["feedback_status"] = "unused"
+                        self.draws[did]["feedback_invalid_json"] = params[3].obj if hasattr(params[3], "obj") else params[3]
+                elif len(params) == 3:
                     self.draws[did]["eligible_labels"] = []
                     self.draws[did]["skipped_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
                     self.draws[did]["feedback_status"] = "unused"
