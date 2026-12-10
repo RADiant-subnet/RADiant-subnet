@@ -1180,7 +1180,7 @@ def test_download_image_retries_presigned_5xx_and_request_exception(monkeypatch)
     monkeypatch.setattr("data.datahive_client.time.sleep", lambda _s: None)
     with standin.running_standin(store) as base_url:
         client = DataHiveClient(base_url, "k", mode="spec", max_retries=3)
-        real_get = req_lib.get
+        real_get = client._blob_session.get
         calls = {"n": 0, "urls": []}
 
         class _FakeResp:
@@ -1198,7 +1198,7 @@ def test_download_image_retries_presigned_5xx_and_request_exception(monkeypatch)
                 raise req_lib.ConnectionError("reset by peer")
             return real_get(url, **kw)
 
-        monkeypatch.setattr(req_lib, "get", flaky_get)
+        monkeypatch.setattr(client._blob_session, "get", flaky_get)
         dl = client.download_image(recs[0].filename)
         assert dl.data == recs[0].png_bytes
         assert dl.attempts == 3
@@ -1376,7 +1376,7 @@ def test_datahive_client_enforces_https_on_base_and_presigned_hops(monkeypatch):
         "get_file_url",
         lambda _fname: {"url": "https://storage.datahive.example/img.png", "sha256": None},
     )
-    monkeypatch.setattr(req_lib, "get", lambda _url, **_kw: _RedirectResp())
+    monkeypatch.setattr(client._blob_session, "get", lambda _url, **_kw: _RedirectResp())
     with pytest.raises(ValueError, match="https://"):
         client.download_image("img.png")
 
