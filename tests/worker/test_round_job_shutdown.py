@@ -102,3 +102,29 @@ def test_round_job_main_exits_cleanly_on_sigterm_during_sleep(monkeypatch):
 
     monkeypatch.setattr(round_job, "run_once", _fake_run_once)
     assert round_job.main([]) == 0
+
+
+def test_signal_stopper_wakes_immediately_on_real_signal():
+    import os
+    import signal
+    import time
+
+    stopper = round_job._SignalStopper()
+    prev = signal.signal(signal.SIGUSR1, stopper.request_stop)
+    t0 = time.monotonic()
+
+    def _send():
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGUSR1)
+
+    sender = threading.Thread(target=_send, daemon=True)
+    sender.start()
+    try:
+        assert stopper.wait(5.0) is True
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5
+        assert stopper.is_set() is True
+    finally:
+        sender.join(timeout=1.0)
+        signal.signal(signal.SIGUSR1, prev)
+        stopper.close()
