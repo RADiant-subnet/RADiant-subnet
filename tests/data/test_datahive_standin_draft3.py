@@ -15,12 +15,22 @@ def test_standin_draft3_contract_parity_and_usage_audit():
     store = standin.StandInStore(recs, api_key="k", allowed_conditions=standin.AGREED_CONDITIONS)
 
     with standin.running_standin(store) as base_url:
-        req_id = "12345678-1234-5678-1234-567812345678"
+        req_id = "12345678-ABCD-5678-ABCD-567812345678"
         r = req_lib.get(f"{base_url}/files", headers={"x-api-key": "k", "X-Request-Id": req_id})
         assert r.status_code == 200
+        # Preserves exact supplied UUID representation (including uppercase hex)
         assert r.headers["X-Request-Id"] == req_id
         assert r.headers["Cache-Control"] == "no-store"
         assert r.json()["files"][0]["acquisition_date"] == "2026-11-20"
+
+        # FastAPI RequestValidationError -> 400 {"error": ...} (never 422), and 401 before 400
+        r_page0 = req_lib.get(f"{base_url}/files?page=0", headers={"x-api-key": "k"})
+        assert r_page0.status_code == 400
+        assert r_page0.json() == {"error": "Invalid query parameter: page."}
+        assert r_page0.headers.get("X-Request-Id")
+
+        r_page0_unauth = req_lib.get(f"{base_url}/files?page=0")
+        assert r_page0_unauth.status_code == 401
 
         r_bad_q = req_lib.get(f"{base_url}/files?pagesize=10", headers={"x-api-key": "k"})
         assert r_bad_q.status_code == 400
@@ -56,6 +66,36 @@ def test_standin_draft3_contract_parity_and_usage_audit():
         assert "reason is required" in r_no_reason.json()["error"]
         assert store.feedback == []
 
+        # 500 chars + trailing space = 501 stored chars -> must be rejected
+        r_long_reason = req_lib.post(
+            f"{base_url}/feedback",
+            headers={"x-api-key": "k"},
+            json={"files": [{"filename": recs[0].filename, "status": "invalid", "reason": ("x" * 500) + " "}]},
+        )
+        assert r_long_reason.status_code == 400
+        assert "500" in r_long_reason.json()["error"]
+        assert store.feedback == []
+
+        # Missing required field in feedback item -> 400 naming files[0] (not 422)
+        r_missing_field = req_lib.post(
+            f"{base_url}/feedback",
+            headers={"x-api-key": "k"},
+            json={"files": [{"filename": recs[0].filename}]},
+        )
+        assert r_missing_field.status_code == 400
+        assert "files[0]" in r_missing_field.json()["error"]
+
+        # Raw body > 1 MiB -> 400 Request body too large.
+        oversized = (f'{{"files":[{{"filename":"{recs[0].filename}","status":"used"}}]}}' + (" " * (1024 * 1024))).encode()
+        r_big = req_lib.post(
+            f"{base_url}/feedback",
+            headers={"x-api-key": "k", "Content-Type": "application/json"},
+            data=oversized,
+        )
+        assert r_big.status_code == 400
+        assert r_big.json() == {"error": "Request body too large."}
+        assert store.feedback == []
+
         r_dup = req_lib.post(
             f"{base_url}/feedback",
             headers={"x-api-key": "k"},
@@ -72,6 +112,13 @@ def test_standin_draft3_contract_parity_and_usage_audit():
 
         r_usage_bad = req_lib.get(f"{base_url}/usage?from=2026-01-01T00:00:00Z", headers={"x-api-key": "k"})
         assert r_usage_bad.status_code == 400
+
+        # Offset-free date/datetime bounds must be rejected with 400
+        r_usage_no_tz = req_lib.get(
+            f"{base_url}/usage?from=2026-12-01&to=2026-12-02",
+            headers={"x-api-key": "k"},
+        )
+        assert r_usage_no_tz.status_code == 400
 
         assert client.list_dates()
         assert client.reset() == {"reset": True}

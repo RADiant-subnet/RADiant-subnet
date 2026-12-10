@@ -31,6 +31,7 @@ from typing import Any, Iterator
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
@@ -41,6 +42,7 @@ _MAX_USAGE_SPAN_S = 31 * 86400
 _MAX_USAGE_EVENTS = 10_000
 _MAX_FEEDBACK_ITEMS = 1_000
 _MAX_FEEDBACK_REASON_LEN = 500
+_MAX_FEEDBACK_BODY_BYTES = 1024 * 1024
 
 
 def _utc_now() -> datetime:
@@ -53,6 +55,13 @@ def _iso(dt: datetime) -> str:
 
 def _parse_iso(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _parse_iso_with_offset(ts: str) -> datetime:
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("UTC offset is required")
+    return dt.astimezone(timezone.utc)
 
 
 @dataclass
@@ -189,8 +198,10 @@ class _PlantEventBody(BaseModel):
 
 def _resolve_request_id(raw: str | None) -> str:
     if raw:
+        candidate = raw.strip()
         try:
-            return str(uuid.UUID(raw.strip()))
+            uuid.UUID(candidate)
+            return candidate
         except ValueError:
             pass
     return str(uuid.uuid4())
@@ -205,10 +216,30 @@ def _reject_unknown_params(req: Request, allowed: frozenset[str]) -> None:
 def build_standin_app(store: StandInStore) -> FastAPI:
     app = FastAPI(title="DataHive v1 Stand-In", version="1.0.0-draft.3")
 
+    def _client_ip(req: Request) -> str:
+        return req.client.host if req.client else "127.0.0.1"
+
     @app.middleware("http")
     async def _attach_headers(req: Request, call_next):
         rid = _resolve_request_id(req.headers.get("X-Request-Id"))
         req.state.request_id = rid
+        if req.method == "POST" and req.url.path == "/api/feedback":
+            raw_body = await req.body()
+            if len(raw_body) > _MAX_FEEDBACK_BODY_BYTES:
+                ip = _client_ip(req)
+                if req.headers.get("x-api-key") != store.api_key:
+                    store.record_event("auth_failed", ip, None, status=401)
+                    return JSONResponse(
+                        status_code=401,
+                        content={"error": "Missing or invalid API key."},
+                        headers={"X-Request-Id": rid, "Cache-Control": "no-store"},
+                    )
+                store.record_event("feedback_sent", ip, None, status=400)
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "Request body too large."},
+                    headers={"X-Request-Id": rid, "Cache-Control": "no-store"},
+                )
         resp = await call_next(req)
         resp.headers["X-Request-Id"] = rid
         resp.headers.setdefault("Cache-Control", "no-store")
@@ -222,8 +253,25 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         headers.setdefault("Cache-Control", "no-store")
         return JSONResponse(status_code=exc.status_code, content={"error": str(exc.detail)}, headers=headers)
 
-    def _client_ip(req: Request) -> str:
-        return req.client.host if req.client else "127.0.0.1"
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(req: Request, exc: RequestValidationError):
+        rid = getattr(req.state, "request_id", None) or _resolve_request_id(req.headers.get("X-Request-Id"))
+        headers = {"X-Request-Id": rid, "Cache-Control": "no-store"}
+        ip = _client_ip(req)
+        if req.url.path.startswith("/api/") and not req.url.path.startswith("/api/_blob/"):
+            if req.headers.get("x-api-key") != store.api_key:
+                store.record_event("auth_failed", ip, None, status=401)
+                return JSONResponse(status_code=401, content={"error": "Missing or invalid API key."}, headers=headers)
+        errors = exc.errors()
+        detail = "Invalid request body."
+        if errors:
+            loc = errors[0].get("loc") or ()
+            if len(loc) >= 2 and loc[0] == "query":
+                detail = f"Invalid query parameter: {loc[1]}."
+            elif len(loc) >= 3 and loc[0] == "body" and loc[1] == "files" and isinstance(loc[2], int):
+                field_name = f" {loc[3]}" if len(loc) >= 4 else ""
+                detail = f"files[{loc[2]}]: invalid or missing{field_name}."
+        return JSONResponse(status_code=400, content={"error": detail}, headers=headers)
 
     def _auth(req: Request, x_api_key: str | None) -> str:
         ip = _client_ip(req)
@@ -386,7 +434,7 @@ def build_standin_app(store: StandInStore) -> FastAPI:
         }
         if from_ts is not None and to_ts is not None:
             try:
-                dt_from, dt_to = _parse_iso(from_ts), _parse_iso(to_ts)
+                dt_from, dt_to = _parse_iso_with_offset(from_ts), _parse_iso_with_offset(to_ts)
             except ValueError:
                 store.record_event("usage_read", ip, None, status=400)
                 raise HTTPException(400, detail="Invalid query parameter: from/to.") from None
@@ -428,9 +476,12 @@ def build_standin_app(store: StandInStore) -> FastAPI:
                     err_detail = f"files[{idx}]: filename not served to this client: {item.filename}"
                     break
                 if item.status == "invalid":
-                    reason = (item.reason or "").strip()
-                    if not reason or len(reason) > _MAX_FEEDBACK_REASON_LEN:
+                    raw_reason = item.reason or ""
+                    if not raw_reason.strip():
                         err_detail = f"files[{idx}]: reason is required when status is invalid."
+                        break
+                    if len(raw_reason) > _MAX_FEEDBACK_REASON_LEN:
+                        err_detail = f"files[{idx}]: reason exceeds {_MAX_FEEDBACK_REASON_LEN} characters."
                         break
                 validated.append(item.model_dump())
             if err_detail is None:
