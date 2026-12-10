@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import math
 import os
+import re
 import statistics
 import time
 from dataclasses import dataclass
@@ -92,11 +93,19 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
 
 
 class DataHiveError(RuntimeError):
-    def __init__(self, status: int, body: str = "", retry_after: str | None = None):
+    def __init__(
+        self,
+        status: int,
+        body: str = "",
+        retry_after: str | None = None,
+        request_id: str | None = None,
+    ):
         self.status = status
         self.retry_after = retry_after
+        self.request_id = request_id
         self.body_length = len(body)
-        super().__init__(f"HTTP {status}")
+        suffix = f" [X-Request-Id={request_id}]" if request_id else ""
+        super().__init__(f"HTTP {status}{suffix}")
 
 
 @dataclass
@@ -125,7 +134,12 @@ class DataHiveClient:
         if 300 <= r.status_code < 400:
             raise DataHiveError(r.status_code, "redirect refused")
         if r.status_code >= 400:
-            raise DataHiveError(r.status_code, r.text, r.headers.get("Retry-After"))
+            raise DataHiveError(
+                r.status_code,
+                r.text,
+                r.headers.get("Retry-After"),
+                r.headers.get("X-Request-Id"),
+            )
         return r
 
     def _get_presigned(self, url: str, max_redirects: int = 5) -> Any:
@@ -141,7 +155,12 @@ class DataHiveClient:
                 _validate_https_url(current, "presigned redirect URL")
                 continue
             if r.status_code >= 400:
-                raise DataHiveError(r.status_code, r.text)
+                raise DataHiveError(
+                    r.status_code,
+                    r.text,
+                    r.headers.get("Retry-After"),
+                    r.headers.get("X-Request-Id"),
+                )
             return r
         raise DataHiveError(310, "too many redirects")
 
@@ -185,7 +204,12 @@ class DataHiveClient:
         if 300 <= r.status_code < 400:
             raise DataHiveError(r.status_code, "redirect refused")
         if r.status_code >= 400:
-            raise DataHiveError(r.status_code, r.text)
+            raise DataHiveError(
+                r.status_code,
+                r.text,
+                r.headers.get("Retry-After"),
+                r.headers.get("X-Request-Id"),
+            )
         return r.json()
 
 
@@ -210,9 +234,15 @@ def required_daily_images(round_size: int, rounds_per_day: int) -> int:
     return round_size * rounds_per_day
 
 
+_NON_PROD_HOST_TOKENS = frozenset({"staging", "stage", "stg", "demo", "localhost", "dev", "test"})
+
+
 def looks_like_production(base: str) -> bool:
     host = (urlparse(base).hostname or "").lower()
-    return not any(tag in host for tag in ("staging", "stage", "demo", "localhost", "127.0.0.1", "dev", "test"))
+    if host == "127.0.0.1":
+        return False
+    tokens = set(re.split(r"[.-]+", host))
+    return tokens.isdisjoint(_NON_PROD_HOST_TOKENS)
 
 
 # ── gates ───────────────────────────────────────────────────────────────────
@@ -247,9 +277,12 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
         first = client.list_page(page=1, page_size=1, date=args.date)
     except DataHiveError as exc:
         hint = {401: "key rejected", 403: "host IP not on the key's allowlist", 429: "throttled"}.get(exc.status, "")
+        details: dict[str, Any] = {"status": exc.status, "mode": args.mode}
+        if exc.request_id:
+            details["request_id"] = exc.request_id
         results.append(GateResult("datahive_reachability", GateStatus.FAILED,
                                   f"HTTP {exc.status} from {host} {hint}".strip(),
-                                  {"status": exc.status, "mode": args.mode}))
+                                  details))
         results += [GateResult(g, GateStatus.BLOCKED, "API not reachable") for g in GATES[1:]]
         return results
     except Exception as exc:  # DNS, TLS, egress allowlist on the host
@@ -270,6 +303,8 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
         details: dict[str, Any] = {"status": exc.status, "mode": args.mode}
         if exc.retry_after:
             details["retry_after"] = exc.retry_after
+        if exc.request_id:
+            details["request_id"] = exc.request_id
         results.append(GateResult("datahive_fetch_time", GateStatus.FAILED,
                                   f"listing failed: HTTP {exc.status}", details))
         results.append(GateResult("datahive_rate_limits", GateStatus.BLOCKED,
@@ -322,6 +357,8 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
             fetch["attempted"] = attempted
             fetch["failed_image"] = failed_filename
             fetch["error"] = primary
+            if isinstance(fetch_exc, DataHiveError) and fetch_exc.request_id:
+                fetch["request_id"] = fetch_exc.request_id
             summary = f"download failed on {failed_filename}: {primary}"
             if reset_error is not None:
                 summary += f" (staging reset also failed: {reset_error})"
@@ -371,6 +408,8 @@ def run(args: argparse.Namespace, client_factory: Callable[..., DataHiveClient] 
     try:
         usage = client.usage()
     except DataHiveError as exc:
+        if exc.request_id:
+            limits["request_id"] = exc.request_id
         results.append(GateResult("datahive_rate_limits", GateStatus.FAILED, f"/usage HTTP {exc.status}", limits))
         return results
     limits.update({k: usage.get(k) for k in ("daily_limit", "used_today", "remaining_today", "resets_at")})
