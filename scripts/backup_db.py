@@ -93,6 +93,9 @@ def _pg_env_from_url(url: str, *, dbname_override: str | None = None) -> tuple[d
         raise ValueError(
             "backup_db requires a direct (unpooled) Postgres URL without '-pooler.' in the hostname"
         )
+    # _pg_env_from_url strips inherited PG* env vars before spawning pg_dump/pg_restore,
+    # so remote URLs must declare sslmode=verify-full explicitly in the URL itself.
+    connection.validate_database_tls(url, env={})
     params = conninfo_to_dict(url)
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
     mapping = {

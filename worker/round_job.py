@@ -58,6 +58,7 @@ def run_once(s: config.Settings) -> list[dict]:
         s.datahive_api_key,
         mode=s.datahive_api_mode,
         max_rpm=s.datahive_max_rpm,
+        allowed_blob_hosts=s.datahive_allowed_blob_hosts,
     )
     settled: list[dict] = []
 

@@ -58,3 +58,26 @@ def test_neon_with_credentials():
     rewritten = check_neon.with_credentials(base, "radiant_api", "p@ss/123")
     assert rewritten.startswith("postgresql://radiant_api:p%40ss%2F123@ep-cool-pooler.eu-west-2.aws.neon.tech/neondb?")
     assert "channel_binding=require&sslmode=require" in rewritten
+
+
+def test_neon_enforce_verify_full_and_connection_uri(monkeypatch):
+    upgraded = check_neon.enforce_verify_full(
+        "postgresql://neondb_owner:pw@ep-cool.us-east-2.aws.neon.tech/neondb?channel_binding=require&sslmode=require"
+    )
+    assert "channel_binding=require" in upgraded
+    assert "sslmode=verify-full" in upgraded
+    assert "sslmode=require" not in upgraded
+
+    added = check_neon.enforce_verify_full("postgresql://neondb_owner:pw@ep-cool.us-east-2.aws.neon.tech/neondb")
+    assert added.endswith("?sslmode=verify-full")
+
+    def fake_request(self, method, path, payload=None):
+        return {
+            "uri": "postgresql://neondb_owner:pw@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+        }
+
+    monkeypatch.setattr(check_neon.NeonClient, "request", fake_request)
+    cli = check_neon.NeonClient("neon-key")
+    uri = cli.connection_uri("proj-1", branch_id="br-1", database_name="neondb", role_name="neondb_owner", pooled=False)
+    assert "sslmode=verify-full" in uri
+    assert "channel_binding=require" in uri

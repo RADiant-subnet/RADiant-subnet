@@ -61,18 +61,26 @@ def _test_settings() -> config.Settings:
     })
 
 
-def test_pg_env_rejects_pooled_url_and_extracts_libpq_vars():
+def test_pg_env_rejects_pooled_url_and_extracts_libpq_vars(monkeypatch):
     with pytest.raises(ValueError, match="unpooled"):
-        backup_db._pg_env_from_url("postgresql://u:secret@ep-x-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require")
+        backup_db._pg_env_from_url("postgresql://u:secret@ep-x-pooler.us-east-2.aws.neon.tech/neondb?sslmode=verify-full")
+
+    with pytest.raises(ValueError, match="sslmode=verify-full"):
+        backup_db._pg_env_from_url("postgresql://u:secret@ep-x.us-east-2.aws.neon.tech/neondb?sslmode=require")
+
+    # Inherited PGSSLMODE is stripped before spawning pg_dump, so URL itself must carry verify-full.
+    monkeypatch.setenv("PGSSLMODE", "verify-full")
+    with pytest.raises(ValueError, match="sslmode=verify-full"):
+        backup_db._pg_env_from_url("postgresql://u:secret@ep-x.us-east-2.aws.neon.tech/neondb")
 
     env, dbname = backup_db._pg_env_from_url(
-        "postgresql://radiant_readonly:s3cr3t@ep-x.us-east-2.aws.neon.tech:5432/neondb?sslmode=require&channel_binding=require"
+        "postgresql://radiant_readonly:s3cr3t@ep-x.us-east-2.aws.neon.tech:5432/neondb?sslmode=verify-full&channel_binding=require"
     )
     assert dbname == "neondb"
     assert env["PGHOST"] == "ep-x.us-east-2.aws.neon.tech"
     assert env["PGUSER"] == "radiant_readonly"
     assert env["PGPASSWORD"] == "s3cr3t"
-    assert env["PGSSLMODE"] == "require"
+    assert env["PGSSLMODE"] == "verify-full"
     assert env["PGCHANNELBINDING"] == "require"
 
 
@@ -97,7 +105,7 @@ def test_perform_backup_uploads_checksummed_dump_and_prunes_old_objects(tmp_path
         return "pg_dump (PostgreSQL) 17.2"
 
     res = backup_db.perform_backup(
-        database_url="postgresql://radiant_readonly:pw@ep-x.aws.neon.tech/neondb?sslmode=require",
+        database_url="postgresql://radiant_readonly:pw@ep-x.aws.neon.tech/neondb?sslmode=verify-full",
         s=s,
         retain_days=30,
         local_dir=tmp_path / "local-backups",

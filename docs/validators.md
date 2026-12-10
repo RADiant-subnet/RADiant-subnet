@@ -79,7 +79,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
      ```
    - **Option B (Direct connection string only):** In **Neon Console → Connect**, turn **OFF** *Connection pooling* (the host must **not** contain `-pooler.`), select `neondb` / `neondb_owner`, and single-quote the URI in `.env` so `&` query parameters are not interpreted by bash:
      ```bash
-     RADIANT_DATABASE_URL='postgresql://neondb_owner:<password>@ep-xxxx.<region>.aws.neon.tech/neondb?sslmode=require'
+     RADIANT_DATABASE_URL='postgresql://neondb_owner:<password>@ep-xxxx.<region>.aws.neon.tech/neondb?channel_binding=require&sslmode=verify-full'
      ```
 
    > **Do NOT create `radiant_*` roles in the Neon Console or API.** Neon grants `neon_superuser` to Console/API-created roles, which bypasses table-level RBAC and is rejected by `db.migrate`. Let `scripts/check_neon.py` or `python -m db.migrate` create those six roles via SQL.

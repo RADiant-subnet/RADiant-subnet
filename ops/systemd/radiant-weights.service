@@ -13,6 +13,8 @@ WorkingDirectory=/opt/radiant
 EnvironmentFile=/etc/radiant/weights.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/var/lib/radiant/weights
+# Prevent proxy or custom CA bundle injection (chain RPC, libpq).
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
 ExecStart=/opt/radiant/.venv/bin/python -m weights.loop
 # Notify on every failed stop (including crash loops under Restart=on-failure on systemd 252).
 ExecStopPost=-+/opt/radiant/.venv/bin/python -m ops.alerts --env-file /etc/radiant/alerts.env --systemd-unit %n --on-failure-only

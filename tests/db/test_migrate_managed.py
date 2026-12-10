@@ -60,13 +60,51 @@ def test_connect_disables_prepared_statements_for_neon_pooler_urls(monkeypatch):
 
     monkeypatch.setattr(psycopg, "connect", fake_connect)
 
-    with connection.connect("postgresql://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"):
+    with connection.connect("postgresql://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=verify-full"):
         pass
-    with connection.connect("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require"):
+    with connection.connect("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-full"):
         pass
 
     assert seen[0].get("prepare_threshold") is None and "prepare_threshold" in seen[0]
     assert "prepare_threshold" not in seen[1]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb",
+        "postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=disable",
+        "postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=prefer",
+        "postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require",
+        "postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-ca",
+        "postgresql://u:topsecretpw@203.0.113.10:5432/neondb?sslmode=require",
+        "postgresql://u:topsecretpw@127.0.0.1:5432,ep-cool-123.us-east-2.aws.neon.tech:5432/neondb?sslmode=require",
+        "host=ep-cool-123.us-east-2.aws.neon.tech dbname=neondb password=topsecretpw sslmode=require",
+    ],
+)
+def test_validate_database_tls_rejects_unverified_remote_urls(bad_url: str):
+    with pytest.raises(ValueError, match="sslmode=verify-full") as exc_info:
+        connection.validate_database_tls(bad_url, env={})
+    assert "topsecretpw" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "ok_url,env",
+    [
+        ("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-full", {}),
+        ("postgresql://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb?channel_binding=require&sslmode=verify-full", {}),
+        ("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb", {"PGSSLMODE": "verify-full"}),
+        ("host=ep-cool-123.us-east-2.aws.neon.tech dbname=neondb sslmode=verify-full", {}),
+        ("postgresql://postgres:test@127.0.0.1:5432/postgres", {}),
+        ("postgresql://postgres:test@localhost:5432/postgres", {}),
+        ("postgresql://postgres:test@[::1]:5432/postgres", {}),
+        ("postgresql://radiant:test@postgres:5432/radiant", {}),
+        ("postgresql:///radiant", {}),
+        ("postgresql:///radiant?host=/var/run/postgresql", {}),
+    ],
+)
+def test_validate_database_tls_allows_verify_full_and_local_hosts(ok_url: str, env: dict[str, str]):
+    connection.validate_database_tls(ok_url, env=env)
 
 
 def test_grants_only_skips_create_alter_role_and_rejects_privileged(monkeypatch):

@@ -99,6 +99,19 @@ def _reject_query_credentials(url: str) -> None:
         )
 
 
+def enforce_verify_full(url: str) -> str:
+    """Return ``url`` with ``sslmode=verify-full`` set (upgrading weaker/missing sslmode)."""
+    parsed = urllib.parse.urlsplit(url)
+    pairs = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() != "sslmode"
+    ]
+    pairs.append(("sslmode", "verify-full"))
+    query = urllib.parse.urlencode(pairs)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+
+
 def with_credentials(base_url: str, username: str, password: str) -> str:
     """Return ``base_url`` with its userinfo replaced by ``username:password``."""
     _reject_query_credentials(base_url)
@@ -221,7 +234,7 @@ class NeonClient:
         uri = self.request("GET", f"/projects/{project_id}/connection_uri?{qs}").get("uri", "")
         if not uri:
             raise RuntimeError(f"Neon did not return a connection_uri for role={role_name!r} pooled={pooled}")
-        return uri
+        return enforce_verify_full(uri)
 
 
 def drop_privileged_service_roles(

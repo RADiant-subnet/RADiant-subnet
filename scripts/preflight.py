@@ -104,6 +104,13 @@ def check_config_safety(
                 f"rate limits disabled (read={s.api_rate_limit_read_per_min}, write={s.api_rate_limit_write_per_min})",
             )
         )
+
+    if s.database_url:
+        try:
+            connection.validate_database_tls(s.database_url, env=env)
+            results.append(CheckResult("database_tls", True, "verified TLS policy satisfied"))
+        except ValueError as exc:
+            results.append(CheckResult("database_tls", False, str(exc)))
     return results
 
 

@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Mapping
 
 from db.connection import is_pooled_url
-from scripts.check_neon import NeonClient, with_credentials
+from scripts.check_neon import NeonClient, enforce_verify_full, with_credentials
 
 _SAFE_UNQUOTED_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
 
@@ -174,6 +174,8 @@ def build_systemd_envs(
         raise ValueError("owner_direct_url must be unpooled (no '-pooler.')")
     if not is_pooled_url(owner_pooled_url):
         raise ValueError("owner_pooled_url must be pooled (contain '-pooler.')")
+    owner_direct_url = enforce_verify_full(owner_direct_url)
+    owner_pooled_url = enforce_verify_full(owner_pooled_url)
 
     network = _get(env, "RADIANT_NETWORK") or "test"
     netuid = _get(env, "RADIANT_NETUID") or ("292" if network == "test" else "0")
@@ -302,6 +304,7 @@ def build_systemd_envs(
             ("DATAHIVE_API_MODE", _get(env, "DATAHIVE_API_MODE") or "spec"),
             ("DATAHIVE_FETCH_CONCURRENCY", _get(env, "DATAHIVE_FETCH_CONCURRENCY") or "8"),
             ("DATAHIVE_MAX_RPM", _get(env, "DATAHIVE_MAX_RPM") or ("55" if network == "finney" else "0")),
+            ("DATAHIVE_ALLOWED_BLOB_HOSTS", _get(env, "DATAHIVE_ALLOWED_BLOB_HOSTS")),
             ("MAX_ROUNDS_PER_24H", _get(env, "MAX_ROUNDS_PER_24H") or "1"),
             ("RADIANT_VALIDATOR_EGRESS_IP", _get(env, "RADIANT_VALIDATOR_EGRESS_IP")),
             ("RADIANT_AUDIT_HMAC_SECRET", _get(env, "RADIANT_AUDIT_HMAC_SECRET")),
