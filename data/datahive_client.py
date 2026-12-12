@@ -14,14 +14,17 @@ import hashlib
 import ipaddress
 import json
 import socket
+import ssl
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+import certifi
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
@@ -29,6 +32,7 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
 from urllib3.poolmanager import PoolManager
 from urllib3.util import connection as urllib3_conn
+from urllib3.util.url import parse_url as urllib3_parse_url
 
 
 def _create_ipv4_connection(
@@ -101,24 +105,60 @@ class _IPv4HTTPSConnectionPool(HTTPSConnectionPool):
     ConnectionCls = _IPv4HTTPSConnection
 
 
-class _IPv4HTTPAdapter(HTTPAdapter):
-    """Per-session HTTPAdapter forcing AF_INET without mutating global urllib3 state."""
+def _make_tls_context(min_version: ssl.TLSVersion = ssl.TLSVersion.TLSv1_2) -> ssl.SSLContext:
+    """Create a hardened TLS context requiring >= TLS 1.2 with cert + hostname verification."""
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    ctx.minimum_version = min_version
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    return ctx
+
+
+class _HardenedHTTPAdapter(HTTPAdapter):
+    """Per-session HTTPAdapter enforcing >= TLS 1.2, cert verification, and optional IPv4-only."""
+
+    def __init__(
+        self,
+        *,
+        ipv4_only: bool = True,
+        min_tls_version: ssl.TLSVersion = ssl.TLSVersion.TLSv1_2,
+        **kwargs: Any,
+    ) -> None:
+        self._ipv4_only = ipv4_only
+        self._min_tls_version = min_tls_version
+        super().__init__(**kwargs)
 
     def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):  # type: ignore[override]
+        pool_kwargs["ssl_context"] = _make_tls_context(self._min_tls_version)
         pm = PoolManager(num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs)
-        pm.pool_classes_by_scheme = {
-            "http": _IPv4HTTPConnectionPool,
-            "https": _IPv4HTTPSConnectionPool,
-        }
+        if self._ipv4_only:
+            pm.pool_classes_by_scheme = {
+                "http": _IPv4HTTPConnectionPool,
+                "https": _IPv4HTTPSConnectionPool,
+            }
         self.poolmanager = pm
+
+    def cert_verify(self, conn, url, verify, cert):  # type: ignore[override]
+        if url.lower().startswith("https") and verify is False:
+            raise ValueError("refusing disabled TLS verification for DataHive HTTPS connection")
+        super().cert_verify(conn, url, verify, cert)
+
+
+class _IPv4HTTPAdapter(_HardenedHTTPAdapter):
+    """Per-session HTTPAdapter forcing AF_INET and >= TLS 1.2 without mutating global urllib3 state."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(ipv4_only=True, **kwargs)
 
 
 def _make_session(*, ipv4_only: bool) -> requests.Session:
     s = requests.Session()
-    if ipv4_only:
-        adapter = _IPv4HTTPAdapter()
-        s.mount("http://", adapter)
-        s.mount("https://", adapter)
+    # Ignore HTTP_PROXY/HTTPS_PROXY/REQUESTS_CA_BUNDLE/.netrc env overrides so
+    # DataHive requests always connect directly using bundled CA verification.
+    s.trust_env = False
+    adapter: HTTPAdapter = _IPv4HTTPAdapter() if ipv4_only else _HardenedHTTPAdapter(ipv4_only=False)
+    s.mount("http://", adapter)
+    s.mount("https://", adapter)
     return s
 
 
@@ -153,6 +193,24 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _transport_host(url: str, *, label: str = "URL") -> str:
+    """Resolve and cross-check the target host across stdlib, requests, and urllib3 parsers.
+
+    Rejects backslashes, whitespace, control characters, and any parser disagreement
+    (e.g. ``https://evil.example\\@good.example/``) so allowlist checks always match
+    the exact host Requests/urllib3 will connect to.
+    """
+    if any(ch == "\\" or ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"{label} contains forbidden characters: {url!r}")
+    split_host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    prepared = requests.Request("GET", url).prepare().url or ""
+    prep_split_host = (urlsplit(prepared).hostname or "").lower().rstrip(".")
+    u3_host = (urllib3_parse_url(prepared).host or "").strip("[]").lower().rstrip(".")
+    if not split_host or split_host != prep_split_host or split_host != u3_host:
+        raise ValueError(f"{label} host is ambiguous: {url!r}")
+    return u3_host
+
+
 def _validate_url(url: str, *, label: str = "URL", allow_loopback_http: bool = True) -> None:
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -166,6 +224,39 @@ def _validate_url(url: str, *, label: str = "URL", allow_loopback_http: bool = T
         + (" (http:// is allowed only for loopback)" if allow_loopback_http else "")
         + f": {url!r}"
     )
+
+
+def _normalize_allowed_hosts(hosts: Iterable[str] | str | None) -> tuple[str, ...]:
+    if not hosts:
+        return ()
+    raw = hosts.split(",") if isinstance(hosts, str) else hosts
+    out: list[str] = []
+    for entry in raw:
+        raw_item = entry.strip().lower()
+        if not raw_item:
+            continue
+        item = raw_item.rstrip(".")
+        if not item or item in ("*", ".") or "*" in item or "/" in item or ":" in item:
+            raise ValueError(
+                f"invalid allowed_blob_hosts entry {entry!r}; use exact host or leading-dot suffix "
+                "(e.g. '.blob.core.windows.net')"
+            )
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def _host_matches_allowlist(host: str, allowlist: tuple[str, ...]) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if not h:
+        return False
+    for pattern in allowlist:
+        if pattern.startswith("."):
+            if h.endswith(pattern) and len(h) > len(pattern):
+                return True
+        elif h == pattern:
+            return True
+    return False
 
 
 class DataHiveError(RuntimeError):
@@ -233,6 +324,7 @@ class DataHiveClient:
         max_retries: int = 3,
         max_rpm: int = 0,
         ipv4_only: bool = True,
+        allowed_blob_hosts: Iterable[str] | str | None = None,
         session: requests.Session | None = None,
         blob_session: requests.Session | None = None,
         _pacer: _RequestPacer | None = None,
@@ -253,6 +345,7 @@ class DataHiveClient:
         self.max_retries = max_retries
         self.max_rpm = max_rpm
         self.ipv4_only = ipv4_only
+        self.allowed_blob_hosts: tuple[str, ...] = _normalize_allowed_hosts(allowed_blob_hosts)
         self.last_list_pages = 0
         self.last_list_http_attempts = 0
         self.last_download_attempts = 0
@@ -275,6 +368,7 @@ class DataHiveClient:
             max_retries=self.max_retries,
             max_rpm=self.max_rpm,
             ipv4_only=self.ipv4_only,
+            allowed_blob_hosts=self.allowed_blob_hosts,
             _pacer=self._pacer,
         )
 
@@ -417,7 +511,7 @@ class DataHiveClient:
         return self._request("GET", f"/files/{filename}/url").json()
 
     def _fetch_presigned(self, url: str, *, max_redirects: int = 5) -> requests.Response:
-        """Fetch a presigned image URL without x-api-key, enforcing HTTPS & IPv4 on every hop."""
+        """Fetch a presigned image URL without x-api-key, enforcing HTTPS, host allowlist & IPv4 on every hop."""
         cur_url = url
         for _hop in range(max_redirects + 1):
             _validate_url(
@@ -425,6 +519,14 @@ class DataHiveClient:
                 label="presigned download URL",
                 allow_loopback_http=self._allow_loopback_http,
             )
+            host = _transport_host(cur_url, label="presigned download URL")
+            if self.allowed_blob_hosts:
+                if not (self._allow_loopback_http and _is_loopback_host(host)):
+                    if not _host_matches_allowlist(host, self.allowed_blob_hosts):
+                        raise ValueError(
+                            f"presigned download host {host!r} is not in allowed_blob_hosts "
+                            f"{list(self.allowed_blob_hosts)}"
+                        )
             r = self._blob_session.get(cur_url, timeout=self.timeout_s, allow_redirects=False)
             if r.status_code in (301, 302, 303, 307, 308):
                 loc = r.headers.get("Location")

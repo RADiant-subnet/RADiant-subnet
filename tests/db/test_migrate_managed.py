@@ -60,13 +60,93 @@ def test_connect_disables_prepared_statements_for_neon_pooler_urls(monkeypatch):
 
     monkeypatch.setattr(psycopg, "connect", fake_connect)
 
-    with connection.connect("postgresql://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"):
+    with connection.connect("postgresql://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=verify-full"):
         pass
+    with connection.connect("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&sslrootcert=/custom/ca.pem"):
+        pass
+    # Legacy sslmode=require is transparently upgraded to verify-full + concrete CA bundle on connect().
     with connection.connect("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require"):
         pass
 
     assert seen[0].get("prepare_threshold") is None and "prepare_threshold" in seen[0]
+    assert seen[0]["sslrootcert"] == connection.default_sslrootcert()
     assert "prepare_threshold" not in seen[1]
+    assert "sslrootcert" not in seen[1]  # explicit custom sslrootcert preserved
+    assert seen[2]["sslmode"] == "verify-full"
+    assert seen[2]["sslrootcert"] == connection.default_sslrootcert()
+
+
+@pytest.mark.parametrize(
+    "bad_url,env",
+    [
+        ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb", {}),
+        ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=disable", {}),
+        ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=prefer", {}),
+        ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require", {}),
+        ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-ca", {}),
+        ("postgresql://u:topsecretpw@203.0.113.10:5432/neondb?sslmode=require", {}),
+        ("postgresql://u:topsecretpw@127.0.0.1:5432,ep-cool-123.us-east-2.aws.neon.tech:5432/neondb?sslmode=require", {}),
+        ("host=ep-cool-123.us-east-2.aws.neon.tech dbname=neondb password=topsecretpw sslmode=require", {}),
+        ("postgresql:///radiant", {"PGHOST": "db.example.net", "PGSSLMODE": "disable"}),
+        ("postgresql:///radiant", {"PGHOSTADDR": "203.0.113.10"}),
+        ("postgresql:///radiant?service=prod", {}),
+        ("postgresql:///radiant", {"PGSERVICE": "prod"}),
+        ("not-a-dsn-topsecretpw", {}),
+    ],
+)
+def test_validate_database_tls_rejects_unverified_remote_urls(bad_url: str, env: dict[str, str]):
+    with pytest.raises(ValueError) as exc_info:
+        connection.validate_database_tls(bad_url, env=env)
+    assert "topsecretpw" not in str(exc_info.value)
+
+
+def test_resolve_database_tls_kwargs_upgrades_legacy_require_and_resolves_system_rootcert():
+    # Plaintext/unset modes are still rejected even with allow_upgrade=True.
+    for bad in (
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb",
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=disable",
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=prefer",
+    ):
+        with pytest.raises(ValueError, match="sslmode=verify-full"):
+            connection.resolve_database_tls_kwargs(bad, env={}, allow_upgrade=True)
+
+    # Legacy require -> upgraded to verify-full + readable CA bundle file.
+    upgraded = connection.resolve_database_tls_kwargs(
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require",
+        env={},
+        allow_upgrade=True,
+    )
+    assert upgraded["sslmode"] == "verify-full"
+    assert upgraded["sslrootcert"] == connection.default_sslrootcert()
+
+    # sslrootcert=system is mapped to a concrete readable CA bundle for psycopg-binary portability.
+    sys_kw = connection.resolve_database_tls_kwargs(
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&sslrootcert=system",
+        env={},
+        allow_upgrade=True,
+    )
+    assert "sslmode" not in sys_kw
+    assert sys_kw["sslrootcert"] == connection.default_sslrootcert()
+
+
+@pytest.mark.parametrize(
+    "ok_url,env",
+    [
+        ("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-full", {}),
+        ("postgresql://u:p@ep-cool-123-pooler.us-east-2.aws.neon.tech/neondb?channel_binding=require&sslmode=verify-full&sslrootcert=system", {}),
+        ("postgresql://u:p@ep-cool-123.us-east-2.aws.neon.tech/neondb", {"PGSSLMODE": "verify-full"}),
+        ("host=ep-cool-123.us-east-2.aws.neon.tech dbname=neondb sslmode=verify-full", {}),
+        ("postgresql://postgres:test@127.0.0.1:5432/postgres", {}),
+        ("postgresql://postgres:test@localhost:5432/postgres", {}),
+        ("postgresql://postgres:test@[::1]:5432/postgres", {}),
+        ("postgresql://radiant:test@postgres:5432/radiant", {}),
+        ("postgresql:///radiant", {}),
+        ("postgresql:///radiant?host=/var/run/postgresql", {}),
+        ("postgresql:///radiant", {"PGHOST": "/var/run/postgresql"}),
+    ],
+)
+def test_validate_database_tls_allows_verify_full_and_local_hosts(ok_url: str, env: dict[str, str]):
+    connection.validate_database_tls(ok_url, env=env)
 
 
 def test_grants_only_skips_create_alter_role_and_rejects_privileged(monkeypatch):

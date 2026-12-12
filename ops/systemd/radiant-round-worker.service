@@ -13,6 +13,8 @@ WorkingDirectory=/opt/radiant
 EnvironmentFile=/etc/radiant/round-worker.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
+# Prevent proxy or custom CA bundle injection (Modal SDK, requests, libpq).
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
 # Mount tmpfs at /var/lib/radiant/round-scratch (see ops/README.md Section 4)
 # if you require RAM-only staging so decoded evaluation images never touch disk.
 Environment=RADIANT_WORKER_SCRATCH=/var/lib/radiant/round-scratch

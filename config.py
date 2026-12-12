@@ -32,6 +32,24 @@ def _bool(env: Mapping[str, str], key: str, default: bool) -> bool:
     raise ValueError(f"{key} must be a boolean (0/1/true/false), got {raw!r}")
 
 
+def _allowed_hosts(env: Mapping[str, str], key: str) -> tuple[str, ...]:
+    raw = env.get(key, "")
+    out: list[str] = []
+    for entry in raw.split(","):
+        raw_item = entry.strip().lower()
+        if not raw_item:
+            continue
+        item = raw_item.rstrip(".")
+        if not item or item in ("*", ".") or "*" in item or "/" in item or ":" in item:
+            raise ValueError(
+                f"invalid {key} entry {entry!r}; "
+                "use exact host or leading-dot suffix (e.g. '.blob.core.windows.net')"
+            )
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class Settings:
     # chain. Fees are paid in the TAO of this network: testTAO on "test".
@@ -108,6 +126,7 @@ class Settings:
     api_cache_ttl_short_s: int = 30
     api_cache_ttl_settled_s: int = 300
     datahive_max_rpm: int = 0
+    datahive_allowed_blob_hosts: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -149,6 +168,7 @@ class Settings:
             datahive_demo_api_key=e.get("DATAHIVE_DEMO_API_KEY", ""),
             datahive_fetch_concurrency=_int(e, "DATAHIVE_FETCH_CONCURRENCY", 8),
             datahive_max_rpm=_int(e, "DATAHIVE_MAX_RPM", 0),
+            datahive_allowed_blob_hosts=_allowed_hosts(e, "DATAHIVE_ALLOWED_BLOB_HOSTS"),
             validator_egress_ip=e.get("RADIANT_VALIDATOR_EGRESS_IP", "").strip(),
             audit_hmac_secret=e.get("RADIANT_AUDIT_HMAC_SECRET", ""),
             shuffle_secret=e.get("RADIANT_SHUFFLE_SECRET", ""),
