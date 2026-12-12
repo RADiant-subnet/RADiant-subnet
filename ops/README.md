@@ -67,7 +67,7 @@ Fill in secrets in each `/etc/radiant/*.env` file (either manually or automatica
 - `/etc/radiant/round-worker.env` — Neon pooled URL (`radiant_round_worker`), `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, `RADIANT_VALIDATOR_EGRESS_IP`, `RADIANT_AUDIT_HMAC_SECRET`, `RADIANT_SHUFFLE_SECRET`, `MODAL_TOKEN_ID`/`MODAL_TOKEN_SECRET`, optional `RADIANT_ALERT_WEBHOOK_URL`.
 - `/etc/radiant/weights.env` — Neon pooled URL (`radiant_weights`), `RADIANT_BURN_UID` (**CRITICAL: set to the actual owner validator UID once the subnet slot is registered!**), `RADIANT_BURN_HOTKEY` (required on `finney`), `RADIANT_VALIDATOR_WALLET`, `RADIANT_VALIDATOR_HOTKEY`. Place **only** the hotkey file (never a coldkey) under `/var/lib/radiant/weights/.bittensor/wallets/<wallet>/hotkeys/<hotkey>` owned by `radiant-weights:radiant-weights` (`0600`).
 - `/etc/radiant/backup.env` — Neon **direct** URL (`radiant_readonly` — least-privilege read-only role!), Hippius S3 keys, `RADIANT_BACKUP_RETAIN_DAYS=30`, optional `RADIANT_ALERT_WEBHOOK_URL`.
-- `/etc/radiant/alerts.env` — `RADIANT_ALERT_WEBHOOK_URL` and `RADIANT_ALERT_WEBHOOK_FORMAT` (`auto|discord|slack|json`) for systemd `OnFailure=radiant-alert@%n.service` notifications. Zero DB/S3/Modal/HF/DataHive/wallet secrets.
+- `/etc/radiant/alerts.env` — optional `RADIANT_ALERT_WEBHOOK_URL` and `RADIANT_ALERT_WEBHOOK_FORMAT` (`auto|discord|slack|json`) for systemd `OnFailure=radiant-alert@%n.service` notifications (leave blank to disable). Zero DB/S3/Modal/HF/DataHive/wallet secrets.
 - `/etc/radiant/caddy.env` — `RADIANT_API_SITE=<your-domain>` and `RADIANT_API_UPSTREAM=127.0.0.1:8000`.
 - `/etc/radiant/deploy.env` — `RADIANT_DEPLOY_REPO`, `RADIANT_DEPLOY_BRANCH=main`, `RADIANT_DEPLOY_REMOTE=origin` (auto-populated by `install_systemd.sh`; zero secrets).
 
@@ -198,7 +198,7 @@ sudo bash -c '
   .venv/bin/python -m scripts.backup_db restore-drill --out /tmp/restore-drill.md
 '
 
-# Test operator webhook alerting (Discord, Slack, or generic JSON)
+# Optional: test operator webhook alerting (Discord, Slack, or generic JSON; only if RADIANT_ALERT_WEBHOOK_URL is set)
 sudo bash -c '
   set -a; source /etc/radiant/alerts.env; set +a
   cd /opt/radiant
