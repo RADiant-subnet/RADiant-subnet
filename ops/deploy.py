@@ -780,6 +780,8 @@ def _load_persistent(cfg: DeployConfig) -> dict[str, Any]:
     if data and data.get("schema_version") == SCHEMA_VERSION:
         data.setdefault("restore_services", [])
         data.setdefault("restore_caddy", False)
+        data.setdefault("install_recovery_needed", False)
+        data.setdefault("caddy_reload_needed", False)
         return data
     return {
         "schema_version": SCHEMA_VERSION,
@@ -789,6 +791,8 @@ def _load_persistent(cfg: DeployConfig) -> dict[str, Any]:
         "pending_migrations": [],
         "restore_services": [],
         "restore_caddy": False,
+        "install_recovery_needed": False,
+        "caddy_reload_needed": False,
         "last_alert_key": "",
         "last_alert_at": "",
         "updated_at": _now_iso(),
@@ -860,20 +864,30 @@ def _verify_health(
 def _apply_and_verify(
     cfg: DeployConfig,
     ops: SystemOps,
+    persistent: dict[str, Any],
     *,
     active_services: list[str],
     caddy_active: bool,
     caddyfile_changed: bool,
 ) -> tuple[bool, str]:
     try:
+        persistent["install_recovery_needed"] = True
+        if caddyfile_changed and caddy_active:
+            persistent["caddy_reload_needed"] = True
+        _save_persistent(cfg, persistent)
+
         ok, err = ops.run_installer(cfg)
         if not ok:
             return False, err
+        persistent["install_recovery_needed"] = False
+        _save_persistent(cfg, persistent)
 
-        if caddyfile_changed and caddy_active:
+        if persistent.get("caddy_reload_needed"):
             ok, err = ops.reload_caddy()
             if not ok:
                 return False, err
+            persistent["caddy_reload_needed"] = False
+            _save_persistent(cfg, persistent)
 
         if "radiant-api" in active_services:
             ok, err = ops.restart_service("radiant-api")
@@ -891,28 +905,90 @@ def _apply_and_verify(
         return False, f"{exc.__class__.__name__}: {exc}"
 
 
-def _restore_pending_services(
+def _has_pending_recovery(persistent: dict[str, Any]) -> bool:
+    return bool(
+        persistent.get("install_recovery_needed")
+        or persistent.get("caddy_reload_needed")
+        or persistent.get("restore_services")
+    )
+
+
+def _complete_pending_recovery(
     cfg: DeployConfig,
     ops: SystemOps,
     persistent: dict[str, Any],
-) -> bool:
-    """Restore any services left stopped by an interrupted or failed deploy/rollback."""
+    *,
+    target_commit: str,
+    already_holds_activity_lock: bool = False,
+) -> tuple[bool, str]:
+    """Complete any pending install, Caddy reload, and service restoration.
+
+    Preserves all pending markers on failure so later ticks retry cleanly.
+    """
+    if not _has_pending_recovery(persistent):
+        return True, ""
+
     pending = [u for u in (persistent.get("restore_services") or []) if u in MANAGED_SERVICES]
-    if not pending:
-        return True
-    missing = [u for u in pending if ops.service_active_state(u) != "active"]
-    if missing:
-        try:
-            ok, _ = ops.start_services(missing)
-        except Exception:
-            ok = False
-        if not ok:
-            return False
-    healthy, _ = _verify_health(cfg, ops, pending)
-    if healthy:
+    needs_install = bool(persistent.get("install_recovery_needed"))
+    needs_caddy = bool(persistent.get("caddy_reload_needed"))
+    recovered_install = False
+    rec_lock: _FileLock | None = None
+
+    try:
+        if needs_install:
+            if not already_holds_activity_lock:
+                _set_runtime_phase(cfg, "draining", target_commit=target_commit, preserve_since_if_same=True)
+                rec_lock = _FileLock.try_acquire(cfg.activity_lock_path, mode=0o644)
+                if rec_lock is None:
+                    return False, "activity lock busy while attempting installation recovery"
+            _set_runtime_phase(cfg, "applying", target_commit=target_commit)
+            stop_list = [
+                u for u in PRE_APPLY_STOP_SERVICES
+                if u in pending and ops.service_active_state(u) == "active"
+            ]
+            if stop_list:
+                ok, err = ops.stop_services(stop_list, cfg.stop_timeout_s)
+                if not ok:
+                    return False, f"install recovery stop failed: {err}"
+            ok, err = ops.run_installer(cfg)
+            if not ok:
+                return False, f"install recovery failed: {err}"
+            persistent["install_recovery_needed"] = False
+            _save_persistent(cfg, persistent)
+            recovered_install = True
+
+        if needs_caddy:
+            ok, err = ops.reload_caddy()
+            if not ok:
+                return False, f"caddy reload recovery failed: {err}"
+            persistent["caddy_reload_needed"] = False
+            _save_persistent(cfg, persistent)
+
+        if pending:
+            if recovered_install and "radiant-api" in pending:
+                ok, err = ops.restart_service("radiant-api")
+                if not ok:
+                    return False, f"service recovery failed: {err}"
+            missing = [u for u in pending if ops.service_active_state(u) != "active"]
+            if missing:
+                ok, err = ops.start_services(missing)
+                if not ok:
+                    return False, f"service recovery failed: {err}"
+            healthy, err = _verify_health(cfg, ops, pending)
+            if not healthy:
+                return False, f"service recovery health check failed: {err}"
+
         persistent["restore_services"] = []
         persistent["restore_caddy"] = False
-    return healthy
+        persistent["install_recovery_needed"] = False
+        persistent["caddy_reload_needed"] = False
+        _save_persistent(cfg, persistent)
+        return True, ""
+    except Exception as exc:
+        return False, f"recovery error: {exc.__class__.__name__}: {exc}"
+    finally:
+        if rec_lock is not None:
+            rec_lock.release()
 
 
 def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
@@ -1009,16 +1085,44 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             persistent["verified_commit"] = head
 
         if head == target and persistent.get("verified_commit") == target:
-            _restore_pending_services(cfg, ops, persistent)
+            rec_ok, rec_err = _complete_pending_recovery(cfg, ops, persistent, target_commit=target)
             _set_runtime_phase(cfg, "idle", target_commit=target)
+            if not rec_ok:
+                persistent["last_step"] = "recovery-failed"
+                _maybe_alert(
+                    cfg,
+                    ops,
+                    persistent,
+                    dedup_key=f"recovery-failed:{target}",
+                    severity="critical",
+                    title=f"Pending deploy recovery failed on {target[:12]}",
+                    detail=rec_err,
+                )
+                _save_persistent(cfg, persistent)
+                print(f"radiant-deploy: recovery failed ({rec_err})", file=sys.stderr)
+                return 1
             persistent["last_step"] = "up-to-date"
             persistent["pending_migrations"] = []
             _save_persistent(cfg, persistent)
             return 0
 
         if persistent.get("failed_commit") == target:
-            _restore_pending_services(cfg, ops, persistent)
+            rec_ok, rec_err = _complete_pending_recovery(cfg, ops, persistent, target_commit=head)
             _set_runtime_phase(cfg, "idle", target_commit=head)
+            if not rec_ok:
+                persistent["last_step"] = "recovery-failed"
+                _maybe_alert(
+                    cfg,
+                    ops,
+                    persistent,
+                    dedup_key=f"recovery-failed:{head}",
+                    severity="critical",
+                    title=f"Pending rollback recovery failed on {head[:12]}",
+                    detail=rec_err,
+                )
+                _save_persistent(cfg, persistent)
+                print(f"radiant-deploy: recovery failed while skipping {target[:12]} ({rec_err})", file=sys.stderr)
+                return 1
             persistent["last_step"] = "skipped-failed-commit"
             _save_persistent(cfg, persistent)
             print(
@@ -1195,7 +1299,13 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             stop_ok, stop_err = False, f"{exc.__class__.__name__}: {exc}"
         if not stop_ok:
             # Restart any already-stopped services and defer cleanly.
-            _restore_pending_services(cfg, ops, persistent)
+            _complete_pending_recovery(
+                cfg,
+                ops,
+                persistent,
+                target_commit=head,
+                already_holds_activity_lock=True,
+            )
             _set_runtime_phase(cfg, "idle", target_commit=head)
             _maybe_alert(cfg, ops, persistent, dedup_key=f"stop-failed:{target}", severity="critical", title=f"Deploy {target[:12]} failed to stop workers", detail=stop_err)
             persistent["last_step"] = "stop-failed"
@@ -1206,7 +1316,13 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         if head != target:
             merge_proc = ops.run_git(cfg, "merge", "--ff-only", target)
             if merge_proc.returncode != 0:
-                _restore_pending_services(cfg, ops, persistent)
+                _complete_pending_recovery(
+                    cfg,
+                    ops,
+                    persistent,
+                    target_commit=head,
+                    already_holds_activity_lock=True,
+                )
                 _set_runtime_phase(cfg, "idle", target_commit=head)
                 err = merge_proc.stderr.strip()[:400]
                 _maybe_alert(cfg, ops, persistent, dedup_key=f"merge-failed:{target}", severity="critical", title=f"Deploy {target[:12]} git merge failed", detail=err)
@@ -1218,6 +1334,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         ok, apply_err = _apply_and_verify(
             cfg,
             ops,
+            persistent,
             active_services=active_services,
             caddy_active=caddy_active,
             caddyfile_changed=caddyfile_changed,
@@ -1229,6 +1346,8 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             persistent["pending_migrations"] = []
             persistent["restore_services"] = []
             persistent["restore_caddy"] = False
+            persistent["install_recovery_needed"] = False
+            persistent["caddy_reload_needed"] = False
             persistent["last_step"] = "deployed"
             persistent["last_alert_key"] = ""
             persistent["last_alert_at"] = ""
@@ -1252,6 +1371,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             rb_ok, rb_err = _apply_and_verify(
                 cfg,
                 ops,
+                persistent,
                 active_services=active_services,
                 caddy_active=caddy_active,
                 caddyfile_changed=caddyfile_changed,
@@ -1264,6 +1384,8 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             persistent["verified_commit"] = rollback_commit
             persistent["restore_services"] = []
             persistent["restore_caddy"] = False
+            persistent["install_recovery_needed"] = False
+            persistent["caddy_reload_needed"] = False
         _save_persistent(cfg, persistent)
 
         rb_summary = f"rolled back cleanly to {rollback_commit[:12]}" if rb_ok else f"ROLLBACK FAILED: {rb_err}"

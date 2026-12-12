@@ -675,3 +675,122 @@ def test_systemd_units_serialize_oneshots_and_budget_rollback_timeout():
     for name in ("radiant-db-backup.service", "radiant-usage-audit.service"):
         body = (root / "ops" / "systemd" / name).read_text(encoding="utf-8")
         assert "/usr/bin/flock --shared /run/radiant-deploy/activity.lock" in body
+
+
+def test_next_tick_completes_install_recovery_before_starting_services_and_propagates_failure(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+    log["rollback_installer_ok"] = False
+
+    head_before = _git(host_repo, "rev-parse", "HEAD")
+    (pusher / "app.py").write_text("V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["install_recovery_needed"] is True
+    assert len(pers["restore_services"]) == 5
+
+    # Next tick (while installer still fails): must NOT start services, must return 1 & keep markers.
+    log["started"].clear()
+    log["restarted"].clear()
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert log["started"] == []
+    assert log["restarted"] == []
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "recovery-failed"
+    assert pers["install_recovery_needed"] is True
+    assert len(pers["restore_services"]) == 5
+
+    # Once installer recovers: reruns installer on rolled-back HEAD, restarts API + starts workers, clears markers.
+    log["rollback_installer_ok"] = True
+    log["installer_ok"] = True
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["installed_commits"][-1] == head_before
+    assert "radiant-api" in log["restarted"]
+    assert all(log["states"][u] == "active" for u in deploy.MANAGED_SERVICES)
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "skipped-failed-commit"
+    assert pers["install_recovery_needed"] is False
+    assert pers["restore_services"] == []
+
+
+def test_next_tick_reloads_caddy_before_clearing_caddy_recovery_marker(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+
+    # Forward Caddy reload succeeds, forward health fails; rollback Caddy reload fails.
+    caddy_calls = 0
+
+    def _flaky_caddy() -> tuple[bool, str]:
+        nonlocal caddy_calls
+        caddy_calls += 1
+        log["caddy_reloaded"] += 1
+        if caddy_calls in (2, 3):  # rollback reload + first recovery tick fail
+            return False, "caddy reload failed"
+        return True, ""
+
+    ops.reload_caddy = _flaky_caddy
+
+    (pusher / "Caddyfile").write_text(":80 { respond bad }\n", encoding="utf-8")
+    _git(pusher, "add", "Caddyfile")
+    _git(pusher, "commit", "-m", "caddy change")
+    _git(pusher, "push", "origin", "main")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["caddy_reload_needed"] is True
+    assert pers["restore_caddy"] is True
+    assert pers["install_recovery_needed"] is False
+
+    # Tick 2: Caddy recovery reload still fails -> returns 1, preserves markers, does not clear restore_caddy.
+    assert deploy.tick(cfg, ops=ops) == 1
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "recovery-failed"
+    assert pers["caddy_reload_needed"] is True
+    assert pers["restore_caddy"] is True
+
+    # Tick 3: Caddy recovery reload succeeds -> clears caddy_reload_needed, restore_caddy, and restore_services.
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["caddy_reloaded"] == 4
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "skipped-failed-commit"
+    assert pers["caddy_reload_needed"] is False
+    assert pers["restore_caddy"] is False
+    assert pers["restore_services"] == []
+
+
+def test_up_to_date_branch_propagates_recovery_failure(tmp_path):
+    _, _, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha})
+    head = _git(host_repo, "rev-parse", "HEAD")
+
+    # Simulate an interrupted prior run where HEAD == origin/main == verified_commit,
+    # but radiant-worker is still inactive and restore_services is pending.
+    log["states"]["radiant-worker"] = "inactive"
+    deploy._save_persistent(
+        cfg,
+        {
+            "verified_commit": head,
+            "failed_commit": "",
+            "last_step": "rollback-failed",
+            "pending_migrations": [],
+            "restore_services": ["radiant-api", "radiant-worker"],
+            "restore_caddy": False,
+            "install_recovery_needed": False,
+            "caddy_reload_needed": False,
+            "last_alert_key": "",
+            "last_alert_at": "",
+        },
+    )
+    ops.start_services = lambda _units: (False, "systemctl start failed")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "recovery-failed"
+    assert pers["restore_services"] == ["radiant-api", "radiant-worker"]
