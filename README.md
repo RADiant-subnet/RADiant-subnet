@@ -9,6 +9,7 @@ and sets decaying leader emissions on chain.
 
 ## Documentation
 
+- **Whitepaper:** [docs/whitepaper/radiant-whitepaper.pdf](docs/whitepaper/radiant-whitepaper.pdf) ([TeX source](docs/whitepaper/radiant-whitepaper.tex)) — technical specification of RADiant's decentralised medical imaging hill-climbing protocol, scoring curves, emission decay, data isolation, and auditor verification.
 - **Miners:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
 - **Public API Reference (Frontend & Miners):** [docs/api-reference.md](docs/api-reference.md) — complete HTTP API specification, TypeScript interfaces, rate limits, reason codes, and miner website page-to-endpoint guide.
 - **Validators (auditors & owner):** [docs/validators.md](docs/validators.md) — running an auditor validator (`scripts/auditor.py`), owner validator `.env`/Neon/DataHive setup, full isolated `systemd` + Caddy rollout, secret boundaries, public API endpoints, operator CLIs, round cadence, and data isolation guarantees.
