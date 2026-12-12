@@ -8,4 +8,4 @@ ones the validator runs. ``SDK_VERSION`` is what a campaign manifest pins
 
 SDK_VERSION = "1.0.0"
 SOLUTION_FORMAT = "r1"
-DEFAULT_API_URL = "https://api.phaosai.org"
+DEFAULT_API_URL = "https://api.joinradiant.app"

@@ -399,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--direct-url", default="", help="Override Neon direct owner URL (skip Neon API lookup)")
     p.add_argument("--pooled-url", default="", help="Override Neon pooled owner URL (skip Neon API lookup)")
     p.add_argument("--branch", default="", help="Override NEON_BRANCH")
-    p.add_argument("--api-site", default="", help="Override RADIANT_API_SITE in caddy.env (e.g. api.radiant.example)")
+    p.add_argument("--api-site", default="", help="Override RADIANT_API_SITE in caddy.env (e.g. api.joinradiant.app)")
     p.add_argument("--apply", action="store_true", help="Write files to --etc-dir (default is dry-run)")
     args = p.parse_args(argv)
 

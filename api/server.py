@@ -43,7 +43,7 @@ from api.cache import CacheKey, CacheResult, ResponseCache, cached_json_response
 from campaign import store
 from db.connection import connect
 
-app = FastAPI(title="RADiant API", version="0.1.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="RADiant API", version="0.1.0")
 
 
 # ── in-process response cache (shields Neon Postgres) ───────────────────────

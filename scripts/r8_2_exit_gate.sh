@@ -4,7 +4,7 @@
 # restore drill, optional webhook alert test, and auditor dry-run against the API.
 #
 # Run as root on the validator host after `install_systemd.sh` and starting services:
-#   sudo ./scripts/r8_2_exit_gate.sh --api-url https://api.radiant.example
+#   sudo ./scripts/r8_2_exit_gate.sh --api-url https://api.joinradiant.app
 set -euo pipefail
 
 INSTALL_DIR="${RADIANT_INSTALL_DIR:-/opt/radiant}"

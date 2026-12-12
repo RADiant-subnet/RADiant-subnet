@@ -9,10 +9,10 @@ All endpoints, schemas, headers, and status codes below reflect the live FastAPI
 ## 1. Conventions, Caching, Rate Limits & CORS
 
 ### Base URL & Content Type
-- **Production:** `https://<RADIANT_API_SITE>` (TLS terminated by Caddy; e.g. `https://api.phaosai.org`)
+- **Production:** `https://<RADIANT_API_SITE>` (TLS terminated by Caddy; e.g. `https://api.joinradiant.app`)
 - **Local dev (`docker compose up`):** `http://127.0.0.1:8080` (Caddy) or `http://127.0.0.1:8000` (uvicorn direct)
 - **Format:** JSON (`application/json`) for all routes except `GET .../solution?raw=1` (`application/zip`).
-- **OpenAPI / Swagger UI:** Intentionally disabled (`docs_url=None, redoc_url=None`).
+- **OpenAPI / Swagger UI:** Enabled at `/docs` (Swagger UI), `/redoc` (ReDoc), and `/openapi.json`.
 - **Timestamps:** ISO-8601 UTC strings (e.g. `"2026-12-08T12:00:00+00:00"`).
 - **Hashes:** Prefixed lowercase hex `sha256:<64 hex chars>`.
 - **Hotkeys:** Bittensor SS58 addresses matching `^5[1-9A-HJ-NP-Za-km-z]{46,47}$`.
@@ -38,9 +38,9 @@ Enforced per client IP in [`api/server.py`](../api/server.py) (rolling 60-second
 > **Frontend polling recommendation:** Pair this server-side cache with BFF caching (Next.js Data Cache / ISR) and 10–15 s client poll intervals (paused when tab is hidden) so 20+ concurrent dashboard users behind a shared Vercel/NAT egress IP stay well within the read budget while keeping Neon DB load flat.
 
 ### CORS Note for Browser Frontends
-`api/server.py` does not currently send `Access-Control-Allow-Origin` headers by default. For a browser web app hosted on a different origin (e.g. `https://app.phaosai.org` calling `https://api.phaosai.org`):
+`api/server.py` does not currently send `Access-Control-Allow-Origin` headers by default. For a browser web app hosted on a different origin (e.g. `https://joinradiant.app` calling `https://api.joinradiant.app`):
 - **Recommended:** Proxy `/v1/*` through your frontend's own server/BFF (e.g. Next.js API routes / server components), which also lets you cache campaign & settled-round responses cleanly.
-- **Alternative:** Add a Caddy `header Access-Control-Allow-Origin "https://app.phaosai.org"` block in [`Caddyfile`](../Caddyfile) for read-only browser calls.
+- **Alternative:** Add a Caddy `header Access-Control-Allow-Origin "https://joinradiant.app"` block in [`Caddyfile`](../Caddyfile) for read-only browser calls.
 
 ### Error Envelope
 All application errors return JSON:
@@ -215,12 +215,12 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
   "allowed_gpus": ["L40S", "T4"],
   "submission_fee": {
     "amount_tao": "0.01",
-    "recipient": "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    "recipient": "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
   },
   "submission_fee_history": [
     {
       "amount_tao": "0.01",
-      "recipient": "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a",
+      "recipient": "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR",
       "effective_from_block": 0
     }
   ],

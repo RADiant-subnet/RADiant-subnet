@@ -40,7 +40,7 @@ from .validate import check_receipt, fetch_campaign, resolve_api_url
 # trusted here or in the miner's RADIANT_TRUSTED_FEE_RECIPIENTS. Mainnet's
 # owner address is added at launch (TODO.md).
 TRUSTED_FEE_RECIPIENTS: dict[str, frozenset[str]] = {
-    "test": frozenset({"5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"}),  # owner coldkey (rumayao_coldkey)
+    "test": frozenset({"5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"}),  # owner coldkey (bruh_dev_coldkey_2)
     "finney": frozenset(),
 }
 
@@ -93,6 +93,24 @@ def active_fee_at(history: list[dict[str, Any]], block: int) -> dict[str, str]:
     return {"amount_tao": entry["amount_tao"], "recipient": entry["recipient"]}
 
 
+def _check_reused_payment_recipient(
+    history: list[dict[str, Any]],
+    block: int,
+    index: int,
+    network: str,
+    trusted: frozenset[str],
+) -> dict[str, str]:
+    hist_fee = active_fee_at(history, block)
+    if hist_fee["recipient"] not in trusted:
+        raise ValueError(
+            f"fee recipient at payment block {block} ({hist_fee['recipient']}) is not trusted on {network}. "
+            "If you already paid a previous owner address before a recipient rotation, verify it independently, "
+            "temporarily add it to RADIANT_TRUSTED_FEE_RECIPIENTS in miner.env, and retry with "
+            f"--payment-block {block} --payment-tx {index}"
+        )
+    return hist_fee
+
+
 def _check_fee_at_block(base: str, campaign_id: str, block: int, paid: dict[str, str]) -> None:
     """The fee in force at the payment's block must be no more than what was paid, to the same recipient.
 
@@ -132,10 +150,14 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
     subtensor = bt.Subtensor(network=network)
     current_block = int(subtensor.block)
     fee = active_fee_at(campaign["submission_fee_history"], current_block)
-    if fee["recipient"] not in trusted_recipients(network):
+    trusted = trusted_recipients(network)
+    if fee["recipient"] not in trusted:
         raise ValueError(f"campaign {campaign_id} wants its fee paid to {fee['recipient']}, which you don't trust on "
                          f"{network}. If that is the subnet owner's address, add it to RADIANT_TRUSTED_FEE_RECIPIENTS "
                          "in miner.env; otherwise don't pay")
+    if payment_block is not None:
+        assert payment_tx is not None
+        _check_reused_payment_recipient(campaign["submission_fee_history"], payment_block, payment_tx, network, trusted)
     fee_rao = int(Decimal(fee["amount_tao"]) * RAO_PER_TAO)
     if max_fee_tao is not None and fee_rao > int(Decimal(max_fee_tao) * RAO_PER_TAO) and payment_block is None:
         raise ValueError(f"campaign fee {fee['amount_tao']} is above --max-fee-tao {max_fee_tao}")
@@ -184,10 +206,15 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
         say(f"uploaded {len(data)} bytes to {key}")
 
     if payment_block is not None:
+        assert payment_tx is not None
         block, index = payment_block, payment_tx
-        hist_fee = active_fee_at(fetch_campaign(campaign_id, api_url=base)["submission_fee_history"], block)
-        if hist_fee["recipient"] not in trusted_recipients(network):
-            raise ValueError(f"fee recipient at payment block {block} ({hist_fee['recipient']}) is not trusted")
+        hist_fee = _check_reused_payment_recipient(
+            fetch_campaign(campaign_id, api_url=base)["submission_fee_history"],
+            block,
+            index,
+            network,
+            trusted,
+        )
         say(f"reusing payment {block}-{index} (fee at block {block}: {hist_fee['amount_tao']} {currency})")
     elif fee_rao > 0:
         fresh = active_fee_at(fetch_campaign(campaign_id, api_url=base)["submission_fee_history"], int(subtensor.block))

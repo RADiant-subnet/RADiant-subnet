@@ -29,7 +29,7 @@ Verify you can fetch and validate the latest weight vector without submitting a 
 
 ```bash
 uv run python -m scripts.auditor \
-  --api-url https://api.radiant.example \
+  --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
   --once --dry-run
@@ -39,7 +39,7 @@ uv run python -m scripts.auditor \
 
 ```bash
 uv run python -m scripts.auditor \
-  --api-url https://api.radiant.example \
+  --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
   --wallet-name <your-wallet> \
@@ -115,7 +115,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 
 ### Stand Up the Full Isolated `systemd` Stack
 
-Once `.env` is verified above, run these steps on your Linux validator host (Ubuntu 24.04 / Debian 12+ / Hippius AMD SEV-SNP CVM) to deploy the full production `systemd` + Caddy stack. Ensure DNS for your public API domain (e.g. `api.radiant.example`) points to this host's public IPv4 and ports `80/tcp` and `443/tcp` are open for Let's Encrypt TLS.
+Once `.env` is verified above, run these steps on your Linux validator host (Ubuntu 24.04 / Debian 12+ / Hippius AMD SEV-SNP CVM) to deploy the full production `systemd` + Caddy stack. Ensure DNS for your public API domain (e.g. `api.joinradiant.app`) points to this host's public IPv4 and ports `80/tcp` and `443/tcp` are open for Let's Encrypt TLS.
 
 1. **Install prerequisites (`postgresql-client-18`, `uv`, Caddy, `rsync`) and install `systemd` units:**
 
@@ -231,23 +231,23 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
 
 Normally, point your public API domain's DNS (`A` record) directly to the validator host so Caddy terminates TLS directly and sees each caller's real IP for per-IP rate limiting. If your primary domain is managed on **Vercel** and you want a Vercel app to redirect or proxy to your validator's Caddy HTTPS endpoint:
 
-1. **Point DNS and configure HTTPS on the validator VM's Caddy** using a dedicated origin hostname (e.g. `origin-api.radiant.example`):
-   - First create a DNS `A` record for `origin-api.radiant.example` pointing to your validator host's public IPv4 address (required so Caddy can issue a TLS certificate and so Vercel/clients can resolve the origin).
-   - Set `RADIANT_API_SITE=origin-api.radiant.example` in `/etc/radiant/caddy.env` and restart Caddy so it serves TLS for the origin hostname before enabling Vercel redirects or rewrites:
+1. **Point DNS and configure HTTPS on the validator VM's Caddy** using a dedicated origin hostname (e.g. `origin-api.joinradiant.app`):
+   - First create a DNS `A` record for `origin-api.joinradiant.app` pointing to your validator host's public IPv4 address (required so Caddy can issue a TLS certificate and so Vercel/clients can resolve the origin).
+   - Set `RADIANT_API_SITE=origin-api.joinradiant.app` in `/etc/radiant/caddy.env` and restart Caddy so it serves TLS for the origin hostname before enabling Vercel redirects or rewrites:
      ```bash
      sudo systemctl restart caddy
-     curl -fsS https://origin-api.radiant.example/health
+     curl -fsS https://origin-api.joinradiant.app/health
      ```
 2. **Create a minimal Vercel redirect/proxy project** with `vercel.json`:
 
-   - **Option 1 — Permanent Redirect (`308`, recommended when using Vercel):** redirects every request from your Vercel domain (e.g. `api.radiant.example`) straight to Caddy while preserving HTTP methods & JSON bodies for `POST /v1/uploads/solution` **and** preserving each caller's real IP for `api/server.py` rate limiting:
+   - **Option 1 — Permanent Redirect (`308`, recommended when using Vercel):** redirects every request from your Vercel domain (e.g. `api.joinradiant.app`) straight to Caddy while preserving HTTP methods & JSON bodies for `POST /v1/uploads/solution` **and** preserving each caller's real IP for `api/server.py` rate limiting:
 
      ```json
      {
        "redirects": [
          {
            "source": "/(.*)",
-           "destination": "https://origin-api.radiant.example/$1",
+           "destination": "https://origin-api.joinradiant.app/$1",
            "permanent": true
          }
        ]
@@ -261,7 +261,7 @@ Normally, point your public API domain's DNS (`A` record) directly to the valida
        "rewrites": [
          {
            "source": "/(.*)",
-           "destination": "https://origin-api.radiant.example/$1"
+           "destination": "https://origin-api.joinradiant.app/$1"
          }
        ]
      }
