@@ -11,30 +11,32 @@ and sets decaying leader emissions on chain.
 
 - **Miners:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
 - **Public API Reference (Frontend & Miners):** [docs/api-reference.md](docs/api-reference.md) — complete HTTP API specification, TypeScript interfaces, rate limits, reason codes, and miner website page-to-endpoint guide.
-- **Validators (auditors & owner):** [docs/validators.md](docs/validators.md) — running an auditor validator (`scripts/auditor.py`), owner validator architecture, secret boundaries, and operator CLIs.
+- **Validators (auditors & owner):** [docs/validators.md](docs/validators.md) — running an auditor validator (`scripts/auditor.py`), owner validator `.env`/Neon/DataHive setup, full isolated `systemd` + Caddy rollout, secret boundaries, public API endpoints, operator CLIs, round cadence, and data isolation guarantees.
 - **Production Operations:** [ops/README.md](ops/README.md) — native `systemd` + Caddy deployment backed by Neon Postgres and Hippius S3 (portable across Hippius AMD SEV-SNP Confidential VMs, regular cloud VMs, and bare-metal).
-- **Implementation Plan & Launch Checklist:** [docs/implementation-plan.md](docs/implementation-plan.md), [TODO.md](TODO.md), and phase reports in `docs/implementation/R0.md`–`R7.5.md`.
+- **Implementation Plan & Launch Checklist:** [docs/implementation-plan.md](docs/implementation-plan.md), [TODO.md](TODO.md), and phase reports in `docs/implementation/R0.md`–`R8.2.md`.
 
 ## Architecture
 
-Five isolated services share one Postgres database (**Neon Postgres** in production, local Postgres 17 in dev/CI), each running with its own OS user, least-privilege SQL role, and scoped environment file:
+Five isolated core services share one Postgres database (**Neon Postgres** in production, local Postgres 17 in dev/CI), each running with its own OS user, least-privilege SQL role, and scoped environment file:
 
 ```text
                miners & auditors: chain commitments, HTTPS API, S3 bucket
                                           |
                  Caddy  ->  api   (radiant_api role + S3 creds only; no Modal/HF/DataHive/wallet)
                                           |
-   watcher  --  worker  --  round-worker (+ usage-audit timer)  --  weights      psql (radiant_readonly)
+   watcher  --  worker  --  round-worker (+ usage-audit timer)  --  weights      psql / backup (radiant_readonly)
       \           |                  |                                |
        \----------┴------ Neon Postgres (prod) / local Postgres ------┴----------/
-    chain (subtensor)    Modal + HF pins    DataHive + Modal Volumes   set_weights (hotkey)
+    chain (subtensor)    Modal + HF pins    DataHive + Modal Volumes   set_weights (coldkeypub + hotkey)
 ```
 
-- **`api`** (`api.server:app`) — public campaign, upload presign, submission status/logs, leader, reveal, and `/v1/weights` endpoints.
+- **`api`** (`api.server:app`) — public campaign, upload presign, submission status/logs, rounds/reports/evidence, leader, reveal, and `/v1/weights` endpoints (see [Public API Endpoints](docs/validators.md#public-api-endpoints)).
 - **`watcher`** (`worker.watcher`) — syncs the metagraph (`registered_hotkeys`), verifies on-chain fee proofs and commitments, and enqueues pending submissions.
 - **`worker`** (`worker`) — runs gates g0–g9 (static checks, obfuscation scan, HF download & `.env` stripping, duplicate check, killable Modal image build, offline qualification, private HF pin), reaps orphaned uploads, and sweeps due submission reveals (publishing verified stripped zips to S3 and flipping HF pins to public).
-- **`round-worker`** (`worker.round_job` + `radiant-usage-audit.timer`) — triggers rounds within `MAX_ROUNDS_PER_24H`, fetches live DataHive studies into RAM scratch, strips labels into Postgres, uploads label-free `uint16` `.npy` arrays to an ephemeral read-only Modal Volume, runs isolated offline sandboxes with external host timing, computes quality/speed/cost outside the sandbox, updates `leader_history`, reports `/feedback`, tears down the Volume, and audits `/usage` daily.
-- **`weights`** (`weights.loop`) — computes linear-decay leader emissions across open campaigns (with residual burned to `RADIANT_BURN_UID`), persists `weight_sets`, and submits `bt.SetWeights` every 360 blocks.
+- **`round-worker`** (`worker.round_job` + `radiant-usage-audit.timer`) — triggers rounds within `MAX_ROUNDS_PER_24H`, stages live DataHive studies in `tmpfs`-backed RAM scratch (requires mounting `tmpfs` with swap disabled; see [Data Isolation Guarantees](docs/validators.md#data-isolation-guarantees)), strips labels into Postgres, uploads label-free `uint16` `.npy` arrays to an ephemeral read-only Modal Volume, runs isolated offline sandboxes with external host timing, computes quality/speed/cost outside the sandbox, updates `leader_history`, reports `/feedback`, tears down the Volume, and audits `/usage` daily.
+- **`weights`** (`weights.loop`) — computes linear-decay leader emissions across open campaigns (with residual burned to `RADIANT_BURN_UID`; holds only `coldkeypub.txt` + `hotkey`, never the private coldkey), persists `weight_sets`, and submits `bt.SetWeights` every 360 blocks.
+
+Companion operational units handle daily off-Neon `pg_dump` backups (`radiant-db-backup.timer` under `radiant-backup` / `radiant_readonly`) and `OnFailure` webhook alerting (`radiant-alert@.service` under `radiant-alert`). See [docs/validators.md](docs/validators.md#service--secret-isolation-matrix) for the full service and secret isolation matrix, round cadence settings, and operator CLIs.
 
 ## Status
 
@@ -50,7 +52,9 @@ Five isolated services share one Postgres database (**Neon Postgres** in product
 | **R6** Rounds & scoring (offline Modal T4) | Complete (29 Nov 2026) | [docs/implementation/R6.md](docs/implementation/R6.md) |
 | **R7** Emissions, weights, reveal & auditor | Complete (29 Nov 2026) | [docs/implementation/R7.md](docs/implementation/R7.md) |
 | **R7.5** Evidence API, recomputing auditor & hardening | Complete (8 Dec 2026) | [docs/implementation/R7.5.md](docs/implementation/R7.5.md) |
-| **R8** DataHive staging/prod cutover & rollout | Next | [docs/implementation-plan.md](docs/implementation-plan.md) |
+| **R8.1** Live DataHive staging cutover & 100-study validation | Complete (10 Dec 2026) | [docs/implementation/R8.1.md](docs/implementation/R8.1.md) |
+| **R8.2** Production `systemd` stack, backups, alerts & testnet rollout | In progress | [docs/implementation/R8.2.md](docs/implementation/R8.2.md) |
+| **R8.3** Production DataHive cutover & mainnet launch | Next | [docs/implementation-plan.md](docs/implementation-plan.md) |
 
 ## Quickstarts
 
@@ -72,23 +76,36 @@ radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --api-url htt
 
 ### Auditor Validator (non-owner)
 
-See [docs/validators.md](docs/validators.md) for full details.
+See [docs/validators.md](docs/validators.md#1-running-an-auditor-validator) for prerequisites and full instructions.
 
 ```bash
 uv sync --python 3.12 --frozen --extra chain
-uv run python -m scripts.auditor --api-url https://api.radiant.example --once --dry-run
-uv run python -m scripts.auditor --api-url https://api.radiant.example --wallet-name <wallet> --wallet-hotkey <hotkey>
+
+# Dry-run check (testnet)
+uv run python -m scripts.auditor \
+  --api-url https://api.radiant.example \
+  --network test \
+  --netuid 292 \
+  --once --dry-run
+
+# Continuous 360-block loop
+uv run python -m scripts.auditor \
+  --api-url https://api.radiant.example \
+  --network test \
+  --netuid 292 \
+  --wallet-name <your-wallet> \
+  --wallet-hotkey <your-hotkey> \
+  --interval-blocks 360
 ```
 
 ### Production Owner Validator (`systemd` + Neon + Hippius S3)
 
-See [ops/README.md](ops/README.md) and [docs/validators.md](docs/validators.md).
+Follow the complete step-by-step rollout guide in [docs/validators.md](docs/validators.md#2-operating-the-owner-validator) (and [ops/README.md](ops/README.md) for upgrades, logs, and Day-2 operations):
 
-```bash
-sudo ./ops/install_systemd.sh
-# Fill /etc/radiant/{admin,api,watcher,worker,round-worker,weights,caddy}.env
-# Run migrations & 6-role Neon setup, seed a campaign, then start all services.
-```
+1. **Configure and verify `.env`** (`./scripts/init_env.sh`, Neon Postgres via API or direct URL — never create `radiant_*` roles in the Neon Console — plus DataHive, Modal, S3, HF, and alert webhook credentials) and run the Neon/DataHive pre-launch checks ([Environment Setup](docs/validators.md#environment-setup-env--neon-postgres)).
+2. **Install prerequisites & `systemd` units** (`postgresql-client-17`, `uv`, Caddy, `rsync`, and `sudo ./ops/install_systemd.sh`), disable swap, and mount `tmpfs` scratch directories ([Stand Up the Full Isolated `systemd` Stack](docs/validators.md#stand-up-the-full-isolated-systemd-stack)).
+3. **Bootstrap all nine `0600` `/etc/radiant/*.env` files** (`admin`, `api`, `watcher`, `worker`, `round-worker`, `weights`, `backup`, `alerts`, `caddy`) via `scripts.bootstrap_systemd_env`, and regenerate **only** `coldkeypub.txt` + `hotkey` for `radiant-weights` with `btcli` (never place the private coldkey on the host).
+4. **Migrate, provision S3, seed & open a campaign, start all services & timers** (`radiant-{api,watcher,worker,round-worker,weights}`, `radiant-usage-audit.timer`, `radiant-db-backup.timer`, `caddy`), and verify end-to-end with `scripts/r8_2_exit_gate.sh` (plus optional Vercel API redirect/proxy setup in [docs/validators.md](docs/validators.md#optional-fronting-or-redirecting-the-validator-api-via-a-vercel-app)).
 
 ### Local Development & Tests (`docker-compose` is dev/CI only)
 
@@ -103,4 +120,4 @@ docker compose up -d --build
 docker compose --profile rounds --profile weights up -d
 ```
 
-Exit gates: `scripts/r1_exit_gate.sh` through `scripts/r7_exit_gate.sh` (`r5`–`r7` default to Neon when `.env.r45` has `NEON_API_KEY`, or pass `--docker` for throwaway local Postgres).
+Exit gates: `scripts/r1_exit_gate.sh` through `scripts/r7_exit_gate.sh` (`r5`–`r7` default to Neon when `.env.r45` has `NEON_API_KEY`, or pass `--docker` for throwaway local Postgres), plus `scripts/r8_1_exit_gate.sh` (staging cutover) and `scripts/r8_2_exit_gate.sh` (live `systemd` host verification — see [docs/validators.md](docs/validators.md#2-operating-the-owner-validator)).
