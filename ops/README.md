@@ -56,8 +56,8 @@ What this does (idempotently — safe to re-run on upgrades):
 - Creates isolated system users: `radiant-api`, `radiant-watcher`, `radiant-worker`, `radiant-round-worker`, `radiant-weights`, `radiant-backup`, `radiant-alert`.
 - Syncs code into `/opt/radiant` and installs locked dependencies (`uv sync --frozen --extra validator --extra chain --extra sdk`).
 - Creates `/var/lib/radiant/scratch` (`0750`, `radiant-worker`), `/var/lib/radiant/round-scratch` (`0750`, `radiant-round-worker`), `/var/lib/radiant/weights` (`0700`, `radiant-weights`), and `/etc/radiant` (`0700`, `root:root`).
-- Copies missing templates into `/etc/radiant/{admin,api,watcher,worker,round-worker,weights,backup,alerts,caddy}.env` (`0600 root:root`). Existing `.env` files are never overwritten.
-- Installs `radiant-{api,watcher,worker,round-worker,weights}.service`, `radiant-usage-audit.{service,timer}`, `radiant-db-backup.{service,timer}`, `radiant-alert@.service`, `/etc/caddy/Caddyfile`, and `/etc/systemd/system/caddy.service.d/override.conf`, then runs `systemctl daemon-reload`.
+- Copies missing templates into `/etc/radiant/{admin,api,watcher,worker,round-worker,weights,backup,alerts,caddy,deploy}.env` (`0600 root:root`). Existing `.env` files are never overwritten.
+- Installs `radiant-{api,watcher,worker,round-worker,weights}.service`, `radiant-usage-audit.{service,timer}`, `radiant-db-backup.{service,timer}`, `radiant-deploy.{service,timer}`, `radiant-alert@.service`, `/usr/local/bin/radiant-deploy` (out-of-repo copy of `ops/deploy.py`), `/etc/tmpfiles.d/radiant-deploy.conf`, `/etc/caddy/Caddyfile`, and `/etc/systemd/system/caddy.service.d/override.conf`, then runs `systemctl daemon-reload`.
 
 Fill in secrets in each `/etc/radiant/*.env` file (either manually or automatically from your verified repo `.env` with `sudo bash -c 'set -a; source .env; set +a; /opt/radiant/.venv/bin/python -m scripts.bootstrap_systemd_env --apply'`; single-quote Neon URLs containing `&` so bash `source` never backgrounds them):
 - `/etc/radiant/admin.env` — Neon **direct** URL (`neondb_owner`), all six role passwords, `RADIANT_FEE_RECIPIENT`, Hippius S3 keys. Never loaded by daemons.
@@ -69,6 +69,7 @@ Fill in secrets in each `/etc/radiant/*.env` file (either manually or automatica
 - `/etc/radiant/backup.env` — Neon **direct** URL (`radiant_readonly` — least-privilege read-only role!), Hippius S3 keys, `RADIANT_BACKUP_RETAIN_DAYS=30`, optional `RADIANT_ALERT_WEBHOOK_URL`.
 - `/etc/radiant/alerts.env` — `RADIANT_ALERT_WEBHOOK_URL` and `RADIANT_ALERT_WEBHOOK_FORMAT` (`auto|discord|slack|json`) for systemd `OnFailure=radiant-alert@%n.service` notifications. Zero DB/S3/Modal/HF/DataHive/wallet secrets.
 - `/etc/radiant/caddy.env` — `RADIANT_API_SITE=<your-domain>` and `RADIANT_API_UPSTREAM=127.0.0.1:8000`.
+- `/etc/radiant/deploy.env` — `RADIANT_DEPLOY_REPO`, `RADIANT_DEPLOY_BRANCH=main`, `RADIANT_DEPLOY_REMOTE=origin` (auto-populated by `install_systemd.sh`; zero secrets).
 
 ---
 
@@ -147,7 +148,29 @@ sudo systemctl status radiant-api radiant-watcher radiant-worker radiant-round-w
 sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -u radiant-round-worker -u radiant-weights -f
 ```
 
-### Upgrades
+### Upgrades (Manual & Pull-Based Auto-Deploy Timer)
+
+#### Automatic 60-Second Pull-Based Deploys (`radiant-deploy.timer`)
+`ops/install_systemd.sh` installs `radiant-deploy.timer` + `radiant-deploy.service` (backed by `/usr/local/bin/radiant-deploy`, an out-of-repo stdlib-only copy of `ops/deploy.py`):
+
+```bash
+# Enable automatic 60s deploys from origin/main
+sudo systemctl enable --now radiant-deploy.timer
+
+# Operator controls
+sudo radiant-deploy status                # current phase, verified/failed commit, pending migrations
+sudo radiant-deploy hold --reason "maint" # pause automatic deploys
+sudo radiant-deploy unhold                # resume automatic deploys
+sudo radiant-deploy retry                 # clear a rolled-back failed_commit to retry
+sudo journalctl -u radiant-deploy.service -n 50 --no-pager
+```
+
+Safety guarantees enforced on every tick:
+- **DB migrations remain manual:** `radiant-deploy` never reads `/etc/radiant/admin.env` and never runs `db.migrate`. Before draining or pulling, it inspects `db/migrations/*.sql` on `origin/main` against live `schema_migrations` (via least-privilege `/etc/radiant/api.env`). If a commit introduces an unapplied migration, auto-deploy stays `idle` (workers keep running) and sends a deduplicated webhook alert until you run `db.migrate` manually.
+- **Never interrupts an active round or gating job:** sets `/run/radiant-deploy/state.json` to `draining` so `radiant-worker` and `radiant-round-worker` stop claiming new work, acquires the exclusive `flock` on `/run/radiant-deploy/activity.lock` (held shared by workers across each round/gating cycle), double-checks Neon DB for running rounds or active gating leases, and waits for active `radiant-db-backup`/`radiant-usage-audit` runs.
+- **Git hygiene & automatic rollback:** runs git as the repo owner, requires a clean tracked worktree on `main` and a fast-forward merge, validates `Caddyfile` before reloading Caddy if changed, checks `/health` and strict `active` service states across a soak window, and rolls back automatically on failure (recording `failed_commit` so the timer does not retry-loop).
+
+#### Manual Upgrade (and Applying New DB Migrations)
 ```bash
 git pull
 sudo ./ops/install_systemd.sh

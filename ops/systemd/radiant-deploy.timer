@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for new RADiant origin/main commits every 60 seconds
+Documentation=file:///opt/radiant/ops/README.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=60s
+AccuracySec=15s
+Unit=radiant-deploy.service
+
+[Install]
+WantedBy=timers.target
