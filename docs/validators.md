@@ -296,6 +296,7 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | **Round Worker & Audit** | `radiant-round-worker.service` + `radiant-usage-audit.timer` (`radiant-round-worker`) | `radiant_round_worker` (pooled) | DataHive API key, Modal, HMAC & shuffle secrets, alert webhook | HF, S3, wallet |
 | **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` (pooled) | Validator **coldkeypub** + **hotkey** only (never private coldkey) | S3, Modal, HF, DataHive |
 | **Daily Off-Neon Backup** | `radiant-db-backup.timer` (`radiant-backup`) | `radiant_readonly` (direct host) | Hippius S3 backup creds, alert webhook | `neondb_owner`, DataHive, Modal, HF, wallet |
+| **Auto-Deploy Timer** | `radiant-deploy.timer` (`root`, out-of-repo stdlib runner) | `radiant_api` (read-only probe via `api.env`) | Repo path & branch only (`deploy.env`); reads `alerts.env` for failure/migration alerts | `admin.env` / `neondb_owner` (migrations stay manual) |
 | **Failure Alerts** | `radiant-alert@.service` (`radiant-alert`) | None | Alert webhook URL only (`alerts.env`) | DB, S3, Modal, HF, DataHive, wallet |
 | **Admin CLIs** | Manual (`admin.env`, never a daemon) | `neondb_owner` (direct host) | Migrations, campaign seed/status, restore drill, `worker.admin` | DataHive, Modal, HF, wallet |
 | **Read-only inspection** | Manual (`psql` over TLS) | `radiant_readonly` | Read-only SELECT on all tables & sequences | Any write |

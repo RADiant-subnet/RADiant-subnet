@@ -13,6 +13,7 @@ WorkingDirectory=/opt/radiant
 EnvironmentFile=/etc/radiant/round-worker.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
+Environment=RADIANT_DEPLOY_COORDINATION=1
 # Mount tmpfs at /var/lib/radiant/round-scratch (see ops/README.md Section 4)
 # if you require RAM-only staging so decoded evaluation images never touch disk.
 Environment=RADIANT_WORKER_SCRATCH=/var/lib/radiant/round-scratch
