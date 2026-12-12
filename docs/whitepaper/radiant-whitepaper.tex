@@ -39,6 +39,8 @@
 \usepackage{tabularx}
 \usepackage{array}
 \usepackage{multirow}
+\usepackage{flafter}
+\usepackage[section]{placeins}
 \usepackage{enumitem}
 \setlist[itemize]{topsep=3pt,itemsep=2pt,leftmargin=1.4em}
 \setlist[enumerate]{topsep=3pt,itemsep=2pt,leftmargin=1.6em}
@@ -93,7 +95,8 @@
 }
 
 % ── Headings & headers/footers ───────────────────────────────────────────────
-\usepackage{titlesec}
+\usepackage[nobottomtitles*]{titlesec}
+\renewcommand{\bottomtitlespace}{0.14\textheight}
 \titleformat{\section}
   {\Large\bfseries\color{RadiantNavy}}
   {\thesection}{0.7em}{}[\vspace{2pt}\titlerule]
@@ -175,8 +178,6 @@ In \Radiant{}, independent miners submit packaged Python solutions referencing c
 
 \clearpage
 {\small\tableofcontents}
-\vspace{1.0em}
-{\color{RadiantBorder}\rule{\linewidth}{0.5pt}}
 \clearpage
 
 % ═════════════════════════════════════════════════════════════════════════════
@@ -189,9 +190,9 @@ Medical imaging sits at the foundation of modern clinical triage and diagnosis, 
 
 \begin{enumerate}
   \item \textbf{Closed, Non-Compounding Research Silos.} Commercial radiology AI models are developed behind closed doors with proprietary preprocessing, private weights, and unverifiable performance claims. Independent research groups repeatedly re-solve identical engineering problems rather than compounding on a shared, verifiable frontier.
-  \item \textbf{Static Benchmark Contamination.} Public imaging datasets (e.g., CheXpert, MIMIC-CXR, NIH ChestX-ray14) are fixed, widely distributed, and extensively leaked into pretraining corpora. Over time, competitions on static test sets select for dataset-specific artifacts, hospital markers, and threshold overfitting rather than clinical generalisation.
-  \item \textbf{Accuracy Without Clinical Efficiency.} Academic leaderboards typically rank models solely on unweighted aggregate AUROC, ignoring three deployment-critical realities: (i)~high-sensitivity operating-point performance (recall on rare, life-threatening findings), (ii)~raw high-bit-depth preprocessing and end-to-end inference latency, and (iii)~per-study compute cost across commodity versus datacentre GPUs.
-  \item \textbf{Unverifiable Evaluation Integrity.} Standard ML leaderboards ask participants and downstream clinicians to trust a single operator's reported scores, while privacy regulations prohibit redistributing raw patient studies to third-party auditors.
+  \item \textbf{Static Benchmark Contamination.} Public imaging datasets---including CheXpert~\cite{irvin2019chexpert}, MIMIC-CXR~\cite{johnson2019mimiccxr}, and NIH ChestX-ray14~\cite{wang2017chestxray8}---are fixed, widely distributed, and extensively absorbed into foundation-model pretraining corpora. Over time, competitions on static test archives select for dataset-specific artifacts, institutional markers, and threshold overfitting rather than prospective clinical generalisation.
+  \item \textbf{Accuracy Without Clinical Efficiency or Fidelity.} Academic leaderboards typically rank models on unweighted aggregate AUROC over downsampled 8-bit exports~\cite{saito2015precision}, obscuring three deployment-critical realities: (i)~loss of high-bit-depth dynamic range needed to resolve subtle pulmonary nodules, pneumoconiosis opacities, and early interstitial markings; (ii)~operating-point recall on rare, high-morbidity pathologies where false negatives carry severe patient risk; and (iii)~end-to-end preprocessing latency and per-study GPU compute cost.
+  \item \textbf{Unverifiable Evaluation Integrity.} Standard medical AI benchmarks ask clinicians and participants to trust a single operator's reported metrics, while patient-privacy governance strictly prohibits redistributing raw clinical images to third-party auditors.
 \end{enumerate}
 
 \Radiant{} addresses all four bottlenecks by embedding medical imaging research inside a \emph{continuous, verifiable hill-climbing incentive mechanism} on the Bittensor network~\cite{rao2020bittensor,radiantrepo}. Rather than soliciting opaque API endpoints (where miners could proxy hidden large models, overfit static probes, or withhold code), \Radiant{} evaluates \emph{self-contained, offline-executable models} against \emph{fresh, single-use clinical studies} and enforces \emph{mandatory open reveals} of every evaluated solution.
@@ -208,7 +209,7 @@ Five architectural invariants govern \Radiant{}:
   \item \textbf{Zero-Image, Bit-for-Bit Auditor Verification.} Any Bittensor validator can independently verify every open campaign's manifest hash, per-round scoring math, crown transitions, metagraph UID ownership, and linear-decay weight vector directly from settled, label-only audit evidence---requiring zero GPUs and zero exposure to clinical images.
 \end{itemize}
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \begin{tikzpicture}[
   node distance=1.35cm and 1.55cm,
@@ -257,7 +258,7 @@ Five architectural invariants govern \Radiant{}:
 
 To minimise blast radius under both external API exposure and untrusted miner code execution, the owner validator is decomposed into five dedicated \code{systemd} daemons (plus companion backup, usage-audit, and alerting timers). Each service executes under its own unprivileged OS user, loads its own \code{0600 root:root} environment file under \code{/etc/radiant/}, and authenticates to Neon Postgres via a dedicated non-privileged SQL role (Table~\ref{tab:isolation}). Crucially, the database migration harness rejects any runtime role carrying superuser or \code{neon\_superuser} privileges, enforcing table- and view-level RBAC directly in Postgres.
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \resizebox{\textwidth}{!}{%
 \begin{tikzpicture}[
@@ -357,7 +358,7 @@ To minimise blast radius under both external API exposure and untrusted miner co
 \label{fig:architecture}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
 \caption{Owner validator service and secret isolation matrix. No single runtime daemon holds both clinical data credentials and wallet signing keys, and the private coldkey never resides on the validator host.}
 \label{tab:isolation}
@@ -398,7 +399,7 @@ Every campaign is defined by a versioned JSON manifest (\code{manifest\_version 
 \]
 commits immutably to the scientific and economic rules of the campaign: target \code{labels}, \code{solution} contract, \code{data\_pool} filters, \code{hardware} allowlist, resource \code{limits}, \code{harness} protocol, \code{rounds} batching, \code{scoring\_rule}, \code{gates}, and \code{emission\_rule}. Three operational fields---human-readable \code{title}, \code{submission\_fee} (tracked via an append-only block-effective fee history), and \code{visibility} (reveal policy)---intentionally sit outside $H_{\text{manifest}}$ so subnet governance can adjust anti-spam fees or reveal delays without invalidating historical audit hashes.
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
 \caption{Canonical campaign manifest schema and inaugural profile defaults (\code{testnet-cxr-01}). Pinned fields enter \code{manifest\_hash}; operational fields sit outside the hash.}
 \label{tab:manifest}
@@ -426,14 +427,28 @@ commits immutably to the scientific and economic rules of the campaign: target \
 
 \subsection{Inaugural Modality and Generalisation Across Radiology}
 
-\Radiant{}'s inaugural production contract, \code{radiant\_sdk.models.v1:\allowbreak{}ChestXRayClassifier}, specifies an abstract Python interface requiring miners to override five methods: \code{load\_model(weights\_dir, device)}, \code{load\_model\_checkpoint(path)}, \code{run\_single\_evaluation(image)}, \code{run\_batched\_evaluation(images)}, and \code{map\_to\_labels(raw)}. Studies are delivered as raw, upright 2-D \code{numpy.uint16} MONOCHROME2 pixel arrays without validator-imposed resizing or windowing. Miners therefore own the entire medical imaging pipeline---intensity windowing, CLAHE or multi-scale normalisation, architectural choice (e.g., ConvNeXt, ViT, DenseNet, vision-language encoders), tensor-core quantisation, and batching---with every millisecond of preprocessing transparently reflected in the round's speed and cost metrics.
+\Radiant{}'s inaugural production contract, \code{radiant\_sdk.models.v1:\allowbreak{}ChestXRayClassifier}, defines an abstract Python interface requiring miners to implement five methods: \code{load\_model}, \code{load\_model\_checkpoint}, \code{run\_single\_evaluation}, \code{run\_batched\_evaluation}, and \code{map\_to\_labels}. Studies are delivered as raw, upright 2-D \code{numpy.uint16} MONOCHROME2 pixel arrays without validator-imposed resizing or windowing. Preserving full 16-bit dynamic range avoids discarding subtle parenchymal contrast prior to inference; miners own the entire preprocessing and execution stack---intensity windowing, CLAHE or multi-scale normalisation, neural architecture (e.g., ConvNeXt, ViT, DenseNet, vision-language encoders), FP16/INT8 quantisation, and batching---with every millisecond of preprocessing transparently reflected in the round's speed and cost metrics.
 
-Crucially, nothing in \Radiant{}'s chain intake, gate pipeline, stratified round engine, scoring math, reveal machinery, or auditor verification is hard-coded to chest radiography. Expanding \Radiant{} across diagnostic radiology requires only adding new versioned base classes under \code{radiant\_sdk.models.*} and seeding new campaign manifests:
-\begin{itemize}
-  \item \textbf{2-D Multi-View \& High-Resolution Screening:} Screening mammography (4-view CC/MLO studies), musculoskeletal X-ray fracture detection, and point-of-care ultrasound classification.
-  \item \textbf{3-D Volumetric Radiology:} Thoracic and neurological CT (pulmonary nodules, intracranial haemorrhage, pulmonary embolism) and multi-sequence MRI, extending the harness input tensor to 3-D \code{int16}/\code{float16} Hounsfield-unit or voxel arrays with slice-aware memory caps.
-  \item \textbf{Inference-Focused Optimisation Campaigns:} Dedicated low-latency or edge-hardware campaigns that increase $(w_S, w_C)$ (subject to the anti-triviality invariant in Proposition~\ref{prop:antitrivial}) or restrict \code{hardware.allowed\_gpus} to compact tiers, incentivising pruning, distillation, INT8/FP8 quantisation, and compiled kernels alongside clinical sensitivity.
-\end{itemize}
+Crucially, nothing in \Radiant{}'s chain intake, gate pipeline, stratified round engine, scoring math, reveal machinery, or auditor verification is hard-coded to chest radiography. Expanding \Radiant{} across diagnostic radiology requires only publishing new versioned base classes under \code{radiant\_sdk.models.*} and seeding new campaign manifests (Table~\ref{tab:modalities}):
+
+\begin{table}[!htbp]
+\centering
+\caption{Modality and optimisation track extensibility under \Radiant{}'s manifest-pinned campaign architecture. All tracks reuse the identical chain intake, $g_0$--$g_9$ gate pipeline, scoring engine, linear-decay emissions, reveal flywheel, and zero-image auditor protocol.}
+\label{tab:modalities}
+\scriptsize
+\renewcommand{\arraystretch}{1.22}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{@{} >{\raggedright\arraybackslash}p{2.95cm} >{\raggedright\arraybackslash}p{3.45cm} >{\raggedright\arraybackslash}p{2.25cm} >{\raggedright\arraybackslash}X @{}}
+\toprule
+\textbf{Campaign Track} & \textbf{Input Tensor Contract} & \textbf{Hardware Focus} & \textbf{Primary Optimisation Frontier} \\
+\midrule
+Chest Radiography (\code{v1}, live) & 2-D \code{uint16} raw MONOCHROME2 & T4 / L40S & Multi-pathology triage (TB, silicosis, pneumonia, fibrosis), raw 16-bit preprocessing \\
+Mammography \& MSK X-Ray & Multi-view 2-D \code{uint16} (4-view CC/MLO) & L40S / A100 & Ultra-high-resolution microcalcification and fracture localisation \\
+Volumetric CT \& MRI & 3-D \code{int16}/\code{float16} Hounsfield / voxel arrays & L40S / A100 / H100 & Slice-aware 3-D attention, nodule / haemorrhage / embolism screening \\
+Edge \& Low-Cost Inference & Modality-specific raw tensors & T4 / compact tiers & Higher $(w_S, w_C)$ within Proposition~\ref{prop:antitrivial}; pruning, distillation, INT8/FP8 kernels \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 % ═════════════════════════════════════════════════════════════════════════════
 % SECTION 4: SUBMISSION LIFECYCLE & GATE PIPELINE
@@ -470,7 +485,7 @@ The \code{watcher} daemon polls chain commitments in block order, verifying that
 
 Once ingested as \code{pending}, a submission is claimed under a transactional lease (\code{FOR UPDATE SKIP LOCKED}) by \code{worker} and processed sequentially through gates $g_0$--$g_9$ (Table~\ref{tab:gates}). Any deterministic violation immediately settles the submission as \code{rejected} (or \code{rejected\_duplicate}) with a stable reason code and strips \code{.env}. By contrast, transient cloud or storage faults (such as Modal GPU capacity exhaustion within \code{SANDBOX\_GPU\_WAIT\_S}, default 900\,s) are classified as \emph{infrastructure failures} (\code{infra\_failed}): they never penalise the miner, automatically requeue once after backoff, and require operator intervention only on a second consecutive infrastructure failure.
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
 \caption{Fail-fast submission gating pipeline (\code{worker/pipeline.py}). Gates run strictly in order; \code{.env} is scrubbed from S3 and scratch immediately after $g_7$, prior to qualification and reveal.}
 \label{tab:gates}
@@ -533,7 +548,7 @@ To enforce strict clinical data isolation, \Radiant{} implements a zero-label, e
 \begin{itemize}
   \item \textbf{RAM Staging \& Metadata Stripping.} Downloaded clinical images are decoded strictly inside \code{tmpfs}-backed scratch memory (with host swap disabled) into raw 2-D \code{uint16} \code{.npy} arrays named by random per-round tokens (\code{volume\_token}). All DICOM/PNG headers, filenames, patient metadata, and clinical findings are discarded from the pixel files; ground-truth labels and token-to-opaque-ID mappings live exclusively in Postgres.
   \item \textbf{Ephemeral Label-Free Modal Volume.} Bare \code{.npy} arrays are uploaded to a freshly created per-round Modal Volume v2 (\path{radiant-round-<campaign>-r<ord>-<rand>}), mounted strictly read-only at \path{/inputs}, and torn down unconditionally in a \code{finally} block upon round settlement or error.
-  \item \textbf{Hermetic Parent / Unprivileged Worker Split.} Inside each fresh per-entry Modal Sandbox---configured with \code{block\_network=True}, \code{secrets=[]}, and \code{include\_oidc\_identity\_token=False}---the trusted harness runs from an isolated Python environment (\path{/opt/radiant-venv/bin/python} \code{-P}, containing only hash-pinned \code{numpy}) that miner dependency wheels cannot shadow. Before spawning the unprivileged worker process (which drops privileges and imports miner code), the parent emits a cryptographically tokenised \code{STARTED\_MARKER}, runs an active isolation probe confirming zero network/DNS/secret reachability, and shuffles study order using a per-sandbox \code{-{}-order-seed}.
+  \item \textbf{Hermetic Parent / Unprivileged Worker Split.} Inside each fresh per-entry Modal Sandbox---configured with \code{block\_network=True}, \code{secrets=[]}, and \code{include\_oidc\_identity\_token=False}---the trusted harness runs from an isolated Python environment (\code{/opt/\allowbreak{}radiant-venv/\allowbreak{}bin/\allowbreak{}python -P}, containing only hash-pinned \code{numpy}) that miner dependency wheels cannot shadow. Before spawning the unprivileged worker process (which drops privileges and imports miner code), the parent emits a cryptographically tokenised \code{STARTED\_MARKER}, runs an active isolation probe confirming zero network/DNS/secret reachability, and shuffles study order using a per-sandbox \code{-{}-order-seed}.
   \item \textbf{External Wall-Clock Timing \& Megapixel Deadlines.} Round execution time $t_i = \code{sandbox\_wall\_s}_i$ is measured strictly from the validator host clock between \code{STARTED\_MARKER} and sandbox exit, bounded by a non-expandable total deadline combining \code{model\_load\_timeout\_s} ($T_{\text{load}} = 60$\,s) and a megapixel-scaled evaluation allowance:
   \begin{equation}
     T_{\text{eval}} = \max\!\left(T_{\min},\; \tau_{\text{MP}} \cdot \sum_{k=1}^{N} \frac{H_k W_k}{10^6}\right),
@@ -619,7 +634,7 @@ where $0 \le m_0 < k < 1$, $0 < q_k < 1$, and $p \in [1, 10]$. Manifest validati
   \left.\frac{dq}{dm}\right|_{k^+} = \frac{(1 - q_k)\,p}{1 - k} \;\le\; \frac{q_k}{k - m_0} = \left.\frac{dq}{dm}\right|_{k^-}.
 \end{equation}
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \begin{tikzpicture}
 \begin{axis}[
@@ -680,7 +695,7 @@ For every surviving entry $i \in \mathcal{S}$ with externally measured wall time
 \end{equation}
 Billing on the \emph{host-requested} GPU tier (rather than sandbox-reported device strings) prevents untrusted code from spoofing a cheaper GPU tier to inflate cost scores, while locking rates in code guarantees exact historical replay.
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
 \caption{Locked Modal compute rates (\code{sandbox/pricing.py}, USD/second) used for deterministic round cost accounting. CPU allocation is billed at $r_{\text{CPU}} = \$0.0000131/\text{core-second}$.}
 \label{tab:pricing}
@@ -735,6 +750,29 @@ Because every round draws fresh clinical studies, the incumbent crown holder is 
   where $\varepsilon = \code{overtake\_epsilon}$ (default $0.01$, i.e., a strict $1\%$ relative improvement). If the crown is vacant (or the leader crashed with $\text{Score}_\ell = 0$), any surviving challenger with $\text{Score}_{i^\star} > 0$ claims the crown.
 \end{itemize}
 
+\paragraph{Worked Round Walkthrough.}
+Table~\ref{tab:worked-round} illustrates a four-contender 100-study round (20 positives and 80 negatives per label, $c_0 = 0.5556$, $w = (0.70, 0.15, 0.15)$, $\varepsilon = 0.01$, 4 CPUs each) computed directly under \Radiant{}'s scoring and locked-pricing equations. Three mechanism properties appear simultaneously: (i)~Challenger~A (an FP16-optimised model on a commodity T4) defeats the heavier L40S Challenger~B despite trailing by $0.008$ AUROC because diminishing returns past the knee ($0.8$) and $4.5\times$ lower compute cost outweigh marginal accuracy; (ii)~Challenger~C's tiny improvement ($+0.55\%$ composite score) falls short of the $1.01\times$ overtake threshold ($0.7529$), preventing noise-level crown churn; and (iii)~by Proposition~\ref{prop:antitrivial}, any zero-intelligence constant baseline achieves $Q = 0$ and can never exceed $0.3000$.
+
+\begin{table}[!htbp]
+\centering
+\caption{Worked 100-study round under default campaign rules ($w=(0.70, 0.15, 0.15)$, $\varepsilon=0.01$, 4 CPUs, $P=20, N=80$ per label). Overtake threshold is $1.01 \times 0.7455 = 0.7529$; Challenger~A claims the crown.}
+\label{tab:worked-round}
+\scriptsize
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabularx}{\textwidth}{@{} >{\raggedright\arraybackslash}X l r r r r r r r r l @{}}
+\toprule
+\textbf{Entry} & \textbf{GPU} & \textbf{AUROC} & \textbf{$F_2$} & \textbf{$Q_i$} & \textbf{$t_i$ (s)} & \textbf{Cost (\$)} & \textbf{$S_i$} & \textbf{$C_i$} & \textbf{Score} & \textbf{Outcome} \\
+\midrule
+Incumbent (DenseNet) & T4 & 0.850 & 0.790 & 0.8507 & 48.0 & 0.00972 & 0.5000 & 0.5000 & 0.7455 & Overtaken \\
+\rowcolor{RadiantTealBg}
+\textbf{Challenger A (FP16)} & \textbf{T4} & \textbf{0.892} & \textbf{0.848} & \textbf{0.9241} & \textbf{24.0} & \textbf{0.00486} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.9469} & \textbf{New Crown} \\
+Challenger B (ViT-L) & L40S & 0.900 & 0.855 & 0.9334 & 36.0 & 0.02179 & 0.6667 & 0.2229 & 0.7868 & 2nd (costly) \\
+Challenger C (Tweak) & T4 & 0.852 & 0.792 & 0.8543 & 47.5 & 0.00961 & 0.5053 & 0.5053 & 0.7496 & Below $1{+}\varepsilon$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
 \subsection{Linear-Decay Leader Emissions and Burn Allocation}
 
 On-chain Bittensor weights are computed every 360 blocks ($\approx 72$ minutes) across all \code{open} campaigns inside a \code{REPEATABLE READ} transaction snapshot. For each open campaign $c$ whose active leader won its crown at round seed block $b_{\text{won},c}$, let $\Delta b = \max(0, b - b_{\text{won},c})$ be the blocks held. The leader's emission share decays linearly from $w_{\text{start}}$ to $w_{\text{floor}}$ over $B_{\text{decay}}$ blocks:
@@ -749,7 +787,7 @@ On-chain Bittensor weights are computed every 360 blocks ($\approx 72$ minutes) 
 \end{equation}
 with defaults $w_{\text{start}} = 0.10$, $w_{\text{floor}} = 0.02$, and $B_{\text{decay}} = 201{,}600$ blocks ($\approx 28$ days at 12\,s/block). Crucially, \textbf{defending a crown never resets $b_{\text{won},c}$}; only a new overtake resets the share to $w_{\text{start}}$ (Figure~\ref{fig:decay}). Vacant crowns, optional owner seed leaders (\code{is\_seed\_leader = true}), deregistered hotkeys, and disqualified hotkeys earn $0$. If a hotkey leads multiple open campaigns, its shares sum; if total active shares exceed $1.0$, they are proportionally normalised via largest-remainder rounding in integer millionths ($10^6$ units). Whenever total active shares are below $1.0$, the exact residual $1 - \sum_c w_c(b)$ is routed to the designated subnet burn UID (\code{RADIANT\_BURN\_UID}).
 
-\begin{figure}[t]
+\begin{figure}[!htbp]
 \centering
 \begin{tikzpicture}
 \begin{axis}[
@@ -834,6 +872,18 @@ Once due, the reveal sweeper verifies that the stored \code{.code.zip} contains 
 
 This adaptive delay solves a classic mechanism-design tension in open-source competitions: early in a campaign, when diagnostic quality is still low ($Q_{\text{leader}} < 0.5$), the 6-hour fast reveal rapidly disseminates working architectures and preprocessing pipelines so the miner community converges quickly; once frontier quality matures ($Q_{\text{leader}} \ge 0.5$), the 48-hour window grants innovators a meaningful lead period to enjoy peak un-decayed crown emissions before challengers can fork their breakthrough and push the frontier further.
 
+\subsection{Economic Dynamics and Strategic Equilibrium Analysis}
+\label{sec:economics}
+
+Together, linear emission decay, the $(1+\varepsilon)$ overtake rule, coldkey submission fees, deduplication ($g_6$), and adaptive reveals induce four desirable game-theoretic properties:
+
+\begin{enumerate}
+  \item \textbf{Innovation Rent Without Entrenchment.} An innovator who overtakes a decaying crown immediately captures the full reset share $w_{\text{start}}$ and retains an unchallenged monopoly over their code and weights for at least $\Delta t_{\text{reveal}}$ (48\,h once mature) plus the engineering, training, queueing, and round-settlement interval required for challengers to improve upon their revealed frontier. Because defending never resets $b_{\text{won},c}$, an incumbent cannot extract permanent rent: every day without a genuine breakthrough erodes its payout toward $w_{\text{floor}}$, steadily increasing the reward available to challengers who can deliver a $>1\%$ step change.
+  \item \textbf{Anti-Copying and Sybil Resistance.} Suppose an adversary forks a newly revealed crown holder and resubmits it unchanged (or with cosmetic renaming) across multiple hotkeys. Exact code+weight copies are rejected deterministically at gate $g_6$ (\code{rejected\_duplicate}) under a transactional advisory lock in chain commit order. Even if an adversary perturbs weights slightly to bypass $g_6$, each attempt burns a non-refundable coldkey TAO submission fee and fails to clear the strict $(1+\varepsilon)$ margin against the incumbent evaluated on the exact same clinical draw.
+  \item \textbf{Pareto-Frontier Training \& Inference Competition.} Because relative speed $S_i$ and locked-rate cost $C_i$ are benchmarked directly against the round's fastest and cheapest surviving contenders, \Radiant{} rewards \emph{both} better representation learning (raising $Q_i$) and systems engineering (fusing 16-bit preprocessing, quantising weights, right-sizing batch sizes, and matching model architecture to cost-effective GPU tiers). As Table~\ref{tab:worked-round} demonstrates, brute-force scaling onto expensive GPUs loses whenever a lean model captures the clinical knee at a fraction of the latency and cost.
+  \item \textbf{Budget-Bounded Burn as Quality Floor.} Whenever a campaign is dormant, seeded only with an owner baseline, or held by an aging model, unallocated emission share automatically flows to the burn UID rather than inflating rewards for stagnant submissions, aligning net TAO issuance strictly with active frontier advancement.
+\end{enumerate}
+
 % ═════════════════════════════════════════════════════════════════════════════
 % SECTION 7: INDEPENDENT VERIFICATION & TRUST-MINIMISED AUDITING
 % ═════════════════════════════════════════════════════════════════════════════
@@ -844,7 +894,7 @@ A defining challenge in clinical ML subnets is reconciling \textbf{patient data 
 
 \subsection{Settled-Only Audit Evidence Surface}
 
-The database exposes a restricted SQL view \code{round\_evidence\_items} granted to the public API role \code{radiant\_api}, joining only \emph{settled} (\code{status = 'completed'}) rounds. Querying \code{GET} \path{/v1/campaigns/{id}/rounds/{round_ordinal}/evidence} returns HTTP \code{409 Conflict} for any running or voided round, preventing mid-round label leakage. Once settled, the endpoint serves:
+The database exposes a restricted SQL view \code{round\_evidence\_items} granted to the public API role \code{radiant\_api}, joining only \emph{settled} (\code{status = 'completed'}) rounds. Querying \code{GET /v1/\allowbreak{}campaigns/\allowbreak{}\{id\}/\allowbreak{}rounds/\allowbreak{}\{round\_ordinal\}/\allowbreak{}evidence} returns HTTP \code{409 Conflict} for any running or voided round, preventing mid-round label leakage. Once settled, the endpoint serves:
 \begin{itemize}
   \item The round's \code{manifest\_hash}, \code{eligible\_labels}, and \code{skipped\_labels};
   \item Per-study \code{opaque\_item\_id} and binary ground-truth labels (\emph{never} images, DICOM headers, or upstream clinical filenames);
@@ -877,7 +927,7 @@ Every 360 blocks, each auditor validator executes an eight-step verification pro
 
 Prior to testnet production rollout, \Radiant{} underwent a code-level adversarial red-team review (\code{docs/security/redteam-2026-12-06.md}). Table~\ref{tab:security} summarises the identified attack vectors and the architectural controls implemented in production.
 
-\begin{table}[t]
+\begin{table}[!htbp]
 \centering
 \caption{Adversarial threat model, red-team findings, and production mitigations across \Radiant{}.}
 \label{tab:security}
@@ -932,7 +982,10 @@ Building clinically trustworthy, globally accessible radiology AI requires more 
 % ═════════════════════════════════════════════════════════════════════════════
 % REFERENCES
 % ═════════════════════════════════════════════════════════════════════════════
-\begin{thebibliography}{9}
+{\small
+\begin{thebibliography}{12}
+\setlength{\itemsep}{2pt}
+\setlength{\parskip}{0pt}
 
 \bibitem{rao2020bittensor}
 Y.~Rao, J.~Steeves, A.~Shaabana, D.~Attevelt, and M.~McAteer,
@@ -949,10 +1002,30 @@ J.~P.~Cohen, J.~D.~Viviano, P.~Bertin, P.~Morrison, P.~Torabian, M.~Guarrera, M.
 ``TorchXRayVision: A Library of Chest X-Ray Datasets and Models,''
 in \emph{Proceedings of the 5th International Conference on Medical Imaging with Deep Learning (MIDL)}, PMLR 172, pp.~231--249, 2022.
 
+\bibitem{irvin2019chexpert}
+J.~Irvin, P.~Rajpurkar, M.~Ko, Y.~Yu, S.~Ciurea-Ilcus, C.~Chute, H.~Marklund, B.~Haghgoo, R.~Ball, K.~Shpanskaya, J.~Seekins, D.~A.~Mong, S.~S.~Halabi, J.~K.~Sandberg, R.~Jones, D.~B.~Larson, C.~P.~Langlotz, B.~N.~Patel, M.~P.~Lungren, and A.~Y.~Ng,
+``CheXpert: A Large Chest Radiograph Dataset with Uncertainty Labels and Expert Comparison,''
+in \emph{Proceedings of the AAAI Conference on Artificial Intelligence}, vol.~33, pp.~590--597, 2019.
+
+\bibitem{johnson2019mimiccxr}
+A.~E.~W.~Johnson, T.~J.~Pollard, S.~J.~Berkowitz, N.~R.~Greenbaum, M.~P.~Lungren, C.-y.~Deng, R.~G.~Mark, and S.~Horng,
+``MIMIC-CXR, a De-Identified Publicly Available Database of Chest Radiographs with Free-Text Reports,''
+\emph{Scientific Data}, vol.~6, no.~317, 2019.
+
+\bibitem{wang2017chestxray8}
+X.~Wang, Y.~Peng, L.~Lu, Z.~Lu, M.~Bagheri, and R.~M.~Summers,
+``ChestX-ray8: Hospital-Scale Chest X-Ray Database and Benchmarks on Weakly-Supervised Classification and Localization of Common Thorax Diseases,''
+in \emph{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)}, pp.~2097--2106, 2017.
+
 \bibitem{hanley1982auroc}
 J.~A.~Hanley and B.~J.~McNeil,
 ``The Meaning and Use of the Area under a Receiver Operating Characteristic (ROC) Curve,''
 \emph{Radiology}, vol.~143, no.~1, pp.~29--36, 1982.
+
+\bibitem{saito2015precision}
+T.~Saito and M.~Rehmsmeier,
+``The Precision-Recall Plot Is More Informative than the ROC Plot When Evaluating Binary Classifiers on Imbalanced Datasets,''
+\emph{PLOS ONE}, vol.~10, no.~3, e0118432, 2015.
 
 \bibitem{vanrijsbergen1979information}
 C.~J.~van~Rijsbergen,
@@ -974,5 +1047,6 @@ A.~Tripathi and W.~T.~Walton,
 \url{https://github.com/RADiant-subnet/RADiant-subnet}, 2026.
 
 \end{thebibliography}
+}
 
 \end{document}
