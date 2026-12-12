@@ -66,6 +66,7 @@ Extract and note for the user:
 Inspect current competition benchmarks before designing a model:
 
 1. **Web Dashboard:** Direct the user to **[https://www.joinradiant.app/dashboard](https://www.joinradiant.app/dashboard)** (and the campaign page `https://www.joinradiant.app/dashboard/campaigns/<campaign_id>`) to view live rounds, leader score progression, per-label metrics, queue depth, and revealed submissions.
+   - **Debugging past submissions (`Build & Qualification Logs`):** Each submission's dashboard page (`/dashboard/campaigns/<campaign_id>/submissions/<sha256>`) includes a **Build & Qualification Logs** panel (also available via `GET https://api.joinradiant.app/v1/submissions/<sha256>/logs`). The **Build** tab shows Modal image build logs, and the **Qualification** tab displays captured stdout/stderr—including manually added log/print lines from your submitted solution during gate g8 qualification (bounded to 200 KB / last 200 stderr lines; round evaluation logs are never exposed). Use this to diagnose dependency, loading, or infrastructure issues from past submissions.
 2. **CLI / API Inspection (for you to read directly):**
 
 ```bash
