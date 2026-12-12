@@ -6,8 +6,11 @@ production validator stack:
   2. Caddyfile edge hardening (request_body limit + security headers)
   3. Hippius AMD SEV-SNP CVM hardware attestation (when --cvm-id / HIPPIUS_VM_ID is set)
   4. Optional RAM-only tmpfs mount verification for scratch directories
-  5. Optional database migration + round_evidence_items view parity check
-  6. Optional live API /health + /v1/info network/netuid parity check
+  5. Optional swap-off verification (--require-no-swap) and hotkey-only weights wallet check (--check-weights-wallet)
+  6. Optional database migration + round_evidence_items view parity check
+  7. Optional Neon production branch, PITR retention, and DB endpoint parity check (--check-neon-branch)
+  8. Optional mainnet (finney) launch readiness check (--check-mainnet: fee recipient pinned in SDK, production HTTPS DataHive)
+  9. Optional live API /health + /v1/info network/netuid parity check
 
 Usage:
     uv run --extra validator python -m scripts.preflight
@@ -22,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,9 +33,13 @@ from typing import Any, Callable, Mapping, Sequence
 
 import config
 from db import connection, migrate
+from radiant_sdk.submit import TRUSTED_FEE_RECIPIENTS
+from scripts.check_neon import NeonClient
+from scripts.datahive_uat import looks_like_production
 from scripts.hippius_vm import DEFAULT_API_BASE, HippiusClient, is_attested
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_WEIGHTS_WALLETS_DIR = Path("/var/lib/radiant/weights/.bittensor/wallets")
 DEFAULT_SYSTEMD_UNITS = (
     "radiant-api.service",
     "radiant-watcher.service",
@@ -164,6 +172,229 @@ def check_tmpfs_mount(scratch_dir: str, *, proc_mounts_path: Path = Path("/proc/
     return CheckResult("tmpfs_scratch", True, f"{target} is mounted on tmpfs")
 
 
+def check_swap_disabled(*, proc_swaps_path: Path = Path("/proc/swaps")) -> CheckResult:
+    """Verify the host has no active swap devices so tmpfs scratch cannot spill to disk."""
+    if not proc_swaps_path.is_file():
+        return CheckResult("swap_disabled", False, f"{proc_swaps_path} unavailable on this OS")
+    lines = [line.strip() for line in proc_swaps_path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+    active = [line.split()[0] for line in lines[1:] if line.split()]
+    if active:
+        return CheckResult(
+            "swap_disabled",
+            False,
+            f"active swap detected ({', '.join(active)}); run `sudo swapoff -a` and remove swap entries from /etc/fstab",
+        )
+    return CheckResult("swap_disabled", True, "no active swap devices")
+
+
+def _is_private_coldkey_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower in ("coldkeypub.txt", "coldkeypub"):
+        return False
+    if lower.endswith("pub.txt"):
+        return False
+    return lower == "coldkey" or lower.startswith("coldkey.") or lower.startswith("coldkey_") or lower.startswith("coldkey-")
+
+
+def check_weights_wallet_hotkey_only(
+    env: Mapping[str, str] | None = None,
+    *,
+    wallets_dir: Path = DEFAULT_WEIGHTS_WALLETS_DIR,
+) -> CheckResult:
+    """Verify radiant-weights holds the configured hotkey and NO private coldkey."""
+    e = os.environ if env is None else env
+    s = config.Settings.from_env(e)
+    wallet_name = s.validator_wallet_name.strip()
+    hotkey_name = s.validator_wallet_hotkey.strip()
+    if not wallet_name or not hotkey_name:
+        return CheckResult(
+            "weights_wallet",
+            False,
+            "RADIANT_VALIDATOR_WALLET and RADIANT_VALIDATOR_HOTKEY must be set",
+        )
+    if (
+        Path(wallet_name).name != wallet_name
+        or Path(hotkey_name).name != hotkey_name
+        or wallet_name in (".", "..")
+        or hotkey_name in (".", "..")
+    ):
+        return CheckResult("weights_wallet", False, "wallet or hotkey name contains path separators")
+    if not wallets_dir.is_dir():
+        return CheckResult("weights_wallet", False, f"wallets directory missing: {wallets_dir}")
+
+    private_coldkeys = sorted(
+        str(p.relative_to(wallets_dir))
+        for p in wallets_dir.rglob("*")
+        if (p.is_file() or p.is_symlink()) and _is_private_coldkey_filename(p.name)
+    )
+    if private_coldkeys:
+        return CheckResult(
+            "weights_wallet",
+            False,
+            f"private coldkey file(s) found under {wallets_dir}: {', '.join(private_coldkeys)}; keep ONLY coldkeypub.txt + hotkeys/",
+        )
+
+    hotkey_file = wallets_dir / wallet_name / "hotkeys" / hotkey_name
+    if not hotkey_file.is_file():
+        return CheckResult("weights_wallet", False, f"validator hotkey file missing: {hotkey_file}")
+    return CheckResult("weights_wallet", True, f"hotkey {wallet_name}/{hotkey_name} present and no private coldkey under {wallets_dir}")
+
+
+def check_mainnet_launch_readiness(
+    env: Mapping[str, str] | None = None,
+    *,
+    trusted_recipients: Mapping[str, frozenset[str]] | None = None,
+) -> list[CheckResult]:
+    """Verify finney mainnet cutover invariants (netuid, SDK-pinned fee recipient, production DataHive)."""
+    e = os.environ if env is None else env
+    s = config.Settings.from_env(e)
+    trusted = TRUSTED_FEE_RECIPIENTS if trusted_recipients is None else trusted_recipients
+    results: list[CheckResult] = []
+
+    if s.network != "finney" or s.netuid <= 0:
+        results.append(
+            CheckResult(
+                "mainnet_network",
+                False,
+                f"expected RADIANT_NETWORK=finney and RADIANT_NETUID>0, got network={s.network!r} netuid={s.netuid}",
+            )
+        )
+    else:
+        results.append(CheckResult("mainnet_network", True, f"finney netuid={s.netuid}"))
+
+    fee_recipient = e.get("RADIANT_FEE_RECIPIENT", "").strip()
+    finney_trusted = trusted.get("finney", frozenset())
+    if not fee_recipient:
+        results.append(CheckResult("mainnet_fee_recipient", False, "RADIANT_FEE_RECIPIENT is not set"))
+    elif fee_recipient not in finney_trusted:
+        results.append(
+            CheckResult(
+                "mainnet_fee_recipient",
+                False,
+                f"RADIANT_FEE_RECIPIENT ({fee_recipient[:10]}...) is not pinned in radiant_sdk.submit.TRUSTED_FEE_RECIPIENTS['finney']",
+            )
+        )
+    else:
+        results.append(CheckResult("mainnet_fee_recipient", True, f"pinned in SDK ({fee_recipient[:10]}...)"))
+
+    base = s.datahive_api_base.strip()
+    parsed = urllib.parse.urlsplit(base)
+    if not base:
+        results.append(CheckResult("mainnet_datahive_url", False, "DATAHIVE_API_BASE is not set"))
+    elif parsed.scheme.lower() != "https" or not parsed.hostname:
+        results.append(CheckResult("mainnet_datahive_url", False, f"DATAHIVE_API_BASE must use https:// on finney, got {base!r}"))
+    elif not looks_like_production(base):
+        results.append(
+            CheckResult(
+                "mainnet_datahive_url",
+                False,
+                f"DATAHIVE_API_BASE ({parsed.hostname}) looks like a non-production/staging host on finney",
+            )
+        )
+    else:
+        results.append(CheckResult("mainnet_datahive_url", True, f"production HTTPS host {parsed.hostname}"))
+
+    if not s.datahive_api_key.strip():
+        results.append(CheckResult("mainnet_datahive_key", False, "DATAHIVE_API_KEY is not set"))
+    else:
+        results.append(CheckResult("mainnet_datahive_key", True, "DATAHIVE_API_KEY configured"))
+
+    if s.datahive_max_rpm <= 0 or s.datahive_max_rpm > 60:
+        results.append(
+            CheckResult(
+                "mainnet_datahive_rpm",
+                False,
+                f"finney requires 1 <= DATAHIVE_MAX_RPM <= 60 (recommended 55), got {s.datahive_max_rpm}",
+            )
+        )
+    else:
+        results.append(CheckResult("mainnet_datahive_rpm", True, f"DATAHIVE_MAX_RPM={s.datahive_max_rpm}"))
+    return results
+
+
+def _neon_endpoint_hosts(endpoints: Sequence[Mapping[str, Any]]) -> set[str]:
+    hosts: set[str] = set()
+    for ep in endpoints:
+        host = str(ep.get("host") or "").strip().lower()
+        if not host:
+            continue
+        hosts.add(host)
+        first, sep, rest = host.partition(".")
+        if sep and not first.endswith("-pooler"):
+            hosts.add(f"{first}-pooler.{rest}")
+    return hosts
+
+
+def check_neon_production(
+    env: Mapping[str, str] | None = None,
+    *,
+    expected_branch: str = "production",
+    min_pitr_seconds: int = 86400,
+    client: Any | None = None,
+) -> list[CheckResult]:
+    """Verify Neon branch state, PITR history retention, and DB URL endpoint target."""
+    e = os.environ if env is None else env
+    project_id = e.get("NEON_PROJECT_ID", "").strip()
+    api_key = e.get("NEON_API_KEY", "").strip()
+    db_url = e.get("RADIANT_DATABASE_URL", "").strip()
+
+    if not project_id:
+        return [CheckResult("neon_project", False, "NEON_PROJECT_ID is not set")]
+    if client is None and not api_key:
+        return [CheckResult("neon_project", False, "NEON_API_KEY is not set")]
+
+    try:
+        cli = client or NeonClient(api_key)
+        project = cli.get_project(project_id)
+        branches = cli.list_branches(project_id)
+    except Exception as exc:
+        return [CheckResult("neon_project", False, f"Neon API check failed: {exc}")]
+
+    results: list[CheckResult] = []
+    retention = int(project.get("history_retention_seconds") or 0)
+    if retention < min_pitr_seconds:
+        results.append(
+            CheckResult(
+                "neon_pitr",
+                False,
+                f"Neon PITR history_retention_seconds={retention}s is below required {min_pitr_seconds}s",
+            )
+        )
+    else:
+        results.append(CheckResult("neon_pitr", True, f"history_retention_seconds={retention}s ({retention // 3600}h)"))
+
+    branch = next((b for b in branches if b.get("name") == expected_branch or b.get("id") == expected_branch), None)
+    if branch is None:
+        avail = [str(b.get("name") or b.get("id")) for b in branches]
+        results.append(CheckResult("neon_branch", False, f"branch {expected_branch!r} not found (available: {avail})"))
+        return results
+
+    state = branch.get("current_state")
+    if state not in ("ready", "active", None):
+        results.append(CheckResult("neon_branch", False, f"branch {expected_branch!r} state={state!r}"))
+    else:
+        results.append(CheckResult("neon_branch", True, f"branch={branch.get('name')} id={branch.get('id')} state={state or 'ready'}"))
+
+    if db_url:
+        try:
+            endpoints = cli.list_branch_endpoints(project_id, str(branch["id"]))
+            valid_hosts = _neon_endpoint_hosts(endpoints)
+            db_host = (urllib.parse.urlsplit(db_url).hostname or "").lower()
+            if db_host in valid_hosts:
+                results.append(CheckResult("neon_db_target", True, f"RADIANT_DATABASE_URL targets {expected_branch!r} ({db_host})"))
+            else:
+                results.append(
+                    CheckResult(
+                        "neon_db_target",
+                        False,
+                        f"RADIANT_DATABASE_URL host {db_host!r} does not match any endpoint on Neon branch {expected_branch!r} ({sorted(valid_hosts)})",
+                    )
+                )
+        except Exception as exc:
+            results.append(CheckResult("neon_db_target", False, f"failed to verify Neon branch endpoints: {exc}"))
+    return results
+
+
 def check_datahive_config(env: Mapping[str, str] | None = None) -> list[CheckResult]:
     """Verify DataHive v1 spec mode, IPv4 egress IP, and mainnet RPM pacing."""
     e = os.environ if env is None else env
@@ -288,6 +519,12 @@ def run_preflight(
     cvm_id: str = "",
     require_tmpfs_scratch: bool = False,
     scratch_dirs: Sequence[str] | None = None,
+    require_no_swap: bool = False,
+    check_weights_wallet: bool = False,
+    weights_wallets_dir: Path | None = None,
+    check_mainnet: bool = False,
+    neon_branch: str = "",
+    min_pitr_seconds: int = 86400,
     check_db: bool = False,
     check_datahive: bool = False,
     check_systemd: bool = False,
@@ -324,8 +561,25 @@ def run_preflight(
                 res = CheckResult(f"tmpfs_scratch:{d}", res.ok, res.detail)
             results.append(res)
 
+    if require_no_swap:
+        results.append(check_swap_disabled())
+
+    if check_weights_wallet and s is not None:
+        results.append(
+            check_weights_wallet_hotkey_only(
+                e,
+                wallets_dir=weights_wallets_dir or DEFAULT_WEIGHTS_WALLETS_DIR,
+            )
+        )
+
+    if check_mainnet and s is not None:
+        results.extend(check_mainnet_launch_readiness(e))
+
     if check_datahive and s is not None:
         results.extend(check_datahive_config(e))
+
+    if neon_branch:
+        results.extend(check_neon_production(e, expected_branch=neon_branch, min_pitr_seconds=min_pitr_seconds))
 
     if check_db and s is not None:
         results.append(check_database(s.database_url))
@@ -350,6 +604,33 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Scratch dir to verify on tmpfs (repeatable; default: RADIANT_WORKER_SCRATCH)",
     )
+    p.add_argument("--require-no-swap", action="store_true", help="require host swap to be disabled (/proc/swaps empty)")
+    p.add_argument(
+        "--check-weights-wallet",
+        action="store_true",
+        help="verify radiant-weights holds the configured hotkey and NO private coldkey",
+    )
+    p.add_argument(
+        "--weights-wallets-dir",
+        default=str(DEFAULT_WEIGHTS_WALLETS_DIR),
+        help=f"wallets directory for --check-weights-wallet (default: {DEFAULT_WEIGHTS_WALLETS_DIR})",
+    )
+    p.add_argument(
+        "--check-mainnet",
+        action="store_true",
+        help="verify finney mainnet cutover guards (SDK-pinned fee recipient, production HTTPS DataHive, RPM<=60)",
+    )
+    p.add_argument(
+        "--check-neon-branch",
+        default="",
+        help="verify Neon branch exists, PITR retention meets --min-pitr-hours, and RADIANT_DATABASE_URL targets it (e.g. production)",
+    )
+    p.add_argument(
+        "--min-pitr-hours",
+        type=int,
+        default=24,
+        help="minimum Neon PITR history_retention_seconds in hours for --check-neon-branch (default: 24)",
+    )
     p.add_argument("--check-db", action="store_true", help="verify DB migrations and round_evidence_items view")
     p.add_argument("--check-datahive", action="store_true", help="verify DataHive spec mode, IPv4 egress IP, and RPM pacing")
     p.add_argument("--check-systemd", action="store_true", help="verify RADiant systemd daemons, timers, and Caddy are active")
@@ -362,6 +643,12 @@ def main(argv: list[str] | None = None) -> int:
         cvm_id=args.cvm_id,
         require_tmpfs_scratch=args.require_tmpfs_scratch,
         scratch_dirs=args.scratch_dirs,
+        require_no_swap=args.require_no_swap,
+        check_weights_wallet=args.check_weights_wallet,
+        weights_wallets_dir=Path(args.weights_wallets_dir),
+        check_mainnet=args.check_mainnet,
+        neon_branch=args.check_neon_branch,
+        min_pitr_seconds=max(0, args.min_pitr_hours) * 3600,
         check_db=args.check_db,
         check_datahive=args.check_datahive,
         check_systemd=args.check_systemd,
