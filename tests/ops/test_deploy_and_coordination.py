@@ -794,3 +794,180 @@ def test_up_to_date_branch_propagates_recovery_failure(tmp_path):
     pers = deploy.read_json(cfg.persistent_state_path)
     assert pers["last_step"] == "recovery-failed"
     assert pers["restore_services"] == ["radiant-api", "radiant-worker"]
+
+
+def test_recovery_defers_in_draining_when_db_has_active_round(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+    log["rollback_installer_ok"] = False
+
+    (pusher / "app.py").write_text("V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert deploy.read_json(cfg.persistent_state_path)["install_recovery_needed"] is True
+
+    # Simulate a running round recorded in DB while activity.lock is free.
+    log["running_rounds"].append({"id": 42, "campaign_id": "testnet-cxr-01", "round_ordinal": 2})
+    log["installed_commits"].clear()
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["installed_commits"] == []
+    assert deploy.read_json(cfg.runtime_state_path)["phase"] == "draining"
+    assert deploy.read_json(cfg.persistent_state_path)["last_step"] == "recovery-draining"
+
+
+def test_recovery_stops_activating_watcher_before_install(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+    log["rollback_installer_ok"] = False
+
+    (pusher / "app.py").write_text("V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    # Simulate radiant-watcher sitting in systemd RestartSec (`activating`).
+    log["states"]["radiant-watcher"] = "activating"
+    log["stopped"].clear()
+    log["rollback_installer_ok"] = True
+    log["installer_ok"] = True
+
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["stopped"], "recovery must explicitly stop saved PRE_APPLY_STOP_SERVICES before install"
+    assert "radiant-watcher" in log["stopped"][-1]
+
+
+def test_concurrent_retry_during_tick_is_not_lost(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+    log["rollback_installer_ok"] = False
+
+    (pusher / "app.py").write_text("V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+    c2 = _git(pusher, "rev-parse", "HEAD")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+
+    # During recovery tick 2, invoke cmd_retry while deploy_lock is held by tick().
+    orig_install = ops.run_installer
+    retry_called = False
+
+    def _install_with_concurrent_retry(c: deploy.DeployConfig) -> tuple[bool, str]:
+        nonlocal retry_called
+        if not retry_called:
+            retry_called = True
+            assert deploy.cmd_retry(c) == 0
+            assert c.retry_path.exists()
+        return orig_install(c)
+
+    ops.run_installer = _install_with_concurrent_retry
+    log["rollback_installer_ok"] = True
+    log["installer_ok"] = True
+
+    # Tick 2 completes rollback recovery (and saves its in-memory failed_commit=c2),
+    # but retry_path remains on disk for Tick 3.
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert retry_called is True
+    assert cfg.retry_path.exists()
+
+    # Tick 3 consumes retry_path and retries deploying c2 cleanly.
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert not cfg.retry_path.exists()
+    assert _git(host_repo, "rev-parse", "HEAD") == c2
+    assert deploy.read_json(cfg.persistent_state_path)["verified_commit"] == c2
+
+
+def test_recovery_persists_api_restart_across_caddy_retry(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+
+    # Forward API restart succeeds, forward health fails; rollback installs OK, rollback Caddy reload fails
+    # before rollback can restart radiant-api (so radiant-api is still active on the failed revision!).
+    caddy_calls = 0
+
+    def _flaky_caddy() -> tuple[bool, str]:
+        nonlocal caddy_calls
+        caddy_calls += 1
+        log["caddy_reloaded"] += 1
+        if caddy_calls == 2:
+            return False, "caddy reload failed on rollback"
+        return True, ""
+
+    ops.reload_caddy = _flaky_caddy
+
+    (pusher / "Caddyfile").write_text(":80 { respond bad }\n", encoding="utf-8")
+    _git(pusher, "add", "Caddyfile")
+    _git(pusher, "commit", "-m", "caddy v2")
+    _git(pusher, "push", "origin", "main")
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["install_recovery_needed"] is False
+    assert pers["caddy_reload_needed"] is True
+    assert pers["api_restart_needed"] is True
+    assert log["states"]["radiant-api"] == "active"
+
+    # Next tick reloads Caddy AND must restart radiant-api before clearing markers!
+    log["restarted"].clear()
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["restarted"] == ["radiant-api"]
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["api_restart_needed"] is False
+    assert pers["caddy_reload_needed"] is False
+    assert pers["restore_services"] == []
+
+
+def test_recovery_resets_checkout_to_verified_commit_when_rollback_reset_failed(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+
+    head_before = _git(host_repo, "rev-parse", "HEAD")
+    (pusher / "app.py").write_text("BROKEN = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "broken")
+    _git(pusher, "push", "origin", "main")
+    c2 = _git(pusher, "rev-parse", "HEAD")
+
+    # Simulate git reset --hard failing during rollback (e.g. transient .git/index.lock).
+    reset_attempts = 0
+    orig_git = ops.run_git
+
+    def _flaky_git(c: deploy.DeployConfig, *args: str, **kwargs):
+        nonlocal reset_attempts
+        if len(args) >= 2 and args[0] == "reset" and args[1] == "--hard":
+            reset_attempts += 1
+            if reset_attempts == 1:
+                return subprocess.CompletedProcess(args, 128, "", "Unable to create .git/index.lock")
+        return orig_git(c, *args, **kwargs)
+
+    ops.run_git = _flaky_git
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    # HEAD was stranded at c2 because rollback's git reset failed,
+    # but recovery_commit recorded head_before.
+    assert _git(host_repo, "rev-parse", "HEAD") == c2
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["recovery_commit"] == head_before
+    assert pers["failed_commit"] == c2
+
+    # Next tick (lock gone) must reset HEAD back to head_before BEFORE installing!
+    log["installed_commits"].clear()
+    log["installer_ok"] = True
+    log["rollback_installer_ok"] = True
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert _git(host_repo, "rev-parse", "HEAD") == head_before
+    assert log["installed_commits"] == [head_before]
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["recovery_commit"] == ""
+    assert pers["verified_commit"] == head_before
+    assert pers["last_step"] == "skipped-failed-commit"
