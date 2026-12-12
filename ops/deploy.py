@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -411,12 +412,93 @@ except Exception as exc:
 """
 
 
+_PSQL_PROBE_SQL = (
+    "SELECT json_build_object("
+    "'ok', true, "
+    "'applied_migrations', COALESCE((SELECT json_object_agg(version, sha256) FROM schema_migrations), '{}'::json), "
+    "'running_rounds', COALESCE((SELECT json_agg(json_build_object("
+    "'id', id, 'campaign_id', campaign_id, 'round_ordinal', round_ordinal, "
+    "'started_at', started_at, 'heartbeat_at', heartbeat_at) ORDER BY id) "
+    "FROM rounds WHERE status = 'running'), '[]'::json), "
+    "'gating_submissions', COALESCE((SELECT json_agg(json_build_object("
+    "'id', id, 'campaign_id', campaign_id, 'state', state, 'lease_until', lease_until) ORDER BY id) "
+    "FROM submissions WHERE state = 'gating' AND (lease_until IS NULL OR lease_until > now())), '[]'::json)"
+    ")::text;"
+)
+
+
+def _pg_env_from_url(db_url: str) -> dict[str, str]:
+    """Map a PostgreSQL URI to ``PG*`` env vars so credentials never appear in argv."""
+    parsed = urllib.parse.urlsplit(db_url)
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        "PGCONNECT_TIMEOUT": "10",
+    }
+    if parsed.hostname:
+        env["PGHOST"] = parsed.hostname
+    if parsed.port:
+        env["PGPORT"] = str(parsed.port)
+    dbname = urllib.parse.unquote(parsed.path.lstrip("/"))
+    if dbname:
+        env["PGDATABASE"] = dbname
+    if parsed.username is not None:
+        env["PGUSER"] = urllib.parse.unquote(parsed.username)
+    if parsed.password is not None:
+        env["PGPASSWORD"] = urllib.parse.unquote(parsed.password)
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    for param, env_key in (
+        ("sslmode", "PGSSLMODE"),
+        ("sslrootcert", "PGSSLROOTCERT"),
+        ("channel_binding", "PGCHANNELBINDING"),
+        ("options", "PGOPTIONS"),
+    ):
+        vals = qs.get(param)
+        if vals and vals[-1].strip():
+            env[env_key] = vals[-1].strip()
+    return env
+
+
+def _parse_probe_json(raw: str) -> DbProbeResult:
+    try:
+        data = json.loads(raw.strip())
+    except ValueError:
+        return DbProbeResult(ok=False, error=f"invalid db probe json: {raw.strip()[:200]}")
+    if not isinstance(data, dict) or not data.get("ok"):
+        err = data.get("error") if isinstance(data, dict) else "unexpected payload"
+        return DbProbeResult(ok=False, error=str(err or "unknown db probe error"))
+    return DbProbeResult(
+        ok=True,
+        applied_migrations={str(k): str(v) for k, v in (data.get("applied_migrations") or {}).items()},
+        running_rounds=list(data.get("running_rounds") or []),
+        gating_submissions=list(data.get("gating_submissions") or []),
+    )
+
+
+def _probe_db_via_psql(psql_bin: str, db_url: str) -> DbProbeResult:
+    try:
+        proc = subprocess.run(
+            [psql_bin, "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", _PSQL_PROBE_SQL],
+            env=_pg_env_from_url(db_url),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return DbProbeResult(ok=False, error=f"psql probe failed: {exc}")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:400]
+        return DbProbeResult(ok=False, error=f"psql probe exited {proc.returncode}: {detail}")
+    return _parse_probe_json(proc.stdout)
+
+
 def probe_db_state(cfg: DeployConfig) -> DbProbeResult:
     """Query ``schema_migrations``, active rounds, and active gating submissions.
 
     Uses ``/etc/radiant/api.env`` (least-privilege ``radiant_api`` pooled role)
-    and ``/opt/radiant/.venv/bin/python`` so this coordinator never touches
-    ``/etc/radiant/admin.env`` or requires ``psycopg`` in system Python.
+    and prefers the system ``psql`` binary (from ``postgresql-client-18``) so
+    database probes remain operational even if ``/opt/radiant/.venv`` is broken
+    during installation recovery. Falls back to ``/opt/radiant/.venv/bin/python``
+    when ``psql`` is unavailable. Never touches ``/etc/radiant/admin.env``.
     """
     api_env_path = cfg.etc_dir / "api.env"
     if not api_env_path.is_file():
@@ -425,6 +507,10 @@ def probe_db_state(cfg: DeployConfig) -> DbProbeResult:
     db_url = (api_env.get("RADIANT_DATABASE_URL") or "").strip()
     if not db_url:
         return DbProbeResult(ok=False, error=f"RADIANT_DATABASE_URL not set in {api_env_path}")
+
+    psql_bin = shutil.which("psql")
+    if psql_bin:
+        return _probe_db_via_psql(psql_bin, db_url)
 
     venv_py = cfg.install_dir / ".venv" / "bin" / "python"
     py_bin = str(venv_py) if venv_py.is_file() else sys.executable
@@ -448,19 +534,7 @@ def probe_db_state(cfg: DeployConfig) -> DbProbeResult:
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()[:400]
         return DbProbeResult(ok=False, error=f"db probe exited {proc.returncode}: {detail}")
-    try:
-        data = json.loads(proc.stdout.strip())
-    except ValueError:
-        return DbProbeResult(ok=False, error=f"invalid db probe json: {proc.stdout.strip()[:200]}")
-
-    if not data.get("ok"):
-        return DbProbeResult(ok=False, error=str(data.get("error") or "unknown db probe error"))
-    return DbProbeResult(
-        ok=True,
-        applied_migrations=dict(data.get("applied_migrations") or {}),
-        running_rounds=list(data.get("running_rounds") or []),
-        gating_submissions=list(data.get("gating_submissions") or []),
-    )
+    return _parse_probe_json(proc.stdout)
 
 
 def _send_webhook_alert(
@@ -627,7 +701,7 @@ def _terminate_process_group(proc: subprocess.Popen[str], *, grace_s: float = 5.
 
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
     deadline = time.monotonic() + max(0.1, grace_s)
@@ -635,13 +709,13 @@ def _terminate_process_group(proc: subprocess.Popen[str], *, grace_s: float = 5.
         proc.poll()
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             break
         time.sleep(0.1)
 
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 
     kill_deadline = time.monotonic() + 5.0
@@ -649,7 +723,7 @@ def _terminate_process_group(proc: subprocess.Popen[str], *, grace_s: float = 5.
         proc.poll()
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             break
         time.sleep(0.1)
 
@@ -1069,16 +1143,24 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
     try:
         persistent = _load_persistent(cfg)
 
-        # Consume any operator `radiant-deploy retry` request queued while a previous tick held deploy_lock.
-        if cfg.retry_path.exists():
-            persistent["failed_commit"] = ""
-            persistent["last_alert_key"] = ""
-            persistent["last_alert_at"] = ""
-            _save_persistent(cfg, persistent)
+        # Atomically claim any queued retry marker before clearing failed_commit so a newer
+        # `radiant-deploy retry` published during this tick is never unlinked.
+        claimed_retry: Path | None = cfg.state_dir / f".retry.claimed.{os.getpid()}"
+        try:
+            os.replace(cfg.retry_path, claimed_retry)
+        except FileNotFoundError:
+            claimed_retry = None
+        if claimed_retry is not None:
             try:
-                cfg.retry_path.unlink()
-            except FileNotFoundError:
-                pass
+                persistent["failed_commit"] = ""
+                persistent["last_alert_key"] = ""
+                persistent["last_alert_at"] = ""
+                _save_persistent(cfg, persistent)
+            finally:
+                try:
+                    claimed_retry.unlink()
+                except FileNotFoundError:
+                    pass
 
         if cfg.hold_path.exists():
             _set_runtime_phase(cfg, "idle")
@@ -1152,40 +1234,31 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         if not persistent.get("verified_commit"):
             persistent["verified_commit"] = head
 
-        if head == target and persistent.get("verified_commit") == target:
-            rec_ok, rec_deferred, rec_err = _complete_pending_recovery(cfg, ops, persistent, target_commit=target)
+        # Complete any pending rollback/install/Caddy/service recovery BEFORE evaluating
+        # new targets or running the forward migration gate, so stopped workers are always
+        # restored to the verified baseline even if origin/main advances to a commit with
+        # unapplied migrations.
+        if _has_pending_recovery(persistent):
+            rec_commit = str(persistent.get("recovery_commit") or head)
+            rec_ok, rec_deferred, rec_err = _complete_pending_recovery(
+                cfg,
+                ops,
+                persistent,
+                target_commit=rec_commit,
+            )
             if rec_deferred:
                 persistent["last_step"] = "recovery-draining"
-                _save_persistent(cfg, persistent)
-                print(f"radiant-deploy: recovery deferred ({rec_err})")
-                return 0
-            _set_runtime_phase(cfg, "idle", target_commit=target)
-            if not rec_ok:
-                persistent["last_step"] = "recovery-failed"
                 _maybe_alert(
                     cfg,
                     ops,
                     persistent,
-                    dedup_key=f"recovery-failed:{target}",
-                    severity="critical",
-                    title=f"Pending deploy recovery failed on {target[:12]}",
+                    dedup_key=f"recovery-deferred:{rec_commit}",
+                    severity="warning",
+                    title=f"Pending deploy recovery deferred on {rec_commit[:12]}",
                     detail=rec_err,
                 )
                 _save_persistent(cfg, persistent)
-                print(f"radiant-deploy: recovery failed ({rec_err})", file=sys.stderr)
-                return 1
-            persistent["last_step"] = "up-to-date"
-            persistent["pending_migrations"] = []
-            _save_persistent(cfg, persistent)
-            return 0
-
-        if persistent.get("failed_commit") == target:
-            rec_commit = str(persistent.get("recovery_commit") or head)
-            rec_ok, rec_deferred, rec_err = _complete_pending_recovery(cfg, ops, persistent, target_commit=rec_commit)
-            if rec_deferred:
-                persistent["last_step"] = "recovery-draining"
-                _save_persistent(cfg, persistent)
-                print(f"radiant-deploy: recovery deferred while skipping {target[:12]} ({rec_err})")
+                print(f"radiant-deploy: recovery deferred ({rec_err})")
                 return 0
             _set_runtime_phase(cfg, "idle", target_commit=rec_commit)
             if not rec_ok:
@@ -1196,12 +1269,25 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
                     persistent,
                     dedup_key=f"recovery-failed:{rec_commit}",
                     severity="critical",
-                    title=f"Pending rollback recovery failed on {rec_commit[:12]}",
+                    title=f"Pending deploy recovery failed on {rec_commit[:12]}",
                     detail=rec_err,
                 )
                 _save_persistent(cfg, persistent)
-                print(f"radiant-deploy: recovery failed while skipping {target[:12]} ({rec_err})", file=sys.stderr)
+                print(f"radiant-deploy: recovery failed ({rec_err})", file=sys.stderr)
                 return 1
+            hp_after = ops.run_git(cfg, "rev-parse", "HEAD")
+            if hp_after.returncode == 0:
+                head = hp_after.stdout.strip()
+
+        if head == target and persistent.get("verified_commit") == target:
+            _set_runtime_phase(cfg, "idle", target_commit=target)
+            persistent["last_step"] = "up-to-date"
+            persistent["pending_migrations"] = []
+            _save_persistent(cfg, persistent)
+            return 0
+
+        if persistent.get("failed_commit") == target:
+            _set_runtime_phase(cfg, "idle", target_commit=head)
             persistent["last_step"] = "skipped-failed-commit"
             _save_persistent(cfg, persistent)
             print(
@@ -1441,6 +1527,9 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
 
         # ── Rollback on install or health-check failure ──────────────────────
         print(f"radiant-deploy: deploy {target[:12]} failed ({apply_err}); rolling back to {rollback_commit[:12]}", file=sys.stderr)
+        # Persist failed_commit alongside recovery_commit BEFORE stopping/resetting so
+        # even an abrupt kill mid-rollback cannot cause the next tick to retry `target`.
+        persistent["failed_commit"] = target
         persistent["recovery_commit"] = rollback_commit
         persistent["install_recovery_needed"] = True
         if "radiant-api" in active_services:
@@ -1450,21 +1539,25 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         _save_persistent(cfg, persistent)
 
         try:
-            ops.stop_services(stop_list, cfg.stop_timeout_s)
-        except Exception:
-            pass
-        reset_proc = ops.run_git(cfg, "reset", "--hard", rollback_commit)
-        if reset_proc.returncode != 0:
-            rb_ok, rb_err = False, f"git reset --hard {rollback_commit[:12]} failed: {reset_proc.stderr.strip()[:300]}"
+            rb_stop_ok, rb_stop_err = ops.stop_services(stop_list, cfg.stop_timeout_s)
+        except Exception as exc:
+            rb_stop_ok, rb_stop_err = False, f"{exc.__class__.__name__}: {exc}"
+
+        if not rb_stop_ok:
+            rb_ok, rb_err = False, f"rollback stop failed: {rb_stop_err}"
         else:
-            rb_ok, rb_err = _apply_and_verify(
-                cfg,
-                ops,
-                persistent,
-                active_services=active_services,
-                caddy_active=caddy_active,
-                caddyfile_changed=caddyfile_changed,
-            )
+            reset_proc = ops.run_git(cfg, "reset", "--hard", rollback_commit)
+            if reset_proc.returncode != 0:
+                rb_ok, rb_err = False, f"git reset --hard {rollback_commit[:12]} failed: {reset_proc.stderr.strip()[:300]}"
+            else:
+                rb_ok, rb_err = _apply_and_verify(
+                    cfg,
+                    ops,
+                    persistent,
+                    active_services=active_services,
+                    caddy_active=caddy_active,
+                    caddyfile_changed=caddyfile_changed,
+                )
 
         _set_runtime_phase(cfg, "idle", target_commit=rollback_commit)
         persistent["failed_commit"] = target
@@ -1554,27 +1647,51 @@ def cmd_unhold(cfg: DeployConfig) -> int:
     return 0
 
 
+def _publish_marker_atomic(path: Path, text: str, *, mode: int = 0o644) -> None:
+    """Write a marker file via temp file + chmod + atomic replace (no post-publish chmod)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def cmd_retry(cfg: DeployConfig) -> int:
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     cfg.runtime_dir.mkdir(parents=True, exist_ok=True)
-    # Persist a lock-free retry marker first so even if a tick currently holds deploy_lock
-    # and later saves its in-memory state, the next tick still honors this retry request.
-    cfg.retry_path.write_text(f"{_now_iso()}\n", encoding="utf-8")
-    os.chmod(cfg.retry_path, 0o644)
+    # Publish a lock-free retry marker atomically (mode set before replace) so a
+    # concurrent tick consuming the marker can never trigger FileNotFoundError.
+    _publish_marker_atomic(cfg.retry_path, f"{_now_iso()}\n", mode=0o644)
 
     lock = _FileLock.try_acquire(cfg.deploy_lock_path)
     if lock is not None:
         try:
+            claimed = cfg.state_dir / f".retry.claimed.{os.getpid()}"
+            try:
+                os.replace(cfg.retry_path, claimed)
+            except FileNotFoundError:
+                claimed = None
             pers = _load_persistent(cfg)
             prev = pers.get("failed_commit") or ""
             pers["failed_commit"] = ""
             pers["last_alert_key"] = ""
             pers["last_alert_at"] = ""
             _save_persistent(cfg, pers)
-            try:
-                cfg.retry_path.unlink()
-            except FileNotFoundError:
-                pass
+            if claimed is not None:
+                try:
+                    claimed.unlink()
+                except FileNotFoundError:
+                    pass
             print(f"radiant-deploy: cleared failed_commit ({prev[:12] or 'none'}); next tick will retry")
             return 0
         finally:

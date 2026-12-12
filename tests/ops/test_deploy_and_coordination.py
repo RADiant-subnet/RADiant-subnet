@@ -567,11 +567,12 @@ def test_tick_preserves_restore_services_across_failed_rollback_and_retry(tmp_pa
     assert pers["last_step"] == "rollback-failed"
     assert pers["restore_services"] == ["radiant-api", "radiant-watcher", "radiant-worker", "radiant-round-worker"]
 
-    # After retry + healthy installer, ALL 4 originally active services are restored,
-    # while intentionally-inactive radiant-weights stays inactive.
+    # After retry + healthy installer, recovery completes on baseline and forward apply deploys c2;
+    # ALL 4 originally active services are restored, while intentionally-inactive radiant-weights stays inactive.
     deploy.cmd_retry(cfg)
     log["installed_commits"].clear()
     log["installer_ok"] = True
+    log["rollback_installer_ok"] = True
     assert deploy.tick(cfg, ops=ops) == 0
     assert _git(host_repo, "rev-parse", "HEAD") == c2
     for svc in ("radiant-api", "radiant-watcher", "radiant-worker", "radiant-round-worker"):
@@ -971,3 +972,185 @@ def test_recovery_resets_checkout_to_verified_commit_when_rollback_reset_failed(
     assert pers["recovery_commit"] == ""
     assert pers["verified_commit"] == head_before
     assert pers["last_step"] == "skipped-failed-commit"
+
+
+def test_probe_db_state_uses_psql_independent_of_venv_and_hides_password_from_argv(monkeypatch, tmp_path):
+    etc_dir = tmp_path / "etc-radiant"
+    etc_dir.mkdir()
+    secret = "s3cr3t%21pw"
+    (etc_dir / "api.env").write_text(
+        f"RADIANT_DATABASE_URL='postgresql://radiant_api:{secret}@ep-test-pooler.aws.neon.tech:5432/neondb?sslmode=require&channel_binding=require'\n",
+        encoding="utf-8",
+    )
+    # Deliberately point install_dir to a missing directory (broken/absent .venv).
+    cfg = deploy.DeployConfig(
+        repo_dir=tmp_path / "repo",
+        install_dir=tmp_path / "missing-venv-dir",
+        etc_dir=etc_dir,
+        runtime_dir=tmp_path / "run",
+        state_dir=tmp_path / "state",
+    )
+
+    seen: dict[str, Any] = {}
+
+    def _fake_run(cmd, *, env=None, **_kw):
+        seen["cmd"] = list(cmd)
+        seen["env"] = dict(env or {})
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps({
+                "ok": True,
+                "applied_migrations": {"0001_initial": "abc"},
+                "running_rounds": [],
+                "gating_submissions": [],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(deploy.shutil, "which", lambda name: "/usr/bin/psql" if name == "psql" else None)
+    monkeypatch.setattr(deploy.subprocess, "run", _fake_run)
+
+    res = deploy.probe_db_state(cfg)
+    assert res.ok is True
+    assert res.applied_migrations == {"0001_initial": "abc"}
+    assert seen["cmd"][0] == "/usr/bin/psql"
+    assert all("s3cr3t" not in arg for arg in seen["cmd"])
+    assert seen["env"]["PGHOST"] == "ep-test-pooler.aws.neon.tech"
+    assert seen["env"]["PGUSER"] == "radiant_api"
+    assert seen["env"]["PGPASSWORD"] == "s3cr3t!pw"
+    assert seen["env"]["PGDATABASE"] == "neondb"
+    assert seen["env"]["PGSSLMODE"] == "require"
+    assert seen["env"]["PGCHANNELBINDING"] == "require"
+
+
+def test_recovery_runs_before_forward_migration_gate_when_origin_advances(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+    log["rollback_installer_ok"] = False
+
+    commit_a = _git(host_repo, "rev-parse", "HEAD")
+
+    # Commit B fails both forward apply and rollback -> workers stopped, recovery_commit = A.
+    (pusher / "app.py").write_text("B = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "commit B")
+    _git(pusher, "push", "origin", "main")
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert log["states"]["radiant-worker"] == "inactive"
+
+    # Origin now advances to commit C which adds an unapplied DB migration.
+    (pusher / "db" / "migrations" / "0002_future.sql").write_text("CREATE TABLE t2 (id INT);\n", encoding="utf-8")
+    _git(pusher, "add", ".")
+    _git(pusher, "commit", "-m", "commit C with migration")
+    _git(pusher, "push", "origin", "main")
+
+    # Next tick (installer now healthy): MUST recover A and restore workers FIRST,
+    # then pause C at the manual migration gate with workers running!
+    log["installer_ok"] = True
+    log["rollback_installer_ok"] = True
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert _git(host_repo, "rev-parse", "HEAD") == commit_a
+    assert all(log["states"][u] == "active" for u in deploy.MANAGED_SERVICES)
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["recovery_commit"] == ""
+    assert pers["restore_services"] == []
+    assert pers["last_step"] == "pending-migrations"
+    assert pers["pending_migrations"] == ["0002_future"]
+
+
+def test_rollback_requires_stop_confirmation_and_persists_failed_commit_before_reset(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+
+    head_before = _git(host_repo, "rev-parse", "HEAD")
+    (pusher / "app.py").write_text("BAD = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "bad health")
+    _git(pusher, "push", "origin", "main")
+    c2 = _git(pusher, "rev-parse", "HEAD")
+
+    stop_calls = 0
+    orig_stop = ops.stop_services
+
+    def _fail_rollback_stop(units: list[str], timeout_s: int) -> tuple[bool, str]:
+        nonlocal stop_calls
+        stop_calls += 1
+        if stop_calls == 2:
+            # Verify failed_commit and recovery_commit are ALREADY persisted before rollback stop/reset!
+            saved = deploy.read_json(cfg.persistent_state_path)
+            assert saved["failed_commit"] == c2
+            assert saved["recovery_commit"] == head_before
+            return False, "timed out waiting for services to stop: ['radiant-watcher']"
+        return orig_stop(units, timeout_s)
+
+    ops.stop_services = _fail_rollback_stop
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    # Must NOT have run rollback installer or reset while watcher stop was unconfirmed.
+    assert log["installed_commits"] == [c2]
+    assert _git(host_repo, "rev-parse", "HEAD") == c2
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["failed_commit"] == c2
+    assert pers["recovery_commit"] == head_before
+    assert pers["last_step"] == "rollback-failed"
+    assert any("rollback stop failed" in a["detail"] for a in log["alerts"])
+
+
+def test_deferred_recovery_sends_warning_alert(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, installer_ok=False)
+    log["rollback_installer_ok"] = False
+
+    (pusher / "app.py").write_text("V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+    assert deploy.tick(cfg, ops=ops) == 1
+
+    log["alerts"].clear()
+    log["db_ok"] = False
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert deploy.read_json(cfg.persistent_state_path)["last_step"] == "recovery-draining"
+    assert any(a["severity"] == "warning" and "DB probe failed" in a["detail"] for a in log["alerts"])
+
+
+def test_retry_atomic_claim_preserves_newer_retry_published_during_consumption(tmp_path):
+    _, _, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, _log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha})
+
+    # Publish retry #1 atomically while a lock is held.
+    lock = deploy._FileLock.try_acquire(cfg.deploy_lock_path)
+    assert lock is not None
+    try:
+        assert deploy.cmd_retry(cfg) == 0
+        assert cfg.retry_path.exists()
+        assert (cfg.retry_path.stat().st_mode & 0o777) == 0o644
+    finally:
+        lock.release()
+
+    # Simulate a second retry published right after tick claims marker #1 and saves state.
+    orig_save = deploy._save_persistent
+    published_second = False
+
+    def _publish_second_on_first_save(c: deploy.DeployConfig, state: dict[str, Any]) -> None:
+        nonlocal published_second
+        orig_save(c, state)
+        if not published_second:
+            published_second = True
+            deploy._publish_marker_atomic(c.retry_path, "second\n", mode=0o644)
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(deploy, "_save_persistent", _publish_second_on_first_save)
+    try:
+        assert deploy.tick(cfg, ops=ops) == 0
+    finally:
+        monkey.undo()
+
+    # The newer retry marker must survive the unlink of the claimed first marker.
+    assert cfg.retry_path.exists()
+    assert cfg.retry_path.read_text(encoding="utf-8") == "second\n"
