@@ -256,7 +256,7 @@ Five architectural invariants govern \Radiant{}:
 
 \subsection{Five-Service Isolation Model}
 
-To minimise blast radius under both external API exposure and untrusted miner code execution, the owner validator is decomposed into five dedicated \code{systemd} daemons (plus companion backup, usage-audit, and alerting timers). Each service executes under its own unprivileged OS user, loads its own \code{0600 root:root} environment file under \code{/etc/radiant/}, and authenticates to Neon Postgres via a dedicated non-privileged SQL role (Table~\ref{tab:isolation}). Crucially, the database migration harness rejects any runtime role carrying superuser or \code{neon\_superuser} privileges, enforcing table- and view-level RBAC directly in Postgres.
+To minimise blast radius under both external API exposure and untrusted miner code execution, the owner validator is decomposed into five dedicated \code{systemd} daemons plus companion operational units (daily off-Neon backup and \code{/usage} audit timers, auto-deploy timer, and \code{OnFailure} webhook alerting). Each service executes under its own unprivileged OS user, loads its own \code{0600 root:root} environment file under \code{/etc/radiant/}, and authenticates to Neon Postgres via a dedicated non-privileged SQL role (Table~\ref{tab:isolation}). Crucially, the database migration harness rejects any runtime role carrying superuser or \code{neon\_superuser} privileges, enforcing table- and view-level RBAC directly in Postgres.
 
 \begin{figure}[!htbp]
 \centering
@@ -375,7 +375,7 @@ Gate \& Reveal Worker & \code{radiant-worker} & \code{radiant\_worker} & S3, Mod
 Round Worker \& Audit & \code{radiant-round-worker} & \code{radiant\_round\_worker} & DataHive key, Modal, HMAC \& shuffle secrets & HF, S3, wallet \\
 Weights Loop & \code{radiant-weights} & \code{radiant\_weights} & \code{coldkeypub} + \code{hotkey} only & Private coldkey, S3, Modal, HF, DataHive \\
 Off-Neon Backups & \code{radiant-backup} & \code{radiant\_readonly} & Backup S3 creds (direct host) & \code{neondb\_owner}, DataHive, Modal, HF, wallet \\
-Admin CLIs (manual) & operator & \code{neondb\_owner} & Migrations, campaign seed/status & DataHive, Modal, HF, wallet \\
+Admin CLIs (manual) & operator & \code{neondb\_owner} & Direct DB URL, 6 role passwords, S3 (bucket setup), fee recipient & DataHive, Modal, HF, wallet \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -397,7 +397,7 @@ Every campaign is defined by a versioned JSON manifest (\code{manifest\_version 
 \[
   H_{\text{manifest}} = \SHA(\text{CanonicalJSON}(\text{PinnedFields}))
 \]
-commits immutably to the scientific and economic rules of the campaign: target \code{labels}, \code{solution} contract, \code{data\_pool} filters, \code{hardware} allowlist, resource \code{limits}, \code{harness} protocol, \code{rounds} batching, \code{scoring\_rule}, \code{gates}, and \code{emission\_rule}. Three operational fields---human-readable \code{title}, \code{submission\_fee} (tracked via an append-only block-effective fee history), and \code{visibility} (reveal policy)---intentionally sit outside $H_{\text{manifest}}$ so subnet governance can adjust anti-spam fees or reveal delays without invalidating historical audit hashes.
+commits immutably to the twelve pinned scientific and economic fields of the campaign: \code{manifest\_version}, \code{campaign\_id}, target \code{labels}, \code{solution} contract, \code{data\_pool} filters, \code{hardware} allowlist, resource \code{limits}, \code{harness} protocol, \code{rounds} batching, \code{scoring\_rule}, \code{gates}, and \code{emission\_rule}. Three operational fields---human-readable \code{title}, \code{submission\_fee} (tracked via an append-only block-effective fee history), and \code{visibility} (reveal policy)---intentionally sit outside $H_{\text{manifest}}$ so subnet governance can adjust anti-spam fees or reveal delays without invalidating historical audit hashes.
 
 \begin{table}[!htbp]
 \centering
@@ -413,7 +413,7 @@ commits immutably to the scientific and economic rules of the campaign: target \
 \code{solution} & Yes & \code{ChestXRayClassifier}, SDK \code{1.0.0}, \code{r1} & Abstract base class \& solution format \\
 \code{data\_pool} & Yes & DataHive \code{v1}, \code{[definite, probable]} & Clinical source, country filter, certainty map \\
 \code{hardware} & Yes & GPUs \code{[L40S, T4]}, $\le 8$ CPUs, $\le 32$\,GiB RAM & Miner-selectable compute envelope \\
-\code{limits} & Yes & 10\,MB ZIP, 2\,GB weights, 60\,s load, 300\,s min eval & Anti-DoS \& timeout bounds \\
+\code{limits} & Yes & 10\,MB ZIP, 2,048\,MB weights, 60\,s load, 300\,s min eval & Anti-DoS \& timeout bounds \\
 \code{harness} & Yes & \code{uint16} pixels, batch $\le 5$, 3 decimals & Raw tensor contract \& rounding precision \\
 \code{rounds} & Yes & 10--15 challengers, 36\,h max wait, 100 studies & Queue batching \& quota floors ($m_+=15, m_-=20$) \\
 \code{scoring\_rule} & Yes & \code{auroc\_fbeta} (0.8/0.2), $w=(0.70,0.15,0.15)$, $\varepsilon=0.01$ & Quality curves, speed/cost weights, margin \\
@@ -463,9 +463,9 @@ Miners develop against \code{radiant-sdk}, which shares exact static checks, obf
 Two distinct SHA-256 digests bind the submission from upload through public reveal:
 \begin{align}
   h_{\text{zip}} &= \SHA\bigl(\text{bytes}(\code{solution.zip})\bigr), \\
-  h_{\text{code}} &= \SHA\!\left(\bigoplus_{p \in \mathcal{F} \setminus \{\code{.env}\}} \bigl(p \,\|\, \code{\textbackslash x00} \,\|\, \SHA(\text{bytes}(p)) \,\|\, \code{\textbackslash n}\bigr)\right),
+  h_{\text{code}} &= \SHA\!\left(\underset{p \in \mathcal{F} \setminus \{\code{.env}\}}{\operatorname{concat}} \bigl(p \,\|\, \code{\textbackslash x00} \,\|\, \operatorname{hex}(\SHA(\text{bytes}(p))) \,\|\, \code{\textbackslash n}\bigr)\right),
 \end{align}
-where files $p$ are sorted lexicographically. Because $h_{\text{code}}$ excludes \code{.env}, the validator can permanently scrub the miner's private \code{HF\_TOKEN} immediately after building the container image while keeping the eventual public reveal cryptographically verifiable against the original on-chain commitment.
+where paths $p$ are ordered lexicographically and $\operatorname{hex}(\cdot)$ denotes lowercase hexadecimal encoding. Because $h_{\text{code}}$ excludes \code{.env}, the validator can permanently scrub the miner's private \code{HF\_TOKEN} immediately after building the container image while keeping the eventual public reveal cryptographically verifiable against the original on-chain commitment.
 
 The submission sequence enforces strict anti-spam and provenance guarantees without requiring an alpha-stake barrier:
 \begin{enumerate}
@@ -496,15 +496,15 @@ Once ingested as \code{pending}, a submission is claimed under a transactional l
 \textbf{Gate} & \textbf{Stage} & \textbf{Checks \& Enforcement} & \textbf{Failure Class} \\
 \midrule
 $g_0$ & Identity & Metagraph registration, campaign \code{open}, hotkey not disqualified & \code{rejected} / \code{infra} \\
-$g_1$ & Integrity & S3 fetch under zip size cap; exact \code{sha256} and \code{code\_sha256} match & \code{rejected} \\
+$g_1$ & Integrity & S3 fetch under zip size cap; exact \code{sha256} and \code{code\_sha256} match & \code{rejected} / \code{infra} \\
 $g_2$ & Archive Safety & Decompression-bomb guard, no path escapes/symlinks/nested archives/encrypted entries, valid descriptor \& hash-locked binary-only \code{requirements.lock} & \code{rejected} \\
 $g_3$ & Contract (AST) & Parses \code{model.py} without executing it: verifies exact subclass of campaign \code{base\_class}, all required overrides, and banned module imports & \code{rejected} \\
 $g_4$ & Obfuscation & Deterministic \code{radiant-v1} scan: blocks \code{exec/eval}, dynamic imports, pickle/marshal loaders, base64/hex blobs, reflection, runtime C++/CUDA compilation, non-ASCII identifiers, and prompt-injection strings & \code{rejected} \\
-$g_5$ & Weights Intake & Downloads commit-pinned HF repo; enforces \code{safetensors}-only weights~\cite{safetensors2023} (zero pickle/binary checkpoints), weight size cap, read-only token scope & \code{rejected} / \code{infra} \\
+$g_5$ & Weights Metadata & Metadata-only HF inspection (zero weight bytes downloaded onto validator CVM): verifies read-only \code{HF\_TOKEN} scope, exact 40-char commit, safe paths, \code{safetensors}-only format~\cite{safetensors2023}, \code{max\_weights\_mb} cap, and LFS SHA-256 hashes & \code{rejected} / \code{infra} \\
 $g_6$ & Deduplication & Transactional advisory lock on $(\text{campaign}, h_{\text{code}}, \text{weights\_repo}, \text{weights\_rev})$ in chain commit order; rejects copies of earlier valid entries & \code{rejected\_duplicate} \\
-$g_7$ & Image Build & Builds hermetic Modal image from stripped code + verified weights (\code{.env} excluded) under \code{modal\_build\_timeout\_s}; immediately scrubs original ZIP into \code{.code.zip} & \code{rejected} / \code{infra} \\
+$g_7$ & Image Build & Killable child process group under \code{modal\_build\_timeout\_s}: downloads \& LFS-verifies weights inside Modal build (\code{.env} excluded); immediately scrubs original ZIP into \code{.code.zip} & \code{rejected} / \code{infra} \\
 $g_8$ & Qualification & Runs offline Modal sandbox on miner-chosen GPU: active isolation probe, timed import + \code{load\_model} ($\le 60$\,s), synthetic \code{uint16} single/batch contract check; redacted build/qual logs saved & \code{rejected} / \code{infra} \\
-$g_9$ & Weight Pinning & Copies verified weights into validator-owned private HF repo (\code{rad-<campaign>-<hotkey>-s<id>}) so later reveal cannot be broken by miner deletion & \code{infra} \\
+$g_9$ & Weight Pinning & Pins \code{/weights} from the built Modal image via a hermetic Modal CPU sandbox (\code{/opt/radiant-pin-venv}, zero host weight bytes) into private HF repo \code{rad-<campaign>-<hotkey>-s<id>-<attempt>} with LFS hash \& privacy checks & \code{infra} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -546,7 +546,7 @@ Positive findings are mapped from DataHive's clinical certainty taxonomy accordi
 
 To enforce strict clinical data isolation, \Radiant{} implements a zero-label, ephemeral-volume execution boundary:
 \begin{itemize}
-  \item \textbf{RAM Staging \& Metadata Stripping.} Downloaded clinical images are decoded strictly inside \code{tmpfs}-backed scratch memory (with host swap disabled) into raw 2-D \code{uint16} \code{.npy} arrays named by random per-round tokens (\code{volume\_token}). All DICOM/PNG headers, filenames, patient metadata, and clinical findings are discarded from the pixel files; ground-truth labels and token-to-opaque-ID mappings live exclusively in Postgres.
+  \item \textbf{RAM Staging \& Metadata Stripping.} Downloaded clinical images are decoded inside \code{tmpfs}-backed scratch memory (with host swap disabled and \code{tmpfs} mounts verified by \code{scripts/\allowbreak{}preflight.py} in production) into raw 2-D \code{uint16} \code{.npy} arrays named by random 32-hex per-round tokens (\code{volume\_token}). All DICOM/PNG headers, filenames, patient metadata, and clinical findings are discarded from the pixel files; ground-truth labels and token-to-opaque-ID mappings live exclusively in Postgres.
   \item \textbf{Ephemeral Label-Free Modal Volume.} Bare \code{.npy} arrays are uploaded to a freshly created per-round Modal Volume v2 (\path{radiant-round-<campaign>-r<ord>-<rand>}), mounted strictly read-only at \path{/inputs}, and torn down unconditionally in a \code{finally} block upon round settlement or error.
   \item \textbf{Hermetic Parent / Unprivileged Worker Split.} Inside each fresh per-entry Modal Sandbox---configured with \code{block\_network=True}, \code{secrets=[]}, and \code{include\_oidc\_identity\_token=False}---the trusted harness runs from an isolated Python environment (\code{/opt/\allowbreak{}radiant-venv/\allowbreak{}bin/\allowbreak{}python -P}, containing only hash-pinned \code{numpy}) that miner dependency wheels cannot shadow. Before spawning the unprivileged worker process (which drops privileges and imports miner code), the parent emits a cryptographically tokenised \code{STARTED\_MARKER}, runs an active isolation probe confirming zero network/DNS/secret reachability, and shuffles study order using a per-sandbox \code{-{}-order-seed}.
   \item \textbf{External Wall-Clock Timing \& Megapixel Deadlines.} Round execution time $t_i = \code{sandbox\_wall\_s}_i$ is measured strictly from the validator host clock between \code{STARTED\_MARKER} and sandbox exit, bounded by a non-expandable total deadline combining \code{model\_load\_timeout\_s} ($T_{\text{load}} = 60$\,s) and a megapixel-scaled evaluation allowance:
@@ -606,7 +606,7 @@ Defining the chance-adjusted skill score
   \tilde{F}_\beta = \clip\!\left(\frac{F_\beta - c_0}{1 - c_0},\; 0,\; 1\right),
   \label{eq:adj-fbeta}
 \end{equation}
-every all-negative predictor ($F_\beta = 0$), every all-positive predictor ($F_\beta = c_0$), and every blind predictor in expectation satisfies $\tilde{F}_\beta = 0$, while a perfect predictor ($F_\beta = 1$) achieves $\tilde{F}_\beta = 1$.
+every all-negative predictor ($F_\beta = 0$), every all-positive predictor ($F_\beta = c_0$), and every blind predictor evaluated on its expected confusion matrix (and asymptotically as $N \to \infty$) satisfies $\tilde{F}_\beta = 0$, while a perfect predictor ($F_\beta = 1$) achieves $\tilde{F}_\beta = 1$.
 \end{theorem}
 
 \begin{proof}
@@ -785,7 +785,7 @@ On-chain Bittensor weights are computed every 360 blocks ($\approx 72$ minutes) 
   \end{cases}
   \label{eq:decay}
 \end{equation}
-with defaults $w_{\text{start}} = 0.10$, $w_{\text{floor}} = 0.02$, and $B_{\text{decay}} = 201{,}600$ blocks ($\approx 28$ days at 12\,s/block). Crucially, \textbf{defending a crown never resets $b_{\text{won},c}$}; only a new overtake resets the share to $w_{\text{start}}$ (Figure~\ref{fig:decay}). Vacant crowns, optional owner seed leaders (\code{is\_seed\_leader = true}), deregistered hotkeys, and disqualified hotkeys earn $0$. If a hotkey leads multiple open campaigns, its shares sum; if total active shares exceed $1.0$, they are proportionally normalised via largest-remainder rounding in integer millionths ($10^6$ units). Whenever total active shares are below $1.0$, the exact residual $1 - \sum_c w_c(b)$ is routed to the designated subnet burn UID (\code{RADIANT\_BURN\_UID}).
+with defaults $w_{\text{start}} = 0.10$, $w_{\text{floor}} = 0.02$, and $B_{\text{decay}} = 201{,}600$ blocks ($\approx 28$ days at 12\,s/block). Crucially, \textbf{defending a crown never resets $b_{\text{won},c}$}; only a new overtake resets the share to $w_{\text{start}}$ (Figure~\ref{fig:decay}). Vacant crowns, optional owner seed leaders (\code{is\_seed\_leader = true}), deregistered hotkeys, and disqualified hotkeys earn $0$. A Postgres trigger prevents opening a campaign when open campaigns' \code{start\_weight} values would sum past $1.0$; if a hotkey leads multiple open campaigns, its shares sum, and if total active shares ever reach or exceed $1.0$, they are proportionally normalised via largest-remainder rounding in integer millionths ($10^6$ units). Whenever total active shares are below $1.0$, the exact residual $1 - \sum_c w_c(b)$ is routed to the designated subnet burn UID (\code{RADIANT\_BURN\_UID}).
 
 \begin{figure}[!htbp]
 \centering
@@ -939,7 +939,7 @@ Prior to testnet production rollout, \Radiant{} underwent a code-level adversari
 \midrule
 Dependency wheel takeover & Malicious hash-pinned wheel shadows \code{numpy} or \code{radiant\_sdk} imported by trusted parent harness before isolation boundaries. & Parent harness runs in hermetic \code{/opt/radiant-venv} isolated from miner site-packages; build-time checks block \code{radiant\_sdk} shadowing; unprivileged worker drops privileges. \\
 Pickle weight RCE & Malicious \code{.pt}/\code{.bin}/\code{.pkl} checkpoint executes arbitrary code during deserialisation. & Gate $g_5$ enforces \code{safetensors}-only weights and rejects any binary/pickle file. \\
-Forged IPC / load-clock spoofing & Untrusted worker writes synthetic \code{loaded} event to IPC pipe to move load time out of speed budget. & Speed scoring uses total externally measured \code{sandbox\_wall\_s} (\code{STARTED\_MARKER} $\to$ exit) under a non-expandable \code{total\_deadline}; IPC enforces per-command random nonces and clean \code{exiting} handshake. \\
+Forged IPC / load-clock spoofing & Untrusted worker writes synthetic \code{loaded} event to IPC pipe to move load time out of speed budget. & Speed scoring and wall budgets use total externally measured \code{sandbox\_wall\_s} (\code{STARTED\_MARKER} $\to$ exit) under a non-expandable \code{total\_deadline} (closing the scoring/budget exploit completely; load-phase reporting is non-authoritative); per-command random nonces and clean \code{exiting} handshakes correlate IPC against naive FD injection. \\
 GPU cost spoofing & Sandbox reports a fake cheaper CUDA device string to inflate relative cost score $C_i$. & Cost is computed strictly from host-requested Modal GPU tier and locked list pricing (\code{sandbox/pricing.py}). \\
 Host memory \& stream DoS & Multi-GB weight hashing or unbounded unterminated sandbox \code{stdout}/\code{stderr} lines exhaust validator RAM. & Deduplication ($g_6$) keys on $(\text{repo}, \text{revision})$ with zero host weight reads; parent drains worker logs with hard 4\,KB/line and 200\,KB caps (\code{DEVNULL} in rounds); dynamic per-campaign result byte caps and bounded sandbox waits. \\
 Clinical image exfiltration & Miner sandbox attempts network egress, secret scraping, or disk persistence of clinical scans. & \code{block\_network=True}, \code{secrets=[]}, no OIDC token, active isolation probe, label-free read-only ephemeral Volume, RAM-only swapless \code{tmpfs} on AMD SEV-SNP CVM, daily DataHive \code{/usage} audit. \\
@@ -956,8 +956,8 @@ Static import and AST obfuscation scans ($g_3, g_4$) are explicitly treated as \
 
 \Radiant{} has completed full phased verification from feasibility (R0) through live testnet production operations (R8.2), validated by automated exit gates across real infrastructure:
 \begin{itemize}
-  \item \textbf{Live Staging Clinical Rounds (R8.1):} Executed 100/100-study rounds end-to-end against live DataHive staging (\code{1.0.0-draft.3}), Neon Postgres (6-role RBAC), ephemeral Modal Volume v2, and offline Modal T4 GPUs. Reference DenseNet-121 evaluation completed with $10.28$\,s load time, $40.83$\,s evaluation wall time, and $\$0.0103$ total GPU/CPU compute cost per 100-study evaluation, achieving bit-for-bit draw and score replay and zero \code{/usage} breach findings.
-  \item \textbf{Production \code{systemd} Stack \& Auditor Verification (R8.2):} Passed 19/19 live host preflight checks on testnet subnet 292 (\code{https://api.joinradiant.app}), including hardened Caddy TLS termination, \code{tmpfs} scratch mounts, all eight \code{systemd} services/timers, least-privilege \code{radiant\_readonly} \code{pg\_dump} backup with SHA-256-verified isolated off-Neon restore drill, and live bit-for-bit recomputing auditor verification (\code{fallback\_used=False}).
+  \item \textbf{Live Staging Rounds (R8.1):} Executed 100/100-study rounds end-to-end against live DataHive staging (\code{1.0.0-draft.3}, synthetic 16-bit staging CXRs), Neon Postgres (6-role RBAC), ephemeral Modal Volume v2, and offline Modal T4 GPUs. Reference DenseNet-121 evaluation completed with $10.28$\,s load time, $40.83$\,s evaluation time ($51.11$\,s total wall time), and $\$0.0103$ total GPU/CPU compute cost per 100-study evaluation, achieving bit-for-bit draw and score replay and zero \code{/usage} breach findings.
+  \item \textbf{Production \code{systemd} Stack \& Auditor Verification (R8.2):} Passed 19/19 live host preflight checks on testnet subnet 292 (\code{https://api.joinradiant.app}), including hardened Caddy TLS termination, \code{tmpfs} scratch mounts, all eight checked \code{systemd} units (five core daemons, two timers, and Caddy), least-privilege \code{radiant\_readonly} \code{pg\_dump} backup ($526$\,KB) with SHA-256-verified isolated off-Neon restore drill, and live bit-for-bit recomputing auditor verification (\code{weight\_set\_id=176}, \code{fallback\_used=False}).
 \end{itemize}
 
 % ═════════════════════════════════════════════════════════════════════════════
