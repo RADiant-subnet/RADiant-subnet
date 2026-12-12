@@ -1,6 +1,7 @@
 """Public API behind Caddy.
 
 R7.5 adds:
+    GET  /v1/campaigns/{id}/rounds/{round_ordinal}/evidence
     GET  /v1/rounds/{id}/evidence  settled per-item audit evidence (opaque IDs, true labels,
                                    3-decimal predictions, scoring rule & quality breakdown; never images)
     Per-IP sliding-window read/write rate limiting behind Caddy.
@@ -1366,6 +1367,150 @@ def _sanitize_evidence_predictions(
     return out
 
 
+def _round_evidence_payload(
+    conn,
+    r_row: dict[str, Any],
+    *,
+    camp: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the sanitized, settled-only audit evidence bundle for one round."""
+    if r_row["status"] != "completed":
+        raise HTTPException(
+            409,
+            f"round evidence is only published for completed rounds (status={r_row['status']})",
+            headers={"Cache-Control": "no-store"},
+        )
+    if camp is None:
+        camp = store.get_campaign(conn, r_row["campaign_id"])
+    if camp is None:
+        raise HTTPException(404, "no such campaign")
+
+    round_id = int(r_row["id"])
+    manifest = camp["manifest"] or {}
+    labels = tuple(str(lbl) for lbl in (manifest.get("labels") or ()))
+    scoring_rule = manifest.get("scoring_rule") or {}
+    decimals = int((manifest.get("harness") or {}).get("prediction_decimals", 3))
+    overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
+
+    # Query the settled-only SQL view (radiant_api has no grant on raw round_data_items).
+    item_rows = conn.execute(
+        """
+        SELECT item_index, opaque_item_id, labels_json
+        FROM round_evidence_items
+        WHERE round_id = %s
+        ORDER BY item_index ASC
+        """,
+        (round_id,),
+    ).fetchall()
+
+    entry_rows = conn.execute(
+        """
+        SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
+               s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
+               re.gpu_observed, re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
+               re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
+               re.final_score, re.per_label_metrics, re.failed_items,
+               re.predictions_json, re.completed_at
+        FROM round_entries re
+        JOIN submissions s ON s.id = re.submission_id
+        WHERE re.round_id = %s
+        ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
+        """,
+        (round_id,),
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    valid_opaque_ids: set[str] = set()
+    for it in item_rows:
+        oid = str(it["opaque_item_id"])
+        valid_opaque_ids.add(oid)
+        raw_labels = it["labels_json"] or {}
+        items.append({
+            "opaque_item_id": oid,
+            "labels": {lbl: (1 if raw_labels.get(lbl) else 0) for lbl in labels},
+        })
+
+    entries_out: list[dict[str, Any]] = []
+    for e in entry_rows:
+        pub = _entry_public(e, scoring_rule=scoring_rule)
+        pub["commit_block"] = int(e["commit_block"])
+        if e["status"] == "scored":
+            pub["predictions"] = _sanitize_evidence_predictions(
+                e["predictions_json"],
+                valid_opaque_ids=valid_opaque_ids,
+                labels=labels,
+                decimals=decimals,
+            )
+        else:
+            pub["predictions"] = {}
+        entries_out.append(pub)
+
+    return {
+        "evidence_version": 1,
+        "round_id": round_id,
+        "campaign_id": r_row["campaign_id"],
+        "round_ordinal": int(r_row["round_ordinal"]),
+        "status": r_row["status"],
+        "seed_block": int(r_row["seed_block"]),
+        "manifest_hash": camp["manifest_hash"],
+        "labels": list(labels),
+        "prediction_decimals": decimals,
+        "overtake_epsilon": overtake_epsilon,
+        "scoring_rule": scoring_rule,
+        "leader_submission_id": r_row["leader_submission_id"],
+        "winner_submission_id": r_row["winner_submission_id"],
+        "leader_quality": r_row["leader_quality"],
+        "overtaken": bool(r_row["overtaken"]),
+        "eligible_labels": list(r_row["eligible_labels"] or []),
+        "skipped_labels": list(r_row["skipped_labels"] or []),
+        "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
+        "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
+        "items": items,
+        "entries": entries_out,
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence")
+def campaign_round_evidence(campaign_id: str, round_ordinal: int) -> Response:
+    """1-hop campaign-scoped per-item audit evidence for a settled (completed) round.
+
+    Mirrors ``GET /v1/rounds/{round_id}/evidence`` while addressing the round by
+    ``(campaign_id, round_ordinal)`` so both the dashboard audit explorer and
+    auditor validators fetch settled round evidence from the same 1-hop route.
+    """
+    import config
+
+    if round_ordinal < 1:
+        raise HTTPException(404, "no such round")
+
+    def _load() -> CacheResult:
+        s = config.settings()
+        with connect() as conn:
+            camp = store.get_campaign(conn, campaign_id)
+            if camp is None:
+                raise HTTPException(404, "no such campaign")
+            r_row = conn.execute(
+                """
+                SELECT id, campaign_id, round_ordinal, status, void_reason, seed_block,
+                       leader_submission_id, winner_submission_id, leader_quality, overtaken,
+                       eligible_labels, skipped_labels, started_at, settled_at
+                FROM rounds
+                WHERE campaign_id = %s AND round_ordinal = %s
+                """,
+                (campaign_id, round_ordinal),
+            ).fetchone()
+            if r_row is None:
+                raise HTTPException(404, "no such round")
+            payload = _round_evidence_payload(conn, r_row, camp=camp)
+        return CacheResult(
+            payload=payload,
+            ttl_s=s.api_cache_ttl_settled_s,
+            cache_control="public, max-age=30",
+        )
+
+    return _cached(("campaign_round_evidence", campaign_id, round_ordinal), _load)
+
+
 @app.get("/v1/rounds/{round_id}/evidence")
 def round_evidence(round_id: int) -> Response:
     """Per-item audit evidence for a settled (completed) round.
@@ -1393,100 +1538,9 @@ def round_evidence(round_id: int) -> Response:
             ).fetchone()
             if r_row is None:
                 raise HTTPException(404, "no such round")
-            if r_row["status"] != "completed":
-                raise HTTPException(
-                    409,
-                    f"round evidence is only published for completed rounds (status={r_row['status']})",
-                    headers={"Cache-Control": "no-store"},
-                )
-            camp = store.get_campaign(conn, r_row["campaign_id"])
-            if camp is None:
-                raise HTTPException(404, "no such campaign")
-
-            manifest = camp["manifest"] or {}
-            labels = tuple(str(lbl) for lbl in (manifest.get("labels") or ()))
-            scoring_rule = manifest.get("scoring_rule") or {}
-            decimals = int((manifest.get("harness") or {}).get("prediction_decimals", 3))
-            overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
-
-            # Query the settled-only SQL view (radiant_api has no grant on raw round_data_items).
-            item_rows = conn.execute(
-                """
-                SELECT item_index, opaque_item_id, labels_json
-                FROM round_evidence_items
-                WHERE round_id = %s
-                ORDER BY item_index ASC
-                """,
-                (round_id,),
-            ).fetchall()
-
-            entry_rows = conn.execute(
-                """
-                SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
-                       s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
-                       re.gpu_observed, re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
-                       re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
-                       re.final_score, re.per_label_metrics, re.failed_items,
-                       re.predictions_json, re.completed_at
-                FROM round_entries re
-                JOIN submissions s ON s.id = re.submission_id
-                WHERE re.round_id = %s
-                ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
-                """,
-                (round_id,),
-            ).fetchall()
-
-        items: list[dict[str, Any]] = []
-        valid_opaque_ids: set[str] = set()
-        for it in item_rows:
-            oid = str(it["opaque_item_id"])
-            valid_opaque_ids.add(oid)
-            raw_labels = it["labels_json"] or {}
-            items.append({
-                "opaque_item_id": oid,
-                "labels": {lbl: (1 if raw_labels.get(lbl) else 0) for lbl in labels},
-            })
-
-        entries_out: list[dict[str, Any]] = []
-        for e in entry_rows:
-            pub = _entry_public(e, scoring_rule=scoring_rule)
-            pub["commit_block"] = int(e["commit_block"])
-            if e["status"] == "scored":
-                pub["predictions"] = _sanitize_evidence_predictions(
-                    e["predictions_json"],
-                    valid_opaque_ids=valid_opaque_ids,
-                    labels=labels,
-                    decimals=decimals,
-                )
-            else:
-                pub["predictions"] = {}
-            entries_out.append(pub)
-
+            payload = _round_evidence_payload(conn, r_row)
         # Settled round evidence is immutable: cache in-process for api_cache_ttl_settled_s
         # while preserving the R7.5 public HTTP Cache-Control policy (max-age=30).
-        payload = {
-            "evidence_version": 1,
-            "round_id": int(r_row["id"]),
-            "campaign_id": r_row["campaign_id"],
-            "round_ordinal": int(r_row["round_ordinal"]),
-            "status": r_row["status"],
-            "seed_block": int(r_row["seed_block"]),
-            "manifest_hash": camp["manifest_hash"],
-            "labels": list(labels),
-            "prediction_decimals": decimals,
-            "overtake_epsilon": overtake_epsilon,
-            "scoring_rule": scoring_rule,
-            "leader_submission_id": r_row["leader_submission_id"],
-            "winner_submission_id": r_row["winner_submission_id"],
-            "leader_quality": r_row["leader_quality"],
-            "overtaken": bool(r_row["overtaken"]),
-            "eligible_labels": list(r_row["eligible_labels"] or []),
-            "skipped_labels": list(r_row["skipped_labels"] or []),
-            "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
-            "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
-            "items": items,
-            "entries": entries_out,
-        }
         return CacheResult(
             payload=payload,
             ttl_s=s.api_cache_ttl_settled_s,

@@ -277,6 +277,13 @@ class _EvidenceApiConn:
         if "FROM rounds WHERE id = %s" in q:
             fx = self.rounds_map.get(int(params[0]))
             return _Cursor([fx["round"]] if fx else [])
+        if "FROM rounds WHERE campaign_id = %s AND round_ordinal = %s" in q:
+            cid_param, ord_param = str(params[0]), int(params[1])
+            for fx in self.rounds_map.values():
+                r = fx["round"]
+                if r["campaign_id"] == cid_param and int(r["round_ordinal"]) == ord_param:
+                    return _Cursor([r])
+            return _Cursor([])
         if "FROM round_evidence_items WHERE round_id = %s" in q:
             rid = int(params[0])
             self.queried_evidence_view_for.append(rid)
@@ -363,6 +370,196 @@ def test_round_evidence_route_settled_only_and_sanitized(monkeypatch) -> None:
 
     assert conn.queried_evidence_view_for == [10]
     assert client.get("/v1/rounds/999/evidence").status_code == 404
+
+
+def test_campaign_round_evidence_route_matches_by_id_and_enforces_guards(monkeypatch) -> None:
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx_done = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, challenger_better=True)
+    fx_running = copy.deepcopy(fx_done)
+    fx_running["round"]["id"] = 11
+    fx_running["round"]["round_ordinal"] = 2
+    fx_running["round"]["status"] = "running"
+    fx_void = copy.deepcopy(fx_done)
+    fx_void["round"]["id"] = 12
+    fx_void["round"]["round_ordinal"] = 3
+    fx_void["round"]["status"] = "void"
+    fx_void["round"]["void_reason"] = "void_leader_infra"
+
+    cid = fx_done["manifest"]["campaign_id"]
+    conn = _EvidenceApiConn({10: fx_done, 11: fx_running, 12: fx_void}, fx_done["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    r_ord = client.get(f"/v1/campaigns/{cid}/rounds/1/evidence")
+    r_id = client.get("/v1/rounds/10/evidence")
+    assert r_ord.status_code == 200
+    assert r_id.status_code == 200
+    assert r_ord.headers["cache-control"] == "public, max-age=30"
+    assert r_ord.json() == r_id.json()
+
+    # Running and void rounds refuse with 409 and never query round_evidence_items.
+    r_run = client.get(f"/v1/campaigns/{cid}/rounds/2/evidence")
+    assert r_run.status_code == 409
+    assert r_run.headers["cache-control"] == "no-store"
+
+    r_void = client.get(f"/v1/campaigns/{cid}/rounds/3/evidence")
+    assert r_void.status_code == 409
+    assert r_void.headers["cache-control"] == "no-store"
+
+    assert conn.queried_evidence_view_for == [10, 10]
+    assert client.get(f"/v1/campaigns/{cid}/rounds/0/evidence").status_code == 404
+    assert client.get(f"/v1/campaigns/{cid}/rounds/99/evidence").status_code == 404
+    assert client.get("/v1/campaigns/no-such-campaign/rounds/1/evidence").status_code == 404
+
+
+def test_auditor_uses_campaign_ordinal_evidence_route_and_falls_back_on_404(monkeypatch) -> None:
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx1 = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=True)
+    fx2 = _build_synthetic_round_fixture(round_id=11, round_ordinal=2, seed_block=8560000, leader_sub=102, challenger_sub=105, challenger_better=False)
+    winner_hk = fx1["entries"][0]["hotkey"]
+    for e in fx2["entries"]:
+        if e["submission_id"] == 102:
+            e["hotkey"] = winner_hk
+
+    cid = fx1["manifest"]["campaign_id"]
+    t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    history = [
+        {
+            "id": 1, "round_id": None, "round_ordinal": None, "submission_id": 101, "sha256": "sha256:" + "b" * 64,
+            "hotkey": fx1["entries"][1]["hotkey"], "event": "seeded", "won_at_block": 8540000,
+            "is_seed_leader": True, "score": None, "quality": None, "created_at": t0,
+        },
+        {
+            "id": 2, "round_id": 10, "round_ordinal": 1, "submission_id": 102, "sha256": "sha256:" + "a" * 64,
+            "hotkey": winner_hk, "event": "overtaken", "won_at_block": 8550000,
+            "is_seed_leader": False, "score": fx1["scored"][102].final_score,
+            "quality": fx1["decision"].leader_quality, "created_at": t0,
+        },
+        {
+            "id": 3, "round_id": 11, "round_ordinal": 2, "submission_id": 102, "sha256": "sha256:" + "a" * 64,
+            "hotkey": winner_hk, "event": "defended", "won_at_block": 8550000,
+            "is_seed_leader": False, "score": fx2["scored"][102].final_score,
+            "quality": fx2["decision"].leader_quality, "created_at": t0,
+        },
+    ]
+
+    owner_block = 8600400
+    expected_share = linear_decay_share(fx1["manifest"]["emission_rule"], owner_block - 8550000)
+    expected_weights = _allocate_weights({7: expected_share}, burn_uid=0)
+    weight_set = {
+        "id": 99,
+        "block_number": owner_block,
+        "burn_uid": 0,
+        "weights_json": {str(u): w for u, w in expected_weights.items()},
+        "breakdown_json": [{
+            "campaign_id": cid,
+            "status": "active",
+            "leader_history_id": 3,
+            "submission_id": 102,
+            "hotkey": winner_hk,
+            "uid": 7,
+            "won_at_block": 8550000,
+            "blocks_held": owner_block - 8550000,
+            "emission_share": round(expected_share, 6),
+        }],
+        "set_on_chain": True,
+        "tx_hash": "0xdead",
+        "created_at": t0,
+    }
+
+    conn = _EvidenceApiConn({10: fx1, 11: fx2}, fx1["campaign"], history, weight_set)
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    seen_paths: list[str] = []
+
+    def _get_json(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        seen_paths.append(path)
+        resp = client.get(path)
+        if resp.status_code >= 400:
+            raise auditor._HttpStatusError(resp.status_code, f"GET {url} returned HTTP {resp.status_code}: {resp.text}")
+        return resp.json()
+
+    # 1. Uses the 1-hop campaign-scoped evidence route when leader-history includes round_ordinal.
+    res = auditor.audit_owner_weights(
+        "https://api.radiant.test",
+        get_json=_get_json,
+        uid_by_hotkey={winner_hk: 7},
+        expected_burn_uid=0,
+    )
+    assert res["verified"] is True
+    assert res["verified_rounds"] == [10, 11]
+    assert f"/v1/campaigns/{cid}/rounds/1/evidence" in seen_paths
+    assert f"/v1/campaigns/{cid}/rounds/2/evidence" in seen_paths
+    assert "/v1/rounds/10/evidence" not in seen_paths
+    assert "/v1/rounds/11/evidence" not in seen_paths
+
+    # 2. Mismatched round_id or round_ordinal in evidence response is rejected.
+    def _wrong_round_id(url: str) -> Any:
+        data = _get_json(url)
+        if url.endswith(f"/v1/campaigns/{cid}/rounds/1/evidence"):
+            data = copy.deepcopy(data)
+            data["round_id"] = 999
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="evidence round_id"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_wrong_round_id)
+
+    def _wrong_round_ordinal(url: str) -> Any:
+        data = _get_json(url)
+        if url.endswith(f"/v1/campaigns/{cid}/rounds/1/evidence"):
+            data = copy.deepcopy(data)
+            data["round_ordinal"] = 99
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="evidence round_ordinal"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_wrong_round_ordinal)
+
+    # 3. Graceful fallback to /v1/rounds/{round_id}/evidence if campaign-scoped route returns 404.
+    fallback_paths: list[str] = []
+
+    def _legacy_404_getter(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        fallback_paths.append(path)
+        if path.startswith(f"/v1/campaigns/{cid}/rounds/") and path.endswith("/evidence"):
+            raise auditor._HttpStatusError(404, f"GET {url} returned HTTP 404: Not Found")
+        resp = client.get(path)
+        assert resp.status_code == 200
+        return resp.json()
+
+    fb_res = auditor.audit_owner_weights(
+        "https://api.radiant.test",
+        get_json=_legacy_404_getter,
+        uid_by_hotkey={winner_hk: 7},
+        expected_burn_uid=0,
+    )
+    assert fb_res["verified"] is True
+    assert f"/v1/campaigns/{cid}/rounds/1/evidence" in fallback_paths
+    assert "/v1/rounds/10/evidence" in fallback_paths
+    assert "/v1/rounds/11/evidence" in fallback_paths
+
+    # 4. Non-404 errors (e.g. HTTP 500) do NOT silently fall back.
+    def _server_500_getter(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        if path.startswith(f"/v1/campaigns/{cid}/rounds/") and path.endswith("/evidence"):
+            raise auditor._HttpStatusError(500, f"GET {url} returned HTTP 500: boom")
+        return _get_json(url)
+
+    with pytest.raises(auditor._HttpStatusError, match="HTTP 500"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_server_500_getter)
 
 
 # ── 2. Recomputing auditor: bit-for-bit verification + tamper detection ─────

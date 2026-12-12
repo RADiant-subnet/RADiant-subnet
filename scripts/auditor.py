@@ -55,6 +55,22 @@ class AuditMismatchError(RuntimeError):
     """Raised when recomputed evidence, crowns, or emissions disagree with the owner API."""
 
 
+class _HttpStatusError(RuntimeError):
+    """HTTP error carrying the numeric status code for targeted route fallbacks."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _is_http_not_found(exc: Exception) -> bool:
+    if isinstance(exc, _HttpStatusError):
+        return exc.status_code == 404
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 404
+    return False
+
+
 def _is_loopback_host(host: str) -> bool:
     if host == "localhost":
         return True
@@ -119,7 +135,7 @@ def _http_get_json(
                 sleep_fn(wait_s)
                 continue
             body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"GET {url} returned HTTP {exc.code}: {body}") from None
+            raise _HttpStatusError(exc.code, f"GET {url} returned HTTP {exc.code}: {body}") from None
     raise RuntimeError(f"GET {url} exhausted {max_429_retries} rate-limit retries")
 
 
@@ -166,7 +182,9 @@ def verify_round_evidence(
     expected_manifest_hash: str | None = None,
 ) -> dict[str, Any]:
     """Recompute every entry's quality (AUROC + chance-adjusted F-beta), speed, cost,
-    final_score, and crown decision from ``GET /v1/rounds/{id}/evidence``.
+    final_score, and crown decision from settled round evidence
+    (``GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence`` or
+    ``GET /v1/rounds/{id}/evidence``).
 
     Raises ``AuditMismatchError`` on any discrepancy.
     """
@@ -656,10 +674,67 @@ def audit_owner_weights(
 
     evidence_cache: dict[int, dict[str, Any]] = {}
 
-    def _fetch_evidence(rid: int) -> dict[str, Any]:
-        if rid not in evidence_cache:
-            evidence_cache[rid] = getter(f"{base}/v1/rounds/{rid}/evidence")
-        return evidence_cache[rid]
+    def _make_evidence_fetcher(cid: str, ordinal_by_round: Mapping[int, int]) -> Callable[[int], dict[str, Any]]:
+        encoded_cid = urllib.parse.quote(cid, safe="")
+
+        def _fetch(rid: int) -> dict[str, Any]:
+            if rid not in evidence_cache:
+                ordinal = ordinal_by_round.get(rid)
+                if ordinal is not None:
+                    ordinal_url = f"{base}/v1/campaigns/{encoded_cid}/rounds/{ordinal}/evidence"
+                    try:
+                        ev = getter(ordinal_url)
+                    except Exception as exc:
+                        if not _is_http_not_found(exc):
+                            raise
+                        logger.info(
+                            "campaign-scoped evidence route %s returned 404; falling back to /v1/rounds/%d/evidence",
+                            ordinal_url,
+                            rid,
+                        )
+                        ev = getter(f"{base}/v1/rounds/{rid}/evidence")
+                else:
+                    ev = getter(f"{base}/v1/rounds/{rid}/evidence")
+
+                if not isinstance(ev, Mapping):
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence payload is not a JSON object"
+                    )
+                ev_rid = ev.get("round_id")
+                if isinstance(ev_rid, bool) or ev_rid is None:
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence missing valid round_id ({ev_rid!r})"
+                    )
+                try:
+                    ev_rid_int = int(ev_rid)
+                except (TypeError, ValueError):
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence round_id {ev_rid!r} is not an integer"
+                    ) from None
+                if ev_rid_int != rid:
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence round_id {ev_rid_int} != expected {rid}"
+                    )
+                if ordinal is not None:
+                    ev_ord = ev.get("round_ordinal")
+                    if isinstance(ev_ord, bool) or ev_ord is None:
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: evidence missing valid round_ordinal ({ev_ord!r})"
+                        )
+                    try:
+                        ev_ord_int = int(ev_ord)
+                    except (TypeError, ValueError):
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: evidence round_ordinal {ev_ord!r} is not an integer"
+                        ) from None
+                    if ev_ord_int != ordinal:
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: evidence round_ordinal {ev_ord_int} != expected {ordinal}"
+                        )
+                evidence_cache[rid] = ev
+            return evidence_cache[rid]
+
+        return _fetch
 
     raw_weights: dict[int, float] = {}
     uid_holders: dict[int, str] = {}
@@ -670,11 +745,35 @@ def audit_owner_weights(
         snapshot_lh_id = b.get("leader_history_id")
         max_id = int(snapshot_lh_id) if snapshot_lh_id is not None else None
         history = _fetch_campaign_history_to_origin(base, cid, getter, max_id=max_id)
+        ordinal_by_round: dict[int, int] = {}
         for h in history:
             if h.get("round_id") is not None:
-                verified_rounds.add(int(h["round_id"]))
+                rid = int(h["round_id"])
+                verified_rounds.add(rid)
+                raw_ord = h.get("round_ordinal")
+                if raw_ord is not None:
+                    if isinstance(raw_ord, bool):
+                        raise AuditMismatchError(
+                            f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {raw_ord!r}"
+                        )
+                    try:
+                        ordinal = int(raw_ord)
+                    except (TypeError, ValueError):
+                        raise AuditMismatchError(
+                            f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {raw_ord!r}"
+                        ) from None
+                    if ordinal < 1:
+                        raise AuditMismatchError(
+                            f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {ordinal}"
+                        )
+                    prev_ord = ordinal_by_round.get(rid)
+                    if prev_ord is not None and prev_ord != ordinal:
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: conflicting round_ordinal values ({prev_ord} vs {ordinal})"
+                        )
+                    ordinal_by_round[rid] = ordinal
 
-        leader = verify_campaign_leader_history(camp, history, _fetch_evidence)
+        leader = verify_campaign_leader_history(camp, history, _make_evidence_fetcher(cid, ordinal_by_round))
         b_status = str(b.get("status", ""))
         rule = camp["manifest"]["emission_rule"]
 
@@ -939,7 +1038,9 @@ def run_once(
     """Fetch (and optionally recompute-verify) the owner's weight vector, then submit on-chain.
 
     When ``verify=True``, recomputes scores, crowns, and decayed emissions from
-    ``/v1/rounds/{id}/evidence``. On ``AuditMismatchError``, logs an alert and
+    ``/v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence`` (falling
+    back to ``/v1/rounds/{id}/evidence`` if ``round_ordinal`` is unavailable).
+    On ``AuditMismatchError``, logs an alert and
     falls back to ``fallback_state`` (or the chain/holder-bound ``state_file``)
     ONLY if every paid UID still belongs to its recorded holder hotkey;
     otherwise re-raises ``AuditMismatchError`` without submitting.
