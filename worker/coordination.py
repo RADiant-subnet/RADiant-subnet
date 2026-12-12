@@ -118,6 +118,70 @@ def _wait_abortable(seconds: float, should_abort: Callable[[], bool] | None) -> 
         time.sleep(min(0.5, remaining))
 
 
+def maintenance_allowed(path: Path | None = None) -> tuple[bool, str]:
+    """Return ``(allowed, reason)`` for non-claiming maintenance (e.g. stale-round reaping).
+
+    Permitted during ``idle`` and ``draining`` (and when no state file exists) so
+    a restarted round worker can reap a crashed round whose stale ``running`` row
+    would otherwise deadlock a draining deploy. Refused during ``applying`` or
+    corrupt/unreadable state.
+    """
+    target = path or state_path()
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True, "no-state"
+    except OSError as exc:
+        return False, f"state-unreadable:{exc.__class__.__name__}"
+
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False, "state-corrupt"
+
+    if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+        return False, "state-corrupt"
+    phase = data.get("phase")
+    if phase not in VALID_PHASES:
+        return False, "state-corrupt"
+    if phase in ("idle", "draining"):
+        return True, str(phase)
+    return False, f"phase={phase}"
+
+
+@contextmanager
+def maintenance_guard(
+    should_abort: Callable[[], bool] | None = None,
+    *,
+    once: bool = False,
+    poll_s: float = GATE_POLL_S,
+):
+    """Hold the shared activity lock for a cycle that may run maintenance during ``draining``.
+
+    Yields ``(claims_open, reason)`` where ``claims_open`` is True only when the
+    deploy gate is ``idle`` (or coordination is disabled). Never enters during
+    ``applying`` or while deploy holds the exclusive activity lock.
+    """
+    if not coordination_enabled():
+        yield True, "disabled"
+        return
+
+    fd, claims_open, reason = _acquire_shared_gate(
+        should_abort,
+        once=once,
+        poll_s=poll_s,
+        allow_draining=True,
+    )
+    try:
+        yield claims_open, reason
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 @contextmanager
 def claim_guard(
     should_abort: Callable[[], bool] | None = None,
@@ -133,7 +197,12 @@ def claim_guard(
         yield
         return
 
-    fd = _acquire_open_gate(should_abort, once=once, poll_s=poll_s)
+    fd, _open, _reason = _acquire_shared_gate(
+        should_abort,
+        once=once,
+        poll_s=poll_s,
+        allow_draining=False,
+    )
     try:
         yield
     finally:
@@ -144,14 +213,16 @@ def claim_guard(
                 os.close(fd)
 
 
-def _acquire_open_gate(
+def _acquire_shared_gate(
     should_abort: Callable[[], bool] | None,
     *,
     once: bool,
     poll_s: float,
-) -> int | None:
+    allow_draining: bool,
+) -> tuple[int | None, bool, str]:
     lock_file = activity_lock_path()
     last_log = 0.0
+    check_fn = maintenance_allowed if allow_draining else gate_open
     while True:
         if should_abort is not None and should_abort():
             raise ClaimAborted("shutdown")
@@ -159,14 +230,15 @@ def _acquire_open_gate(
         try:
             fd = os.open(str(lock_file), os.O_RDONLY)
         except FileNotFoundError:
-            open_, reason = gate_open()
-            if open_:
-                return None
+            ok, reason = check_fn()
+            if ok:
+                claims_open, claims_reason = gate_open()
+                return None, claims_open, claims_reason
             if once:
                 raise ClaimAborted(reason)
             now = time.monotonic()
             if now - last_log >= LOG_INTERVAL_S:
-                logger.info("deploy gate closed (%s); deferring new claims", reason)
+                logger.info("deploy gate closed (%s); deferring worker cycle", reason)
                 last_log = now
             _wait_abortable(poll_s, should_abort)
             continue
@@ -176,7 +248,7 @@ def _acquire_open_gate(
                 raise ClaimAborted(reason)
             now = time.monotonic()
             if now - last_log >= LOG_INTERVAL_S:
-                logger.warning("deploy activity lock error (%s); deferring new claims", reason)
+                logger.warning("deploy activity lock error (%s); deferring worker cycle", reason)
                 last_log = now
             _wait_abortable(poll_s, should_abort)
             continue
@@ -189,14 +261,15 @@ def _acquire_open_gate(
                 raise ClaimAborted("activity-lock")
             now = time.monotonic()
             if now - last_log >= LOG_INTERVAL_S:
-                logger.info("deploy holds exclusive activity lock; deferring new claims")
+                logger.info("deploy holds exclusive activity lock; deferring worker cycle")
                 last_log = now
             _wait_abortable(poll_s, should_abort)
             continue
 
-        open_, reason = gate_open()
-        if open_:
-            return fd
+        ok, reason = check_fn()
+        if ok:
+            claims_open, claims_reason = gate_open()
+            return fd, claims_open, claims_reason
 
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -209,6 +282,6 @@ def _acquire_open_gate(
             if reason.startswith("state-"):
                 logger.warning("deploy state error (%s); parking without claiming", reason)
             else:
-                logger.info("deploy gate closed (%s); deferring new claims", reason)
+                logger.info("deploy gate closed (%s); deferring worker cycle", reason)
             last_log = now
         _wait_abortable(poll_s, should_abort)

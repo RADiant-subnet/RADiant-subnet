@@ -20,6 +20,25 @@ from worker import coordination
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
+_GIT_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strip inherited Git repo-location env vars so temp-repo tests never touch an outer repo."""
+    for var in _GIT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
 def _git(cwd: Path, *args: str) -> str:
     env = {
         **os.environ,
@@ -484,3 +503,175 @@ def test_tick_refuses_non_fast_forward_history(tmp_path):
     assert deploy.tick(cfg, ops=ops) == 1
     assert deploy.read_json(cfg.persistent_state_path)["last_step"] == "non-fast-forward"
     assert any(a["severity"] == "critical" for a in log["alerts"])
+
+
+def test_installer_timeout_kills_process_group_descendants(tmp_path):
+    import time
+
+    marker = tmp_path / "descendant-ran.txt"
+    script = tmp_path / "hang.sh"
+    script.write_text(
+        f"#!/usr/bin/env bash\n(sleep 1.2 && echo alive > '{marker}') &\nwait\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    rc, _out, _err, timed_out = deploy._run_subprocess_in_pgroup(
+        ["bash", str(script)],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_s=0.25,
+        grace_s=0.2,
+    )
+    assert timed_out is True
+    assert rc == -1
+    # Wait past the descendant's 1.2s sleep to confirm it was terminated with the process group.
+    time.sleep(1.4)
+    assert not marker.exists()
+
+
+def test_tick_preserves_restore_services_across_failed_rollback_and_retry(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    # Intentionally leave radiant-weights inactive before deploy to verify we never start it.
+    initial_states = {
+        "radiant-api": "active",
+        "radiant-watcher": "active",
+        "radiant-worker": "active",
+        "radiant-round-worker": "active",
+        "radiant-weights": "inactive",
+        "caddy": "active",
+        "radiant-db-backup": "inactive",
+        "radiant-usage-audit": "inactive",
+    }
+    ops, log = _make_fake_ops(
+        applied_migrations={"0001_init": mig1_sha},
+        service_states=initial_states,
+        installer_ok=False,
+    )
+    log["rollback_installer_ok"] = False
+
+    (pusher / "app.py").write_text("V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2")
+    _git(pusher, "push", "origin", "main")
+    c2 = _git(pusher, "rev-parse", "HEAD")
+
+    # Both forward install and rollback install fail -> workers are left stopped,
+    # but persistent["restore_services"] must preserve all 4 originally active services.
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert log["states"]["radiant-worker"] == "inactive"
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    assert log["states"]["radiant-watcher"] == "inactive"
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "rollback-failed"
+    assert pers["restore_services"] == ["radiant-api", "radiant-watcher", "radiant-worker", "radiant-round-worker"]
+
+    # After retry + healthy installer, ALL 4 originally active services are restored,
+    # while intentionally-inactive radiant-weights stays inactive.
+    deploy.cmd_retry(cfg)
+    log["installed_commits"].clear()
+    log["installer_ok"] = True
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert _git(host_repo, "rev-parse", "HEAD") == c2
+    for svc in ("radiant-api", "radiant-watcher", "radiant-worker", "radiant-round-worker"):
+        assert log["states"][svc] == "active"
+    assert log["states"]["radiant-weights"] == "inactive"
+    assert deploy.read_json(cfg.persistent_state_path)["restore_services"] == []
+
+
+def test_tick_routes_restart_timeout_exception_through_rollback(tmp_path):
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha})
+
+    head_before = _git(host_repo, "rev-parse", "HEAD")
+    (pusher / "app.py").write_text("TIMEOUT = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "timeout on restart")
+    _git(pusher, "push", "origin", "main")
+    c2 = _git(pusher, "rev-parse", "HEAD")
+
+    orig_restart = ops.restart_service
+    restart_calls = 0
+
+    def _flaky_restart(unit: str) -> tuple[bool, str]:
+        nonlocal restart_calls
+        restart_calls += 1
+        if restart_calls == 1:
+            raise subprocess.TimeoutExpired(cmd=["systemctl", "restart", unit], timeout=60)
+        return orig_restart(unit)
+
+    ops.restart_service = _flaky_restart
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert _git(host_repo, "rev-parse", "HEAD") == head_before
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["failed_commit"] == c2
+    assert pers["last_step"] == "rolled-back"
+    assert pers["restore_services"] == []
+    assert any("TimeoutExpired" in a["detail"] for a in log["alerts"])
+
+
+def test_maintenance_guard_allows_stale_round_reaping_during_draining_without_new_rounds(monkeypatch, tmp_path):
+    import types
+    import config
+    from worker import round_job
+
+    monkeypatch.setenv("RADIANT_DEPLOY_COORDINATION", "1")
+    monkeypatch.setenv("RADIANT_DEPLOY_RUNTIME_DIR", str(tmp_path))
+    lock_file = tmp_path / "activity.lock"
+    lock_file.write_bytes(b"")
+    os.chmod(lock_file, 0o644)
+
+    # During draining: maintenance_guard acquires shared lock and reports claims_open=False.
+    deploy.write_json_atomic(tmp_path / "state.json", {"schema_version": 1, "phase": "draining"})
+    reaped: list[int] = []
+    triggered: list[str] = []
+
+    class _FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(round_job, "connect", lambda *a, **k: _FakeConn())
+    monkeypatch.setattr(round_job, "reap_stale_rounds", lambda *_a, **_k: reaped.append(99) or [99])
+    monkeypatch.setattr(round_job, "retry_pending_feedback", lambda *_a, **_k: 0)
+    monkeypatch.setattr(round_job, "can_start_round", lambda *_a, **_k: pytest.fail("must not check budget during drain"))
+    monkeypatch.setattr(round_job, "trigger_round", lambda *_a, **_k: triggered.append("x"))
+
+    s = config.Settings.from_env({
+        "RADIANT_NETWORK": "local",
+        "RADIANT_DATABASE_URL": "postgresql://u:p@127.0.0.1/db",
+        "DATAHIVE_API_BASE": "https://api-stg.example.invalid/api",
+        "DATAHIVE_API_KEY": "test-key",
+        "RADIANT_AUDIT_HMAC_SECRET": "a" * 64,
+        "RADIANT_SHUFFLE_SECRET": "b" * 64,
+    })
+
+    with coordination.maintenance_guard(once=True) as (claims_open, reason):
+        assert claims_open is False
+        assert reason == "phase=draining"
+        assert deploy._FileLock.try_acquire(lock_file) is None
+        settled = round_job.run_once(s, allow_new_rounds=claims_open)
+    assert reaped == [99]
+    assert triggered == []
+    assert settled == []
+
+    # During applying: maintenance_guard must NOT enter.
+    deploy.write_json_atomic(tmp_path / "state.json", {"schema_version": 1, "phase": "applying"})
+    with pytest.raises(coordination.ClaimAborted, match="phase=applying"):
+        with coordination.maintenance_guard(once=True):
+            pass
+
+
+def test_systemd_units_serialize_oneshots_and_budget_rollback_timeout():
+    root = Path(__file__).resolve().parents[2]
+    deploy_unit = (root / "ops" / "systemd" / "radiant-deploy.service").read_text(encoding="utf-8")
+    assert "TimeoutStartSec=45min" in deploy_unit
+
+    for name in ("radiant-db-backup.service", "radiant-usage-audit.service"):
+        body = (root / "ops" / "systemd" / name).read_text(encoding="utf-8")
+        assert "/usr/bin/flock --shared /run/radiant-deploy/activity.lock" in body

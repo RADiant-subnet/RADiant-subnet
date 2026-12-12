@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -571,7 +572,10 @@ def _default_stop_services(units: list[str], timeout_s: int) -> tuple[bool, str]
     if not units:
         return True, ""
     full_units = [f"{u}.service" for u in units]
-    proc = _systemctl("stop", "--no-block", *full_units, timeout=30)
+    try:
+        proc = _systemctl("stop", "--no-block", *full_units, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"systemctl stop error: {exc}"
     if proc.returncode != 0:
         return False, f"systemctl stop failed: {proc.stderr.strip()[:300]}"
     deadline = time.monotonic() + timeout_s
@@ -587,20 +591,101 @@ def _default_stop_services(units: list[str], timeout_s: int) -> tuple[bool, str]
 def _default_start_services(units: list[str]) -> tuple[bool, str]:
     if not units:
         return True, ""
-    proc = _systemctl("start", *[f"{u}.service" for u in units], timeout=60)
+    try:
+        proc = _systemctl("start", *[f"{u}.service" for u in units], timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"systemctl start error: {exc}"
     if proc.returncode != 0:
         return False, f"systemctl start failed: {proc.stderr.strip()[:300]}"
     return True, ""
 
 
 def _default_restart_service(unit: str) -> tuple[bool, str]:
-    proc = _systemctl("restart", f"{unit}.service", timeout=60)
+    try:
+        proc = _systemctl("restart", f"{unit}.service", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"systemctl restart {unit} error: {exc}"
     if proc.returncode != 0:
         return False, f"systemctl restart {unit} failed: {proc.stderr.strip()[:300]}"
     return True, ""
 
 
-def _default_run_installer(cfg: DeployConfig) -> tuple[bool, str]:
+def _terminate_process_group(proc: subprocess.Popen[str], *, grace_s: float = 5.0) -> None:
+    """Terminate and reap an entire process group (parent + all descendants)."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    deadline = time.monotonic() + max(0.1, grace_s)
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+    kill_deadline = time.monotonic() + 5.0
+    while time.monotonic() < kill_deadline:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_subprocess_in_pgroup(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_s: float,
+    grace_s: float = 5.0,
+) -> tuple[int, str, str, bool]:
+    """Run ``cmd`` in its own session/process group; kill and reap all descendants on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+        return proc.returncode, stdout, stderr, False
+    except subprocess.TimeoutExpired:
+        _terminate_process_group(proc, grace_s=grace_s)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        return -1, stdout, stderr, True
+
+
+def _default_run_installer(cfg: DeployConfig, *, timeout_s: float = 900.0) -> tuple[bool, str]:
     installer = cfg.repo_dir / "ops" / "install_systemd.sh"
     if not installer.is_file():
         return False, f"missing installer script: {installer}"
@@ -608,32 +693,38 @@ def _default_run_installer(cfg: DeployConfig) -> tuple[bool, str]:
     env["RADIANT_INSTALL_DIR"] = str(cfg.install_dir)
     env["RADIANT_ETC_DIR"] = str(cfg.etc_dir)
     try:
-        proc = subprocess.run(
+        rc, stdout, stderr, timed_out = _run_subprocess_in_pgroup(
             ["bash", str(installer)],
-            cwd=str(cfg.repo_dir),
+            cwd=cfg.repo_dir,
             env=env,
-            capture_output=True,
-            text=True,
-            timeout=900,
+            timeout_s=timeout_s,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         return False, f"install_systemd.sh error: {exc}"
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout).strip()[-600:]
-        return False, f"install_systemd.sh exited {proc.returncode}: {tail}"
+    if timed_out:
+        return False, f"install_systemd.sh timed out after {int(timeout_s)}s (process group terminated)"
+    if rc != 0:
+        tail = (stderr or stdout).strip()[-600:]
+        return False, f"install_systemd.sh exited {rc}: {tail}"
     return True, ""
 
 
 def _default_reload_caddy() -> tuple[bool, str]:
-    val = subprocess.run(
-        ["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        val = subprocess.run(
+            ["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"caddy validate error: {exc}"
     if val.returncode != 0:
         return False, f"caddy validate failed: {(val.stderr or val.stdout).strip()[:300]}"
-    rel = _systemctl("reload", "caddy.service", timeout=30)
+    try:
+        rel = _systemctl("reload", "caddy.service", timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"systemctl reload caddy error: {exc}"
     if rel.returncode != 0:
         return False, f"systemctl reload caddy failed: {rel.stderr.strip()[:300]}"
     return True, ""
@@ -687,6 +778,8 @@ def _set_runtime_phase(
 def _load_persistent(cfg: DeployConfig) -> dict[str, Any]:
     data = read_json(cfg.persistent_state_path)
     if data and data.get("schema_version") == SCHEMA_VERSION:
+        data.setdefault("restore_services", [])
+        data.setdefault("restore_caddy", False)
         return data
     return {
         "schema_version": SCHEMA_VERSION,
@@ -694,6 +787,8 @@ def _load_persistent(cfg: DeployConfig) -> dict[str, Any]:
         "failed_commit": "",
         "last_step": "init",
         "pending_migrations": [],
+        "restore_services": [],
+        "restore_caddy": False,
         "last_alert_key": "",
         "last_alert_at": "",
         "updated_at": _now_iso(),
@@ -770,27 +865,54 @@ def _apply_and_verify(
     caddy_active: bool,
     caddyfile_changed: bool,
 ) -> tuple[bool, str]:
-    ok, err = ops.run_installer(cfg)
-    if not ok:
-        return False, err
-
-    if caddyfile_changed and caddy_active:
-        ok, err = ops.reload_caddy()
+    try:
+        ok, err = ops.run_installer(cfg)
         if not ok:
             return False, err
 
-    if "radiant-api" in active_services:
-        ok, err = ops.restart_service("radiant-api")
-        if not ok:
-            return False, err
+        if caddyfile_changed and caddy_active:
+            ok, err = ops.reload_caddy()
+            if not ok:
+                return False, err
 
-    other_active = [u for u in active_services if u != "radiant-api"]
-    if other_active:
-        ok, err = ops.start_services(other_active)
-        if not ok:
-            return False, err
+        if "radiant-api" in active_services:
+            ok, err = ops.restart_service("radiant-api")
+            if not ok:
+                return False, err
 
-    return _verify_health(cfg, ops, active_services)
+        other_active = [u for u in active_services if u != "radiant-api"]
+        if other_active:
+            ok, err = ops.start_services(other_active)
+            if not ok:
+                return False, err
+
+        return _verify_health(cfg, ops, active_services)
+    except Exception as exc:
+        return False, f"{exc.__class__.__name__}: {exc}"
+
+
+def _restore_pending_services(
+    cfg: DeployConfig,
+    ops: SystemOps,
+    persistent: dict[str, Any],
+) -> bool:
+    """Restore any services left stopped by an interrupted or failed deploy/rollback."""
+    pending = [u for u in (persistent.get("restore_services") or []) if u in MANAGED_SERVICES]
+    if not pending:
+        return True
+    missing = [u for u in pending if ops.service_active_state(u) != "active"]
+    if missing:
+        try:
+            ok, _ = ops.start_services(missing)
+        except Exception:
+            ok = False
+        if not ok:
+            return False
+    healthy, _ = _verify_health(cfg, ops, pending)
+    if healthy:
+        persistent["restore_services"] = []
+        persistent["restore_caddy"] = False
+    return healthy
 
 
 def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
@@ -887,6 +1009,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             persistent["verified_commit"] = head
 
         if head == target and persistent.get("verified_commit") == target:
+            _restore_pending_services(cfg, ops, persistent)
             _set_runtime_phase(cfg, "idle", target_commit=target)
             persistent["last_step"] = "up-to-date"
             persistent["pending_migrations"] = []
@@ -894,6 +1017,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             return 0
 
         if persistent.get("failed_commit") == target:
+            _restore_pending_services(cfg, ops, persistent)
             _set_runtime_phase(cfg, "idle", target_commit=head)
             persistent["last_step"] = "skipped-failed-commit"
             _save_persistent(cfg, persistent)
@@ -1046,8 +1170,16 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
 
         # ── Apply phase (exclusive deploy_lock + exclusive activity_lock) ────
         rollback_commit = str(persistent.get("verified_commit") or head)
-        active_services = [u for u in MANAGED_SERVICES if ops.service_active_state(u) == "active"]
-        caddy_active = ops.service_active_state("caddy") == "active"
+        currently_active = [u for u in MANAGED_SERVICES if ops.service_active_state(u) == "active"]
+        saved_restore = [u for u in (persistent.get("restore_services") or []) if u in MANAGED_SERVICES]
+        active_services = [u for u in MANAGED_SERVICES if u in saved_restore or u in currently_active]
+        caddy_active = bool(persistent.get("restore_caddy")) or (ops.service_active_state("caddy") == "active")
+
+        # Persist the restoration set BEFORE stopping any service so a failed rollback,
+        # retry, or timeout kill never loses track of previously active workers.
+        persistent["restore_services"] = list(active_services)
+        persistent["restore_caddy"] = caddy_active
+        _save_persistent(cfg, persistent)
 
         diff_proc = ops.run_git(cfg, "diff", "--name-only", rollback_commit, target)
         changed_files = [ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()] if diff_proc.returncode == 0 else []
@@ -1057,10 +1189,13 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         print(f"radiant-deploy: applying {rollback_commit[:12]} -> {target[:12]} (active services: {active_services})")
 
         stop_list = [u for u in PRE_APPLY_STOP_SERVICES if u in active_services]
-        stop_ok, stop_err = ops.stop_services(stop_list, cfg.stop_timeout_s)
+        try:
+            stop_ok, stop_err = ops.stop_services(stop_list, cfg.stop_timeout_s)
+        except Exception as exc:
+            stop_ok, stop_err = False, f"{exc.__class__.__name__}: {exc}"
         if not stop_ok:
             # Restart any already-stopped services and defer cleanly.
-            ops.start_services(stop_list)
+            _restore_pending_services(cfg, ops, persistent)
             _set_runtime_phase(cfg, "idle", target_commit=head)
             _maybe_alert(cfg, ops, persistent, dedup_key=f"stop-failed:{target}", severity="critical", title=f"Deploy {target[:12]} failed to stop workers", detail=stop_err)
             persistent["last_step"] = "stop-failed"
@@ -1071,7 +1206,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         if head != target:
             merge_proc = ops.run_git(cfg, "merge", "--ff-only", target)
             if merge_proc.returncode != 0:
-                ops.start_services(stop_list)
+                _restore_pending_services(cfg, ops, persistent)
                 _set_runtime_phase(cfg, "idle", target_commit=head)
                 err = merge_proc.stderr.strip()[:400]
                 _maybe_alert(cfg, ops, persistent, dedup_key=f"merge-failed:{target}", severity="critical", title=f"Deploy {target[:12]} git merge failed", detail=err)
@@ -1092,6 +1227,8 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             persistent["verified_commit"] = target
             persistent["failed_commit"] = ""
             persistent["pending_migrations"] = []
+            persistent["restore_services"] = []
+            persistent["restore_caddy"] = False
             persistent["last_step"] = "deployed"
             persistent["last_alert_key"] = ""
             persistent["last_alert_at"] = ""
@@ -1104,7 +1241,10 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
 
         # ── Rollback on install or health-check failure ──────────────────────
         print(f"radiant-deploy: deploy {target[:12]} failed ({apply_err}); rolling back to {rollback_commit[:12]}", file=sys.stderr)
-        ops.stop_services(stop_list, cfg.stop_timeout_s)
+        try:
+            ops.stop_services(stop_list, cfg.stop_timeout_s)
+        except Exception:
+            pass
         reset_proc = ops.run_git(cfg, "reset", "--hard", rollback_commit)
         if reset_proc.returncode != 0:
             rb_ok, rb_err = False, f"git reset --hard {rollback_commit[:12]} failed: {reset_proc.stderr.strip()[:300]}"
@@ -1122,6 +1262,8 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         persistent["last_step"] = "rolled-back" if rb_ok else "rollback-failed"
         if rb_ok:
             persistent["verified_commit"] = rollback_commit
+            persistent["restore_services"] = []
+            persistent["restore_caddy"] = False
         _save_persistent(cfg, persistent)
 
         rb_summary = f"rolled back cleanly to {rollback_commit[:12]}" if rb_ok else f"ROLLBACK FAILED: {rb_err}"
