@@ -266,7 +266,7 @@ def test_uint16_windowing_and_modal_preflight_skips(tmp_path: Path):
     assert res["mavl"]["status"] == "skipped"
 
     # Local filesystem checkpoint path is rejected clearly for remote Modal worker.
-    with pytest.raises(ValueError, match="https:// URL or hf:// URI"):
+    with pytest.raises(ValueError, match="gdrive://<id>"):
         modal_worker.run_modal_embedding_extraction(
             npy_dir=tmp_path,
             tokens=[],
@@ -274,6 +274,78 @@ def test_uint16_windowing_and_modal_preflight_skips(tmp_path: Path):
             embeddings_dir=tmp_path / "emb",
             checkpoints={"chexzero": "/local/only/best.pt"},
         )
+
+    # Checkpoint URI validation
+    with pytest.raises(ValueError, match="https://"):
+        models._resolve_checkpoint_file("http://insecure.example/ckpt.pt")
+    with pytest.raises(ValueError, match="gdrive://"):
+        models._resolve_checkpoint_file("gdrive://")
+    with pytest.raises(ValueError, match="hf://"):
+        models._resolve_checkpoint_file("hf://only-org/no-filename")
+
+
+def test_biovil_t_mavl_and_chexzero_synthetic_checkpoint_loaders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Exercise exact upstream state_dict key schemas + forward shapes when torch/torchvision are installed."""
+    torch = pytest.importorskip("torch")
+    nn = torch.nn
+    tv_models = pytest.importorskip("torchvision.models")
+
+    dummy_imgs = [
+        np.linspace(100, 4000, 64 * 64, dtype=np.uint16).reshape(64, 64),
+        np.linspace(500, 60000, 64 * 64, dtype=np.uint16).reshape(64, 64),
+    ]
+
+    # 1) BioViL-T MultiImageEncoder + 512->128->128 MLP projector schema (microsoft/hi-ml)
+    rn50 = tv_models.resnet50(weights=None)
+    biovil_sd: dict[str, Any] = {f"encoder.encoder.{k}": v for k, v in rn50.state_dict().items() if not k.startswith("fc.")}
+    biovil_sd["encoder.backbone_to_vit.weight"] = torch.randn(256, 2048, 1, 1) * 0.02
+    biovil_sd["encoder.missing_previous_emb"] = torch.randn(1, 256, 1, 1) * 0.02
+    proj = nn.Sequential(
+        nn.Conv2d(512, 128, kernel_size=1, bias=False),
+        nn.BatchNorm2d(128),
+        nn.ReLU(inplace=True),
+        nn.Conv2d(128, 128, kernel_size=1, bias=True),
+    )
+    for k, v in proj.state_dict().items():
+        biovil_sd[f"projector.model.{k}"] = v
+    biovil_ckpt = tmp_path / "biovil_t_image_model_proj_size_128.pt"
+    torch.save(biovil_sd, biovil_ckpt)
+
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **kwargs: str(biovil_ckpt))
+    biovil_encode = models.build_extractor("biovil_t", device="cpu")
+    biovil_out = biovil_encode(dummy_imgs)
+    assert biovil_out.shape == (2, 128)
+    assert np.isfinite(biovil_out).all()
+
+    # 2) MAVL ResNet-50 layer3 (`backbone.*`) + AttentionPool2d (`pool.*`) schema (hieuvmphan/CVPR2024_MAVL)
+    mavl_backbone = nn.Sequential(*list(tv_models.resnet50(weights=None).children())[:-3])
+    mavl_sd: dict[str, Any] = {f"module.backbone.{k}": v for k, v in mavl_backbone.state_dict().items()}
+    mavl_sd["module.pool.positional_embedding"] = torch.randn(14 * 14 + 1, 1024) * 0.02
+    for proj_name in ("q_proj", "k_proj", "v_proj"):
+        mavl_sd[f"module.pool.{proj_name}.weight"] = torch.randn(1024, 1024) * 0.02
+        mavl_sd[f"module.pool.{proj_name}.bias"] = torch.zeros(1024)
+    mavl_sd["module.pool.c_proj.weight"] = torch.randn(256, 1024) * 0.02
+    mavl_sd["module.pool.c_proj.bias"] = torch.zeros(256)
+    mavl_ckpt = tmp_path / "checkpoint_full_46.pth"
+    torch.save({"model": mavl_sd}, mavl_ckpt)
+
+    mavl_encode = models.build_extractor("mavl", device="cpu", checkpoints={"mavl": str(mavl_ckpt)})
+    mavl_out = mavl_encode(dummy_imgs)
+    assert mavl_out.shape == (2, 256)
+    assert np.isfinite(mavl_out).all()
+
+    # 3) CheXzero OpenAI CLIP ViT-B/32 QuickGELU schema (rajpurkarlab/CheXzero)
+    open_clip = pytest.importorskip("open_clip")
+    clip_model, _, _ = open_clip.create_model_and_transforms("ViT-B-32-quickgelu", pretrained=None)
+    chexzero_ckpt = tmp_path / "best_64_5e-05_original_22000_0.864.pt"
+    torch.save(clip_model.state_dict(), chexzero_ckpt)
+
+    chexzero_encode = models.build_extractor("chexzero", device="cpu", checkpoints={"chexzero": str(chexzero_ckpt)})
+    chexzero_out = chexzero_encode(dummy_imgs)
+    assert chexzero_out.shape == (2, 512)
+    assert np.isfinite(chexzero_out).all()
 
 
 def test_analysis_detects_condition_sex_laterality_certainty_zones_and_writes_report(tmp_path: Path):

@@ -6,7 +6,9 @@ with zero imports from validator/DataHive/Postgres modules.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -57,7 +59,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         license="MIT",
         gated=False,
         external_checkpoint_env=None,
-        notes="Microsoft BioViL-T CXR ResNet-50 + joint MLP projector (512x512, 128-d projected / 2048-d pooled).",
+        notes="Microsoft BioViL-T MultiImageEncoder (ResNet-50 + backbone_to_vit + missing_previous_emb + MLP projector, 448x448, 128-d).",
     ),
     "medsiglip": ModelSpec(
         name="medsiglip",
@@ -84,7 +86,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         license="MIT",
         gated=False,
         external_checkpoint_env="EDA_CHEXZERO_CHECKPOINT",
-        notes="CLIP ViT-B/32 fine-tuned on MIMIC-CXR (512-d). Provide checkpoint path/URL/hf:// via --chexzero-checkpoint or EDA_CHEXZERO_CHECKPOINT.",
+        notes="CLIP ViT-B/32-QuickGELU fine-tuned on MIMIC-CXR (512-d). Provide checkpoint path/https://URL/gdrive://<id>/hf:// via --chexzero-checkpoint or EDA_CHEXZERO_CHECKPOINT.",
     ),
     "mavl": ModelSpec(
         name="mavl",
@@ -93,7 +95,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         license="MIT",
         gated=False,
         external_checkpoint_env="EDA_MAVL_CHECKPOINT",
-        notes="Multi-Aspect Vision-Language CXR ResNet-50 encoder (CVPR 2024). Provide checkpoint path/URL/hf:// via --mavl-checkpoint or EDA_MAVL_CHECKPOINT.",
+        notes="Multi-Aspect Vision-Language CXR ResNet-50 layer3 + AttentionPool2d encoder (CVPR 2024, 256-d). Provide checkpoint path/https://URL/gdrive://<id>/hf:// via --mavl-checkpoint or EDA_MAVL_CHECKPOINT.",
     ),
 }
 
@@ -163,7 +165,7 @@ def l2_normalize(vectors: np.ndarray, eps: float = 1e-12) -> np.ndarray:
 
 
 def _resolve_checkpoint_file(spec_uri: str, *, hf_token: str | None = None) -> Path:
-    """Resolve a local path, `hf://repo_id/filename[@rev]`, or HTTPS URL to a local file."""
+    """Resolve a local path, `hf://repo_id/filename[@rev]`, `gdrive://<id>`, or HTTPS URL to a local file."""
     uri = spec_uri.strip()
     if not uri:
         raise ModelUnavailableError("checkpoint path/URL is empty")
@@ -181,20 +183,52 @@ def _resolve_checkpoint_file(spec_uri: str, *, hf_token: str | None = None) -> P
         filename = parts[2]
         return Path(hf_hub_download(repo_id=repo_id, filename=filename, revision=revision, token=hf_token or None))
 
+    uri_hash = hashlib.sha256(uri.encode("utf-8")).hexdigest()[:16]
+    if uri.startswith("gdrive://"):
+        file_id = uri[len("gdrive://") :].strip().strip("/")
+        if not file_id:
+            raise ValueError(f"invalid gdrive:// checkpoint URI {uri!r}; expected gdrive://<file_id>")
+        dst = Path(tempfile.gettempdir()) / f"radiant-eda-ckpt-{uri_hash}.pt"
+        if not dst.is_file() or dst.stat().st_size == 0:
+            import gdown
+
+            out = gdown.download(id=file_id, output=str(dst), quiet=True)
+            if not out or not dst.is_file() or dst.stat().st_size == 0:
+                raise ModelUnavailableError(
+                    f"Failed to download Google Drive checkpoint {uri!r} via gdown "
+                    "(check sharing permissions or Drive download quota)."
+                )
+        return dst
+
     parsed = urlsplit(uri)
     if parsed.scheme in ("http", "https"):
-        import requests
-
         if parsed.scheme != "https":
             raise ValueError(f"checkpoint URL must use https://, got {uri!r}")
-        dst = Path(tempfile.gettempdir()) / f"radiant-eda-ckpt-{abs(hash(uri)) & 0xFFFFFFFF:08x}.pt"
-        if not dst.is_file():
+        dst = Path(tempfile.gettempdir()) / f"radiant-eda-ckpt-{uri_hash}.pt"
+        host = (parsed.hostname or "").lower()
+        if host in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com"):
+            if not dst.is_file() or dst.stat().st_size == 0:
+                import gdown
+
+                out = gdown.download(url=uri, output=str(dst), quiet=True, fuzzy=True)
+                if not out or not dst.is_file() or dst.stat().st_size == 0:
+                    raise ModelUnavailableError(
+                        f"Failed to download Google Drive checkpoint {uri!r} via gdown "
+                        "(check sharing permissions or Drive download quota)."
+                    )
+            return dst
+
+        import requests
+
+        if not dst.is_file() or dst.stat().st_size == 0:
+            tmp = dst.with_suffix(".pt.tmp")
             with requests.get(uri, stream=True, timeout=180) as r:
                 r.raise_for_status()
-                with dst.open("wb") as f:
+                with tmp.open("wb") as f:
                     for chunk in r.iter_content(chunk_size=1024 * 1024):
                         if chunk:
                             f.write(chunk)
+            tmp.replace(dst)
         return dst
 
     p = Path(uri)
@@ -254,12 +288,13 @@ def _build_biomedclip_extractor(device: str) -> Callable[[Sequence[np.ndarray]],
 
 def _build_medsiglip_extractor(device: str, *, hf_token: str | None) -> Callable[[Sequence[np.ndarray]], np.ndarray]:
     import torch
-    from transformers import AutoModel, AutoProcessor
+    from transformers import AutoImageProcessor, AutoModel
 
     repo = "google/medsiglip-448"
     token = hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HF_PIN_TOKEN") or None
     try:
-        processor = AutoProcessor.from_pretrained(repo, token=token)
+        # Vision-only AutoImageProcessor avoids loading SiglipTokenizer / SentencePiece (spiece.model).
+        processor = AutoImageProcessor.from_pretrained(repo, token=token)
         model = AutoModel.from_pretrained(repo, token=token).to(device).eval()
     except Exception as exc:
         msg = str(exc)
@@ -282,7 +317,15 @@ def _build_medsiglip_extractor(device: str, *, hf_token: str | None) -> Callable
 
 
 def _build_biovil_t_extractor(device: str, *, hf_token: str | None) -> Callable[[Sequence[np.ndarray]], np.ndarray]:
-    """Load Microsoft BioViL-T image encoder directly from HuggingFace without legacy hi-ml pins."""
+    """Load Microsoft BioViL-T MultiImageEncoder + MLP projector directly from HuggingFace.
+
+    Matches `microsoft/hi-ml`'s `MultiImageModel` single-image forward pass:
+      ResNet-50 layer4 (B, 2048, 14, 14)
+        -> `encoder.backbone_to_vit` 1x1 conv (B, 256, 14, 14) = patch_x
+        -> concat `encoder.missing_previous_emb` broadcast to (B, 256, 14, 14) = patch_fused (B, 512, 14, 14)
+        -> `projector.model` 1x1 conv MLP (512 -> 128 -> 128)
+        -> spatial mean pool -> (B, 128).
+    """
     import torch
     import torch.nn as nn
     from huggingface_hub import hf_hub_download
@@ -301,14 +344,19 @@ def _build_biovil_t_extractor(device: str, *, hf_token: str | None) -> Callable[
     backbone = tv_models.resnet50(weights=None)
     backbone.fc = nn.Identity()
 
-    # Strip known BioViL-T encoder prefixes (`encoder.encoder.*`, `encoder.*`, `module.*`).
     backbone_sd: dict[str, Any] = {}
     projector_sd: dict[str, Any] = {}
+    backbone_to_vit_weight: Any = None
+    missing_prev_emb: Any = None
     for k, v in sd.items():
         clean = k[7:] if k.startswith("module.") else k
-        if clean.startswith("encoder.encoder."):
+        if clean == "encoder.backbone_to_vit.weight":
+            backbone_to_vit_weight = v
+        elif clean == "encoder.missing_previous_emb":
+            missing_prev_emb = v
+        elif clean.startswith("encoder.encoder."):
             backbone_sd[clean[len("encoder.encoder.") :]] = v
-        elif clean.startswith("encoder."):
+        elif clean.startswith("encoder.") and not clean.startswith(("encoder.vit_pooler.", "encoder.backbone_to_vit.")):
             backbone_sd[clean[len("encoder.") :]] = v
         elif clean.startswith("projector.model."):
             projector_sd[clean[len("projector.model.") :]] = v
@@ -324,8 +372,20 @@ def _build_biovil_t_extractor(device: str, *, hf_token: str | None) -> Callable[
         )
     backbone = backbone.to(device).eval()
 
-    # Reconstruct BioViL-T's 1x1 conv MLP projector (2048 -> hidden -> 128) if present in checkpoint.
+    # Reconstruct BioViL-T's MultiImageEncoder temporal-fusion bridge (2048 -> 256, concat missing_previous_emb -> 512).
+    backbone_to_vit: nn.Module | None = None
+    missing_prev_tensor: Any = None
+    if backbone_to_vit_weight is not None and missing_prev_emb is not None:
+        out_c, in_c = int(backbone_to_vit_weight.shape[0]), int(backbone_to_vit_weight.shape[1])
+        conv = nn.Conv2d(in_c, out_c, kernel_size=1, stride=1, padding=0, bias=False)
+        with torch.no_grad():
+            conv.weight.copy_(backbone_to_vit_weight)
+        backbone_to_vit = conv.to(device).eval()
+        missing_prev_tensor = missing_prev_emb.detach().to(device)
+
+    # Reconstruct BioViL-T's 1x1 conv MLP projector (512 -> hidden -> 128 for BioViL-T; 2048 -> hidden -> 128 for v1).
     projector: nn.Module | None = None
+    projector_in_ch: int | None = None
     if "0.weight" in projector_sd and "3.weight" in projector_sd:
         w0 = projector_sd["0.weight"]
         w3 = projector_sd["3.weight"]
@@ -339,10 +399,11 @@ def _build_biovil_t_extractor(device: str, *, hf_token: str | None) -> Callable[
             )
             proj.load_state_dict(projector_sd, strict=True)
             projector = proj.to(device).eval()
+            projector_in_ch = in_ch
 
-    # BioViL-T image preprocessing: resize shorter edge to 512, center crop 448x448, grayscale replicated to 3ch.
+    # BioViL-T official inference transform: Resize(512) -> CenterCrop(448) -> ToTensor (grayscale expanded to 3ch).
     preprocess = transforms.Compose([
-        transforms.Resize(512, interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.Resize(512, interpolation=transforms.InterpolationMode.BILINEAR),
         transforms.CenterCrop(448),
         transforms.ToTensor(),
     ])
@@ -357,12 +418,19 @@ def _build_biovil_t_extractor(device: str, *, hf_token: str | None) -> Callable[
             x = backbone.layer1(x)
             x = backbone.layer2(x)
             x = backbone.layer3(x)
-            x = backbone.layer4(x)  # (B, 2048, H', W')
-            if projector is not None:
-                proj_map = projector(x)  # (B, 128, H', W')
+            x = backbone.layer4(x)  # (B, 2048, 14, 14)
+            if backbone_to_vit is not None and missing_prev_tensor is not None:
+                patch_x = backbone_to_vit(x)  # (B, 256, 14, 14)
+                bsz, _, h_sp, w_sp = patch_x.shape
+                diff_x = missing_prev_tensor.expand(bsz, -1, h_sp, w_sp).to(dtype=patch_x.dtype)
+                patch_fused = torch.cat([patch_x, diff_x], dim=1)  # (B, 512, 14, 14)
+            else:
+                patch_fused = x
+            if projector is not None and projector_in_ch == patch_fused.shape[1]:
+                proj_map = projector(patch_fused)  # (B, 128, 14, 14)
                 feats = proj_map.mean(dim=(2, 3))
             else:
-                feats = x.mean(dim=(2, 3))
+                feats = patch_fused.mean(dim=(2, 3))
         return feats.detach().float().cpu().numpy()
 
     return _encode
@@ -399,13 +467,15 @@ def _build_chexzero_extractor(
     if not checkpoint_uri:
         raise ModelUnavailableError(
             "CheXzero weights are distributed via Rajpurkar Lab's Google Drive (github.com/rajpurkarlab/CheXzero). "
-            "Pass --chexzero-checkpoint <path|https://...|hf://...> or set EDA_CHEXZERO_CHECKPOINT."
+            "Pass --chexzero-checkpoint <path|https://...|gdrive://<id>|hf://...> or set EDA_CHEXZERO_CHECKPOINT."
         )
     import open_clip
     import torch
+    from torchvision import transforms
 
     ckpt_path = _resolve_checkpoint_file(checkpoint_uri, hf_token=hf_token)
-    model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained=None)
+    # CheXzero fine-tunes OpenAI CLIP ViT-B/32, which uses QuickGELU.
+    model, _, _ = open_clip.create_model_and_transforms("ViT-B-32-quickgelu", pretrained=None)
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = _extract_state_dict(raw)
     cleaned = {(k[7:] if k.startswith("module.") else k): v for k, v in sd.items()}
@@ -417,6 +487,16 @@ def _build_chexzero_extractor(
             f"CheXzero checkpoint visual keys mismatch ({len(missing_visual)}/{len(visual_keys)} missing)"
         )
     model = model.to(device).eval()
+
+    # Official CheXzero zero_shot.py preprocessing: MIMIC-CXR stats on [0, 255] == (101.48761/255, 83.43944/255) on [0, 1].
+    preprocess = transforms.Compose([
+        transforms.Resize((224, 224), interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=(101.48761 / 255.0, 101.48761 / 255.0, 101.48761 / 255.0),
+            std=(83.43944 / 255.0, 83.43944 / 255.0, 83.43944 / 255.0),
+        ),
+    ])
 
     def _encode(batch_u16: Sequence[np.ndarray]) -> np.ndarray:
         tensors = torch.stack([preprocess(uint16_to_rgb_pil(a)) for a in batch_u16]).to(device)
@@ -430,53 +510,130 @@ def _build_chexzero_extractor(
 def _build_mavl_extractor(
     device: str, *, checkpoint_uri: str | None, hf_token: str | None
 ) -> Callable[[Sequence[np.ndarray]], np.ndarray]:
+    """Load CVPR 2024 MAVL visual tower (`backbone` ResNet-50 layer3 + `pool` AttentionPool2d).
+
+    Matches `hieuvmphan/CVPR2024_MAVL/Zero-shot_classification/models/model_MAVL.py`:
+      - `self.backbone = nn.Sequential(*list(resnet50().children())[:-3])` -> (B, 1024, 14, 14) at 224x224
+      - `self.pool = AttentionPool2d(spacial_dim=14, embed_dim=1024, num_heads=8, output_dim=d_model)` -> (B, 256)
+    """
     if not checkpoint_uri:
         raise ModelUnavailableError(
             "MAVL checkpoints (e.g. checkpoint_full_46.pth) are hosted via github.com/hieuvmphan/CVPR2024_MAVL. "
-            "Pass --mavl-checkpoint <path|https://...|hf://...> or set EDA_MAVL_CHECKPOINT."
+            "Pass --mavl-checkpoint <path|https://...|gdrive://<id>|hf://...> or set EDA_MAVL_CHECKPOINT."
         )
     import torch
     import torch.nn as nn
+    import torch.nn.functional as F
     from torchvision import models as tv_models
     from torchvision import transforms
+
+    class _MavlAttentionPool2d(nn.Module):
+        def __init__(self, spacial_dim: int, embed_dim: int, num_heads: int, output_dim: int) -> None:
+            super().__init__()
+            self.positional_embedding = nn.Parameter(torch.zeros(spacial_dim * spacial_dim + 1, embed_dim))
+            self.k_proj = nn.Linear(embed_dim, embed_dim)
+            self.q_proj = nn.Linear(embed_dim, embed_dim)
+            self.v_proj = nn.Linear(embed_dim, embed_dim)
+            self.c_proj = nn.Linear(embed_dim, output_dim)
+            self.num_heads = num_heads
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x = x.reshape(x.shape[0], x.shape[1], x.shape[2] * x.shape[3]).permute(2, 0, 1)  # (HW, B, C)
+            x = torch.cat([x.mean(dim=0, keepdim=True), x], dim=0)  # (HW + 1, B, C)
+            x = x + self.positional_embedding[:, None, :].to(x.dtype)
+            x, _ = F.multi_head_attention_forward(
+                query=x,
+                key=x,
+                value=x,
+                embed_dim_to_check=x.shape[-1],
+                num_heads=self.num_heads,
+                q_proj_weight=self.q_proj.weight,
+                k_proj_weight=self.k_proj.weight,
+                v_proj_weight=self.v_proj.weight,
+                in_proj_weight=None,
+                in_proj_bias=torch.cat([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias]),
+                bias_k=None,
+                bias_v=None,
+                add_zero_attn=False,
+                dropout_p=0.0,
+                out_proj_weight=self.c_proj.weight,
+                out_proj_bias=self.c_proj.bias,
+                use_separate_proj_weight=True,
+                training=self.training,
+                need_weights=False,
+            )
+            return x[0]
 
     ckpt_path = _resolve_checkpoint_file(checkpoint_uri, hf_token=hf_token)
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = _extract_state_dict(raw)
 
-    backbone = tv_models.resnet50(weights=None)
-    backbone.fc = nn.Identity()
-
-    backbone_sd: dict[str, Any] = {}
-    prefixes = (
-        "module.image_encoder.resnet.",
-        "image_encoder.resnet.",
-        "module.visual_encoder.",
-        "visual_encoder.",
-        "module.res_features.",
-        "res_features.",
-        "module.",
-    )
+    # Primary path: official MAVL ResNet-50 truncated after layer3 (`backbone.*` + `pool.*`).
+    mavl_backbone = nn.Sequential(*list(tv_models.resnet50(weights=None).children())[:-3])
+    mavl_target_sd = mavl_backbone.state_dict()
+    seq_sd: dict[str, Any] = {}
+    pool_sd: dict[str, Any] = {}
     for k, v in sd.items():
-        clean = k
-        for p in prefixes:
-            if clean.startswith(p):
-                clean = clean[len(p) :]
-                break
-        if clean in backbone.state_dict() and tuple(v.shape) == tuple(backbone.state_dict()[clean].shape):
-            backbone_sd[clean] = v
+        clean = k[7:] if k.startswith("module.") else k
+        if clean.startswith("backbone."):
+            sub = clean[len("backbone.") :]
+            if sub in mavl_target_sd and tuple(v.shape) == tuple(mavl_target_sd[sub].shape):
+                seq_sd[sub] = v
+        elif clean.startswith("pool."):
+            pool_sd[clean[len("pool.") :]] = v
 
-    loaded_ratio = len(backbone_sd) / max(1, len(backbone.state_dict()))
-    if loaded_ratio < 0.8:
-        raise RuntimeError(
-            f"MAVL ResNet-50 checkpoint key mismatch (matched {loaded_ratio:.1%} of backbone keys; "
-            f"sample ckpt keys={list(sd.keys())[:6]})"
+    use_mavl_seq = len(seq_sd) >= 0.8 * max(1, len(mavl_target_sd))
+    pool_mod: nn.Module | None = None
+    input_size = 224
+
+    if use_mavl_seq:
+        mavl_backbone.load_state_dict(seq_sd, strict=False)
+        visual_net: nn.Module = mavl_backbone.to(device).eval()
+        if "positional_embedding" in pool_sd and "c_proj.weight" in pool_sd:
+            pos_emb = pool_sd["positional_embedding"]
+            c_proj_w = pool_sd["c_proj.weight"]
+            spacial_dim = int(round(math.sqrt(max(1, int(pos_emb.shape[0]) - 1))))
+            embed_dim = int(pos_emb.shape[1])
+            output_dim = int(c_proj_w.shape[0])
+            num_heads = 8 if embed_dim % 8 == 0 else max(1, embed_dim // 64)
+            pool = _MavlAttentionPool2d(spacial_dim=spacial_dim, embed_dim=embed_dim, num_heads=num_heads, output_dim=output_dim)
+            pool.load_state_dict(pool_sd, strict=True)
+            pool_mod = pool.to(device).eval()
+            input_size = spacial_dim * 16  # layer3 stride is 16 (14 * 16 = 224)
+    else:
+        # Secondary fallback for full ResNet-50 checkpoints with named keys.
+        full_resnet = tv_models.resnet50(weights=None)
+        full_resnet.fc = nn.Identity()
+        full_target_sd = full_resnet.state_dict()
+        named_sd: dict[str, Any] = {}
+        prefixes = (
+            "module.image_encoder.resnet.",
+            "image_encoder.resnet.",
+            "module.visual_encoder.",
+            "visual_encoder.",
+            "module.res_features.",
+            "res_features.",
+            "module.",
         )
-    backbone.load_state_dict(backbone_sd, strict=False)
-    backbone = backbone.to(device).eval()
+        for k, v in sd.items():
+            clean = k
+            for p in prefixes:
+                if clean.startswith(p):
+                    clean = clean[len(p) :]
+                    break
+            if clean in full_target_sd and tuple(v.shape) == tuple(full_target_sd[clean].shape):
+                named_sd[clean] = v
+        loaded_ratio = len(named_sd) / max(1, len(full_target_sd))
+        if loaded_ratio < 0.8:
+            raise RuntimeError(
+                f"MAVL ResNet-50 checkpoint key mismatch (matched {len(seq_sd)}/{len(mavl_target_sd)} MAVL layer3 keys "
+                f"and {loaded_ratio:.1%} of full ResNet-50 keys; sample ckpt keys={list(sd.keys())[:6]})"
+            )
+        full_resnet.load_state_dict(named_sd, strict=False)
+        visual_net = full_resnet.to(device).eval()
 
     preprocess = transforms.Compose([
-        transforms.Resize((224, 224), interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.Resize((input_size, input_size), interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.ToTensor(),
         transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
     ])
@@ -484,7 +641,13 @@ def _build_mavl_extractor(
     def _encode(batch_u16: Sequence[np.ndarray]) -> np.ndarray:
         tensors = torch.stack([preprocess(uint16_to_rgb_pil(a)) for a in batch_u16]).to(device)
         with torch.inference_mode():
-            feats = backbone(tensors)
+            out = visual_net(tensors)
+            if pool_mod is not None:
+                feats = pool_mod(out)
+            elif out.ndim == 4:
+                feats = out.mean(dim=(2, 3))
+            else:
+                feats = out
         return feats.detach().float().cpu().numpy()
 
     return _encode

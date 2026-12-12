@@ -96,8 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--keep-volume", action="store_true", help="Keep ephemeral Modal Volume v2 after embedding stage.")
     p.add_argument("--no-resume", action="store_true", help="Re-download images and re-extract embeddings even if cached.")
-    p.add_argument("--chexzero-checkpoint", default="", help="Optional CheXzero checkpoint path, https:// URL, or hf:// URI.")
-    p.add_argument("--mavl-checkpoint", default="", help="Optional MAVL checkpoint path, https:// URL, or hf:// URI.")
+    p.add_argument("--chexzero-checkpoint", default="", help="Optional CheXzero checkpoint path, https:// URL, gdrive://<id>, or hf:// URI.")
+    p.add_argument("--mavl-checkpoint", default="", help="Optional MAVL checkpoint path, https:// URL, gdrive://<id>, or hf:// URI.")
     p.add_argument("--verbose", action="store_true", help="Enable DEBUG logging.")
     return p
 

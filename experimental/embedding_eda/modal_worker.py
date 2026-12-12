@@ -50,6 +50,9 @@ def _build_modal_app():
             "safetensors==0.5.3",
             "einops==0.8.1",
             "requests==2.32.3",
+            "sentencepiece==0.2.0",
+            "protobuf==5.29.3",
+            "gdown==5.2.0",
         )
         .add_local_python_source("experimental")
     )
@@ -149,14 +152,14 @@ def run_modal_embedding_extraction(
                 results[name] = {
                     "model": name,
                     "status": "skipped",
-                    "reason": f"Requires checkpoint URI (https:// or hf://) via --{name}-checkpoint or {spec.external_checkpoint_env}.",
+                    "reason": f"Requires checkpoint URI (https://, gdrive://<id>, or hf://) via --{name}-checkpoint or {spec.external_checkpoint_env}.",
                     "dim": 0,
                     "count": 0,
                 }
                 continue
-            if not (ckpt_val.startswith("https://") or ckpt_val.startswith("hf://")):
+            if not (ckpt_val.startswith("https://") or ckpt_val.startswith("hf://") or ckpt_val.startswith("gdrive://")):
                 raise ValueError(
-                    f"Modal worker requires an https:// URL or hf:// URI for {name} checkpoint, got local/unsupported path {ckpt_val!r}"
+                    f"Modal worker requires an https:// URL, gdrive://<id>, or hf:// URI for {name} checkpoint, got local/unsupported path {ckpt_val!r}"
                 )
         if spec.gated and not hf_token:
             logger.info("Skipping gated model %s (no HF_TOKEN / HF_PIN_TOKEN set in environment).", name)

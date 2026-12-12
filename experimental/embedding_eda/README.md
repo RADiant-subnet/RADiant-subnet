@@ -55,11 +55,11 @@ uv run --with scikit-learn --with matplotlib --with umap-learn \
 | :--- | :--- | :--- | :--- |
 | `rad_dino` | **RAD-DINO** | `microsoft/rad-dino` | MIT, ungated — runs automatically (DINOv2 ViT-B/14 @ 518×518, 768-d) |
 | `biomedclip` | **BiomedCLIP** | `microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224` | MIT, ungated — runs automatically (OpenCLIP ViT-B/16, 512-d) |
-| `biovil_t` | **BioViL-T** | `microsoft/BiomedVLP-BioViL-T` | MIT, ungated — runs automatically (ResNet-50 + joint MLP projector, 128-d) |
-| `txrv_densenet` | **TXRV DenseNet-121** | `torchxrayvision:densenet121-res224-all` | Apache-2.0, ungated — supervised CXR CNN baseline (1024-d) |
-| `medsiglip` | **MedSigLIP-448** | `google/medsiglip-448` | Gated HAI-DEF — uses `HF_TOKEN` (or `HF_PIN_TOKEN`) from `.env`; skips cleanly if unauthorized |
-| `chexzero` | **CheXzero** | `rajpurkarlab/CheXzero` | Provide checkpoint via `--chexzero-checkpoint` or `EDA_CHEXZERO_CHECKPOINT` (`https://` or `hf://`); skips cleanly if unset |
-| `mavl` | **MAVL** | `hieuvmphan/CVPR2024_MAVL` | Provide checkpoint via `--mavl-checkpoint` or `EDA_MAVL_CHECKPOINT` (`https://` or `hf://`); skips cleanly if unset |
+| `biovil_t` | **BioViL-T** | `microsoft/BiomedVLP-BioViL-T` | MIT, ungated — runs automatically (MultiImageEncoder ResNet-50 + `backbone_to_vit` + `missing_previous_emb` + MLP projector, 128-d) |
+| `txrv_densenet` | **TXRV DenseNet-121** | `torchxrayvision:densenet121-res224-all` | Apache-2.0, ungated — runs automatically (supervised CXR CNN baseline, 1024-d) |
+| `medsiglip` | **MedSigLIP-448** | `google/medsiglip-448` | Gated HAI-DEF (`gated=auto`) — accept terms once on HF and ensure `HF_TOKEN` (or `HF_PIN_TOKEN`) is in `.env`; skips cleanly if unauthorized |
+| `chexzero` | **CheXzero** | `rajpurkarlab/CheXzero` | Official weights live on Rajpurkar Lab Google Drive (ViT-B/32-QuickGELU, 512-d). Pass via `--chexzero-checkpoint` or `EDA_CHEXZERO_CHECKPOINT` (`https://drive.google.com/...`, `gdrive://<file_id>`, `https://`, or `hf://`); skips cleanly if unset |
+| `mavl` | **MAVL** | `hieuvmphan/CVPR2024_MAVL` | Official weights (`checkpoint_full_46.pth`) live on Google Drive (ResNet-50 layer3 + AttentionPool2d, 256-d). Pass via `--mavl-checkpoint` or `EDA_MAVL_CHECKPOINT` (`https://drive.google.com/...`, `gdrive://<file_id>`, `https://`, or `hf://`); skips cleanly if unset |
 
 ---
 
