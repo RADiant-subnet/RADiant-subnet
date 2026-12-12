@@ -69,6 +69,7 @@ include = ["radiant_sdk*"]
 
 [tool.setuptools.package-data]
 radiant_sdk = [
+    "AGENTS.md",
     "base_image/requirements.in",
     "base_image/requirements.txt",
     "base_image/harness-requirements.txt",
