@@ -40,7 +40,7 @@ Install prerequisites on any modern Linux distro (Ubuntu 24.04 / Debian 12+ / RH
 - `postgresql-client-18` (`pg_dump` / `pg_restore` matching Neon Postgres 18+, backward-compatible with Postgres 17; required for off-Neon backups and restore drills)
 - `rsync` (recommended for clean upgrades)
 
-Ensure DNS for your API domain (e.g. `api.radiant.example`) points to the host's public IP before starting Caddy. Share the host's static egress IP with DataHive for API key & presigned URL allowlisting.
+Ensure DNS for your API domain (e.g. `api.joinradiant.app`) points to the host's public IP before starting Caddy. Share the host's static egress IP with DataHive for API key & presigned URL allowlisting.
 
 ---
 

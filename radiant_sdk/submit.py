@@ -40,7 +40,7 @@ from .validate import check_receipt, fetch_campaign, resolve_api_url
 # trusted here or in the miner's RADIANT_TRUSTED_FEE_RECIPIENTS. Mainnet's
 # owner address is added at launch (TODO.md).
 TRUSTED_FEE_RECIPIENTS: dict[str, frozenset[str]] = {
-    "test": frozenset({"5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"}),  # owner coldkey (rumayao_coldkey)
+    "test": frozenset({"5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"}),  # owner coldkey (bruh_dev_coldkey_2)
     "finney": frozenset(),
 }
 

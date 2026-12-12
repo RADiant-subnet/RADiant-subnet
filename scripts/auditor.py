@@ -7,14 +7,14 @@
     # linear-decay weight vector bit-for-bit before submitting on-chain. Falls back
     # to the last verified vector ONLY when chain/subnet/API identity and current
     # metagraph UID holders still match.
-    python -m scripts.auditor --api-url https://api.radiant.example --once --dry-run
-    python -m scripts.auditor --api-url https://api.radiant.example \\
+    python -m scripts.auditor --api-url https://api.joinradiant.app --once --dry-run
+    python -m scripts.auditor --api-url https://api.joinradiant.app \\
         --wallet-name val --wallet-hotkey default \\
         --burn-hotkey 5OwnerHotkey... \\
         --state-file /var/lib/radiant/auditor-state.json
 
     # Legacy R7 copy-only mode (no evidence recomputation):
-    python -m scripts.auditor --api-url https://api.radiant.example --copy-only --once --dry-run
+    python -m scripts.auditor --api-url https://api.joinradiant.app --copy-only --once --dry-run
 """
 
 from __future__ import annotations

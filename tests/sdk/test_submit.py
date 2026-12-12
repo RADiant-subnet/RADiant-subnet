@@ -79,7 +79,7 @@ def test_submit_rejects_zip_replaced_after_check_receipt(tmp_path, monkeypatch):
         "campaign_id": cid,
         "manifest_hash": "sha256:" + "0" * 64,
         "submission_fee_history": [
-            {"amount_tao": "0", "recipient": "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a", "effective_from_block": 0}
+            {"amount_tao": "0", "recipient": "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR", "effective_from_block": 0}
         ],
         "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
     })
@@ -103,7 +103,7 @@ def test_resolve_api_url_precedence_and_validation(monkeypatch):
     from radiant_sdk import DEFAULT_API_URL
     from radiant_sdk.validate import resolve_api_url
 
-    assert DEFAULT_API_URL == "https://api.phaosai.org"
+    assert DEFAULT_API_URL == "https://api.joinradiant.app"
 
     monkeypatch.delenv("RADIANT_API_URL", raising=False)
     assert resolve_api_url() == DEFAULT_API_URL
@@ -116,7 +116,7 @@ def test_resolve_api_url_precedence_and_validation(monkeypatch):
     assert resolve_api_url() == "https://custom.example.org"
     assert resolve_api_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080"
 
-    for bad in ("http://api.phaosai.org", "https://", "ftp://api.phaosai.org"):
+    for bad in ("http://api.joinradiant.app", "https://", "ftp://api.joinradiant.app"):
         with pytest.raises(ValueError, match="RADIANT_API_URL must be https"):
             resolve_api_url(bad)
 
@@ -161,7 +161,7 @@ def test_fork_revealed_defaults_to_production_api_url_and_requires_https(tmp_pat
     assert seen == [f"{DEFAULT_API_URL}/v1/campaigns/c1/submissions/sha256:{'a' * 64}/solution"]
 
     with pytest.raises(ValueError, match="RADIANT_API_URL must be https"):
-        fork_revealed("a" * 64, "c1", tmp_path / "out", api_url="http://api.phaosai.org", fetch_json_fn=fake_json)
+        fork_revealed("a" * 64, "c1", tmp_path / "out", api_url="http://api.joinradiant.app", fetch_json_fn=fake_json)
 
 
 def test_miner_env_template_uses_default_api_url():

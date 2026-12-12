@@ -11,7 +11,7 @@ production validator stack:
 
 Usage:
     uv run --extra validator python -m scripts.preflight
-    uv run --extra validator python -m scripts.preflight --cvm-id hipc-... --check-db --api-url https://api.phaosai.org
+    uv run --extra validator python -m scripts.preflight --cvm-id hipc-... --check-db --api-url https://api.joinradiant.app
 """
 
 from __future__ import annotations
