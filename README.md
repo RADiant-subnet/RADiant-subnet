@@ -76,13 +76,13 @@ radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --api-url htt
 
 ### Auditor Validator (non-owner)
 
-See [docs/validators.md](docs/validators.md#1-running-an-auditor-validator) for prerequisites and full instructions.
+See [docs/validators.md](docs/validators.md#1-running-an-auditor-validator) for prerequisites and full background-process instructions (`nohup`, `systemd` user service, and `pm2`).
 
 ```bash
 uv sync --python 3.12 --frozen --extra chain
 
-# Dry-run check (testnet)
-uv run python -m scripts.auditor \
+# One-off pre-flight dry-run check (testnet)
+.venv/bin/python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
@@ -97,8 +97,10 @@ uv run --extra chain python -m scripts.auditor_e2e \
   --check-metagraph \
   --require-ordinal-route
 
-# Continuous 360-block loop (on mainnet `finney`, replace --burn-uid 16 with --burn-hotkey <owner-hotkey>)
-uv run --extra chain python -m scripts.auditor \
+# Run continuously in the background every 360 blocks with nohup
+# (on mainnet `finney`, replace --burn-uid 16 with --burn-hotkey <owner-hotkey>)
+mkdir -p ~/.local/state/radiant
+nohup .venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
@@ -106,7 +108,10 @@ uv run --extra chain python -m scripts.auditor \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
   --state-file ~/.local/state/radiant/auditor-state.json \
-  --interval-blocks 360
+  --interval-blocks 360 \
+  < /dev/null >> ~/.local/state/radiant/auditor.log 2>&1 &
+echo $! > ~/.local/state/radiant/auditor.pid
+tail -f ~/.local/state/radiant/auditor.log
 ```
 
 ### Production Owner Validator (`systemd` + Neon + Hippius S3)

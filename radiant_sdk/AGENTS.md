@@ -66,6 +66,7 @@ Extract and note for the user:
 Inspect current competition benchmarks before designing a model:
 
 1. **Web Dashboard:** Direct the user to **[https://www.joinradiant.app/dashboard](https://www.joinradiant.app/dashboard)** (and the campaign page `https://www.joinradiant.app/dashboard/campaigns/<campaign_id>`) to view live rounds, leader score progression, per-label metrics, queue depth, and revealed submissions.
+   - **Public code & weights (`Solution & Reveal`):** Evaluated submissions become **public** after the campaign's reveal delay elapses (standard or fast reveal per `reveal_policy`). Each submission's dashboard page (`/dashboard/campaigns/<campaign_id>/submissions/<sha256>`, e.g., [`testnet-cxr-01` revealed submission example](https://www.joinradiant.app/dashboard/campaigns/testnet-cxr-01/submissions/sha256%3A5ccf039fe0b6bf47e64248cd11e82fec9685778aa746f473d6e7fff696157e7e)) shows its reveal countdown or status in the **`Solution & Reveal`** section — and once revealed, exposes **Download Code ZIP**, **Public HF Weights**, and the **Fork with SDK** command (also queryable programmatically via `GET https://api.joinradiant.app/v1/campaigns/<campaign_id>/submissions/<sha256>/solution`).
    - **Debugging past submissions (`Build & Qualification Logs`):** Each submission's dashboard page (`/dashboard/campaigns/<campaign_id>/submissions/<sha256>`) includes a **Build & Qualification Logs** panel (also available via `GET https://api.joinradiant.app/v1/submissions/<sha256>/logs`). The **Build** tab shows Modal image build logs, and the **Qualification** tab displays captured stdout/stderr—including manually added log/print lines from your submitted solution during gate g8 qualification (bounded to 200 KB / last 200 stderr lines; round evaluation logs are never exposed). Use this to diagnose dependency, loading, or infrastructure issues from past submissions.
 2. **CLI / API Inspection (for you to read directly):**
 
@@ -78,9 +79,16 @@ radiant-sdk rounds --campaign <campaign_id> --round latest
 
 # Current crown holder
 curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/leader"
+
+# Check reveal status / download URL / public HF weights for any leader or high-scoring submission
+curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/submissions/<sha256>/solution"
 ```
 
-Look closely at the leader's **per-label AUROC and F2 scores**, **GPU choice**, and **evaluation time/cost** — weak labels or slow inference are your highest-leverage opportunities. You can also fork any revealed submission as a starting point:
+Look closely at the leader's **per-label AUROC and F2 scores**, **GPU choice**, and **evaluation time/cost** — weak labels or slow inference are your highest-leverage opportunities.
+
+> **Rule of thumb — inspect revealed leaders & high scorers first:** Before designing a solution from scratch, check the **`Solution & Reveal`** section (or `/solution` API endpoint) for previous round leaders and high-scoring submissions to see whether their code and Hugging Face weights are already public. Building upon, fine-tuning, or integrating proven components/weights from revealed top scorers is often the fastest way to produce a competitive submission.
+
+Fork any revealed submission directly as a starting point:
 
 ```bash
 radiant-sdk prepare --from sha256:<hash> --campaign <campaign_id> \
@@ -162,7 +170,7 @@ What success looks like:
 
 ## Step 6: Build a Model That Outranks the Leader
 
-Before spending any submission fee, replace the reference miner (which outputs `0.0` for labels DenseNet lacks, such as `tuberculosis` and `silicosis`) with a competitive classifier.
+Before spending any submission fee, replace the reference miner (which outputs `0.0` for labels DenseNet lacks, such as `tuberculosis` and `silicosis`) with a competitive classifier. As a rule of thumb, first check the **`Solution & Reveal`** section on the dashboard (or `GET /v1/campaigns/<campaign_id>/submissions/<sha256>/solution`) for previous round leaders and top scorers — if their code and HF model weights are already public, consider forking (`radiant-sdk prepare --from sha256:<hash>`) or integrating their models/ideas into your submission.
 
 Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/RADiant-subnet/blob/main/radiant_sdk/docs/miner-resources.md)** in full for detailed architectures, papers, datasets, and preprocessing patterns. Key levers to outrank the current leader:
 

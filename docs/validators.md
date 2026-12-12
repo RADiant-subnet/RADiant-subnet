@@ -12,7 +12,7 @@ RADiant splits validator responsibilities into two roles:
 ### Prerequisites
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=292`; mainnet: `finney`, netuid TBD)
+- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=292`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
 - The owner validator's public HTTPS API URL (`RADIANT_API_URL`)
 
 ### Install
@@ -23,22 +23,114 @@ cd RADiant-subnet
 uv sync --python 3.12 --frozen --extra chain
 ```
 
-### Dry-run check
+*(Invoke `.venv/bin/python` directly — or `uv run --extra chain python` — after `uv sync` so `uv` does not auto-sync and remove the `chain` extra.)*
 
-Verify you can fetch and validate the latest weight vector without submitting a transaction:
+### Pre-flight dry-run check (one-off only)
+
+Before starting the background daemon, run a single dry-run check to verify you can fetch and recompute the latest weight vector without submitting a transaction:
 
 ```bash
-uv run python -m scripts.auditor \
+.venv/bin/python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
   --once --dry-run
 ```
 
-### Continuous 360-block loop
+> Do **not** use `--once` as a manual one-off script for ongoing weight setting. Run `scripts.auditor` continuously in the background (below) so weights are verified and submitted automatically every 360 blocks, fallback state stays warm across ticks, and transient RPC/API errors are retried automatically.
+
+### Running continuously in the background (360-block loop)
+
+Run `scripts.auditor` without `--once` under a background process manager so it keeps setting weights after you close your SSH/terminal session.
+
+#### Option A — Background daemon with `nohup` (quickest, zero extra tools)
 
 ```bash
-uv run python -m scripts.auditor \
+mkdir -p ~/.local/state/radiant
+
+nohup .venv/bin/python -u -m scripts.auditor \
+  --api-url https://api.joinradiant.app \
+  --network test \
+  --netuid 292 \
+  --burn-uid 16 \
+  --wallet-name <your-wallet> \
+  --wallet-hotkey <your-hotkey> \
+  --state-file ~/.local/state/radiant/auditor-state.json \
+  --interval-blocks 360 \
+  < /dev/null >> ~/.local/state/radiant/auditor.log 2>&1 &
+
+echo $! > ~/.local/state/radiant/auditor.pid
+```
+
+- `-u` disables Python output buffering so every cycle flushes immediately to `auditor.log`.
+- `< /dev/null` detaches stdin so the process stays alive after you exit your shell.
+- Running `.venv/bin/python` directly ensures `$!` records the exact auditor PID (no wrapper process).
+
+Check status, tail logs, or stop the background auditor:
+
+```bash
+# Confirm the process is running
+ps -fp "$(cat ~/.local/state/radiant/auditor.pid)"
+
+# Stream live logs
+tail -f ~/.local/state/radiant/auditor.log
+
+# Stop the auditor cleanly
+kill "$(cat ~/.local/state/radiant/auditor.pid)"
+```
+
+#### Option B — `systemd` user service (recommended on Linux servers — survives reboots & auto-restarts)
+
+Create `~/.config/systemd/user/radiant-auditor.service` (adjust `%h/RADiant-subnet` below if you cloned into another directory):
+
+```ini
+[Unit]
+Description=RADiant Auditor Validator (continuous 360-block weight verification loop)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/RADiant-subnet
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/RADiant-subnet/.venv/bin/python -u -m scripts.auditor \
+  --api-url https://api.joinradiant.app \
+  --network test \
+  --netuid 292 \
+  --burn-uid 16 \
+  --wallet-name <your-wallet> \
+  --wallet-hotkey <your-hotkey> \
+  --state-file %h/.local/state/radiant/auditor-state.json \
+  --interval-blocks 360
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
+
+Enable, start, and keep the user service running after logout:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.local/state/radiant
+systemctl --user daemon-reload
+systemctl --user enable --now radiant-auditor
+sudo loginctl enable-linger "$USER"
+
+# Status & live logs
+systemctl --user status radiant-auditor
+journalctl --user -u radiant-auditor -f
+```
+
+#### Option C — `pm2` (or `tmux` / `screen`)
+
+If you already manage Bittensor validators with `pm2`:
+
+```bash
+pm2 start .venv/bin/python \
+  --name radiant-auditor \
+  --interpreter none \
+  -- -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
@@ -47,7 +139,12 @@ uv run python -m scripts.auditor \
   --wallet-hotkey <your-hotkey> \
   --state-file ~/.local/state/radiant/auditor-state.json \
   --interval-blocks 360
+
+pm2 logs radiant-auditor
+pm2 save
 ```
+
+*(You can also run the same `.venv/bin/python -u -m scripts.auditor ...` command inside a detached `tmux` or `screen` session.)*
 
 *(On mainnet `finney`, remove/replace the testnet `--burn-uid 16` flag and pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
 
