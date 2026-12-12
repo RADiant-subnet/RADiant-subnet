@@ -88,13 +88,24 @@ uv run python -m scripts.auditor \
   --netuid 292 \
   --once --dry-run
 
-# Continuous 360-block loop
+# End-to-end live check (verifies 1-hop round evidence route + metagraph UID ownership)
+uv run python -m scripts.auditor_e2e \
+  --api-url https://api.joinradiant.app \
+  --network test \
+  --netuid 292 \
+  --burn-uid 16 \
+  --check-metagraph \
+  --require-ordinal-route
+
+# Continuous 360-block loop (on mainnet `finney`, pass --burn-hotkey <owner-hotkey>)
 uv run python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
+  --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
+  --state-file /var/lib/radiant/auditor-state.json \
   --interval-blocks 360
 ```
 

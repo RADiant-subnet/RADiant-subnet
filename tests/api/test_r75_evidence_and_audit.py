@@ -1337,3 +1337,151 @@ def test_auditor_cli_once_loads_metagraph_for_live_verification(monkeypatch) -> 
     assert captured["metagraph_netuid"] == 292
     assert captured["uid_by_hotkey"] == {"5OwnerBurn": 0, "5MinerA": 1}
     assert captured["expected_burn_hotkey"] == "5OwnerBurn"
+
+
+def test_auditor_fetch_metagraph_uses_bittensor_11x_async_client(monkeypatch) -> None:
+    """Bittensor 11.x exposes async bt.Client + bittensor.metagraph.fetch (no Subtensor.metagraph)."""
+    calls: list[tuple[str, int, bool]] = []
+
+    class _FakeClient:
+        def __init__(self, network: str) -> None:
+            self.network = network
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    async def _fake_fetch(client, netuid: int, *, commitments: bool = False):
+        calls.append((client.network, netuid, commitments))
+        return types.SimpleNamespace(hotkeys=["5OwnerBurn", "5MinerA", "5MinerB"])
+
+    fake_mg_mod = types.SimpleNamespace(fetch=_fake_fetch)
+    fake_bt = types.SimpleNamespace(Client=_FakeClient, metagraph=fake_mg_mod)
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", fake_bt)
+    monkeypatch.setitem(__import__("sys").modules, "bittensor.metagraph", fake_mg_mod)
+
+    uid_map = auditor._fetch_metagraph_hotkeys("test", 292)
+    assert calls == [("test", 292, False)]
+    assert uid_map == {"5OwnerBurn": 0, "5MinerA": 1, "5MinerB": 2}
+
+
+def test_auditor_cli_does_not_pin_default_burn_uid_0_on_testnet(monkeypatch) -> None:
+    """When RADIANT_BURN_UID is unset on testnet, auditor must not silently pin expected_burn_uid=0."""
+    monkeypatch.delenv("RADIANT_BURN_UID", raising=False)
+    monkeypatch.delenv("RADIANT_BURN_HOTKEY", raising=False)
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(auditor, "_fetch_metagraph_hotkeys", lambda _net, _uid, **_kw: {"5Burn16": 16})
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", types.SimpleNamespace(Subtensor=object))
+    monkeypatch.setattr(
+        auditor,
+        "run_once",
+        lambda **kw: (captured.update(kw) or {
+            "weight_set_id": 175, "owner_block_number": 8644658, "burn_uid": 16, "burn_hotkey": None,
+            "weights": {"16": 1.0}, "uid_holders": {},
+            "verified": True, "verified_rounds": [1], "fallback_used": False, "audit_error": None,
+            "dry_run": False, "set_on_chain": True, "message": "ok",
+        }),
+    )
+
+    rc = auditor.main([
+        "--api-url", "https://api.radiant.test",
+        "--network", "test",
+        "--netuid", "292",
+        "--wallet-name", "aud",
+        "--wallet-hotkey", "hk",
+        "--once",
+    ])
+    assert rc == 0
+    assert captured["expected_burn_uid"] is None
+    assert captured["uid_by_hotkey"] == {"5Burn16": 16}
+
+
+def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(monkeypatch) -> None:
+    """Continuous loop must skip metagraph/audit while waiting interval_blocks, then refresh & submit."""
+    monkeypatch.delenv("RADIANT_BURN_UID", raising=False)
+    monkeypatch.delenv("RADIANT_BURN_HOTKEY", raising=False)
+
+    blocks = iter([1000, 1100, 1360])  # tick 1: run, tick 2: wait (+100 < 360), tick 3: run (+360 >= 360)
+    metagraph_calls: list[int] = []
+    run_once_blocks: list[int] = []
+
+    class _FakeSubtensor:
+        def __init__(self, network: str) -> None:
+            self.network = network
+
+        @property
+        def block(self) -> int:
+            return next(blocks)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", types.SimpleNamespace(Subtensor=_FakeSubtensor))
+    monkeypatch.setattr(
+        auditor,
+        "_fetch_metagraph_hotkeys",
+        lambda _net, _uid, **_kw: (metagraph_calls.append(len(metagraph_calls) + 1) or {"5Burn16": 16, "5MinerA": 17}),
+    )
+
+    def _fake_run_once(**kw):
+        idx = len(run_once_blocks) + 1
+        run_once_blocks.append(idx)
+        return {
+            "weight_set_id": 100 + idx,
+            "owner_block_number": 1000 if idx == 1 else 1360,
+            "burn_uid": 16,
+            "burn_hotkey": None,
+            "weights": {"16": 0.9, "17": 0.1},
+            "uid_holders": {"17": "5MinerA"},
+            "verified": True,
+            "verified_rounds": [idx],
+            "fallback_used": False,
+            "audit_error": None,
+            "dry_run": False,
+            "set_on_chain": True,
+            "message": f"tx-{idx}",
+        }
+
+    monkeypatch.setattr(auditor, "run_once", _fake_run_once)
+
+    sleep_calls = 0
+
+    def _fake_sleep(_s: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(auditor.time, "sleep", _fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        auditor.main([
+            "--api-url", "https://api.radiant.test",
+            "--network", "test",
+            "--netuid", "292",
+            "--burn-uid", "16",
+            "--wallet-name", "aud",
+            "--wallet-hotkey", "hk",
+            "--interval-blocks", "360",
+            "--poll-s", "1",
+        ])
+
+    # Tick 1 ran, tick 2 waited without fetching metagraph or calling run_once, tick 3 refreshed and submitted!
+    assert metagraph_calls == [1, 2]
+    assert run_once_blocks == [1, 2]
+
+
+def test_auditor_e2e_multi_round_simulation() -> None:
+    from scripts import auditor_e2e
+
+    report = auditor_e2e.run_simulation()
+    assert report["ok"] is True
+    assert [s["stage"] for s in report["stages"]] == [
+        "round_1_overtake",
+        "round_2_defense_decay",
+        "round_3_new_overtake",
+        "tamper_and_safe_fallback",
+    ]

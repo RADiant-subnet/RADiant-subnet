@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ipaddress
 import json
 import logging
@@ -1144,6 +1145,34 @@ def run_once(
     return result
 
 
+def _fetch_metagraph_hotkeys(
+    network: str,
+    netuid: int,
+    *,
+    subtensor: Any = None,
+) -> dict[str, int]:
+    """Fetch ``{hotkey: uid}`` for ``netuid`` using Bittensor 11.x async metagraph fetch.
+
+    Falls back to ``subtensor.metagraph(netuid)`` only when a caller/test passes
+    a subtensor object that exposes a callable ``metagraph`` method.
+    """
+    if subtensor is not None and callable(getattr(subtensor, "metagraph", None)):
+        mg = subtensor.metagraph(netuid)
+    else:
+        import bittensor as bt
+        import bittensor.metagraph as mg_mod
+
+        async def _fetch() -> Any:
+            async with bt.Client(network) as client:
+                return await mg_mod.fetch(client, netuid, commitments=False)
+
+        mg = asyncio.run(_fetch())
+    if mg is None:
+        raise RuntimeError(f"subnet {netuid} does not exist on {network}")
+    hotkeys = list(getattr(mg, "hotkeys", []) or [])
+    return {str(hk): int(uid) for uid, hk in enumerate(hotkeys)}
+
+
 def main(argv: list[str] | None = None) -> int:
     s = config.settings()
     p = argparse.ArgumentParser(prog="python -m scripts.auditor")
@@ -1184,16 +1213,25 @@ def main(argv: list[str] | None = None) -> int:
     verify_mode = not args.copy_only
     expected_burn_hotkey = (args.burn_hotkey or "").strip()
     expected_burn_uid = args.burn_uid
+    env_burn_uid_set = bool(os.environ.get("RADIANT_BURN_UID", "").strip())
     if verify_mode and not args.dry_run and expected_burn_uid is None and not expected_burn_hotkey:
-        # On live verification runs, independently pin the burn UID from config if burn_hotkey isn't set.
-        if args.network == "finney" and s.burn_uid == 0:
-            print(
-                "auditor: live verification on finney requires --burn-hotkey / RADIANT_BURN_HOTKEY "
-                "or an explicit --burn-uid",
-                file=sys.stderr,
+        if args.network == "finney":
+            if not env_burn_uid_set or s.burn_uid == 0:
+                print(
+                    "auditor: live verification on finney requires --burn-hotkey / RADIANT_BURN_HOTKEY "
+                    "or an explicit --burn-uid",
+                    file=sys.stderr,
+                )
+                return 2
+            expected_burn_uid = s.burn_uid
+        elif env_burn_uid_set:
+            expected_burn_uid = s.burn_uid
+        else:
+            logger.warning(
+                "no --burn-uid or --burn-hotkey configured on %s; accepting owner-reported burn_uid "
+                "(pass --burn-uid or --burn-hotkey to pin it independently)",
+                args.network,
             )
-            return 2
-        expected_burn_uid = s.burn_uid
 
     last_verified_state: dict[str, Any] | None = None
     last_block: int | None = None
@@ -1201,26 +1239,34 @@ def main(argv: list[str] | None = None) -> int:
         try:
             current_block: int | None = None
             uid_by_hotkey: dict[str, int] | None = None
-            need_chain = (not args.once) or (verify_mode and not args.dry_run) or bool(expected_burn_hotkey)
-            if need_chain:
+            need_block = not args.once
+            need_metagraph = (verify_mode and not args.dry_run) or bool(expected_burn_hotkey)
+            should_wait = False
+            if need_block or need_metagraph:
                 import bittensor as bt
 
-                subtensor = bt.Subtensor(network=args.network)
+                subtensor = None
+                if need_block or callable(getattr(bt.Subtensor, "metagraph", None)):
+                    subtensor = bt.Subtensor(network=args.network)
                 try:
-                    if not args.once:
+                    if need_block:
+                        assert subtensor is not None
                         current_block = int(subtensor.block)
-                    if verify_mode:
-                        mg = subtensor.metagraph(args.netuid)
-                        uid_by_hotkey = {str(hk): int(uid) for uid, hk in enumerate(mg.hotkeys)}
+                        if last_block is not None and (current_block - last_block) < args.interval_blocks:
+                            should_wait = True
+                    if not should_wait and need_metagraph:
+                        uid_by_hotkey = _fetch_metagraph_hotkeys(
+                            args.network, args.netuid, subtensor=subtensor
+                        )
                 finally:
-                    if hasattr(subtensor, "close"):
+                    if subtensor is not None and hasattr(subtensor, "close"):
                         try:
                             subtensor.close()
                         except Exception:
                             pass
-                if not args.once and last_block is not None and current_block is not None and (current_block - last_block) < args.interval_blocks:
-                    time.sleep(args.poll_s)
-                    continue
+            if should_wait:
+                time.sleep(args.poll_s)
+                continue
 
             res = run_once(
                 api_url=args.api_url,
