@@ -117,14 +117,14 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 
 Once `.env` is verified above, run these steps on your Linux validator host (Ubuntu 24.04 / Debian 12+ / Hippius AMD SEV-SNP CVM) to deploy the full production `systemd` + Caddy stack. Ensure DNS for your public API domain (e.g. `api.radiant.example`) points to this host's public IPv4 and ports `80/tcp` and `443/tcp` are open for Let's Encrypt TLS.
 
-1. **Install prerequisites (`postgresql-client-17`, `uv`, Caddy, `rsync`) and install `systemd` units:**
+1. **Install prerequisites (`postgresql-client-18`, `uv`, Caddy, `rsync`) and install `systemd` units:**
 
    ```bash
-   # Base tools + PGDG PostgreSQL 17 client (matches Neon Postgres 17 for pg_dump/pg_restore)
+   # Base tools + PGDG PostgreSQL 18 client (matches Neon Postgres 18 for pg_dump/pg_restore; backward-compatible with Postgres 17)
    sudo apt-get update && sudo apt-get install -y curl gnupg rsync ca-certificates lsb-release
    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
    echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-   sudo apt-get update && sudo apt-get install -y postgresql-client-17
+   sudo apt-get update && sudo apt-get install -y postgresql-client-18
 
    # uv (https://docs.astral.sh/uv/) and Caddy (https://caddyserver.com/docs/install)
    curl -LsSf https://astral.sh/uv/install.sh | sh
