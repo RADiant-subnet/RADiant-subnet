@@ -2,7 +2,7 @@
 
 RADiant splits validator responsibilities into two roles:
 
-1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector from `GET /v1/weights`, validate it, and submit it on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**. (In R8, the recomputing auditor will also download round evidence and verify every round's scores and decayed weights before setting weights.)
+1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector (`GET /v1/weights`), replay every open campaign's crown history against settled per-round audit evidence (`GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence`, falling back to `GET /v1/rounds/{round_id}/evidence`), independently verify AUROC + chance-adjusted F2-beta scores, linear decay, and burn allocation bit-for-bit, and submit weights on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**.
 2. **Owner validator:** runs the five-service evaluation stack (`api`, `watcher`, `worker`, `round-worker`, `weights`) backed by Neon Postgres, Hippius S3, Modal, Hugging Face, and DataHive.
 
 ---
@@ -42,12 +42,35 @@ uv run python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 292 \
+  --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
+  --state-file ~/.local/state/radiant/auditor-state.json \
   --interval-blocks 360
 ```
 
-`scripts/auditor.py` checks that the fetched vector is non-empty, finite, non-negative, and sums to `1.0`, then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters).
+*(On mainnet `finney`, remove/replace the testnet `--burn-uid 16` flag and pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
+
+By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
+
+### End-to-End Verification (`scripts.auditor_e2e`)
+
+Verify the full multi-round audit relay (Round 1 overtake → Round 2 defense with decay → Round 3 new overtake → tamper & safe fallback) locally with zero external services, or against a live owner validator API:
+
+```bash
+# Self-contained 3-round local HTTP simulation (real FastAPI + real auditor; requires --extra validator)
+uv run --extra validator python -m scripts.auditor_e2e
+
+# Live owner validator verification + Bittensor metagraph UID ownership check
+# (works with --extra chain only; --require-ordinal-route requires at least one settled round)
+uv run --extra chain python -m scripts.auditor_e2e \
+  --api-url https://api.joinradiant.app \
+  --network test \
+  --netuid 292 \
+  --burn-uid 16 \
+  --check-metagraph \
+  --require-ordinal-route
+```
 
 ---
 
@@ -314,8 +337,11 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | `GET /v1/campaigns/{id}/submissions` | Submissions in a campaign (filterable by `?hotkey=` and `?state=`) |
 | `GET /v1/campaigns/{id}/rounds` | Recent rounds + current `queued_challengers` count |
 | `GET /v1/campaigns/{id}/rounds/latest` | Full scorecard for the campaign's most recent round |
+| `GET /v1/campaigns/{id}/rounds/{round_ordinal}` | Full scorecard for a campaign round by 1-based ordinal |
+| `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` | 1-hop settled per-item audit evidence (opaque IDs, true labels, 3-decimal predictions, scoring rule) |
 | `GET /v1/rounds/{round_id}` | Full scorecard for one round (sorted by final score; zero raw predictions) |
 | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Detailed per-label metrics, timings, cost, and hardware for one entry |
+| `GET /v1/rounds/{round_id}/evidence` | Settled per-item audit evidence by global `round_id` (alias of the campaign-scoped evidence route) |
 | `GET /v1/campaigns/{id}/submissions/{sha256}/solution` | Reveal schedule/status, presigned S3 download URL once revealed (`?raw=1` streams re-verified stripped zip) |
 | `POST /v1/uploads/solution` | Hotkey-signed presigned PUT for registered, non-disqualified hotkeys |
 | `GET /v1/submissions/{sha256}` | Submission state, events, round scores, and intake rejections |

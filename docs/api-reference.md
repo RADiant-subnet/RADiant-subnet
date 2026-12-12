@@ -25,7 +25,7 @@ All endpoints, schemas, headers, and status codes below reflect the live FastAPI
 | **Detail / short live** | `5s` (`RADIANT_API_CACHE_TTL_DETAIL_S`) | `public, max-age=5` (`no-store` for `/health` and `/solution`) | `GET /health` (`200` only), active submission details, `GET .../solution` (`raw=false`, capped by presign TTL & `eligible_at`) |
 | **Live lists / running** | `10s` (`RADIANT_API_CACHE_TTL_LIVE_S`) | `public, max-age=10` | `GET /v1/campaigns/{id}/rounds`, `/rounds/latest`, running round scorecards & entry reports, `GET /v1/campaigns/{id}/submissions`, running `/score-progress`, terminal submission details, partial `/logs` |
 | **Metadata / slow** | `30s` (`RADIANT_API_CACHE_TTL_SHORT_S`) | `public, max-age=30` | `GET /v1/info` (no DB), `GET /v1/campaigns`, `/v1/campaigns/{id}`, `/leader`, `/leader-history`, idle `/score-progress`, `GET /v1/weights` |
-| **Settled immutable** | `300s` (`RADIANT_API_CACHE_TTL_SETTLED_S`) | `public, max-age=300` (`public, max-age=30` on `/evidence`) | Completed/void round scorecards & entry reports, settled `GET /v1/rounds/{id}/evidence`, complete `build`+`qualification` logs |
+| **Settled immutable** | `300s` (`RADIANT_API_CACHE_TTL_SETTLED_S`) | `public, max-age=300` (`public, max-age=30` on `/evidence`) | Completed/void round scorecards & entry reports, settled `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` and `GET /v1/rounds/{id}/evidence`, complete `build`+`qualification` logs |
 | **Uncached** | `0s` | `no-store` | `POST /v1/uploads/solution`, `GET .../solution?raw=1`, all `4xx`/`5xx` responses |
 
 ### Rate Limiting
@@ -72,7 +72,8 @@ FastAPI validation errors (e.g. invalid query/body schema) return HTTP `422 Unpr
 | **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}` | Public | `max-age=10..300` | Full scorecard for a campaign round by 1-based ordinal |
 | **Rounds** | `GET /v1/rounds/{round_id}` | Public | `max-age=10..300` | Full scorecard for any round by ID |
 | **Rounds** | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Public | `max-age=10..300` | Detailed single-entry report + two-factor quality breakdown |
-| **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` (300s server) | Settled per-item opaque IDs, true labels, 3-decimal predictions & scoring rule |
+| **Audit** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence` | Public | `max-age=30` (300s server) | 1-hop campaign-scoped settled per-item audit evidence (opaque IDs, true labels, 3-decimal predictions & scoring rule) |
+| **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` (300s server) | Settled per-item audit evidence by global `round_id` (same schema as above) |
 | **Emissions** | `GET /v1/weights` | Public | `max-age=30` | Latest owner weight vector & per-campaign emission breakdown |
 | **Uploads** | `POST /v1/uploads/solution` | Hotkey sig | `no-store` | Request a presigned S3 PUT URL for a solution zip (used by `radiant-sdk submit`) |
 
@@ -694,8 +695,11 @@ Detailed single-entry report with round context (`campaign_id`, `round_ordinal`,
 
 ### 3.5 Audit Evidence (R7.5)
 
+#### `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence`
 #### `GET /v1/rounds/{round_id}/evidence`
-Publishes the complete, deterministic audit bundle for a **completed** round so auditors and frontend tools (e.g. client-side ROC curves, PR curves, confusion matrices, or score verification widgets) can reproduce every metric bit-for-bit.
+Publishes the complete, deterministic audit bundle for a **completed** round so auditor validators (`scripts/auditor.py`) and frontend tools (e.g. client-side ROC curves, PR curves, confusion matrices, or score verification widgets) can reproduce every metric bit-for-bit from the same canonical route.
+
+- **Preferred 1-hop route:** `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence` (addresses a round directly by campaign and 1-based ordinal without first looking up `round_id`; returns `404` if `round_ordinal < 1` or no matching campaign/round exists). `GET /v1/rounds/{round_id}/evidence` returns the exact same payload addressed by global `round_id`.
 
 - **Availability:** Only available when `status == "completed"`. Returns **`409 Conflict`** (`Cache-Control: no-store`) for `running` or `void` rounds.
 - **Caching:** `Cache-Control: public, max-age=30` on `200 OK`.
@@ -1169,7 +1173,7 @@ export interface WeightSet {
 | **Miner Dashboard (`/miners/:hotkey`)** | `GET /v1/campaigns/:id/submissions?hotkey=...` | All submissions for a hotkey across states, latest round score/quality, quick links to logs & reveal status |
 | **Submission Inspector (`/campaigns/:id/submissions/:sha256`)** | `GET /v1/campaigns/:id/submissions/:sha256`, `GET /v1/submissions/:sha256/logs`, `GET /v1/campaigns/:id/submissions/:sha256/solution` | Gate-by-gate timeline (`events[]`), build & qualification log viewer, intake rejections, per-round scorecards, reveal countdown or one-click ZIP download + HF weights link + `radiant-sdk prepare --from` copy box |
 | **Round Scorecard (`/campaigns/:id/rounds/:ordinal`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/entries/:entryId/report` | Ranked contender table (leader vs challengers), quality breakdown (80% AUROC + 20% chance-adjusted F2-beta), per-label metric grid, observed GPU, `sandbox_wall_s`, and `cost_usd` |
-| **Round Audit Explorer (`/campaigns/:id/rounds/:ordinal/audit`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/evidence` | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
+| **Round Audit Explorer (`/campaigns/:id/rounds/:ordinal/audit`)** | `GET /v1/campaigns/:id/rounds/:ordinal/evidence` (or 2-hop `GET /v1/campaigns/:id/rounds/:ordinal` + `GET /v1/rounds/:roundId/evidence`) | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
 | **Emissions & Burn (`/emissions`)** | `GET /v1/weights` | Pie/bar breakdown of active campaign leader UIDs vs burn UID, decay progress (`blocks_held / decay_blocks`), and on-chain `tx_hash` |
 
 ---
