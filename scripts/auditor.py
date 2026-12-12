@@ -11,7 +11,7 @@
     python -m scripts.auditor --api-url https://api.joinradiant.app \\
         --wallet-name val --wallet-hotkey default \\
         --burn-hotkey 5OwnerHotkey... \\
-        --state-file /var/lib/radiant/auditor-state.json
+        --state-file ~/.local/state/radiant/auditor-state.json
 
     # Legacy R7 copy-only mode (no evidence recomputation):
     python -m scripts.auditor --api-url https://api.joinradiant.app --copy-only --once --dry-run
@@ -70,6 +70,23 @@ def _is_http_not_found(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 404
     return False
+
+
+def _parse_exact_int(value: Any) -> int | None:
+    """Return ``int(value)`` only for exact integer identifiers; reject bools and fractional numbers."""
+    if value is None or isinstance(value, (bool, float)):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -702,32 +719,22 @@ def audit_owner_weights(
                         f"campaign {cid} round {rid}: evidence payload is not a JSON object"
                     )
                 ev_rid = ev.get("round_id")
-                if isinstance(ev_rid, bool) or ev_rid is None:
+                ev_rid_int = _parse_exact_int(ev_rid)
+                if ev_rid_int is None:
                     raise AuditMismatchError(
-                        f"campaign {cid} round {rid}: evidence missing valid round_id ({ev_rid!r})"
+                        f"campaign {cid} round {rid}: evidence missing valid integer round_id ({ev_rid!r})"
                     )
-                try:
-                    ev_rid_int = int(ev_rid)
-                except (TypeError, ValueError):
-                    raise AuditMismatchError(
-                        f"campaign {cid} round {rid}: evidence round_id {ev_rid!r} is not an integer"
-                    ) from None
                 if ev_rid_int != rid:
                     raise AuditMismatchError(
                         f"campaign {cid} round {rid}: evidence round_id {ev_rid_int} != expected {rid}"
                     )
                 if ordinal is not None:
                     ev_ord = ev.get("round_ordinal")
-                    if isinstance(ev_ord, bool) or ev_ord is None:
+                    ev_ord_int = _parse_exact_int(ev_ord)
+                    if ev_ord_int is None:
                         raise AuditMismatchError(
-                            f"campaign {cid} round {rid}: evidence missing valid round_ordinal ({ev_ord!r})"
+                            f"campaign {cid} round {rid}: evidence missing valid integer round_ordinal ({ev_ord!r})"
                         )
-                    try:
-                        ev_ord_int = int(ev_ord)
-                    except (TypeError, ValueError):
-                        raise AuditMismatchError(
-                            f"campaign {cid} round {rid}: evidence round_ordinal {ev_ord!r} is not an integer"
-                        ) from None
                     if ev_ord_int != ordinal:
                         raise AuditMismatchError(
                             f"campaign {cid} round {rid}: evidence round_ordinal {ev_ord_int} != expected {ordinal}"
@@ -749,23 +756,18 @@ def audit_owner_weights(
         ordinal_by_round: dict[int, int] = {}
         for h in history:
             if h.get("round_id") is not None:
-                rid = int(h["round_id"])
+                rid = _parse_exact_int(h["round_id"])
+                if rid is None or rid < 1:
+                    raise AuditMismatchError(
+                        f"campaign {cid} history #{h.get('id')}: invalid round_id {h.get('round_id')!r}"
+                    )
                 verified_rounds.add(rid)
                 raw_ord = h.get("round_ordinal")
                 if raw_ord is not None:
-                    if isinstance(raw_ord, bool):
+                    ordinal = _parse_exact_int(raw_ord)
+                    if ordinal is None or ordinal < 1:
                         raise AuditMismatchError(
                             f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {raw_ord!r}"
-                        )
-                    try:
-                        ordinal = int(raw_ord)
-                    except (TypeError, ValueError):
-                        raise AuditMismatchError(
-                            f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {raw_ord!r}"
-                        ) from None
-                    if ordinal < 1:
-                        raise AuditMismatchError(
-                            f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {ordinal}"
                         )
                     prev_ord = ordinal_by_round.get(rid)
                     if prev_ord is not None and prev_ord != ordinal:
@@ -1276,7 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
                 wallet_hotkey=args.wallet_hotkey,
                 dry_run=args.dry_run,
                 verify=verify_mode,
-                state_file=args.state_file,
+                state_file=args.state_file.expanduser() if args.state_file is not None else None,
                 fallback_state=last_verified_state,
                 uid_by_hotkey=uid_by_hotkey,
                 expected_burn_uid=expected_burn_uid,

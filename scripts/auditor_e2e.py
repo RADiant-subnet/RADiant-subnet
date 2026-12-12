@@ -581,17 +581,28 @@ def run_live_check(
     burn_hotkey: str = "",
     check_metagraph: bool = False,
     require_ordinal_route: bool = False,
+    get_json: Any = None,
+    fetch_metagraph_fn: Any = None,
 ) -> dict[str, Any]:
     """Verify a live owner validator API end-to-end (non-destructive dry-run)."""
     base = auditor._validate_api_url(api_url, allow_loopback_http=True)
-    health = auditor._http_get_json(f"{base}/health")
+    raw_getter = get_json or auditor._http_get_json
+    health = raw_getter(f"{base}/health")
     if not health.get("ok"):
         raise RuntimeError(f"/health returned non-ok: {health}")
-    info = auditor._http_get_json(f"{base}/v1/info")
+    info = raw_getter(f"{base}/v1/info")
 
     uid_by_hotkey: dict[str, int] | None = None
     if check_metagraph or burn_hotkey:
-        uid_by_hotkey = auditor._fetch_metagraph_hotkeys(network, netuid)
+        api_network = str(info.get("network") or "")
+        api_netuid = auditor._parse_exact_int(info.get("netuid"))
+        if api_network != network or api_netuid != int(netuid):
+            raise RuntimeError(
+                f"API /v1/info target ({api_network!r}, netuid={api_netuid}) does not match "
+                f"requested metagraph target ({network!r}, netuid={netuid})"
+            )
+        mg_fn = fetch_metagraph_fn or auditor._fetch_metagraph_hotkeys
+        uid_by_hotkey = mg_fn(network, netuid)
 
     routes_called: list[str] = []
     ordinal_route_404s: list[str] = []
@@ -601,7 +612,7 @@ def run_live_check(
         rel = parsed.path + (f"?{parsed.query}" if parsed.query else "")
         routes_called.append(rel)
         try:
-            return auditor._http_get_json(url)
+            return raw_getter(url)
         except auditor._HttpStatusError as exc:
             if exc.status_code == 404 and parsed.path.endswith("/evidence") and "/campaigns/" in parsed.path:
                 ordinal_route_404s.append(parsed.path)
@@ -621,17 +632,14 @@ def run_live_check(
         get_json=_recording_getter,
     )
 
-    if require_ordinal_route and ordinal_route_404s:
-        raise RuntimeError(f"1-hop campaign evidence route returned 404 (not deployed yet?): {ordinal_route_404s}")
-
     # Cross-check parity and privacy on every verified campaign evidence route that succeeded.
     parity_checks: list[dict[str, Any]] = []
     for path in routes_called:
         clean_path = path.split("?", 1)[0]
         if clean_path.startswith("/v1/campaigns/") and clean_path.endswith("/evidence") and clean_path not in ordinal_route_404s:
-            ev_ord = auditor._http_get_json(f"{base}{clean_path}")
+            ev_ord = raw_getter(f"{base}{clean_path}")
             rid = int(ev_ord["round_id"])
-            ev_id = auditor._http_get_json(f"{base}/v1/rounds/{rid}/evidence")
+            ev_id = raw_getter(f"{base}/v1/rounds/{rid}/evidence")
             if ev_ord != ev_id:
                 raise RuntimeError(f"evidence parity mismatch between {clean_path} and /v1/rounds/{rid}/evidence")
             raw = json.dumps(ev_ord)
@@ -639,6 +647,15 @@ def run_live_check(
             if leaked:
                 raise RuntimeError(f"sensitive fields leaked in {clean_path}: {leaked}")
             parity_checks.append({"path": clean_path, "round_id": rid, "items": len(ev_ord.get("items", []))})
+
+    if require_ordinal_route:
+        if ordinal_route_404s:
+            raise RuntimeError(f"1-hop campaign evidence route returned 404 (not deployed yet?): {ordinal_route_404s}")
+        if not parity_checks:
+            raise RuntimeError(
+                "1-hop campaign evidence route was never exercised (no settled rounds in active crown history; "
+                "requires at least one settled round to verify)"
+            )
 
     return {
         "mode": "live",

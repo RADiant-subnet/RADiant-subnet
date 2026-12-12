@@ -45,11 +45,11 @@ uv run python -m scripts.auditor \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
-  --state-file /var/lib/radiant/auditor-state.json \
+  --state-file ~/.local/state/radiant/auditor-state.json \
   --interval-blocks 360
 ```
 
-*(On mainnet `finney`, pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID.)*
+*(On mainnet `finney`, remove/replace the testnet `--burn-uid 16` flag and pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
 
 By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
 
@@ -58,10 +58,11 @@ By default, `scripts/auditor.py` runs in recomputing verification mode on every 
 Verify the full multi-round audit relay (Round 1 overtake → Round 2 defense with decay → Round 3 new overtake → tamper & safe fallback) locally with zero external services, or against a live owner validator API:
 
 ```bash
-# Self-contained 3-round local HTTP simulation (real FastAPI + real auditor)
+# Self-contained 3-round local HTTP simulation (real FastAPI + real auditor; requires --extra validator)
 uv run --extra validator python -m scripts.auditor_e2e
 
 # Live owner validator verification + Bittensor metagraph UID ownership check
+# (works with --extra chain only; --require-ordinal-route requires at least one settled round)
 uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \

@@ -20,11 +20,6 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from psycopg.types.json import Jsonb
-
-from campaign import store as campaign_store
-from round.create import current_leader
-
 WEIGHT_SCALE = 1_000_000
 
 
@@ -112,6 +107,11 @@ def build_weight_vector(
     persist: bool = False,
 ) -> WeightVector:
     """Compute the subnet weight vector at ``current_block`` across all open campaigns."""
+    from psycopg.types.json import Jsonb
+
+    from campaign import store as campaign_store
+    from round.create import current_leader
+
     if current_block < 0:
         raise ValueError("current_block must be >= 0")
     if burn_uid < 0:

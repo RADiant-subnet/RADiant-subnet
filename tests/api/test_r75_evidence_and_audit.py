@@ -1485,3 +1485,134 @@ def test_auditor_e2e_multi_round_simulation() -> None:
         "round_3_new_overtake",
         "tamper_and_safe_fallback",
     ]
+
+
+def test_auditor_rejects_fractional_round_and_ordinal_identifiers(monkeypatch) -> None:
+    """Fractional floats like 10.9 or 1.9 must not truncate to valid ints in auditor checks."""
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=True)
+    cid = fx["manifest"]["campaign_id"]
+    winner_hk = fx["entries"][0]["hotkey"]
+    t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    history = [
+        {
+            "id": 1, "round_id": 10, "round_ordinal": 1, "submission_id": 102,
+            "sha256": "sha256:" + "a" * 64, "hotkey": winner_hk, "event": "overtaken",
+            "won_at_block": 8550000, "is_seed_leader": False,
+            "score": fx["scored"][102].final_score, "quality": fx["decision"].leader_quality, "created_at": t0,
+        },
+    ]
+    owner_block = 8550360
+    expected_share = linear_decay_share(fx["manifest"]["emission_rule"], owner_block - 8550000)
+    expected_weights = _allocate_weights({7: expected_share}, burn_uid=0)
+    weight_set = {
+        "id": 1, "block_number": owner_block, "burn_uid": 0,
+        "weights_json": {str(u): w for u, w in expected_weights.items()},
+        "breakdown_json": [{
+            "campaign_id": cid, "status": "active", "leader_history_id": 1,
+            "submission_id": 102, "hotkey": winner_hk, "uid": 7,
+            "won_at_block": 8550000, "blocks_held": owner_block - 8550000,
+            "emission_share": round(expected_share, 6),
+        }],
+        "set_on_chain": True, "tx_hash": "0x1", "created_at": t0,
+    }
+    conn = _EvidenceApiConn({10: fx}, fx["campaign"], history, weight_set)
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    def _base_get(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        resp = client.get(path)
+        assert resp.status_code == 200
+        return resp.json()
+
+    def _frac_ev_rid(url: str) -> Any:
+        data = _base_get(url)
+        if url.endswith("/evidence"):
+            data = copy.deepcopy(data)
+            data["round_id"] = 10.9
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="round_id"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_frac_ev_rid)
+
+    def _frac_ev_ord(url: str) -> Any:
+        data = _base_get(url)
+        if url.endswith("/evidence"):
+            data = copy.deepcopy(data)
+            data["round_ordinal"] = 1.9
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="round_ordinal"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_frac_ev_ord)
+
+    def _frac_hist_ord(url: str) -> Any:
+        data = _base_get(url)
+        if "/leader-history" in url:
+            data = copy.deepcopy(data)
+            data["history"][0]["round_ordinal"] = 1.9
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="invalid round_ordinal"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_frac_hist_ord)
+
+
+def test_auditor_and_e2e_import_without_psycopg() -> None:
+    """Clean --extra chain installs do not include psycopg; auditor CLIs must import without it."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "sys.modules['psycopg'] = None; "
+        "sys.modules['psycopg.types'] = None; "
+        "sys.modules['psycopg.types.json'] = None; "
+        "import scripts.auditor, scripts.auditor_e2e; "
+        "print('ok')"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"import failed without psycopg: {proc.stderr}"
+    assert proc.stdout.strip() == "ok"
+
+
+def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_target() -> None:
+    from scripts import auditor_e2e
+
+    burn_only_responses = {
+        "https://api.radiant.test/health": {"ok": True, "migrations": 3},
+        "https://api.radiant.test/v1/info": {"network": "test", "netuid": 292, "sdk_versions": ["1.0.0"]},
+        "https://api.radiant.test/v1/weights": {
+            "weight_set_id": 1, "block_number": 100, "burn_uid": 16,
+            "weights": {"16": 1.0}, "breakdown": [],
+        },
+        "https://api.radiant.test/v1/campaigns": [],
+    }
+
+    # Burn-only snapshot with no settled rounds must fail when --require-ordinal-route is set.
+    with pytest.raises(RuntimeError, match="never exercised"):
+        auditor_e2e.run_live_check(
+            api_url="https://api.radiant.test",
+            network="test",
+            netuid=292,
+            burn_uid=16,
+            require_ordinal_route=True,
+            get_json=lambda u: burn_only_responses[u],
+        )
+
+    # Mismatched API network/netuid vs requested metagraph target must fail when --check-metagraph is set.
+    with pytest.raises(RuntimeError, match="does not match requested metagraph target"):
+        auditor_e2e.run_live_check(
+            api_url="https://api.radiant.test",
+            network="finney",
+            netuid=99,
+            burn_uid=16,
+            check_metagraph=True,
+            get_json=lambda u: burn_only_responses[u],
+            fetch_metagraph_fn=lambda _net, _uid: {"5Burn": 16},
+        )
