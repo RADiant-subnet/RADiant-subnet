@@ -13,7 +13,8 @@ WorkingDirectory=/opt/radiant
 EnvironmentFile=/etc/radiant/backup.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
-ExecStart=/opt/radiant/.venv/bin/python -m scripts.backup_db backup
+# Acquire shared activity.lock before starting Python so auto-deploy cannot mutate /opt/radiant/.venv mid-backup.
+ExecStart=/bin/sh -c 'if [ -r /run/radiant-deploy/activity.lock ]; then exec /usr/bin/flock --shared /run/radiant-deploy/activity.lock "$@"; else exec "$@"; fi' -- /opt/radiant/.venv/bin/python -m scripts.backup_db backup
 
 # Service isolation: holds ONLY radiant_readonly direct DB URL + S3 backup creds.
 NoNewPrivileges=yes

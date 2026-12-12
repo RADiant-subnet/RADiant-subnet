@@ -1,19 +1,31 @@
 #!/usr/bin/env bash
 # R8.2 Exit Gate: Verify production systemd stack, tmpfs scratch mounts, Neon DB
 # migrations/views, DataHive config, live off-Neon pg_dump backup + isolated
-# restore drill, optional webhook alert test, and auditor dry-run against the API.
+# restore drill, and auditor dry-run against the API (webhook alert test is
+# optional and excluded by default; pass --test-alert to verify alerts.env).
 #
 # Run as root on the validator host after `install_systemd.sh` and starting services:
 #   sudo ./scripts/r8_2_exit_gate.sh --api-url https://api.joinradiant.app
 set -euo pipefail
 
-INSTALL_DIR="${RADIANT_INSTALL_DIR:-/opt/radiant}"
-ETC_DIR="${RADIANT_ETC_DIR:-/etc/radiant}"
-PYTHON="${INSTALL_DIR}/.venv/bin/python"
-if [[ ! -x "$PYTHON" ]]; then
-  echo "error: ${PYTHON} not found; run sudo ./ops/install_systemd.sh first" >&2
-  exit 1
-fi
+usage() {
+  cat <<'EOF'
+Usage: sudo ./scripts/r8_2_exit_gate.sh [OPTIONS]
+
+Run the R8.2 validator host exit gate (preflight, off-Neon backup, isolated
+restore drill, and recomputing auditor dry-run). Operator webhook alerts are
+optional and excluded by default.
+
+Options:
+  --api-url URL             Public or local API URL (defaults from caddy.env or http://127.0.0.1:8000)
+  --cvm-id ID               Hippius AMD SEV-SNP CVM ID for attestation check
+  --report-dir DIR          Root-owned directory for gate reports (default: temp dir under /tmp)
+  --skip-tmpfs              Skip tmpfs scratch mount check (non-production hosts only)
+  --test-alert              Optional: verify live webhook delivery via /etc/radiant/alerts.env
+  --allow-default-burn-uid  Allow RADIANT_BURN_UID=0 on finney during preflight
+  -h, --help                Show this help message and exit
+EOF
+}
 
 API_URL=""
 CVM_ID=""
@@ -30,9 +42,18 @@ while [[ $# -gt 0 ]]; do
     --skip-tmpfs) SKIP_TMPFS=1; shift ;;
     --test-alert) TEST_ALERT=1; shift ;;
     --allow-default-burn-uid) ALLOW_DEFAULT_BURN_UID=1; shift ;;
-    *) echo "unknown option: $1" >&2; exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+INSTALL_DIR="${RADIANT_INSTALL_DIR:-/opt/radiant}"
+ETC_DIR="${RADIANT_ETC_DIR:-/etc/radiant}"
+PYTHON="${INSTALL_DIR}/.venv/bin/python"
+if [[ ! -x "$PYTHON" ]]; then
+  echo "error: ${PYTHON} not found; run sudo ./ops/install_systemd.sh first" >&2
+  exit 1
+fi
 
 if [[ -z "$REPORT_DIR" ]]; then
   REPORT_DIR="$(mktemp -d /tmp/r8-2-reports.XXXXXX)"
@@ -114,7 +135,11 @@ echo "==> [3/4] Isolated off-Neon restore drill (${S3_KEY})"
 )
 
 if [[ "$TEST_ALERT" -eq 1 ]]; then
-  echo "==> [3b/4] Testing operator webhook alert (/etc/radiant/alerts.env)"
+  echo "==> [3b/4] Testing optional operator webhook alert (${ETC_DIR}/alerts.env)"
+  if [[ ! -f "${ETC_DIR}/alerts.env" ]]; then
+    echo "error: ${ETC_DIR}/alerts.env not found (required when passing --test-alert)" >&2
+    exit 1
+  fi
   (
     set -a
     source "${ETC_DIR}/alerts.env"

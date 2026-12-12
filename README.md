@@ -53,7 +53,7 @@ Companion operational units handle daily off-Neon `pg_dump` backups (`radiant-db
 | **R7** Emissions, weights, reveal & auditor | Complete (29 Nov 2026) | [docs/implementation/R7.md](docs/implementation/R7.md) |
 | **R7.5** Evidence API, recomputing auditor & hardening | Complete (8 Dec 2026) | [docs/implementation/R7.5.md](docs/implementation/R7.5.md) |
 | **R8.1** Live DataHive staging cutover & 100-study validation | Complete (10 Dec 2026) | [docs/implementation/R8.1.md](docs/implementation/R8.1.md) |
-| **R8.2** Production `systemd` stack, backups, alerts & testnet rollout | In progress | [docs/implementation/R8.2.md](docs/implementation/R8.2.md) |
+| **R8.2** Production `systemd` stack, backups, alerts & testnet rollout | Complete (12 Dec 2026) | [docs/implementation/R8.2.md](docs/implementation/R8.2.md) |
 | **R8.3** Production DataHive cutover & mainnet launch | Next | [docs/implementation-plan.md](docs/implementation-plan.md) |
 
 ## Quickstarts
@@ -113,7 +113,7 @@ uv run python -m scripts.auditor \
 
 Follow the complete step-by-step rollout guide in [docs/validators.md](docs/validators.md#2-operating-the-owner-validator) (and [ops/README.md](ops/README.md) for upgrades, logs, and Day-2 operations):
 
-1. **Configure and verify `.env`** (`./scripts/init_env.sh`, Neon Postgres via API or direct URL — never create `radiant_*` roles in the Neon Console — plus DataHive, Modal, S3, HF, and alert webhook credentials) and run the Neon/DataHive pre-launch checks ([Environment Setup](docs/validators.md#environment-setup-env--neon-postgres)).
+1. **Configure and verify `.env`** (`./scripts/init_env.sh`, Neon Postgres via API or direct URL — never create `radiant_*` roles in the Neon Console — plus DataHive, Modal, S3, HF, and optional alert webhook credentials) and run the Neon/DataHive pre-launch checks ([Environment Setup](docs/validators.md#environment-setup-env--neon-postgres)).
 2. **Install prerequisites & `systemd` units** (`postgresql-client-18`, `uv`, Caddy, `rsync`, and `sudo ./ops/install_systemd.sh`), disable swap, and mount `tmpfs` scratch directories ([Stand Up the Full Isolated `systemd` Stack](docs/validators.md#stand-up-the-full-isolated-systemd-stack)).
 3. **Bootstrap all nine `0600` `/etc/radiant/*.env` files** (`admin`, `api`, `watcher`, `worker`, `round-worker`, `weights`, `backup`, `alerts`, `caddy`) via `scripts.bootstrap_systemd_env`, and regenerate **only** `coldkeypub.txt` + `hotkey` for `radiant-weights` with `btcli` (never place the private coldkey on the host).
 4. **Migrate, provision S3, seed & open a campaign, start all services & timers** (`radiant-{api,watcher,worker,round-worker,weights}`, `radiant-usage-audit.timer`, `radiant-db-backup.timer`, `caddy`), and verify end-to-end with `scripts/r8_2_exit_gate.sh` (plus optional Vercel API redirect/proxy setup in [docs/validators.md](docs/validators.md#optional-fronting-or-redirecting-the-validator-api-via-a-vercel-app)).

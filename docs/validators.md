@@ -112,7 +112,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
    - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging). If `radiant-round-worker` is already running, edit `DATAHIVE_MAX_RPM=55` directly in `/etc/radiant/round-worker.env` (do **not** run a bare `bootstrap_systemd_env --apply` without `--api-site`, as regenerating all files without your API site resets `caddy.env` to `:80`), then run `sudo systemctl restart radiant-round-worker`. `radiant-round-worker` exits immediately when idle and drains any in-flight round cleanly on `SIGTERM` before exiting (`TimeoutStopSec=14400`, covering a full 16-contender round), so do **not** close campaigns just to restart it.
    - **Modal:** `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
    - **Solution storage & HF pins:** `RADIANT_S3_*`, `HF_PIN_ORG`, `HF_PIN_TOKEN`.
-   - **Operator alerts (required for R8.2 rollout gate):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto`.
+   - **Operator alerts (optional):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto` (leave blank if you do not use webhook alerting).
 
 4. **Load `.env` and verify Neon & DataHive before launching:**
 
@@ -239,15 +239,12 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
 
 6. **Verify the live stack end-to-end (R8.2 exit gate):**
 
-   Requires `RADIANT_ALERT_WEBHOOK_URL` configured in `/etc/radiant/alerts.env` so `--test-alert` verifies live webhook delivery:
-
    ```bash
    sudo ./scripts/r8_2_exit_gate.sh \
-     --api-url https://<your-api-domain> \
-     --test-alert
+     --api-url https://<your-api-domain>
    ```
 
-   *(Add `--cvm-id <hippius-vm-id>` on a Hippius AMD SEV-SNP CVM to verify hardware attestation, or `--skip-tmpfs` only on non-production scratch hosts without `tmpfs`. See [ops/README.md](../ops/README.md) for upgrades, log commands, and Day-2 operations.)*
+   *(Webhook alerting is optional and excluded from the default R8.2 exit gate; pass `--test-alert` only if you configure `RADIANT_ALERT_WEBHOOK_URL` in `/etc/radiant/alerts.env` and want to verify live webhook delivery. Add `--cvm-id <hippius-vm-id>` on a Hippius AMD SEV-SNP CVM to verify hardware attestation, or `--skip-tmpfs` only on non-production scratch hosts without `tmpfs`. See [ops/README.md](../ops/README.md) for upgrades, log commands, and Day-2 operations.)*
 
 #### Optional: Fronting or Redirecting the Validator API via a Vercel App
 
@@ -318,6 +315,7 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | **Round Worker & Audit** | `radiant-round-worker.service` + `radiant-usage-audit.timer` (`radiant-round-worker`) | `radiant_round_worker` (pooled) | DataHive API key, Modal, HMAC & shuffle secrets, alert webhook | HF, S3, wallet |
 | **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` (pooled) | Validator **coldkeypub** + **hotkey** only (never private coldkey) | S3, Modal, HF, DataHive |
 | **Daily Off-Neon Backup** | `radiant-db-backup.timer` (`radiant-backup`) | `radiant_readonly` (direct host) | Hippius S3 backup creds, alert webhook | `neondb_owner`, DataHive, Modal, HF, wallet |
+| **Auto-Deploy Timer** | `radiant-deploy.timer` (`root`, out-of-repo stdlib runner) | `radiant_api` (read-only probe via `api.env`) | Repo path & branch only (`deploy.env`); reads `alerts.env` for failure/migration alerts | `admin.env` / `neondb_owner` (migrations stay manual) |
 | **Failure Alerts** | `radiant-alert@.service` (`radiant-alert`) | None | Alert webhook URL only (`alerts.env`) | DB, S3, Modal, HF, DataHive, wallet |
 | **Admin CLIs** | Manual (`admin.env`, never a daemon) | `neondb_owner` (direct host) | Migrations, campaign seed/status, restore drill, `worker.admin` | DataHive, Modal, HF, wallet |
 | **Read-only inspection** | Manual (`psql` over TLS) | `radiant_readonly` | Read-only SELECT on all tables & sequences | Any write |
