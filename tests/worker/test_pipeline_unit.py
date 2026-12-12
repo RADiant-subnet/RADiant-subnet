@@ -319,3 +319,55 @@ def test_g5_weights_metadata_only_writes_zero_weight_bytes_to_cvm_and_skips_when
     run.sub["image_id"] = "im-already-built"
     res2 = pipeline.g5_weights(conn, run, deps, {})
     assert calls == 1 and res2 is None
+
+
+def test_g8_qualify_persists_host_descriptor_cpus_and_batch_size(tmp_path: Path):
+    lease = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+    conn = _FakeConn(lease_owned=True, lease_val=lease)
+    base = _dummy_deps({})
+    # Simulate a qualification result that omits cpus and reports a conflicting batch_size.
+    deps = Deps(**{
+        **base.__dict__,
+        "qualify": lambda image_id, desc, manifest, sink: {"status": "passed", "load_total_s": 4.2, "batch_size": 99},
+    })
+    run = Run(
+        sub={"id": 77, "campaign_id": "c1"},
+        campaign={"manifest": {}},
+        scratch=tmp_path,
+        lease_until=lease,
+    )
+    descriptor = {"gpu": "L40S", "cpus": 8, "batch_size": 3}
+    pipeline_mod.g8_qualify(conn, run, deps, "im-77", descriptor)
+
+    qual = run.sub["qualification"]
+    assert qual["cpus"] == 8
+    assert qual["batch_size"] == 3
+    assert qual["load_total_s"] == 4.2
+    update_queries = [(sql, params) for sql, params in conn.queries if "qualification = %s" in sql]
+    assert len(update_queries) == 1
+    persisted_jsonb = update_queries[0][1][0]
+    assert persisted_jsonb.obj["cpus"] == 8
+    assert persisted_jsonb.obj["batch_size"] == 3
+
+    # Resuming a pre-fix row whose qualification lacks cpus backfills cpus/batch_size without re-running qualify.
+    qualify_calls = 0
+
+    def _forbid_qualify(*_a):
+        nonlocal qualify_calls
+        qualify_calls += 1
+        return {}
+
+    conn2 = _FakeConn(lease_owned=True, lease_val=lease)
+    run2 = Run(
+        sub={"id": 78, "campaign_id": "c1", "qualification": {"status": "passed", "load_total_s": 2.0, "batch_size": 5}},
+        campaign={"manifest": {}},
+        scratch=tmp_path,
+        lease_until=lease,
+    )
+    deps2 = Deps(**{**base.__dict__, "qualify": _forbid_qualify})
+    pipeline_mod.g8_qualify(conn2, run2, deps2, "im-78", {"gpu": "T4", "cpus": 2, "batch_size": 5})
+    assert qualify_calls == 0
+    assert run2.sub["qualification"]["cpus"] == 2
+    assert run2.sub["qualification"]["batch_size"] == 5
+    backfill_updates = [q for q in conn2.queries if "qualification = %s" in q[0]]
+    assert len(backfill_updates) == 1

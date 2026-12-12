@@ -351,3 +351,69 @@ def test_load_timeout_allows_small_marker_skew_but_rejects_overruns_and_lies(man
     with pytest.raises(R.SolutionRejected) as e:
         run_with_span(reported_load_s=0.01, host_span_s=121.0)
     assert e.value.code == R.LOAD_TIMEOUT
+
+
+def test_run_qualification_records_host_descriptor_cpus_and_batch_size(manifest):
+    desc = {"gpu": "L40S", "cpus": 7, "batch_size": 3}
+    # Even if sandbox omits cpus and tries to report a bogus batch_size, host descriptor wins.
+    payload = {**PASSED, "batch_size": 999}
+    out = f"tok1 {STARTED_MARKER}\ntok1 {LOADED_MARKER}\ntok1 {RESULT_PREFIX}{json.dumps(payload)}\n"
+    res = run_qualification(FakeModal(FakeSandbox([out])), None, None, desc, manifest,
+                            gpu_wait_s=5, echo=False, token="tok1")
+    assert res["status"] == "passed"
+    assert res["cpus"] == 7
+    assert res["batch_size"] == 3
+
+
+def test_run_qualification_reassembles_chunk_split_markers_and_result(manifest):
+    tok = "toksplit"
+    payload = json.dumps(PASSED)
+    full = f"noise before start\n{tok} {STARTED_MARKER}\nlog line 1\n{tok} {LOADED_MARKER}\n{tok} {RESULT_PREFIX}{payload}\n"
+    # Slice into tiny 7-char chunks so every marker and the JSON result line are split mid-token.
+    chunks = [full[i : i + 7] for i in range(0, len(full), 7)]
+    sink: list[str] = []
+    res = run_qualification(FakeModal(FakeSandbox(chunks)), None, None, DESCRIPTOR, manifest,
+                            gpu_wait_s=5, sink=sink, echo=False, token=tok)
+    assert res["status"] == "passed"
+    assert res["cpus"] == DESCRIPTOR["cpus"]
+    assert res["batch_size"] == DESCRIPTOR["batch_size"]
+    assert "log line 1" in sink
+    assert all(tok not in line for line in sink)
+
+
+def test_run_qualification_stdout_stream_error_is_infra_not_rejection(manifest):
+    tok = "tokerr"
+
+    class MidRunDropStream(FakeStream):
+        def __iter__(self):
+            yield f"{tok} {STARTED_MARKER}\n"
+            yield f"{tok} {LOADED_MARKER}\n"
+            raise ConnectionError("modal grpc stream reset")
+
+    sb = FakeSandbox([])
+    sb.stdout = MidRunDropStream([])
+    with pytest.raises(R.InfraUnavailable) as exc:
+        run_qualification(FakeModal(sb), None, None, DESCRIPTOR, manifest, gpu_wait_s=5, echo=False, token=tok)
+    assert exc.value.code == R.SANDBOX_START_FAILED
+    assert sb.terminated
+
+    class PreStartDropStream(FakeStream):
+        def __iter__(self):
+            raise ConnectionError("modal grpc stream dropped before start")
+            yield ""  # pragma: no cover
+
+    sb2 = FakeSandbox([])
+    sb2.stdout = PreStartDropStream([])
+    with pytest.raises(R.InfraUnavailable) as exc2:
+        run_qualification(FakeModal(sb2), None, None, DESCRIPTOR, manifest, gpu_wait_s=5, echo=False, token=tok)
+    assert exc2.value.code == R.SANDBOX_START_FAILED
+    assert sb2.terminated
+
+
+def test_run_qualification_untokened_result_spam_does_not_exhaust_result_cap(manifest):
+    tok = "tokcap"
+    spam = "".join(f"{RESULT_PREFIX}{{\"fake\": {i}}}\n" for i in range(30))
+    out = f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n{spam}{tok} {RESULT_PREFIX}{json.dumps(PASSED)}\n"
+    res = run_qualification(FakeModal(FakeSandbox([out])), None, None, DESCRIPTOR, manifest,
+                            gpu_wait_s=5, echo=False, token=tok)
+    assert res["status"] == "passed"

@@ -48,12 +48,20 @@ class RoundSettlement:
     feedback_accepted: int
 
 
+def _bounded_positive_int(raw: Any, *, default: int, hi: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return default
+    return min(raw, hi)
+
+
 def _descriptor_for_submission(sub: dict[str, Any], manifest: dict[str, Any]) -> tuple[str, int, int]:
     """Resolve (gpu, cpus, batch_size) from qualification metadata or campaign defaults."""
     qual = sub.get("qualification") or {}
+    max_cpus = int(manifest["hardware"]["max_cpus"])
+    max_batch = int(manifest["harness"]["max_batch_size"])
     gpu = str(sub.get("gpu") or manifest["hardware"]["allowed_gpus"][0])
-    cpus = int(qual.get("cpus") or min(4, manifest["hardware"]["max_cpus"]))
-    batch_size = int(qual.get("batch_size") or min(32, manifest["harness"]["max_batch_size"]))
+    cpus = _bounded_positive_int(qual.get("cpus"), default=min(4, max_cpus), hi=max_cpus)
+    batch_size = _bounded_positive_int(qual.get("batch_size"), default=min(32, max_batch), hi=max_batch)
     return gpu, cpus, batch_size
 
 

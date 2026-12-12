@@ -718,6 +718,39 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     load_deadline = started + load_limit + LOAD_MARKER_SKEW_GRACE_S  # 2s grace for watchdog & marker transport skew
     total_deadline = started + load_limit + float(eval_timeout_s) + 30.0
     eval_deadline = total_deadline
+    pending_line = ""
+    discard_log_line = False
+    max_non_result_line = max(MAX_QUAL_LINE_CHARS + 1, len(started_marker) + 16, len(loaded_marker) + 16, len(result_prefix) + 16)
+
+    def _handle_qual_line(text: str) -> None:
+        nonlocal loaded_at, eval_deadline, result_bytes, sink_bytes, sink_truncated
+        stripped = text.strip()
+        if stripped == started_marker:
+            return
+        if stripped == loaded_marker:
+            if loaded_at is None:
+                loaded_at = time.monotonic()
+                eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
+            return
+        if text.startswith(result_prefix):
+            if len(result_lines) < MAX_QUAL_RESULT_LINES and (result_bytes + len(text)) <= MAX_QUAL_RESULT_BYTES:
+                result_lines.append(text)
+                result_bytes += len(text)
+                return
+            raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+        clean_line = text.rstrip("\r\n")
+        if len(clean_line) > MAX_QUAL_LINE_CHARS:
+            clean_line = clean_line[:MAX_QUAL_LINE_CHARS] + "... [line truncated]"
+        if sink is not None and not sink_truncated:
+            if sink_bytes + len(clean_line) + 1 <= MAX_QUAL_LOG_BYTES:
+                sink.append(clean_line)
+                sink_bytes += len(clean_line) + 1
+            else:
+                sink.append(f"... [stdout truncated after {MAX_QUAL_LOG_BYTES} chars]")
+                sink_truncated = True
+        if echo and not sink_truncated:
+            print(f"  | {clean_line}", file=sys.stderr, flush=True)
+
     try:
         while True:
             now = time.monotonic()
@@ -733,37 +766,48 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
                 if loaded_at is None:
                     raise R.SolutionRejected(R.LOAD_TIMEOUT, f"import + load_model exceeded {load_limit:.0f}s (host clock)")
                 raise R.SolutionRejected(R.EVAL_TIMEOUT, f"evaluation exceeded {eval_timeout_s:.0f}s (host clock)")
+            if isinstance(chunk, BaseException):
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"sandbox stdout stream interrupted: {type(chunk).__name__}: {chunk}",
+                )
             if chunk is None:
+                if pending_line:
+                    _handle_qual_line(pending_line)
+                    pending_line = ""
                 break
-            for text in chunk.splitlines(keepends=True):
-                stripped = text.strip()
-                if stripped == started_marker:
+            pos = 0
+            while pos < len(chunk):
+                nl = chunk.find("\n", pos)
+                if discard_log_line:
+                    if nl == -1:
+                        break
+                    discard_log_line = False
+                    pos = nl + 1
                     continue
-                if stripped == loaded_marker:
-                    if loaded_at is None:
-                        loaded_at = time.monotonic()
-                        eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
-                    continue
-                is_result = text.startswith(result_prefix) or text.startswith(RESULT_PREFIX)
-                if is_result:
-                    if len(result_lines) < MAX_QUAL_RESULT_LINES and (result_bytes + len(text)) <= MAX_QUAL_RESULT_BYTES:
-                        result_lines.append(text)
-                        result_bytes += len(text)
-                    else:
-                        raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+                if nl != -1:
+                    line = pending_line + chunk[pos : nl + 1]
+                    pending_line = ""
+                    pos = nl + 1
+                    _handle_qual_line(line)
                 else:
-                    clean_line = text.rstrip("\n")
-                    if len(clean_line) > MAX_QUAL_LINE_CHARS:
-                        clean_line = clean_line[:MAX_QUAL_LINE_CHARS] + "... [line truncated]"
-                    if sink is not None and not sink_truncated:
-                        if sink_bytes + len(clean_line) + 1 <= MAX_QUAL_LOG_BYTES:
-                            sink.append(clean_line)
-                            sink_bytes += len(clean_line) + 1
+                    tail = chunk[pos:]
+                    if pending_line.startswith(result_prefix) or (
+                        len(pending_line) < len(result_prefix)
+                        and (pending_line + tail).startswith(result_prefix[: min(len(result_prefix), len(pending_line) + len(tail))])
+                    ):
+                        if (result_bytes + len(pending_line) + len(tail)) > MAX_QUAL_RESULT_BYTES:
+                            raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+                        pending_line += tail
+                    else:
+                        if len(pending_line) + len(tail) > max_non_result_line:
+                            full = pending_line + tail[: max(0, max_non_result_line - len(pending_line))]
+                            pending_line = ""
+                            discard_log_line = True
+                            _handle_qual_line(full + "\n")
                         else:
-                            sink.append(f"... [stdout truncated after {MAX_QUAL_LOG_BYTES} chars]")
-                            sink_truncated = True
-                    if echo and not sink_truncated:
-                        print(f"  | {clean_line}", file=sys.stderr, flush=True)
+                            pending_line += tail
+                    break
         completed, wait_exc = _bounded_wait_qual(sb, QUAL_POST_EOF_WAIT_S)
         if not completed:
             raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "sandbox wait timed out after stdout EOF")
@@ -782,6 +826,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     result = parse_result("".join(result_lines), prefix=prefix)
     wall = time.monotonic() - started
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
+    result["cpus"] = int(descriptor["cpus"])
+    result["batch_size"] = int(descriptor["batch_size"])
     result["sandbox_wall_s"] = round(wall, 1)
     result["gpu_wait_s"] = round(started - t0, 1)
     if host_load_s is not None:
@@ -893,14 +939,17 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
             try:
                 for chunk in sb.stdout:
                     raw.put(chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace"))
-            except Exception:
-                pass
+            except Exception as exc:
+                raw.put(exc)
             finally:
                 raw.put(None)
 
         threading.Thread(target=pump, daemon=True).start()
         seen: list[str] = []
         seen_bytes = 0
+        pre_line = ""
+        pre_line_dropped = False
+        max_pre_line = max(MAX_PRE_START_BYTES, len(started_marker) + 64)
         while True:
             left = attempt_end - time.monotonic()
             if left <= 0:
@@ -909,6 +958,15 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
                 chunk = raw.get(timeout=left)
             except queue.Empty:
                 break
+            if isinstance(chunk, BaseException):
+                try:
+                    sb.terminate()
+                except Exception:
+                    pass
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"sandbox stdout stream failed before start: {type(chunk).__name__}: {chunk}",
+                )
             if chunk is None:
                 # Container exited before the harness ever printed STARTED_MARKER:
                 # image pull failure, OOM at boot, or failed isolation probe -> infra, never miner fault.
@@ -918,14 +976,37 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
                     pass
                 raise R.InfraUnavailable(R.SANDBOX_START_FAILED,
                                          "sandbox exited before the harness started (no start marker)")
-            has_marker = any(line.strip() == started_marker for line in chunk.splitlines())
+            if pre_line_dropped:
+                nl = chunk.find("\n")
+                if nl == -1:
+                    continue
+                pre_line_dropped = False
+                chunk = chunk[nl + 1:]
+                if not chunk:
+                    continue
+            combined = pre_line + chunk
+            parts = combined.split("\n")
+            has_marker = any(line.strip() == started_marker for line in parts[:-1])
             if has_marker:
-                seen.append(chunk)
-            elif seen_bytes < MAX_PRE_START_BYTES:
-                keep = chunk[: MAX_PRE_START_BYTES - seen_bytes]
-                seen.append(keep)
-                seen_bytes += len(keep)
-            if not has_marker:
+                seen.append(combined)
+                pre_line = ""
+            else:
+                for completed_line in parts[:-1]:
+                    if seen_bytes < MAX_PRE_START_BYTES:
+                        line_with_nl = completed_line + "\n"
+                        keep = line_with_nl[: MAX_PRE_START_BYTES - seen_bytes]
+                        seen.append(keep)
+                        seen_bytes += len(keep)
+                tail = parts[-1]
+                if len(tail) > max_pre_line:
+                    if seen_bytes < MAX_PRE_START_BYTES:
+                        keep = tail[: MAX_PRE_START_BYTES - seen_bytes]
+                        seen.append(keep)
+                        seen_bytes += len(keep)
+                    pre_line = ""
+                    pre_line_dropped = True
+                else:
+                    pre_line = tail
                 continue
             out: queue.Queue = queue.Queue()
             for c in seen:

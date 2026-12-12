@@ -389,7 +389,18 @@ def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | No
 
 
 def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> None:
-    if run.sub.get("qualification"):
+    host_meta: dict[str, int] = {}
+    if "cpus" in descriptor:
+        host_meta["cpus"] = int(descriptor["cpus"])
+    if "batch_size" in descriptor:
+        host_meta["batch_size"] = int(descriptor["batch_size"])
+    existing = run.sub.get("qualification")
+    if isinstance(existing, dict) and existing:
+        if host_meta and any(existing.get(k) != v for k, v in host_meta.items()):
+            patched = {**existing, **host_meta}
+            with conn.transaction():
+                update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=patched)
+            run.sub["qualification"] = patched
         return
     sink: list[str] = []
     try:
@@ -398,9 +409,11 @@ def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> N
         raise Infra(exc.code, exc.detail) from None
     finally:
         save_log(conn, run.sub["id"], "qualification", "\n".join(sink), expected_lease=run.lease_until)
+    qual_record = {**result, **host_meta}
     with conn.transaction():
-        update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=result)
-        event(conn, run, "qualified", load_s=result.get("load_total_s"), gpu=descriptor["gpu"])
+        update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=qual_record)
+        event(conn, run, "qualified", load_s=qual_record.get("load_total_s"), gpu=descriptor["gpu"])
+    run.sub["qualification"] = qual_record
 
 
 def g9_pin(conn, run: Run, deps: Deps, weights_or_image: Path | str) -> None:
