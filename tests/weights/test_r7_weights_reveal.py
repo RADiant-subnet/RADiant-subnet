@@ -1003,6 +1003,60 @@ def test_verify_burn_uid_owner_enforces_subnet_owner_and_optional_hotkey() -> No
         verify_burn_uid_owner(network="finney", netuid=1, burn_uid=99, metagraph=meta)
 
 
+def test_run_once_bypasses_burn_uid_owner_check_on_test_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+    from weights import loop as wloop
+
+    verify_calls: list[dict[str, Any]] = []
+    submit_calls: list[dict[str, Any]] = []
+
+    class _FakeConn:
+        def execute(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeVec:
+        weight_set_id = 1
+        weights = {0: 1.0}
+
+        def to_public_dict(self) -> dict[str, Any]:
+            return {"weight_set_id": 1, "block_number": 100, "burn_uid": 0, "weights": {"0": 1.0}, "breakdown": []}
+
+    monkeypatch.setattr(wloop, "connect", lambda *_a, **_kw: nullcontext(_FakeConn()))
+    monkeypatch.setattr(wloop, "build_weight_vector", lambda *_a, **_kw: _FakeVec())
+    monkeypatch.setattr(
+        wloop,
+        "verify_burn_uid_owner",
+        lambda **kw: verify_calls.append(kw) or ("5OWNER_HK", "5OWNER_CK"),
+    )
+    monkeypatch.setattr(
+        wloop,
+        "submit_weights_on_chain",
+        lambda **kw: submit_calls.append(kw) or (True, "0xtx"),
+    )
+
+    def _make_settings(network: str) -> Any:
+        return types.SimpleNamespace(
+            network=network,
+            netuid=292 if network == "test" else 1,
+            burn_uid=0,
+            burn_hotkey="",
+            validator_wallet_name="val",
+            validator_wallet_hotkey="hk",
+            require_database=lambda: "postgres://fake",
+        )
+
+    for net in ("local", "test"):
+        res = wloop.run_once(_make_settings(net), block_override=100, dry_run=False)
+        assert res["set_on_chain"] is True
+    assert verify_calls == []
+    assert len(submit_calls) == 2
+
+    res = wloop.run_once(_make_settings("finney"), block_override=100, dry_run=False)
+    assert res["set_on_chain"] is True
+    assert len(verify_calls) == 1
+    assert verify_calls[0]["network"] == "finney"
+
+
 def test_publish_reveal_prechecks_hf_before_s3_and_clears_unpublished_private_intent() -> None:
     files = {"model.py": b"class M: pass\n", "radiant_solution.json": b"{}\n"}
     stripped_zip = deterministic_zip(files)
