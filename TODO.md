@@ -10,14 +10,15 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [ ] Point `DATAHIVE_API_BASE` (and `DATAHIVE_API_KEY`) from DataHive's staging API to its production API.
 - [x] Make the production API domain the SDK's default `RADIANT_API_URL` (`DEFAULT_API_URL = "https://api.joinradiant.app"` in `radiant_sdk`, mirrored in `miner.env.template`).
 - [x] The fee recipient is the owner coldkey in `.env` (`RADIANT_FEE_RECIPIENT`); seeding refuses without it.
-- [ ] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`).
-- [ ] **Set up API and subnet dashboard on Vercel (`joinradiant.app`):** after the `joinradiant.app` domain is set up on Vercel, configure the validator API (direct DNS `A` record for `api.joinradiant.app` + Caddy `RADIANT_API_SITE=api.joinradiant.app`, or the optional `308` permanent redirect in `docs/validators.md`) and deploy the subnet dashboard (`radiant-frontend`) on Vercel with production env vars (`RADIANT_API_URL`, `RADIANT_PUBLIC_API_URL=https://api.joinradiant.app`, `NEXT_PUBLIC_SITE_URL`, `RADIANT_ARTIFACT_ALLOWED_HOSTS=s3.hippius.com`; keep `RADIANT_USE_MOCKS` unset and never attach direct Neon DB credentials).
+- [x] Set `RADIANT_API_SITE` in `/etc/radiant/caddy.env` to the API domain and expose ports 80/443 on the validator host (see `ops/README.md`). *(Live at `https://api.joinradiant.app` behind Caddy.)*
+- [x] **Set up API and subnet dashboard on Vercel (`joinradiant.app`):** after the `joinradiant.app` domain is set up on Vercel, configure the validator API (direct DNS `A` record for `api.joinradiant.app` + Caddy `RADIANT_API_SITE=api.joinradiant.app`, or the optional `308` permanent redirect in `docs/validators.md`) and deploy the subnet dashboard (`radiant-frontend`) on Vercel with production env vars (`RADIANT_API_URL`, `RADIANT_PUBLIC_API_URL=https://api.joinradiant.app`, `NEXT_PUBLIC_SITE_URL`, `RADIANT_ARTIFACT_ALLOWED_HOSTS=s3.hippius.com`; keep `RADIANT_USE_MOCKS` unset and never attach direct Neon DB credentials). *(Live on Vercel at `https://www.joinradiant.app` serving `testnet-cxr-01` from `https://api.joinradiant.app`.)*
 - [ ] **Switch Neon to `production` branch, verify PITR & run production R8.2 exit gate:** set `NEON_BRANCH=production` and clear or update any staging `NEON_OWNER_DIRECT_URL`/`NEON_OWNER_POOLED_URL` overrides (`scripts/bootstrap_systemd_env.py` prefers those URLs over `NEON_BRANCH`), regenerate or update all `/etc/radiant/*.env` files (preserving `--api-site`) with production direct & pooled URLs, verify `/etc/radiant/admin.env` and runtime env files target the `production` Neon branch, run `db.migrate` against `production`, **restart all affected validator services** (`sudo systemctl restart radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights`) so live daemons switch off staging before testing, verify Neon PITR retention, and pass `scripts/r8_2_exit_gate.sh --api-url https://api.joinradiant.app` (with `--cvm-id` on the Hippius CVM; operator webhook alerting via `--test-alert` is optional).
 - [ ] **Validator host swap-off & hotkey-only wallet hardening (testnet & mainnet):** disable swap (`sudo swapoff -a` and remove swap entries from `/etc/fstab`) alongside RAM-only `tmpfs` mounts on `/var/lib/radiant/scratch` and `/var/lib/radiant/round-scratch`, and verify `radiant-weights` holds ONLY `coldkeypub.txt` + `hotkey` (never the private coldkey; see `docs/validators.md`).
 - [ ] **Merge & roll out transport TLS hardening (PR #19):** address review items and merge PR #19, migrate existing `/etc/radiant/*.env` files (`admin.env`, runtime daemons, `backup.env`) from `sslmode=require` to `sslmode=verify-full` (with `sslrootcert` as needed for libpq/Neon), and pin `DATAHIVE_ALLOWED_BLOB_HOSTS` in `/etc/radiant/round-worker.env` once DataHive's production presigned blob hostnames are confirmed.
 - [x] **Refresh locked Modal GPU/CPU pricing:** verified and updated `LOCKED_GPU_USD_PER_S` / `LOCKED_CPU_USD_PER_S` in `sandbox/pricing.py`, `APPROX_USD_PER_S` in `radiant_sdk/validate.py`, and `scripts/r0/modal_sandbox.py` against `https://modal.com/pricing` (Dec 2026).
 - [ ] **Upgrade to Modal Team plan (before testnet & mainnet campaign launch):** upgrade the Modal workspace to the **Modal Team plan** before launching the testnet and mainnet campaigns.
 - [ ] **Modal medical-data privacy / compliance sign-off:** code now enforces **Modal Volumes v2 (`version=2`)** (HIPAA-scoped with guaranteed purge-on-delete), zero medical data in Images/Snapshots/User code, and bare metadata-stripped `uint16` arrays under random tokens. Before running real clinical DataHive studies on Modal, confirm with DataHive & legal whether Modal's **Enterprise plan + signed HIPAA BAA** (`security@modal.com`) and/or GDPR DPA is required for the de-identified study tier (and do the same check for Neon Postgres).
+- [ ] **Set up monitoring & log aggregation on Axiom (later):** ship validator `systemd` service logs (API, watcher, worker, round-worker, weights, usage-audit, backups, deploy) and configure dashboards/monitors on Axiom (including watcher scan failures, intake rejection spikes, round failures, and backup/audit health).
 - [ ] Re-pin the Chainguard MinIO digest (`docker-compose.yml`, local dev only) as needed.
 
 ## Future phases (post-R8)
@@ -52,11 +53,11 @@ Every phase keeps this current. Anything deferred to launch goes here.
 ## Hugging Face checks (moved from R0 to R4)
 
 - [ ] Run `python -m scripts.r0 hf` with a private test repo, a fine-grained read token scoped to it, the pin org and its write token.
-- [ ] Record the pin org's private storage quota.
+- [x] Record the pin org's private storage quota. *(Recorded under "Found in R4": `radiant-bittensor` has 100 GB on the free plan.)*
 
 ## Carried from R1
 
-- [ ] R3: put MinIO's S3 API behind Caddy on its own domain so miners can PUT to presigned URLs, and give the API a scoped MinIO user instead of the root credentials.
+- [x] R3: put MinIO's S3 API behind Caddy on its own domain so miners can PUT to presigned URLs, and give the API a scoped MinIO user instead of the root credentials. *(Superseded by Hippius S3.)*
 - [x] R3/R4: per-service Postgres roles (`radiant_api`, `radiant_watcher`, `radiant_worker` provisioned by `db.migrate` and wired in `docker-compose.yml`).
 
 ## Carried from R2
@@ -71,8 +72,8 @@ Every phase keeps this current. Anything deferred to launch goes here.
 ## Found in the 27 Nov review of R0 to R2
 
 - [x] Safetensors reference weights published under the RADiant org at `radiant-bittensor/densenet121-res224-all-safetensors@22f17963` and pinned in the reference miner.
-- [ ] R3: a public API domain behind Caddy for miners on other machines.
-- [ ] R3: point the app's `RADIANT_S3_*` at whichever store the storage probe passes (Hippius or MinIO); the R0 probe uses `R0_HIPPIUS_S3_*`.
+- [x] R3: a public API domain behind Caddy for miners on other machines. *(Live at `https://api.joinradiant.app`.)*
+- [x] R3: point the app's `RADIANT_S3_*` at whichever store the storage probe passes (Hippius or MinIO); the R0 probe uses `R0_HIPPIUS_S3_*`. *(Wired to Hippius S3.)*
 - [x] R7: `radiant-sdk prepare --from <hash>` to fork a revealed solution (`scripts/r7_exit_gate.sh` passed on 29 Nov against Neon 6-role RBAC, Hippius S3, real `radiant-bittensor` HF private→public reveal, live API, and `scripts/auditor.py`).
 - [x] R8.2: scheduled off-Neon `pg_dump` backups (`radiant-db-backup.timer`, `scripts/backup_db.py`), isolated restore drill, `ops/alerts.py` + `radiant-alert@.service` `OnFailure` webhook hooks, and `scripts/bootstrap_systemd_env.py` documented in `ops/README.md` & `docs/implementation/R8.2.md`. (Live testnet-292 backup & restore drill passed via `scripts/r8_2_exit_gate.sh` on 12 Dec 2026; Neon PITR retention + production-branch exit gate tracked in "Before mainnet launch".)
 - [x] Production deployment runbook (`ops/README.md`, `ops/systemd/`, `ops/install_systemd.sh`) using Neon Postgres + Hippius S3 + portable `systemd` units (regular VM, bare-metal, or Confidential CPU VM); keep `docker-compose.yml` for local dev/CI.
@@ -91,7 +92,7 @@ Every phase keeps this current. Anything deferred to launch goes here.
 - [x] Presigns only for hotkeys registered on the netuid, capped per hotkey per hour.
 - [x] The storage probe checks the bucket refuses anonymous reads (Hippius: 403) and oversize bodies (403).
 - [x] `submit` re-checks the fee at the payment's block before committing; `--wait` follows intake.
-- [ ] **Before outside miners join testnet:** a public API domain behind Caddy (`RADIANT_API_SITE`, ports 80/443 on the VPS) and that URL as `RADIANT_API_URL` in the reference `miner.env.template`. Today the API is only reachable on the validator host.
+- [x] **Before outside miners join testnet:** a public API domain behind Caddy (`RADIANT_API_SITE`, ports 80/443 on the VPS) and that URL as `RADIANT_API_URL` in the reference `miner.env.template`. *(Live at `https://api.joinradiant.app` and configured as the default in `radiant_sdk/reference_miner/miner.env.template`.)*
 - [x] R4: orphan reaper (worker/reaper.py): never-committed uploads after 48 h, and permanently refused ones, never another miner's.
 - [x] R4: the stored zip is stripped of `.env` after g5 and on any rejection; zips refused at intake are reaped.
 - [x] R4: per-campaign disqualified hotkeys (g0, `campaign_disqualifications`).
@@ -110,5 +111,5 @@ Every phase keeps this current. Anything deferred to launch goes here.
 
 - [x] A zip whose code does not hash to its commitment is deleted on rejection (intake no longer inflates zips, so these reach g1 with `.env` still inside).
 - [x] R6: compute round scores on the validator from the raw predictions. The harness's protocol token is readable by in-process miner code (`/proc/self/cmdline`, module globals), so a verdict or marker printed inside the sandbox is a hint, never evidence. g8 qualification is a smoke test and accepts this.
-- [ ] R8: clean up worker scratch for submissions left in terminal `infra_failed` (kept so `worker.admin requeue` can resume without the miner's HF token; it can hold the original zip and weights) after a retention window.
+- [x] R8: clean up worker scratch for submissions left in terminal `infra_failed` (kept so `worker.admin requeue` can resume without the miner's HF token; it can hold the original zip and weights) after a retention window. *(Implemented in `worker/reaper.py:reap_infra_failed_archives` and wired in `worker/__main__.py` with `scratch_root=Path(s.worker_scratch)` and `retention_s=s.infra_failed_retention_s`.)*
 - [x] docs/miners.md says extras install from wheels only (`--only-binary=:all:`), so sdist-only dependencies are refused.
