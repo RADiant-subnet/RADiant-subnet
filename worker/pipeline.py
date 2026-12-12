@@ -650,10 +650,19 @@ def real_deps(s: config.Settings) -> Deps:
     )
 
 
-def drain(conn, deps: Deps, s: config.Settings, limit: int | None = None) -> list[tuple[int, str]]:
+def drain(
+    conn,
+    deps: Deps,
+    s: config.Settings,
+    limit: int | None = None,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> list[tuple[int, str]]:
     """Process pending submissions until none are left (or ``limit``); [(id, final state)]."""
     done = []
     while limit is None or len(done) < limit:
+        if should_stop is not None and should_stop():
+            break
         sub = claim(conn)
         if sub is None:
             break

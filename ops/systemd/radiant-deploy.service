@@ -1,0 +1,20 @@
+[Unit]
+Description=RADiant Pull-Based Auto-Deploy Coordinator (origin/main -> /opt/radiant)
+Documentation=file:///opt/radiant/ops/README.md
+Wants=network-online.target
+After=network-online.target
+OnFailure=radiant-alert@%n.service
+
+[Service]
+Type=oneshot
+# Runs the out-of-repo copy installed by ops/install_systemd.sh so git pull and
+# uv sync mutating /opt/radiant cannot corrupt the running deployer.
+ExecStart=/usr/local/bin/radiant-deploy tick
+EnvironmentFile=-/etc/radiant/deploy.env
+Environment=PYTHONUNBUFFERED=1
+Nice=10
+# Generous finite ceiling covering uv sync + service stop/start + health check + rollback.
+TimeoutStartSec=20min
+
+[Install]
+WantedBy=multi-user.target

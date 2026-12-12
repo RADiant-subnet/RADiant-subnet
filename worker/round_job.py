@@ -25,6 +25,7 @@ from db.connection import connect
 from round.budget import can_start_round
 from round.create import reap_stale_rounds, trigger_round
 from round.runner import RoundFencedError, execute_round, retry_pending_feedback
+from worker.coordination import ClaimAborted, claim_guard, should_defer_new_work
 
 logger = logging.getLogger("radiant.round_worker")
 
@@ -159,12 +160,18 @@ def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> lis
             if stop_event is not None and stop_event.is_set():
                 logger.info("shutdown requested; skipping remaining campaigns")
                 break
+            if should_defer_new_work():
+                logger.info("deploy drain active; deferring remaining campaigns")
+                break
             allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
             if not allowed:
                 break
             seed_block, seed_hash = _seed_block_and_hash(s)
             if stop_event is not None and stop_event.is_set():
                 logger.info("shutdown requested before triggering round for %s; exiting cleanly", cid)
+                break
+            if should_defer_new_work():
+                logger.info("deploy drain active before triggering round for %s; exiting cleanly", cid)
                 break
             with conn.transaction():
                 created = trigger_round(
@@ -231,10 +238,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while not stopper.is_set():
             try:
-                done = run_once(s, stop_event=stopper)
+                with claim_guard(should_abort=stopper.is_set, once=args.once):
+                    done = run_once(s, stop_event=stopper)
                 if args.once:
                     print(json.dumps(done, indent=2))
                     return 0
+            except ClaimAborted as exc:
+                if args.once:
+                    logger.info("round_worker --once skipped claim: %s", exc.reason)
+                    print(json.dumps([], indent=2))
+                    return 0
+                break
             except Exception:
                 logger.exception("round_worker cycle failed; retrying")
                 if args.once:

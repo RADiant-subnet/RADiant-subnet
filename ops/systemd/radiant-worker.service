@@ -13,6 +13,7 @@ WorkingDirectory=/opt/radiant
 EnvironmentFile=/etc/radiant/worker.env
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/tmp
+Environment=RADIANT_DEPLOY_COORDINATION=1
 Environment=RADIANT_WORKER_SCRATCH=/var/lib/radiant/scratch
 Environment=HF_HOME=/var/lib/radiant/scratch/hf-cache
 ExecStart=/opt/radiant/.venv/bin/python -m worker
