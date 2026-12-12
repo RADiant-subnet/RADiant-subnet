@@ -63,6 +63,55 @@ It asks before paying, and your coldkey password unlocks the transfer. If the
 commitment fails after paying, rerun with the `--payment-block` and
 `--payment-tx` it prints, rather than paying again.
 
+## End-to-end sanity check (reference miner)
+
+To verify your wallet, Modal setup, and the live testnet validator end-to-end
+before building your own model, you can package, validate, and submit the
+bundled reference miner (`radiant_sdk/reference_miner`) directly using CLI
+flags (no `miner.env` needed):
+
+```bash
+# 1. Confirm an open campaign and validator network/netuid
+curl -s "https://api.joinradiant.app/v1/campaigns?include_drafts=false"
+curl -s "https://api.joinradiant.app/v1/info"
+
+# 2. Copy the reference miner and package solution.zip
+cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.__file__).parent / "reference_miner")')" my-miner
+# (from a repo clone, you can also run: cp -r radiant_sdk/reference_miner my-miner)
+cp my-miner/.env.template my-miner/.env
+radiant-sdk prepare my-miner --out my-miner/build
+
+# 3. Validate against the live campaign manifest (downloads HF weights + builds & qualifies on Modal)
+radiant-sdk validate my-miner/build/solution.zip \
+  --campaign testnet-cxr-01 \
+  --api-url https://api.joinradiant.app
+
+# 4. Dry-run submission checks (receipt, chain/netuid, trusted fee recipient, hotkey registration)
+radiant-sdk submit my-miner/build/solution.zip \
+  --campaign testnet-cxr-01 \
+  --api-url https://api.joinradiant.app \
+  --network test --netuid 292 \
+  --wallet-name <your-coldkey> \
+  --wallet-hotkey <your-hotkey> \
+  --dry-run
+
+# 5. Upload, pay the campaign fee (testTAO), commit on-chain, and wait for watcher intake
+radiant-sdk submit my-miner/build/solution.zip \
+  --campaign testnet-cxr-01 \
+  --api-url https://api.joinradiant.app \
+  --network test --netuid 292 \
+  --wallet-name <your-coldkey> \
+  --wallet-hotkey <your-hotkey> \
+  --wait 300
+
+# 6. Follow validator gating progress (use the sha256 printed by prepare/submit)
+radiant-sdk status sha256:<zip hash> --api-url https://api.joinradiant.app
+```
+
+For non-interactive runs with an encrypted coldkey, pass `--yes` and point
+`BT_WALLET_PASSWORD_FILE` to a file containing the coldkey password (for
+example, `BT_WALLET_PASSWORD_FILE=/path/to/pw radiant-sdk submit ... --yes --wait 300`).
+
 ## What a solution is
 
 ```text
