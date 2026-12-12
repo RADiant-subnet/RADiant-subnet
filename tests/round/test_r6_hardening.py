@@ -326,7 +326,7 @@ class _FakeRoundDB:
     def __init__(self) -> None:
         self.t0 = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
         self.campaigns: dict[str, dict[str, Any]] = {
-            "cxr-01": {"id": "cxr-01", "status": "open", "manifest": TEST_MANIFEST},
+            "cxr-01": {"id": "cxr-01", "status": "open", "manifest": copy.deepcopy(TEST_MANIFEST)},
         }
         self.submissions: dict[int, dict[str, Any]] = {}
         self.submission_events: list[tuple[int, str, Any]] = []
@@ -1148,3 +1148,72 @@ def test_trigger_round_min_trigger_max_cap_36h_wait_and_daily_cap() -> None:
     r_leg = trigger_round(db_legacy, "cxr-01", max_rounds_per_24h=1, seed_block=208, seed_block_hash="0x" + "3" * 64, now=db_legacy.t0 + timedelta(minutes=10))
     assert r_leg is not None
     assert r_leg.challenger_submission_ids == (1, 2, 3)
+
+
+def test_descriptor_for_submission_respects_cpus_and_bounds_invalid_values() -> None:
+    from round.runner import _descriptor_for_submission
+
+    m = copy.deepcopy(TEST_MANIFEST)
+    m["hardware"] = {"allowed_gpus": ["L40S", "H100"], "max_cpus": 8, "max_memory_mib": 32768}
+    m["harness"] = {"prediction_decimals": 3, "max_batch_size": 5}
+
+    assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "batch_size": 2}}, m) == ("H100", 1, 2)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "batch_size": 5}}, m) == ("L40S", 8, 5)
+    # Clamps over-limit values and rejects bools/non-positive values with safe defaults.
+    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "batch_size": 100}}, m) == ("L40S", 8, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "batch_size": False}}, m) == ("L40S", 4, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "batch_size": -3}}, m) == ("L40S", 4, 5)
+
+
+def test_trigger_round_fallback_gpu_uses_campaign_allowed_gpus() -> None:
+    db = _FakeRoundDB()
+    db.campaigns["cxr-01"]["manifest"] = copy.deepcopy(TEST_MANIFEST)
+    db.campaigns["cxr-01"]["manifest"]["hardware"]["allowed_gpus"] = ["L40S"]
+    db.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK1", "state": "queued",
+        "gpu": None, "commit_block": 101, "updated_at": db.t0, "created_at": db.t0,
+    }
+    db.submissions[2] = {
+        "id": 2, "campaign_id": "cxr-01", "hotkey": "5HK2", "state": "queued",
+        "gpu": None, "commit_block": 102, "updated_at": db.t0, "created_at": db.t0,
+    }
+    created = trigger_round(
+        db, "cxr-01", max_rounds_per_24h=1, seed_block=300, seed_block_hash="0x" + "a" * 64, now=db.t0 + timedelta(minutes=1)
+    )
+    assert created is not None
+    assert all(entry["gpu_requested"] == "L40S" for entry in db.round_entries.values())
+
+
+def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    preds = {f"tok{i:03d}": {"tuberculosis": round((i % 10) / 10.0, 3)} for i in range(60)}
+
+    def _stdout_chunked(tok: str):
+        payload = json.dumps({
+            "status": "completed",
+            "observed_gpu": "T4",
+            "predictions": preds,
+            "failed_items": 0,
+        })
+        full = f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n{tok} {RESULT_PREFIX}{payload}\n"
+        # Split across small chunks so STARTED_MARKER, LOADED_MARKER, and the large JSON line all span chunks.
+        for i in range(0, len(full), 13):
+            yield full[i : i + 13]
+
+    fac = _FakeModalFactory(_stdout_chunked)
+    monkeypatch.setitem(sys.modules, "modal", fac.build_module())
+
+    outcome = run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=1,
+        batch_size=4,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        expected_item_count=60,
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "scored"
+    assert outcome.predictions == preds
+    assert outcome.cost_usd == pytest.approx(compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=1), rel=1e-2)

@@ -297,6 +297,28 @@ def run_round_entry(
     stream_error: BaseException | None = None
     wait_infra_error: str | None = None
     exit_code: int | None = 0
+    result_prefix = prefix + RESULT_PREFIX
+    pending_line = ""
+    discard_line = False
+    max_line_buf = max(max_result_bytes, len(started_marker) + 64, len(loaded_marker) + 64)
+
+    def _handle_round_line(text: str) -> None:
+        nonlocal loaded_at, eval_deadline, result_bytes, result_overflow
+        stripped = text.strip()
+        if stripped == started_marker:
+            return
+        if stripped == loaded_marker:
+            if loaded_at is None:
+                loaded_at = time.monotonic()
+                eval_deadline = min(total_deadline, loaded_at + eval_timeout_s + 15.0)
+            return
+        # Only retain protocol result lines; round stdout is NEVER shown to miners.
+        if text.startswith(result_prefix):
+            if len(lines) < MAX_ROUND_RESULT_LINES and (result_bytes + len(text)) <= max_result_bytes:
+                lines.append(text)
+                result_bytes += len(text)
+            else:
+                result_overflow = True
 
     try:
         while True:
@@ -319,25 +341,39 @@ def run_round_entry(
                 if isinstance(stream_state, dict) and stream_state.get("error") is not None:
                     stream_error = stream_state["error"]
                     break
+                if pending_line:
+                    _handle_round_line(pending_line)
+                    pending_line = ""
                 finished_at = time.monotonic()
                 break
-            for text in chunk.splitlines(keepends=True):
-                stripped = text.strip()
-                if stripped == started_marker:
-                    continue
-                if stripped == loaded_marker:
-                    if loaded_at is None:
-                        loaded_at = time.monotonic()
-                        eval_deadline = min(total_deadline, loaded_at + eval_timeout_s + 15.0)
-                    continue
-                # Only retain protocol result lines; round stdout is NEVER shown to miners.
-                if text.startswith(prefix + RESULT_PREFIX):
-                    if len(lines) < MAX_ROUND_RESULT_LINES and (result_bytes + len(text)) <= max_result_bytes:
-                        lines.append(text)
-                        result_bytes += len(text)
-                    else:
-                        result_overflow = True
+            pos = 0
+            while pos < len(chunk):
+                nl = chunk.find("\n", pos)
+                if discard_line:
+                    if nl == -1:
                         break
+                    discard_line = False
+                    pos = nl + 1
+                    continue
+                if nl != -1:
+                    line = pending_line + chunk[pos : nl + 1]
+                    pending_line = ""
+                    pos = nl + 1
+                    _handle_round_line(line)
+                    if result_overflow:
+                        break
+                else:
+                    tail = chunk[pos:]
+                    if len(pending_line) + len(tail) > max_line_buf:
+                        candidate = (pending_line + tail)[: len(result_prefix)]
+                        if candidate.startswith(result_prefix):
+                            result_overflow = True
+                        else:
+                            pending_line = ""
+                            discard_line = True
+                    else:
+                        pending_line += tail
+                    break
             if result_overflow:
                 break
         if timeout_reason is None and stream_error is None and not result_overflow:

@@ -279,6 +279,9 @@ def trigger_round(
     ).fetchone()
     round_id = int(r_row["id"])
 
+    allowed_gpus = ((camp["manifest"] or {}).get("hardware") or {}).get("allowed_gpus") or ["T4"]
+    default_gpu = str(allowed_gpus[0])
+
     if leader_sub_id is not None:
         l_sub = conn.execute("SELECT id, gpu FROM submissions WHERE id = %s", (leader_sub_id,)).fetchone()
         conn.execute(
@@ -286,7 +289,7 @@ def trigger_round(
             INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested)
             VALUES (%s, %s, 'leader', 'pending', %s)
             """,
-            (round_id, leader_sub_id, (l_sub["gpu"] if l_sub and l_sub["gpu"] else "T4")),
+            (round_id, leader_sub_id, (l_sub["gpu"] if l_sub and l_sub["gpu"] else default_gpu)),
         )
 
     challenger_ids: list[int] = []
@@ -298,7 +301,7 @@ def trigger_round(
             INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested)
             VALUES (%s, %s, 'challenger', 'pending', %s)
             """,
-            (round_id, sid, sub["gpu"] or "T4"),
+            (round_id, sid, sub["gpu"] or default_gpu),
         )
         claimed_sub = conn.execute(
             "UPDATE submissions SET state = 'in_round', updated_at = now() WHERE id = %s AND state = 'queued'",
