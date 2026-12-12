@@ -169,3 +169,54 @@ def test_miner_env_template_uses_default_api_url():
 
     tpl = Path(__file__).resolve().parents[2] / "radiant_sdk" / "reference_miner" / "miner.env.template"
     assert f"RADIANT_API_URL={DEFAULT_API_URL}" in tpl.read_text().splitlines()
+
+
+def test_reused_payment_untrusted_historical_recipient_fails_before_upload_with_recovery_hint(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from radiant_sdk import submit as sub_mod
+
+    zp = tmp_path / "solution.zip"
+    zp.write_bytes(b"zip-bytes")
+    sha = "sha256:" + hashlib.sha256(b"zip-bytes").hexdigest()
+    old_recipient = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    new_recipient = "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
+
+    monkeypatch.delenv("RADIANT_TRUSTED_FEE_RECIPIENTS", raising=False)
+    monkeypatch.setattr(sub_mod, "fetch_campaign", lambda cid, api_url=None: {
+        "campaign_id": cid,
+        "manifest_hash": "sha256:" + "0" * 64,
+        "submission_fee_history": [
+            {"amount_tao": "0.02", "recipient": old_recipient, "effective_from_block": 0},
+            {"amount_tao": "0.02", "recipient": new_recipient, "effective_from_block": 500},
+        ],
+        "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+    })
+    monkeypatch.setattr(sub_mod, "check_receipt", lambda p, cid, mh: {"validated_at": "2026-01-01", "sha256": sha})
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_http(method, url, body=None):
+        calls.append((method, url))
+        if method == "POST":
+            pytest.fail("must refuse untrusted historical recipient before requesting upload URL")
+        return {"network": "test", "netuid": 292}
+
+    monkeypatch.setattr(sub_mod, "_http", fake_http)
+    import bittensor as bt
+
+    monkeypatch.setattr(bt, "Subtensor", lambda network=None: SimpleNamespace(block=600))
+    with pytest.raises(ValueError, match=r"RADIANT_TRUSTED_FEE_RECIPIENTS.*--payment-block 123 --payment-tx 4"):
+        submit(
+            zp,
+            "testnet-cxr-01",
+            api_url="http://localhost:8080",
+            network="test",
+            netuid=292,
+            wallet_name="w",
+            wallet_hotkey="h",
+            payment_block=123,
+            payment_tx=4,
+        )
+    assert calls == [("GET", "http://localhost:8080/v1/info")]
