@@ -396,18 +396,29 @@ class DataHiveClient:
         page = 1
         pages = 0
         http_attempts = 0
-        while True:
-            self.last_http_attempts = 0
-            body = self.list_files(date=date, condition=condition, country=country, page=page, page_size=page_size)
-            pages += 1
-            http_attempts += max(1, self.last_http_attempts)
-            files = body.get("files", [])
-            out.extend(files)
-            if self.mode == "demo" or not files or len(out) >= int(body.get("total", len(out))):
-                break
-            page += 1
-        self.last_list_pages = pages
-        self.last_list_http_attempts = http_attempts
+        self.last_list_pages = 0
+        self.last_list_http_attempts = 0
+        try:
+            while True:
+                self.last_http_attempts = 0
+                try:
+                    body = self.list_files(date=date, condition=condition, country=country, page=page, page_size=page_size)
+                except BaseException:
+                    http_attempts += self.last_http_attempts
+                    self.last_list_http_attempts = http_attempts
+                    raise
+                pages += 1
+                http_attempts += max(1, self.last_http_attempts)
+                self.last_list_pages = pages
+                self.last_list_http_attempts = http_attempts
+                files = body.get("files", [])
+                out.extend(files)
+                if self.mode == "demo" or not files or len(out) >= int(body.get("total", len(out))):
+                    break
+                page += 1
+        finally:
+            self.last_list_pages = pages
+            self.last_list_http_attempts = http_attempts
         out.sort(key=lambda e: str(e["filename"]))
         return out
 

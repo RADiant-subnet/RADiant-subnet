@@ -227,14 +227,30 @@ def prepare_and_upload_round_volume(
     countries = tuple(data_pool.get("countries") or ())
     pos_cert = tuple(data_pool.get("positive_certainty") or ("definite", "probable"))
 
-    # 1. List unserved images from DataHive and record one fetch-log entry per HTTP attempt.
-    listing = client.list_all_files(date=date)
-    list_attempts = max(
-        1,
-        getattr(client, "last_list_http_attempts", 0) or getattr(client, "last_list_pages", 1),
-    )
-    for page_idx in range(list_attempts):
-        _log_fetch(conn, "listed", detail={"count": len(listing), "attempt": page_idx + 1, "date": date, "mode": client.mode})
+    # 1. List unserved images from DataHive and record one fetch-log entry per HTTP attempt,
+    #    including completed attempts if pagination aborts mid-way so /usage audit stays in sync.
+    listing: list[dict[str, Any]] | None = None
+    try:
+        listing = client.list_all_files(date=date)
+    finally:
+        recorded_attempts = int(getattr(client, "last_list_http_attempts", 0) or getattr(client, "last_list_pages", 0))
+        list_attempts = max(1, recorded_attempts) if listing is not None else max(0, recorded_attempts)
+        for page_idx in range(list_attempts):
+            detail = {
+                "count": len(listing) if listing is not None else None,
+                "attempt": page_idx + 1,
+                "date": date,
+                "mode": client.mode,
+            }
+            if listing is None:
+                detail["aborted"] = True
+            try:
+                _log_fetch(conn, "listed", detail=detail)
+            except Exception:
+                if listing is None:
+                    logger.exception("failed to record aborted listing fetch_log entry %d/%d", page_idx + 1, list_attempts)
+                    break
+                raise
 
     # 2. Load validator-side seen image hashes as duplicate backstop and snapshot the
     #    subset intersecting this listing alongside effective draw inputs for exact replay.
