@@ -44,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pipeline stage(s) to execute (default: all).",
     )
     p.add_argument(
+        "--skip-fetch",
+        action="store_true",
+        help="Skip DataHive fetch and run embed + analyze directly on already-cached studies in --out-dir/cache.",
+    )
+    p.add_argument(
         "--out-dir",
         type=Path,
         default=Path("/tmp/radiant-embedding-eda-za"),
@@ -130,7 +135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     plots_dir = out_dir / "plots"
     status_path = embeddings_dir / "model_statuses.json"
 
-    do_fetch = args.stage in ("all", "fetch")
+    do_fetch = args.stage in ("all", "fetch") and not args.skip_fetch
     do_embed = args.stage in ("all", "embed")
     do_analyze = args.stage in ("all", "analyze")
 

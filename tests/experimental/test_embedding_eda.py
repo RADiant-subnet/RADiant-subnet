@@ -285,6 +285,95 @@ def test_uint16_windowing_and_modal_preflight_skips(tmp_path: Path):
         models._resolve_checkpoint_file("hf://only-org/no-filename")
 
 
+def test_modal_global_function_registration_and_remote_container_import_isolation():
+    """Verify @app.function is registered at global scope, accepts .with_options(), and imports without `data`."""
+    import modal
+
+    assert modal_worker.app is not None
+    assert modal_worker.extract_single_model_remote is not None
+    vol = modal.Volume.from_name("radiant-eda-test-dummy", create_if_missing=False, version=2)
+    configured = modal_worker.extract_single_model_remote.with_options(
+        gpu="L40S",
+        timeout=600,
+        volumes={"/inputs": vol.read_only()},
+        secrets=[modal.Secret.from_dict({"HF_TOKEN": "hf_dummy"})],
+    )
+    assert configured is not None
+
+    # Simulate Modal's remote GPU container where ONLY `experimental` is mounted (no `data` package).
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "class _BlockData:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'data' or fullname.startswith('data.'):\n"
+        "            raise ModuleNotFoundError(f'blocked in modal container: {fullname}')\n"
+        "sys.meta_path.insert(0, _BlockData())\n"
+        "import experimental.embedding_eda.modal_worker as mw\n"
+        "assert mw.extract_single_model_remote is not None\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Remote container import failed:\n{proc.stderr}"
+
+
+def test_fetch_stops_early_on_daily_download_limit(tmp_path: Path):
+    """When DataHive returns HTTP 429 'Daily download limit reached.', abort remaining downloads and keep staged studies."""
+    from data.datahive_client import DataHiveError
+
+    arr = np.full((16, 16), 500, dtype=np.uint16)
+    png_bytes = _make_16bit_png(arr)
+    listing = [
+        {"filename": f"s_{i:03d}.png", "country": "ZA", "findings": [{"condition": "normal", "certainty": "definite"}]}
+        for i in range(10)
+    ]
+
+    class _QuotaClient:
+        mode = "spec"
+
+        def __init__(self, state: dict[str, int]):
+            self._state = state
+            self.last_url_served = False
+
+        def clone(self):
+            return _QuotaClient(self._state)
+
+        def list_all_files(self, **_kwargs):
+            return listing
+
+        def download_image(self, filename: str, expected_sha256=None):
+            self._state["calls"] += 1
+            if self._state["calls"] <= 2:
+                import hashlib
+                from data.datahive_client import DownloadedImage
+
+                self.last_url_served = True
+                return DownloadedImage(
+                    filename=filename,
+                    data=png_bytes,
+                    sha256=hashlib.sha256(png_bytes).hexdigest(),
+                    expected_sha256=None,
+                    link_s=0.01,
+                    download_s=0.01,
+                )
+            self.last_url_served = False
+            raise DataHiveError(429, '{"error":"Daily download limit reached."}', request_id="test")
+
+    state = {"calls": 0}
+    cohort = datahive_fetch.fetch_and_stage_cohort(
+        _QuotaClient(state),  # type: ignore[arg-type]
+        cache_dir=tmp_path / "cache",
+        country="ZA",
+        limit=10,
+        concurrency=1,
+    )
+    assert len(cohort.records) == 2
+    assert len(cohort.served_filenames) == 2
+    # Must stop immediately on the 1st daily-limit 429 (call #3) instead of hammering calls #4..#10!
+    assert state["calls"] == 3
+
+
 def test_biovil_t_mavl_and_chexzero_synthetic_checkpoint_loaders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Exercise exact upstream state_dict key schemas + forward shapes when torch/torchvision are installed."""
     torch = pytest.importorskip("torch")
