@@ -16,6 +16,7 @@ from campaign import store as campaign_store
 from data import round_volume
 from data.adapter import sandbox_order_seed
 from data.datahive_client import DataHiveClient
+from sandbox import submission_app_name
 from sandbox.modal_runner import SandboxEvalOutcome, run_round_entry
 
 from .create import CreatedRound, current_leader
@@ -405,14 +406,15 @@ def execute_round(
                 modal_environment=modal_environment,
             )
             sig_params = inspect.signature(eval_entry_fn).parameters
-            if eval_entry_fn is run_round_entry or "memory_mib" in sig_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-            ):
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if eval_entry_fn is run_round_entry or "memory_mib" in sig_params or has_var_kw:
                 eval_kwargs["memory_mib"] = memory_mib
-            if eval_entry_fn is run_round_entry or "expected_item_count" in sig_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-            ):
+            if eval_entry_fn is run_round_entry or "expected_item_count" in sig_params or has_var_kw:
                 eval_kwargs["expected_item_count"] = prepared.item_count
+            if eval_entry_fn is run_round_entry or "submission_id" in sig_params or has_var_kw:
+                eval_kwargs["submission_id"] = sub_id
+            if eval_entry_fn is run_round_entry or "app_name" in sig_params or has_var_kw:
+                eval_kwargs["app_name"] = submission_app_name(created.campaign_id, sub_id, "eval")
             outcome = eval_entry_fn(**eval_kwargs)
 
             entry_pricing_version = str(

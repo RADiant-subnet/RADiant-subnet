@@ -764,7 +764,8 @@ def eval_timeout_for(limits: dict, megapixels: float) -> float:
 
 def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, eval_timeout_s: float | None = None,
                       gpu_wait_s: float = 900, sink: list[str] | None = None, echo: bool = True,
-                      restart_after_s: float = 120, token: str = "", check_isolation: bool = False) -> dict:
+                      restart_after_s: float = 120, token: str = "", check_isolation: bool = False,
+                      tags: dict[str, str] | None = None) -> dict:
     """Qualify in an offline sandbox. ``sink`` collects the sandbox's log (shown to the miner).
 
     Timing of ``load_model`` and evaluation is enforced externally from the
@@ -789,6 +790,9 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
         cmd += ["--check-isolation"]
     max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
     mem_mib = int(descriptor.get("memory_mib") or min(4096, max_mem_mib))
+    sandbox_tags = {"purpose": "radiant-qualification"}
+    if tags:
+        sandbox_tags.update(tags)
     kwargs = dict(
         app=app, image=image, gpu=descriptor["gpu"],
         cpu=(float(descriptor["cpus"]), float(descriptor["cpus"])),
@@ -796,7 +800,7 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
         block_network=True,
         timeout=int(limits["model_load_timeout_s"] + eval_timeout_s + 120),
         secrets=[], include_oidc_identity_token=False, workdir="/solution",
-        tags={"purpose": "radiant-qualification"},
+        tags=sandbox_tags,
     )
     if token:
         # Pass via env (never argv) so /proc/<ppid>/cmdline is never readable by the unprivileged worker.

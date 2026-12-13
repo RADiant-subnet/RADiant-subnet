@@ -1261,3 +1261,35 @@ def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypat
         cpus=1,
         memory_mib=int(TEST_MANIFEST["hardware"]["max_memory_mib"]),
     )
+
+
+def test_execute_round_passes_distinct_per_submission_modal_app_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, created, prepared = _setup_round_db_and_prep(tmp_path)
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    seen_entries: list[tuple[int | None, str | None]] = []
+
+    class _OkClient:
+        def post_feedback(self, payload):
+            return {"accepted": len(payload)}
+
+    def _eval_capture(**kw: Any) -> SandboxEvalOutcome:
+        seen_entries.append((kw.get("submission_id"), kw.get("app_name")))
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=1.0, host_eval_s=1.0, sandbox_wall_s=2.0, cost_usd=0.001,
+            predictions={
+                "00000000000000000000000000000001": {"tuberculosis": 0.9},
+                "00000000000000000000000000000002": {"tuberculosis": 0.1},
+            },
+            failed_items=0,
+        )
+
+    res = execute_round(
+        db, created, client=_OkClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend, eval_entry_fn=_eval_capture,
+    )
+    assert res.status == "completed"
+    assert seen_entries == [(10, "radiant-cxr-01-s10-eval")]

@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import math
 import queue
+import re
 import secrets
 import threading
 import time
@@ -26,6 +27,7 @@ from radiant_sdk import reasons as R
 from radiant_sdk.harness import HARNESS_PYTHON, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
 from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
 
+from . import submission_app_name
 from .pricing import CURRENT_PRICING_VERSION, compute_cost_usd, normalize_observed_gpu
 
 logger = logging.getLogger("radiant.sandbox")
@@ -34,6 +36,7 @@ MAX_ROUND_RESULT_LINES = 16
 MAX_ROUND_RESULT_BYTES: int | None = None  # optional override; otherwise sized dynamically per campaign
 _MIN_ROUND_RESULT_BYTES = 256_000
 _HARD_MAX_ROUND_RESULT_BYTES = 32_000_000
+_VALID_TAG_RE = re.compile(r"^[a-zA-Z0-9._-]{1,63}$")
 
 
 def _max_round_result_bytes(manifest: dict[str, Any], expected_item_count: int | None) -> int:
@@ -199,6 +202,8 @@ def run_round_entry(
     order_seed: str,
     memory_mib: int | None = None,
     expected_item_count: int | None = None,
+    submission_id: int | None = None,
+    app_name: str | None = None,
     gpu_wait_s: float = 900.0,
     restart_after_s: float = 120.0,
     modal_environment: str = "",
@@ -233,8 +238,15 @@ def run_round_entry(
     ]
 
     env_name = modal_environment or None
+    campaign_id = manifest.get("campaign_id")
+    resolved_app_name = app_name
+    if not resolved_app_name:
+        if campaign_id and submission_id is not None:
+            resolved_app_name = submission_app_name(str(campaign_id), submission_id, "eval")
+        else:
+            resolved_app_name = "radiant-round-eval"
     try:
-        app = modal.App.lookup("radiant-round-eval", create_if_missing=True, environment_name=env_name)
+        app = modal.App.lookup(resolved_app_name, create_if_missing=True, environment_name=env_name)
         image = modal.Image.from_id(image_id)
         vol = modal.Volume.from_name(volume_name, create_if_missing=False, version=2, environment_name=env_name)
     except Exception as exc:
@@ -253,6 +265,12 @@ def run_round_entry(
             memory_mib_requested=resolved_mem_mib,
         )
 
+    tags: dict[str, str] = {"purpose": "radiant-round"}
+    if campaign_id and _VALID_TAG_RE.fullmatch(str(campaign_id)):
+        tags["campaign_id"] = str(campaign_id)
+    if isinstance(submission_id, int) and not isinstance(submission_id, bool):
+        tags["submission_id"] = str(submission_id)
+
     kwargs = dict(
         app=app,
         image=image,
@@ -266,7 +284,7 @@ def run_round_entry(
         secrets=[],
         include_oidc_identity_token=False,
         workdir="/solution",
-        tags={"purpose": "radiant-round"},
+        tags=tags,
     )
 
     try:
