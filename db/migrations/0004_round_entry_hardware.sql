@@ -8,4 +8,5 @@ ALTER TABLE submissions
 
 ALTER TABLE round_entries
   ADD COLUMN IF NOT EXISTS cpus_requested INTEGER CHECK (cpus_requested IS NULL OR cpus_requested > 0),
-  ADD COLUMN IF NOT EXISTS memory_mib_requested INTEGER CHECK (memory_mib_requested IS NULL OR memory_mib_requested >= 128);
+  ADD COLUMN IF NOT EXISTS memory_mib_requested INTEGER CHECK (memory_mib_requested IS NULL OR memory_mib_requested >= 128),
+  ADD COLUMN IF NOT EXISTS pricing_version TEXT;

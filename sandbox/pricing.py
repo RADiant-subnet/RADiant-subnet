@@ -11,7 +11,9 @@ rerun and independent audit reproduces the exact same cost score.
 
 from __future__ import annotations
 
+import copy
 import re
+from typing import Any
 
 # Locked Modal list prices (USD per second) per GPU tier (`modal billing rates --json`, verified Dec 2026).
 LOCKED_GPU_USD_PER_S: dict[str, float] = {
@@ -33,6 +35,47 @@ LOCKED_GPU_USD_PER_S: dict[str, float] = {
 SANDBOX_CPU_MEM_MULTIPLIER: float = 3.0
 LOCKED_CPU_USD_PER_S: float = 0.00003942
 LOCKED_MEMORY_USD_PER_GIB_S: float = 0.00000667
+
+# Append-only versioned pricing schedules. When Modal changes rates in the future,
+# add a new version entry and bump CURRENT_PRICING_VERSION without mutating prior
+# versions so historical settled rounds remain bit-for-bit auditable forever.
+CURRENT_PRICING_VERSION: str = "modal-sandbox-v2"
+PRICING_FORMULA: str = (
+    "sandbox_wall_s * (gpu_usd_per_s[gpu] "
+    "+ cpus * cpu_usd_per_core_s "
+    "+ (memory_mib / 1024) * memory_usd_per_gib_s)"
+)
+PRICING_SCHEDULES: dict[str, dict[str, Any]] = {
+    "modal-sandbox-v2": {
+        "pricing_version": "modal-sandbox-v2",
+        "currency": "USD",
+        "verified_at": "2026-12-13",
+        "source": "modal billing rates --json",
+        "sandbox_cpu_mem_multiplier": SANDBOX_CPU_MEM_MULTIPLIER,
+        "cpu_usd_per_core_s": LOCKED_CPU_USD_PER_S,
+        "memory_usd_per_gib_s": LOCKED_MEMORY_USD_PER_GIB_S,
+        "gpu_usd_per_s": dict(LOCKED_GPU_USD_PER_S),
+        "formula": PRICING_FORMULA,
+    },
+}
+
+
+def get_pricing_schedule(version: str | None = None) -> dict[str, Any]:
+    """Return a deep copy of the named locked pricing schedule (defaults to CURRENT_PRICING_VERSION)."""
+    key = version or CURRENT_PRICING_VERSION
+    sched = PRICING_SCHEDULES.get(key)
+    if sched is None:
+        raise ValueError(f"unknown pricing_version: {key!r} (known: {sorted(PRICING_SCHEDULES)})")
+    return copy.deepcopy(sched)
+
+
+def pricing_disclosure() -> dict[str, Any]:
+    """Public payload for ``GET /v1/pricing`` disclosing active and historical locked schedules."""
+    active = get_pricing_schedule(CURRENT_PRICING_VERSION)
+    return {
+        **active,
+        "schedules": {k: copy.deepcopy(v) for k, v in sorted(PRICING_SCHEDULES.items())},
+    }
 
 _GPU_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bB200\b", re.I), "B200"),
@@ -66,17 +109,21 @@ def compute_cost_usd(
     *,
     cpus: float = 0.0,
     memory_mib: float = 0.0,
+    pricing_version: str | None = None,
 ) -> float:
     """Compute locked USD cost for a round entry from external wall time and host-requested Modal Sandbox resources."""
     if wall_s <= 0:
         return 0.0
-    gpu_rate = LOCKED_GPU_USD_PER_S.get(gpu_tier)
+    sched = PRICING_SCHEDULES.get(pricing_version or CURRENT_PRICING_VERSION)
+    if sched is None:
+        raise ValueError(f"unknown pricing_version for locked pricing: {pricing_version!r}")
+    gpu_rate = sched["gpu_usd_per_s"].get(gpu_tier)
     if gpu_rate is None:
         raise ValueError(f"unknown GPU tier for locked pricing: {gpu_tier!r}")
     mem_gib = max(0.0, float(memory_mib)) / 1024.0
     rate_per_s = (
-        gpu_rate
-        + max(0.0, float(cpus)) * LOCKED_CPU_USD_PER_S
-        + mem_gib * LOCKED_MEMORY_USD_PER_GIB_S
+        float(gpu_rate)
+        + max(0.0, float(cpus)) * float(sched["cpu_usd_per_core_s"])
+        + mem_gib * float(sched["memory_usd_per_gib_s"])
     )
     return round(wall_s * rate_per_s, 8)

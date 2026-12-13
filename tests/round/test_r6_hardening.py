@@ -605,6 +605,7 @@ class _FakeRoundDB:
             re_row["reason_code"] = params[0]
             re_row["cpus_requested"] = params[2]
             re_row["memory_mib_requested"] = params[3]
+            re_row["pricing_version"] = params[4]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'failed'"):
             re_row = self.round_entries[int(params[-1])]
@@ -612,13 +613,15 @@ class _FakeRoundDB:
             re_row["reason_code"] = params[0]
             re_row["cpus_requested"] = params[2]
             re_row["memory_mib_requested"] = params[3]
+            re_row["pricing_version"] = params[4]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'scored'"):
             re_row = self.round_entries[int(params[-1])]
             re_row["status"] = "scored"
             re_row["cpus_requested"] = params[1]
             re_row["memory_mib_requested"] = params[2]
-            re_row["quality_score"] = params[7]
+            re_row["pricing_version"] = params[3]
+            re_row["quality_score"] = params[8]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET quality_score = %s"):
             for re_row in self.round_entries.values():

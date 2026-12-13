@@ -52,6 +52,9 @@ curl -s "https://api.joinradiant.app/v1/campaigns?include_drafts=false"
 
 # Confirm active Bittensor network ("test" vs "finney"), netuid, SDK versions, and fee_currency ("testTAO" vs "TAO")
 curl -s "https://api.joinradiant.app/v1/info"
+
+# Inspect locked Modal Sandbox GPU/CPU/RAM pricing schedules (incl. 3x Sandbox CPU/RAM rates)
+curl -s "https://api.joinradiant.app/v1/pricing"
 ```
 
 Extract and note for the user:

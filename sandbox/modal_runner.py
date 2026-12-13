@@ -26,7 +26,7 @@ from radiant_sdk import reasons as R
 from radiant_sdk.harness import HARNESS_PYTHON, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
 from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
 
-from .pricing import compute_cost_usd, normalize_observed_gpu
+from .pricing import CURRENT_PRICING_VERSION, compute_cost_usd, normalize_observed_gpu
 
 logger = logging.getLogger("radiant.sandbox")
 POST_EOF_WAIT_S = 30.0
@@ -184,6 +184,7 @@ class SandboxEvalOutcome:
     failed_items: int
     cpus_requested: int = 0
     memory_mib_requested: int = 0
+    pricing_version: str = CURRENT_PRICING_VERSION
 
 
 def run_round_entry(
@@ -209,6 +210,7 @@ def run_round_entry(
     harness_cfg = manifest["harness"]
     max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
     resolved_mem_mib = int(memory_mib) if memory_mib is not None else min(4096, max_mem_mib)
+    pricing_version = str((manifest.get("scoring_rule") or {}).get("pricing_version") or CURRENT_PRICING_VERSION)
     load_limit = float(limits["model_load_timeout_s"])
     eval_timeout_s = eval_timeout_for(limits, total_megapixels)
 
@@ -427,7 +429,13 @@ def run_round_entry(
     host_load_s = round((loaded_at - started), 4) if loaded_at is not None else rounded_wall_s
     host_eval_s = round(max(0.001, (finished_at or time.monotonic()) - loaded_at), 4) if loaded_at is not None else 0.0
     # Price from host-requested GPU/CPU/RAM and persisted rounded_wall_s so auditors reproduce cost_usd bit-for-bit.
-    cost_usd = compute_cost_usd(gpu, rounded_wall_s, cpus=cpus, memory_mib=resolved_mem_mib)
+    cost_usd = compute_cost_usd(
+        gpu,
+        rounded_wall_s,
+        cpus=cpus,
+        memory_mib=resolved_mem_mib,
+        pricing_version=pricing_version,
+    )
 
     if timeout_reason is not None or result_overflow:
         return SandboxEvalOutcome(
@@ -570,4 +578,5 @@ def run_round_entry(
         failed_items=failed_items,
         cpus_requested=cpus,
         memory_mib_requested=resolved_mem_mib,
+        pricing_version=pricing_version,
     )

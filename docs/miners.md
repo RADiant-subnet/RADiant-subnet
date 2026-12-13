@@ -23,7 +23,7 @@ Project MONAI / 16-bit preprocessing notes, and public CXR datasets, see
 ## Install
 
 ```bash
-pip install "radiant-subnet[sdk] @ git+https://github.com/tripathiarpan20/RADiant-subnet"
+pip install "radiant-subnet[sdk] @ git+https://github.com/RADiant-subnet/RADiant-subnet"
 # or, from a clone:  uv sync --extra sdk
 modal setup
 ```
@@ -149,7 +149,7 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
   - `gpu` must be in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`).
   - `cpus` (physical cores; 1 core = 2 vCPUs on Modal) must be an integer from `1` to `hardware.max_cpus` (`CPUS_OVER_LIMIT`).
   - `memory_mib` (RAM in MiB, e.g. `4096` for 4 GiB) must be an integer from `128` to `hardware.max_memory_mib` (`MEMORY_INVALID`), pinned as both reservation and hard limit on Modal.
-  - Round cost (`cost_usd`) uses locked Modal Sandbox rates, including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).
+  - Round cost (`cost_usd`) uses locked Modal Sandbox rates (disclosed live at `GET /v1/pricing`), including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).
 - **Batch size** (`batch_size` in `radiant_solution.json`) must be between 1 and
   the campaign's `harness.max_batch_size` (default 5).
 

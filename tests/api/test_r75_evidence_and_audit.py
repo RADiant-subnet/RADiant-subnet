@@ -1712,3 +1712,48 @@ def test_auditor_recomputes_sandbox_cost_from_gpu_cpu_and_ram(monkeypatch) -> No
         ]
         == decision.winner_submission_id
     )
+
+
+def test_pricing_route_disclosure_and_auditor_verification() -> None:
+    """GET /v1/pricing discloses locked 3x Modal Sandbox rates and auditor rejects any tampered disclosure."""
+    from sandbox.pricing import (
+        CURRENT_PRICING_VERSION,
+        LOCKED_CPU_USD_PER_S,
+        LOCKED_GPU_USD_PER_S,
+        LOCKED_MEMORY_USD_PER_GIB_S,
+    )
+
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    client = TestClient(server.app)
+
+    r = client.get("/v1/pricing")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["pricing_version"] == CURRENT_PRICING_VERSION == "modal-sandbox-v2"
+    assert body["sandbox_cpu_mem_multiplier"] == 3.0
+    assert body["cpu_usd_per_core_s"] == LOCKED_CPU_USD_PER_S
+    assert body["memory_usd_per_gib_s"] == LOCKED_MEMORY_USD_PER_GIB_S
+    assert body["gpu_usd_per_s"] == LOCKED_GPU_USD_PER_S
+    assert CURRENT_PRICING_VERSION in body["schedules"]
+
+    # /v1/info also reports active pricing_version.
+    info_r = client.get("/v1/info")
+    assert info_r.status_code == 200
+    assert info_r.json()["pricing_version"] == CURRENT_PRICING_VERSION
+
+    # Clean disclosure passes auditor verification.
+    verified = auditor.verify_pricing_disclosure(body)
+    assert CURRENT_PRICING_VERSION in verified
+
+    # Tampering CPU, RAM, GPU, or advertising an unknown pricing_version MUST raise AuditMismatchError.
+    for mutate, err_pat in (
+        (lambda d: d.update(cpu_usd_per_core_s=0.0000131), "cpu_usd_per_core_s"),
+        (lambda d: d.update(memory_usd_per_gib_s=0.0), "memory_usd_per_gib_s"),
+        (lambda d: d["gpu_usd_per_s"].update(T4=0.000001), "GPU 'T4'"),
+        (lambda d: d.update(pricing_version="modal-sandbox-v99"), "unknown pricing_version"),
+    ):
+        bad = copy.deepcopy(body)
+        mutate(bad)
+        with pytest.raises(auditor.AuditMismatchError, match=err_pat):
+            auditor.verify_pricing_disclosure(bad)

@@ -13,7 +13,8 @@ R3 adds:
 
 R1 routes:
     GET /health                    database reachable, migrations applied
-    GET /v1/info                   network, netuid and supported SDK versions
+    GET /v1/info                   network, netuid, supported SDK versions, active pricing version
+    GET /v1/pricing                locked Modal Sandbox GPU/CPU/RAM pricing schedules (active + historical)
     GET /v1/campaigns              every non-draft campaign (drafts with ?include_drafts=1)
     GET /v1/campaigns/{id}         manifest, hash, fee history, reveal policy
 
@@ -237,11 +238,28 @@ def info(response: Response) -> dict[str, Any]:
     """Which chain this validator runs on, so the SDK can refuse to pay on the wrong one (R3)."""
     import config
     from radiant_sdk import SDK_VERSION
+    from sandbox.pricing import CURRENT_PRICING_VERSION
 
     s = config.settings()
     response.headers["Cache-Control"] = _public_cc(s.api_cache_ttl_short_s)
-    return {"network": s.network, "netuid": s.netuid, "sdk_versions": [SDK_VERSION], "fee_currency":
-            "testTAO" if s.network == "test" else "TAO"}
+    return {
+        "network": s.network,
+        "netuid": s.netuid,
+        "sdk_versions": [SDK_VERSION],
+        "fee_currency": "testTAO" if s.network == "test" else "TAO",
+        "pricing_version": CURRENT_PRICING_VERSION,
+    }
+
+
+@app.get("/v1/pricing")
+def pricing(response: Response) -> dict[str, Any]:
+    """Disclose the locked Modal Sandbox GPU/CPU/RAM pricing schedules used for round cost scoring."""
+    import config
+    from sandbox.pricing import pricing_disclosure
+
+    s = config.settings()
+    response.headers["Cache-Control"] = _public_cc(s.api_cache_ttl_short_s)
+    return pricing_disclosure()
 
 
 @app.get("/v1/campaigns")
@@ -353,7 +371,7 @@ def _submission_detail_payload(
         """
         SELECT re.id AS entry_id, re.round_id, rd.round_ordinal, rd.status AS round_status,
                re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
-               re.cpus_requested, re.memory_mib_requested,
+               re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                re.quality_score, re.speed_score, re.cost_score, re.final_score,
                re.per_label_metrics, re.failed_items, rd.settled_at
@@ -403,6 +421,7 @@ def _submission_detail_payload(
                 "gpu_observed": e["gpu_observed"],
                 "cpus_requested": e.get("cpus_requested"),
                 "memory_mib_requested": e.get("memory_mib_requested"),
+                "pricing_version": e.get("pricing_version"),
                 "host_load_s": e["host_load_s"],
                 "host_eval_s": e["host_eval_s"],
                 "sandbox_wall_s": e["sandbox_wall_s"],
@@ -818,6 +837,7 @@ def _entry_public(
         "gpu_observed": row["gpu_observed"],
         "cpus_requested": row.get("cpus_requested"),
         "memory_mib_requested": row.get("memory_mib_requested"),
+        "pricing_version": row.get("pricing_version"),
         "host_load_s": row["host_load_s"],
         "host_eval_s": row["host_eval_s"],
         "sandbox_wall_s": row["sandbox_wall_s"],
@@ -846,7 +866,7 @@ def _round_detail_payload(
         """
         SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
-               re.cpus_requested, re.memory_mib_requested,
+               re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                re.quality_score, re.speed_score, re.cost_score, re.final_score,
                re.per_label_metrics, re.failed_items, re.completed_at
@@ -1147,7 +1167,7 @@ def round_entry_report(round_id: int, entry_id: int) -> Response:
                 """
                 SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                        re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
-                       re.cpus_requested, re.memory_mib_requested,
+                       re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                        re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                        re.quality_score, re.speed_score, re.cost_score, re.final_score,
                        re.per_label_metrics, re.failed_items, re.completed_at,
@@ -1418,7 +1438,7 @@ def _round_evidence_payload(
         """
         SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
-               re.gpu_observed, re.cpus_requested, re.memory_mib_requested,
+               re.gpu_observed, re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
                re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
                re.final_score, re.per_label_metrics, re.failed_items,

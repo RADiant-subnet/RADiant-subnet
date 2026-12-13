@@ -413,6 +413,11 @@ def execute_round(
                 eval_kwargs["expected_item_count"] = prepared.item_count
             outcome = eval_entry_fn(**eval_kwargs)
 
+            entry_pricing_version = str(
+                getattr(outcome, "pricing_version", "")
+                or (manifest.get("scoring_rule") or {}).get("pricing_version")
+                or "modal-sandbox-v2"
+            )
             if outcome.status == "infra_failed":
                 _write_entry_fenced(
                     conn,
@@ -422,10 +427,11 @@ def execute_round(
                     update_sql="""
                     UPDATE round_entries
                     SET status = 'infra_failed', reason_code = %s, gpu_observed = %s,
-                        cpus_requested = %s, memory_mib_requested = %s, completed_at = now()
+                        cpus_requested = %s, memory_mib_requested = %s, pricing_version = %s,
+                        completed_at = now()
                     WHERE id = %s
                     """,
-                    params=(outcome.reason_code, outcome.gpu_observed, cpus, memory_mib, er["id"]),
+                    params=(outcome.reason_code, outcome.gpu_observed, cpus, memory_mib, entry_pricing_version, er["id"]),
                 )
                 metrics_list.append(
                     EntryMetrics(
@@ -451,7 +457,7 @@ def execute_round(
                     update_sql="""
                     UPDATE round_entries
                     SET status = 'failed', reason_code = %s, gpu_observed = %s,
-                        cpus_requested = %s, memory_mib_requested = %s,
+                        cpus_requested = %s, memory_mib_requested = %s, pricing_version = %s,
                         host_load_s = %s, host_eval_s = %s, sandbox_wall_s = %s, cost_usd = %s,
                         quality_score = 0.0, speed_score = 0.0, cost_score = 0.0, final_score = 0.0,
                         completed_at = now()
@@ -462,6 +468,7 @@ def execute_round(
                         outcome.gpu_observed,
                         cpus,
                         memory_mib,
+                        entry_pricing_version,
                         outcome.host_load_s,
                         outcome.host_eval_s,
                         outcome.sandbox_wall_s,
@@ -520,7 +527,7 @@ def execute_round(
                 update_sql="""
                 UPDATE round_entries
                 SET status = 'scored', reason_code = NULL, gpu_observed = %s,
-                    cpus_requested = %s, memory_mib_requested = %s,
+                    cpus_requested = %s, memory_mib_requested = %s, pricing_version = %s,
                     host_load_s = %s, host_eval_s = %s, sandbox_wall_s = %s, cost_usd = %s,
                     quality_score = %s, per_label_metrics = %s, failed_items = %s,
                     predictions_json = %s, completed_at = now()
@@ -530,6 +537,7 @@ def execute_round(
                     outcome.gpu_observed,
                     cpus,
                     memory_mib,
+                    entry_pricing_version,
                     outcome.host_load_s,
                     outcome.host_eval_s,
                     outcome.sandbox_wall_s,

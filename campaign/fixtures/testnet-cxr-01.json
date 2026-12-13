@@ -32,6 +32,7 @@
   "scoring_rule": {
     "name": "weighted_quality_speed_cost_v1",
     "metric": "auroc_fbeta",
+    "pricing_version": "modal-sandbox-v2",
     "auroc": {
       "weight": 0.8,
       "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0}

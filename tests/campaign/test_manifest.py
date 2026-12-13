@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 09 Dec 2026 (model_load_timeout_s=60, max_batch_size=5).
+# Pinned on 13 Dec 2026 (model_load_timeout_s=60, max_batch_size=5, scoring_rule.pricing_version='modal-sandbox-v2').
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:0bbe45007ede9c373d8c4630ed24aea4c5aaa8ed933e56fa443b28e584baa31c"
+FIXTURE_HASH = "sha256:8fb4c10dd4ab968232249d9a47b87f9ebbd0f17c6fe0f6d3f60011fb2b77867b"
 
 
 def raw():
@@ -110,6 +110,7 @@ def test_every_pinned_term_moves_the_hash(path, value):
     (lambda r: r["scoring_rule"]["auroc"].update(weight=0.7), "sum to 1"),
     (lambda r: (r["scoring_rule"].pop("auroc", None), r["scoring_rule"].update(metric="auroc", fbeta={"beta": 1})), "only when metric"),
     (lambda r: r["scoring_rule"].update(label_weights={"tuberculosis": 2}), "every label"),
+    (lambda r: r["scoring_rule"].update(pricing_version="unknown-v99"), "pricing_version"),
     (lambda r: r["limits"].update(model_load_timeout_s=0), "model_load_timeout_s"),
     (lambda r: r["limits"].update(model_load_timeout_s=True), "integer"),
     (lambda r: r["rounds"].update(round_sample_size=30), "exceeds"),
