@@ -99,13 +99,13 @@ Database reachability probe. Exempt from rate limiting.
 ---
 
 #### `GET /v1/info`
-Identifies the Bittensor network, subnet UID, supported `radiant-sdk` versions, and fee currency. Use this in the site header/banner (e.g. Testnet 292 vs Mainnet badge) and in SDK copy-paste snippets.
+Identifies the Bittensor network, subnet UID, supported `radiant-sdk` versions, and fee currency. Use this in the site header/banner (e.g. Testnet 706 vs Mainnet badge) and in SDK copy-paste snippets.
 
 - **200 OK**
 ```json
 {
   "network": "test",
-  "netuid": 292,
+  "netuid": 706,
   "sdk_versions": ["1.0.0"],
   "fee_currency": "testTAO",
   "pricing_version": "modal-sandbox-v2"
@@ -846,7 +846,7 @@ Hotkey-authenticated endpoint used by `radiant-sdk submit` (or a future browser 
 - **Signing scheme** ([`radiant_sdk/upload.py`](../radiant_sdk/upload.py)):
   Construct canonical JSON over the 9 unsigned fields (`sort_keys=True`, compact separators `","` and `":"`, ASCII), prefixed with `radiant.solution-upload.v1\n`, and sign with the miner's sr25519 hotkey (64-byte signature, 128 hex chars):
   ```text
-  radiant.solution-upload.v1\n{"campaign_id":"...","code_sha256":"sha256:...","expires_at":1796745600,"hotkey":"5...","netuid":292,"network":"test","sha256":"sha256:...","size_bytes":123456,"upload_id":"..."}
+  radiant.solution-upload.v1\n{"campaign_id":"...","code_sha256":"sha256:...","expires_at":1796745600,"hotkey":"5...","netuid":706,"network":"test","sha256":"sha256:...","size_bytes":123456,"upload_id":"..."}
   ```
 - **Request Body:**
 ```json
@@ -859,7 +859,7 @@ Hotkey-authenticated endpoint used by `radiant-sdk submit` (or a future browser 
   "upload_id": "550e8400-e29b-41d4-a716-446655440000",
   "expires_at": 1796745600,
   "network": "test",
-  "netuid": 292,
+  "netuid": 706,
   "signature": "<128 lowercase hex chars>"
 }
 ```
@@ -1214,7 +1214,7 @@ export interface WeightSet {
 
 | Website Page | Endpoints Called | Key UI Elements |
 | :--- | :--- | :--- |
-| **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 292 vs `finney`), required SDK version, validator health indicator |
+| **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 706 vs `finney`), required SDK version, validator health indicator |
 | **Campaigns Directory (`/`)** | `GET /v1/campaigns`, `GET /v1/weights` | Open/closed campaign cards, current emission share per campaign, fee in TAO/testTAO, labels & allowed GPUs |
 | **Campaign Overview (`/campaigns/:id`)** | `GET /v1/campaigns/:id`, `GET /v1/campaigns/:id/leader`, `GET /v1/campaigns/:id/rounds`, `GET /v1/campaigns/:id/leader-history`, `GET /v1/campaigns/:id/score-progress` | Current crown holder + emission decay countdown, queue progress (`queued_challengers / round_size`, `round_max_size`, `round_max_wait_s`), score progress & crown history chart, manifest terms & scoring curve explainer |
 | **Miner Dashboard (`/miners/:hotkey`)** | `GET /v1/campaigns/:id/submissions?hotkey=...` | All submissions for a hotkey across states, latest round score/quality, quick links to logs & reveal status |

@@ -16,7 +16,7 @@ from scripts import bootstrap_systemd_env, preflight
 def _sample_env() -> dict[str, str]:
     return {
         "RADIANT_NETWORK": "test",
-        "RADIANT_NETUID": "292",
+        "RADIANT_NETUID": "706",
         "RADIANT_DB_READONLY_PASSWORD": "pw_ro",
         "RADIANT_DB_API_PASSWORD": "pw_api",
         "RADIANT_DB_WATCHER_PASSWORD": "pw_watcher",

@@ -29,7 +29,7 @@ def test_detect_webhook_format_and_payload_shapes():
         webhook_format="discord",
         host="val-1",
         network="test",
-        netuid="292",
+        netuid="706",
     )
     assert "content" in d_payload
     assert "[RADiant CRITICAL]" in d_payload["content"]
@@ -56,7 +56,7 @@ def test_detect_webhook_format_and_payload_shapes():
         webhook_format="json",
         host="val-1",
         network="test",
-        netuid="292",
+        netuid="706",
         extra={"count": 1},
     )
     assert j_payload["severity"] == "info"
@@ -91,7 +91,7 @@ def test_send_alert_noop_scheme_guard_and_retry():
             webhook_url="https://discord.com/api/webhooks/1/tok",
             retries=1,
             opener=flaky_opener,
-            env={"RADIANT_NETWORK": "test", "RADIANT_NETUID": "292"},
+            env={"RADIANT_NETWORK": "test", "RADIANT_NETUID": "706"},
         )
     assert res_ok.sent is True
     assert res_ok.status_code == 204
@@ -109,7 +109,7 @@ def test_alerts_cli_paths(monkeypatch, tmp_path):
     # and fires via --env-file on crashes (SERVICE_RESULT=exit-code).
     env_file = tmp_path / "alerts.env"
     env_file.write_text(
-        "RADIANT_NETWORK=test\nRADIANT_NETUID=292\n"
+        "RADIANT_NETWORK=test\nRADIANT_NETUID=706\n"
         "RADIANT_ALERT_WEBHOOK_URL='https://hooks.slack.com/services/T/B/X'\n",
         encoding="utf-8",
     )

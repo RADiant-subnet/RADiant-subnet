@@ -18,7 +18,7 @@ Project MONAI / 16-bit preprocessing notes, and public CXR datasets, see
 | [uv](https://docs.astral.sh/uv/) | `radiant-sdk lock` uses it to build the hash-locked lockfile | see uv's install page |
 | A Modal account | `validate` builds your image and runs a short offline qualification there, on your account (usually a few cents) | `modal setup`, or set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` |
 | A Hugging Face account | Your weights live in a repo there, pinned by commit | huggingface.co |
-| A Bittensor wallet on testnet (R3) | Signing, the fee (testTAO on testnet, netuid 292) and the commitment | `btcli wallet create`, then register a hotkey with `btcli subnet register --netuid 292 --network test` |
+| A Bittensor wallet on testnet (R3) | Signing, the fee (testTAO on testnet, netuid 706) and the commitment | `btcli wallet create`, then register a hotkey with `btcli subnet register --netuid 706 --network test` |
 
 ## Install
 
@@ -46,7 +46,7 @@ old, for that exact zip and campaign.
 ## Submit (testnet)
 
 `miner.env` holds `RADIANT_API_URL`, `RADIANT_NETWORK=test`,
-`RADIANT_NETUID=292`, `WALLET_NAME` and `WALLET_HOTKEY`.
+`RADIANT_NETUID=706`, `WALLET_NAME` and `WALLET_HOTKEY`.
 
 ```bash
 radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --dry-run   # checks only
@@ -54,7 +54,7 @@ radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --wait 300  # u
 radiant-sdk status sha256:<zip hash>
 ```
 
-Your hotkey must be registered on netuid 292: the validator only issues
+Your hotkey must be registered on netuid 706: the validator only issues
 upload URLs to registered hotkeys, at most 10 per hour. `submit` refuses to
 pay if the validator reports a different network or netuid. It also refuses if the campaign's fee recipient is neither one of the
 owner addresses pinned in the SDK nor listed in your
@@ -90,7 +90,7 @@ radiant-sdk validate my-miner/build/solution.zip \
 radiant-sdk submit my-miner/build/solution.zip \
   --campaign testnet-cxr-001 \
   --api-url https://api.joinradiant.app \
-  --network test --netuid 292 \
+  --network test --netuid 706 \
   --wallet-name <your-coldkey> \
   --wallet-hotkey <your-hotkey> \
   --dry-run
@@ -99,7 +99,7 @@ radiant-sdk submit my-miner/build/solution.zip \
 radiant-sdk submit my-miner/build/solution.zip \
   --campaign testnet-cxr-001 \
   --api-url https://api.joinradiant.app \
-  --network test --netuid 292 \
+  --network test --netuid 706 \
   --wallet-name <your-coldkey> \
   --wallet-hotkey <your-hotkey> \
   --wait 300

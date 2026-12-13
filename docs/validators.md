@@ -12,7 +12,7 @@ RADiant splits validator responsibilities into two roles:
 ### Prerequisites
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=292`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
+- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=706`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
 - The owner validator's public HTTPS API URL (`RADIANT_API_URL`)
 
 ### Install
@@ -33,7 +33,7 @@ Before starting the background daemon, run a single dry-run check to verify you 
 .venv/bin/python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --once --dry-run
 ```
 
@@ -51,7 +51,7 @@ mkdir -p ~/.local/state/radiant
 nohup .venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
@@ -96,7 +96,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/RADiant-subnet/.venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
@@ -133,7 +133,7 @@ pm2 start .venv/bin/python \
   -- -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
@@ -163,7 +163,7 @@ uv run --extra validator python -m scripts.auditor_e2e
 uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --check-metagraph \
   --require-ordinal-route

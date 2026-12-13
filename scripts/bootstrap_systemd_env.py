@@ -176,7 +176,7 @@ def build_systemd_envs(
         raise ValueError("owner_pooled_url must be pooled (contain '-pooler.')")
 
     network = _get(env, "RADIANT_NETWORK") or "test"
-    netuid = _get(env, "RADIANT_NETUID") or ("292" if network == "test" else "0")
+    netuid = _get(env, "RADIANT_NETUID") or ("706" if network == "test" else "0")
 
     role_names = {
         "readonly": _get(env, "RADIANT_DB_READONLY_ROLE") or "radiant_readonly",

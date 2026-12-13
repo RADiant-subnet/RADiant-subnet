@@ -77,7 +77,7 @@ def s3_endpoint():
 @pytest.fixture
 def settings(db_url, s3_endpoint, monkeypatch):
     env = {"RADIANT_S3_ENDPOINT_URL": s3_endpoint, "RADIANT_S3_ACCESS_KEY": "a", "RADIANT_S3_SECRET_KEY": "b",
-           "RADIANT_S3_BUCKET": f"b-{uuid.uuid4().hex[:8]}", "RADIANT_NETWORK": "test", "RADIANT_NETUID": "292"}
+           "RADIANT_S3_BUCKET": f"b-{uuid.uuid4().hex[:8]}", "RADIANT_NETWORK": "test", "RADIANT_NETUID": "706"}
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     s = config.settings()
@@ -162,12 +162,12 @@ def test_commitment_round_trip_and_size():
 def test_upload_auth_signature_network_and_expiry(settings):
     fields = {"campaign_id": "testnet-cxr-01", "hotkey": MINER.ss58_address, "sha256": "sha256:" + "a" * 64,
               "code_sha256": "sha256:" + "b" * 64, "size_bytes": 10, "upload_id": str(uuid.uuid4()),
-              "expires_at": int(time.time()) + 120, "network": "test", "netuid": 292}
+              "expires_at": int(time.time()) + 120, "network": "test", "netuid": 706}
     sig = MINER.sign(upload_message(fields)).hex()
     assert verify_upload_request(fields, sig, settings) > 0
     with pytest.raises(ValueError, match="signature"):
         verify_upload_request(fields, OTHER.sign(upload_message(fields)).hex(), settings)
-    with pytest.raises(ValueError, match="test/292"):
+    with pytest.raises(ValueError, match="test/706"):
         f2 = {**fields, "netuid": 1}
         verify_upload_request(f2, MINER.sign(upload_message(f2)).hex(), settings)
     with pytest.raises(ValueError, match="expired"):
@@ -275,7 +275,7 @@ def test_upload_api_presigns_for_a_signed_request(settings):
     sha, code = hashes(data)
     fields = {"campaign_id": "testnet-cxr-01", "hotkey": MINER.ss58_address, "sha256": sha, "code_sha256": code,
               "size_bytes": len(data), "upload_id": str(uuid.uuid4()), "expires_at": int(time.time()) + 120,
-              "network": "test", "netuid": 292}
+              "network": "test", "netuid": 706}
     client = TestClient(app)
     body = {**fields, "signature": MINER.sign(upload_message(fields)).hex()}
     assert client.post("/v1/uploads/solution", json=body).status_code == 503  # metagraph not synced yet
@@ -318,7 +318,7 @@ def test_upload_api_caps_presigns_per_hotkey_per_hour(settings, monkeypatch):
         sha, code = hashes(data)
         fields = {"campaign_id": "testnet-cxr-01", "hotkey": MINER.ss58_address, "sha256": sha, "code_sha256": code,
                   "size_bytes": len(data), "upload_id": str(uuid.uuid4()), "expires_at": int(time.time()) + 120,
-                  "network": "test", "netuid": 292}
+                  "network": "test", "netuid": 706}
         codes.append(client.post("/v1/uploads/solution",
                                  json={**fields, "signature": MINER.sign(upload_message(fields)).hex()}).status_code)
     assert codes == [200, 200, 429]

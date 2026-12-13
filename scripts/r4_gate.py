@@ -46,7 +46,7 @@ from storage import s3
 from worker.pipeline import drain, real_deps
 
 REPO = Path(__file__).resolve().parents[1]
-HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"  # bruh_dev_hotkey_3, registered on 292
+HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"  # bruh_dev_hotkey_3, registered on 706
 
 
 def ok(msg: str) -> None:
