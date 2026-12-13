@@ -481,6 +481,7 @@ def test_biovil_t_mavl_and_chexzero_synthetic_checkpoint_loaders(tmp_path: Path,
                 language_model="large-llm-stripped-on-cpu",
             )
 
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", classmethod(lambda cls, *a, **k: _FakeGemma4Processor()))
     monkeypatch.setattr(transformers.AutoImageProcessor, "from_pretrained", classmethod(lambda cls, *a, **k: _FakeGemma4Processor()))
     monkeypatch.setattr(
         transformers.AutoModelForImageTextToText,
