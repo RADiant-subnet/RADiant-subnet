@@ -7,6 +7,8 @@ Privacy & operational guarantees:
     Modal Volume v2 (`version=2`), enforcing `assert_volume_is_label_free` before and after upload.
   - Mounts the ephemeral Volume **read-only** at `/inputs` inside the GPU container.
   - Never passes DataHive API keys, filenames, or clinical labels into Modal.
+  - Keeps top-level imports strictly free of `data.*` / validator modules so Modal containers
+    can import this module cleanly with only `experimental` mounted.
   - Always deletes the ephemeral Modal Volume v2 in a `finally` block (unless `--keep-volume`).
 """
 
@@ -16,14 +18,14 @@ import io
 import logging
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
-from data.round_volume import MODAL_VOLUME_VERSION, ModalVolumeBackend, VolumeBackend, assert_volume_is_label_free
-
-from .datahive_fetch import make_run_volume_name
 from .models import MODEL_REGISTRY, extract_model_embeddings_from_dir
+
+if TYPE_CHECKING:
+    from data.round_volume import VolumeBackend
 
 logger = logging.getLogger("radiant.eda.modal")
 
@@ -31,12 +33,14 @@ MODAL_APP_NAME = "radiant-embedding-eda"
 DEFAULT_MODAL_GPU = "L40S"
 DEFAULT_MODAL_TIMEOUT_S = 3600
 
+try:
+    import modal as _modal
+except ImportError:  # pragma: no cover - modal is installed in repo venv and remote containers
+    _modal = None
 
-def _build_modal_app():
-    import modal
-
-    image = (
-        modal.Image.debian_slim(python_version="3.12")
+if _modal is not None:
+    EDA_IMAGE = (
+        _modal.Image.debian_slim(python_version="3.12")
         .pip_install(
             "torch==2.7.1",
             "torchvision==0.22.1",
@@ -58,9 +62,9 @@ def _build_modal_app():
         .add_local_python_source("experimental")
     )
 
-    app = modal.App(MODAL_APP_NAME)
+    app = _modal.App(MODAL_APP_NAME)
 
-    @app.function(image=image, gpu=DEFAULT_MODAL_GPU, memory=32768, timeout=DEFAULT_MODAL_TIMEOUT_S)
+    @app.function(image=EDA_IMAGE, gpu=DEFAULT_MODAL_GPU, cpu=8.0, memory=32768, timeout=DEFAULT_MODAL_TIMEOUT_S)
     def extract_single_model_remote(
         model_name: str,
         tokens: list[str],
@@ -91,8 +95,10 @@ def _build_modal_app():
         res["npz_bytes"] = npz_bytes
         res["gpu_observed"] = gpu_name
         return res
-
-    return app, extract_single_model_remote
+else:  # pragma: no cover
+    EDA_IMAGE = None
+    app = None
+    extract_single_model_remote = None
 
 
 def save_embedding_npz(path: Path, embeddings: np.ndarray, tokens: Sequence[str]) -> None:
@@ -181,6 +187,14 @@ def run_modal_embedding_extraction(
     if not pending_models:
         return results
 
+    if _modal is None or app is None or extract_single_model_remote is None:
+        raise RuntimeError("The `modal` package is required to run remote GPU embedding extraction.")
+
+    # Local-only imports so remote Modal containers never need validator/data modules on PYTHONPATH.
+    from data.round_volume import MODAL_VOLUME_VERSION, ModalVolumeBackend, assert_volume_is_label_free
+
+    from .datahive_fetch import make_run_volume_name
+
     # Prepare strict label-free `<token>.npy` upload map and verify before touching Modal.
     staged_files: dict[str, Path] = {}
     for tok in token_list:
@@ -190,8 +204,6 @@ def run_modal_embedding_extraction(
         staged_files[f"{tok}.npy"] = local_path
     expected_tokens = set(token_list)
     assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
-
-    import modal
 
     backend = volume_backend or ModalVolumeBackend(environment_name=modal_environment)
     volume_name = make_run_volume_name()
@@ -204,20 +216,19 @@ def run_modal_embedding_extraction(
         remote_listing = backend.upload_files(volume_name, staged_files)
         assert_volume_is_label_free(remote_listing, expected_tokens)
 
-        vol = modal.Volume.from_name(
+        vol = _modal.Volume.from_name(
             volume_name,
             create_if_missing=False,
             version=MODAL_VOLUME_VERSION,
             environment_name=modal_environment or None,
         )
-        app, extract_fn = _build_modal_app()
 
         with app.run(environment_name=modal_environment or None):
             for name in pending_models:
                 spec = MODEL_REGISTRY[name]
                 logger.info("Running %s (%s) on Modal GPU=%s...", spec.display_name, spec.source, gpu)
-                secrets_list = [modal.Secret.from_dict({"HF_TOKEN": hf_token})] if (hf_token and (spec.gated or ckpts.get(name, "").startswith("hf://"))) else []
-                remote_fn = extract_fn.with_options(
+                secrets_list = [_modal.Secret.from_dict({"HF_TOKEN": hf_token})] if hf_token else []
+                remote_fn = extract_single_model_remote.with_options(
                     gpu=gpu,
                     timeout=timeout_s,
                     volumes={"/inputs": vol.read_only()},
