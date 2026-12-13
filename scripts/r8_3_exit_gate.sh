@@ -9,7 +9,7 @@
 # via `sudo -E` when verifying Neon PITR & production branch target):
 #   sudo -E ./scripts/r8_3_exit_gate.sh \
 #     --api-url https://api.joinradiant.app \
-#     --manifest /opt/radiant/campaign/fixtures/mainnet-cxr-01.json
+#     --manifest /opt/radiant/campaign/fixtures/mainnet-cxr-001.json
 set -euo pipefail
 
 usage() {
@@ -19,7 +19,8 @@ Usage: sudo -E ./scripts/r8_3_exit_gate.sh [OPTIONS]
 Run the R8.3 production DataHive & mainnet (finney) exit gate:
   1. Mainnet & host preflight (finney burn UID/hotkey, SDK-pinned fee recipient,
      production HTTPS DataHive + RPM<=60, tmpfs scratch, swap-off, hotkey-only
-     weights wallet, Neon production branch + PITR, migrations/view, systemd, API)
+     weights wallet, Neon production branch + PITR, migrations/view, systemd
+     daemons + Caddy [timers stay paused until post-gate activation], API)
   2. Read-only production DataHive UAT (0 studies served)
   3. Read-only balanced-v2 Campaign Draw UAC against the mainnet manifest (0 studies served)
   4. Live least-privilege off-Neon pg_dump backup to private S3
@@ -28,13 +29,14 @@ Run the R8.3 production DataHive & mainnet (finney) exit gate:
 
 Options:
   --api-url URL             Public or local API URL (defaults from caddy.env or http://127.0.0.1:8000)
-  --manifest PATH           Mainnet campaign manifest JSON (default: <install>/campaign/fixtures/mainnet-cxr-01.json)
+  --manifest PATH           Mainnet campaign manifest JSON (default: <install>/campaign/fixtures/mainnet-cxr-001.json)
   --cvm-id ID               Hippius AMD SEV-SNP CVM ID for attestation check
   --neon-branch NAME        Expected Neon branch name (default: production)
   --min-pitr-hours N        Minimum Neon PITR history retention in hours (default: 24)
   --simulate-rounds N       Consecutive disjoint rounds for Draw UAC (default: 3)
   --require-multi-label     Fail Draw UAC C4/C6 if multi-label co-occurrences are scarce
   --report-dir DIR          Root-owned directory for gate reports (default: temp dir under /tmp)
+  --check-timers            Also require radiant-usage-audit.timer & radiant-db-backup.timer active in Stage 1
   --skip-tmpfs              Skip tmpfs scratch mount check (non-production hosts only)
   --skip-swap-check         Skip /proc/swaps check (non-production hosts only)
   --skip-neon-api           Skip Neon API branch/PITR verification (when NEON_API_KEY is not exported)
@@ -56,6 +58,7 @@ MIN_PITR_HOURS="24"
 SIMULATE_ROUNDS="3"
 REQUIRE_MULTI_LABEL=0
 REPORT_DIR=""
+CHECK_TIMERS=0
 SKIP_TMPFS=0
 SKIP_SWAP=0
 SKIP_NEON_API=0
@@ -80,6 +83,7 @@ while [[ $# -gt 0 ]]; do
     --simulate-rounds) need_val "$@"; SIMULATE_ROUNDS="$2"; shift 2 ;;
     --require-multi-label) REQUIRE_MULTI_LABEL=1; shift ;;
     --report-dir) need_val "$@"; REPORT_DIR="$2"; shift 2 ;;
+    --check-timers) CHECK_TIMERS=1; shift ;;
     --skip-tmpfs) SKIP_TMPFS=1; shift ;;
     --skip-swap-check) SKIP_SWAP=1; shift ;;
     --skip-neon-api) SKIP_NEON_API=1; shift ;;
@@ -95,7 +99,12 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 1
 fi
 
-MANIFEST="${MANIFEST:-${INSTALL_DIR}/campaign/fixtures/mainnet-cxr-01.json}"
+abspath_no_follow() {
+  "$PYTHON" -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+
+MANIFEST="${MANIFEST:-${INSTALL_DIR}/campaign/fixtures/mainnet-cxr-001.json}"
+MANIFEST="$(abspath_no_follow "$MANIFEST")"
 if [[ ! -f "$MANIFEST" ]]; then
   echo "error: manifest file not found: ${MANIFEST}" >&2
   exit 1
@@ -104,6 +113,11 @@ fi
 if [[ -z "$REPORT_DIR" ]]; then
   REPORT_DIR="$(mktemp -d /tmp/r8-3-reports.XXXXXX)"
 else
+  REPORT_DIR="$(abspath_no_follow "$REPORT_DIR")"
+  if [[ -L "$REPORT_DIR" ]]; then
+    echo "error: ${REPORT_DIR} must be a plain directory (not a symlink)" >&2
+    exit 1
+  fi
   mkdir -p "$REPORT_DIR"
 fi
 if [[ ! -d "$REPORT_DIR" || -L "$REPORT_DIR" ]]; then
@@ -149,6 +163,9 @@ PREFLIGHT_ARGS=(
   --check-weights-wallet
   --api-url "$API_URL"
 )
+if [[ "$CHECK_TIMERS" -eq 0 ]]; then
+  PREFLIGHT_ARGS+=(--skip-systemd-timers)
+fi
 if [[ "$SKIP_TMPFS" -eq 0 ]]; then
   PREFLIGHT_ARGS+=(--require-tmpfs-scratch --scratch-dir /var/lib/radiant/scratch --scratch-dir /var/lib/radiant/round-scratch)
 fi
@@ -177,7 +194,35 @@ fi
   "$PYTHON" -m scripts.preflight "${PREFLIGHT_ARGS[@]}" | tee "${REPORT_DIR}/preflight.txt"
 )
 
+# Record the read-only DataHive verification window BEFORE any UAT/UAC calls and
+# finalize it on both success and failure so operators can reconcile /usage events.
+WINDOW_FILE="${REPORT_DIR}/usage-audit-window.txt"
 READONLY_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+READONLY_WINDOW_OPEN=1
+cat > "$WINDOW_FILE" <<EOF
+# Authorized read-only DataHive operator verification window (0 studies served).
+# Reconcile any listed/metadata_read /usage entries in this window when running
+# radiant-usage-audit.timer for the first time after cutover.
+read_only_uat_uac_start_utc=${READONLY_START_UTC}
+EOF
+
+finalize_usage_window() {
+  local rc="$1"
+  if [[ "${READONLY_WINDOW_OPEN:-0}" -eq 1 ]]; then
+    READONLY_WINDOW_OPEN=0
+    READONLY_END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    local status_label="passed"
+    if [[ "$rc" -ne 0 ]]; then
+      status_label="failed(rc=${rc})"
+    fi
+    {
+      echo "read_only_uat_uac_end_utc=${READONLY_END_UTC}"
+      echo "read_only_uat_uac_status=${status_label}"
+    } >> "$WINDOW_FILE"
+  fi
+}
+
+trap 'rc=$?; finalize_usage_window "$rc"; exit "$rc"' EXIT
 
 echo "==> [2/6] Read-only production DataHive UAT (0 studies served)"
 (
@@ -209,14 +254,7 @@ fi
   "$PYTHON" -m scripts.campaign_draw_uac "${UAC_ARGS[@]}"
 )
 
-READONLY_END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-cat > "${REPORT_DIR}/usage-audit-window.txt" <<EOF
-# Authorized read-only DataHive operator verification window (0 studies served).
-# Reconcile any listed/metadata_read /usage entries in this window when running
-# radiant-usage-audit.timer for the first time after cutover.
-read_only_uat_uac_start_utc=${READONLY_START_UTC}
-read_only_uat_uac_end_utc=${READONLY_END_UTC}
-EOF
+finalize_usage_window 0
 
 echo "==> [4/6] Off-Neon pg_dump backup (least-privilege radiant_readonly -> private S3)"
 BACKUP_JSON="${REPORT_DIR}/backup.json"
@@ -278,3 +316,5 @@ echo "==> [6/6] Recomputing auditor dry-run against ${API_URL}"
 echo "R8.3 exit gate PASSED."
 echo "Reports written to ${REPORT_DIR}."
 echo "Authorized read-only DataHive UAT/UAC UTC window: ${READONLY_START_UTC} .. ${READONLY_END_UTC}"
+echo "After enabling radiant-usage-audit.timer & radiant-db-backup.timer, verify all units with:"
+echo "  sudo /opt/radiant/.venv/bin/python -m scripts.preflight --check-systemd"

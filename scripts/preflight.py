@@ -40,16 +40,19 @@ from scripts.hippius_vm import DEFAULT_API_BASE, HippiusClient, is_attested
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WEIGHTS_WALLETS_DIR = Path("/var/lib/radiant/weights/.bittensor/wallets")
-DEFAULT_SYSTEMD_UNITS = (
+DEFAULT_SYSTEMD_DAEMONS = (
     "radiant-api.service",
     "radiant-watcher.service",
     "radiant-worker.service",
     "radiant-round-worker.service",
     "radiant-weights.service",
-    "radiant-usage-audit.timer",
-    "radiant-db-backup.timer",
     "caddy.service",
 )
+DEFAULT_SYSTEMD_TIMERS = (
+    "radiant-usage-audit.timer",
+    "radiant-db-backup.timer",
+)
+DEFAULT_SYSTEMD_UNITS = DEFAULT_SYSTEMD_DAEMONS + DEFAULT_SYSTEMD_TIMERS
 
 
 @dataclass(frozen=True)
@@ -219,23 +222,41 @@ def check_weights_wallet_hotkey_only(
         or hotkey_name in (".", "..")
     ):
         return CheckResult("weights_wallet", False, "wallet or hotkey name contains path separators")
+    if wallets_dir.is_symlink():
+        return CheckResult("weights_wallet", False, f"wallets directory must not be a symlink: {wallets_dir}")
     if not wallets_dir.is_dir():
         return CheckResult("weights_wallet", False, f"wallets directory missing: {wallets_dir}")
 
-    private_coldkeys = sorted(
-        str(p.relative_to(wallets_dir))
-        for p in wallets_dir.rglob("*")
-        if (p.is_file() or p.is_symlink()) and _is_private_coldkey_filename(p.name)
-    )
+    symlinks: list[str] = []
+    private_coldkeys: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(wallets_dir, followlinks=False):
+        base = Path(dirpath)
+        for name in sorted(dirnames):
+            p = base / name
+            if p.is_symlink():
+                symlinks.append(str(p.relative_to(wallets_dir)))
+        for name in sorted(filenames):
+            p = base / name
+            rel = str(p.relative_to(wallets_dir))
+            if p.is_symlink():
+                symlinks.append(rel)
+            if _is_private_coldkey_filename(name):
+                private_coldkeys.append(rel)
     if private_coldkeys:
         return CheckResult(
             "weights_wallet",
             False,
-            f"private coldkey file(s) found under {wallets_dir}: {', '.join(private_coldkeys)}; keep ONLY coldkeypub.txt + hotkeys/",
+            f"private coldkey file(s) found under {wallets_dir}: {', '.join(sorted(set(private_coldkeys)))}; keep ONLY coldkeypub.txt + hotkeys/",
+        )
+    if symlinks:
+        return CheckResult(
+            "weights_wallet",
+            False,
+            f"symlink(s) not allowed under {wallets_dir}: {', '.join(sorted(set(symlinks)))}; use plain directories and files only",
         )
 
     hotkey_file = wallets_dir / wallet_name / "hotkeys" / hotkey_name
-    if not hotkey_file.is_file():
+    if hotkey_file.is_symlink() or not hotkey_file.is_file():
         return CheckResult("weights_wallet", False, f"validator hotkey file missing: {hotkey_file}")
     return CheckResult("weights_wallet", True, f"hotkey {wallet_name}/{hotkey_name} present and no private coldkey under {wallets_dir}")
 
@@ -312,6 +333,31 @@ def check_mainnet_launch_readiness(
     return results
 
 
+_PG_DEST_OVERRIDE_KEYS = frozenset({"host", "hostaddr", "service", "servicefile"})
+
+
+def _extract_effective_pg_host(db_url: str) -> tuple[str | None, str | None]:
+    """Return the verified single effective PostgreSQL hostname, rejecting libpq destination overrides."""
+    parsed = urllib.parse.urlsplit(db_url)
+    bad_params = sorted({
+        k.lower()
+        for k, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() in _PG_DEST_OVERRIDE_KEYS
+    })
+    if bad_params:
+        return (
+            None,
+            f"RADIANT_DATABASE_URL must not set libpq destination override parameter(s) ({', '.join(bad_params)})",
+        )
+    hostport = parsed.netloc.rsplit("@", 1)[-1]
+    if "," in hostport:
+        return None, "RADIANT_DATABASE_URL must target a single Neon host (multi-host URI rejected)"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None, "RADIANT_DATABASE_URL has no hostname"
+    return host, None
+
+
 def _neon_endpoint_hosts(endpoints: Sequence[Mapping[str, Any]]) -> set[str]:
     hosts: set[str] = set()
     for ep in endpoints:
@@ -377,9 +423,12 @@ def check_neon_production(
 
     if db_url:
         try:
+            db_host, host_err = _extract_effective_pg_host(db_url)
+            if host_err is not None or db_host is None:
+                results.append(CheckResult("neon_db_target", False, host_err or "invalid RADIANT_DATABASE_URL"))
+                return results
             endpoints = cli.list_branch_endpoints(project_id, str(branch["id"]))
             valid_hosts = _neon_endpoint_hosts(endpoints)
-            db_host = (urllib.parse.urlsplit(db_url).hostname or "").lower()
             if db_host in valid_hosts:
                 results.append(CheckResult("neon_db_target", True, f"RADIANT_DATABASE_URL targets {expected_branch!r} ({db_host})"))
             else:
@@ -528,6 +577,8 @@ def run_preflight(
     check_db: bool = False,
     check_datahive: bool = False,
     check_systemd: bool = False,
+    skip_systemd_timers: bool = False,
+    systemd_units: Sequence[str] | None = None,
     api_url: str = "",
     allow_default_burn_uid: bool = False,
     caddyfile_path: Path | None = None,
@@ -585,7 +636,12 @@ def run_preflight(
         results.append(check_database(s.database_url))
 
     if check_systemd:
-        results.extend(check_systemd_units())
+        units = (
+            tuple(systemd_units)
+            if systemd_units
+            else (DEFAULT_SYSTEMD_DAEMONS if skip_systemd_timers else DEFAULT_SYSTEMD_UNITS)
+        )
+        results.extend(check_systemd_units(units=units))
 
     if api_url and s is not None:
         results.append(check_api(api_url, expected_network=s.network, expected_netuid=s.netuid))
@@ -634,6 +690,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--check-db", action="store_true", help="verify DB migrations and round_evidence_items view")
     p.add_argument("--check-datahive", action="store_true", help="verify DataHive spec mode, IPv4 egress IP, and RPM pacing")
     p.add_argument("--check-systemd", action="store_true", help="verify RADiant systemd daemons, timers, and Caddy are active")
+    p.add_argument(
+        "--skip-systemd-timers",
+        action="store_true",
+        help="with --check-systemd, check daemons + Caddy only (allow usage-audit/backup timers to stay paused during cutover)",
+    )
+    p.add_argument(
+        "--systemd-unit",
+        action="append",
+        dest="systemd_units",
+        default=None,
+        help="explicit systemd unit to check with --check-systemd (repeatable; overrides default list)",
+    )
     p.add_argument("--api-url", default="", help="verify live API /health and /v1/info")
     p.add_argument("--allow-default-burn-uid", action="store_true", help="allow RADIANT_BURN_UID=0 on finney")
     p.add_argument("--json", action="store_true", dest="as_json", help="emit JSON report")
@@ -652,6 +720,8 @@ def main(argv: list[str] | None = None) -> int:
         check_db=args.check_db,
         check_datahive=args.check_datahive,
         check_systemd=args.check_systemd,
+        skip_systemd_timers=args.skip_systemd_timers,
+        systemd_units=args.systemd_units,
         api_url=args.api_url,
         allow_default_burn_uid=args.allow_default_burn_uid,
     )
