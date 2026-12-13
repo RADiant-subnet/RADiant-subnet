@@ -85,14 +85,14 @@ uv sync --python 3.12 --frozen --extra chain
 .venv/bin/python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --once --dry-run
 
 # End-to-end live check (requires at least one settled round when --require-ordinal-route is passed)
 uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --check-metagraph \
   --require-ordinal-route
@@ -103,7 +103,7 @@ mkdir -p ~/.local/state/radiant
 nohup .venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \

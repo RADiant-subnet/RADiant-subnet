@@ -20,7 +20,7 @@ def test_health_info_and_campaigns(client):
     info = client.get("/v1/info").json()
     assert info == {
         "network": "test",
-        "netuid": 292,
+        "netuid": 706,
         "sdk_versions": ["1.0.0"],
         "fee_currency": "testTAO",
         "pricing_version": "modal-sandbox-v2",

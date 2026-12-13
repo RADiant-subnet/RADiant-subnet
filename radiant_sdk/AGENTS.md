@@ -222,7 +222,7 @@ Once the environment is verified (and the user is ready to submit), **prompt the
    - Remind the user to write down and safely store their mnemonic phrase offline, and **never** paste mnemonics or coldkey passwords into chat.
 
 2. **Add `testTAO` or `TAO` depending on the campaign's network:**
-   - **If `network == "test"` (Testnet, e.g., `netuid 292`):** Ask the user to fund their coldkey with **`testTAO`** (e.g., from the Bittensor testnet faucet) to cover subnet registration and the campaign submission fee.
+   - **If `network == "test"` (Testnet, e.g., `netuid 706`):** Ask the user to fund their coldkey with **`testTAO`** (e.g., from the Bittensor testnet faucet) to cover subnet registration and the campaign submission fee.
    - **If `network == "finney"` (Mainnet):** Ask the user to transfer **`TAO`** to their coldkey SS58 address to cover subnet registration and the campaign submission fee (state the exact current fee from the campaign manifest's `submission_fee_history`).
 
 3. **Register the hotkey on the campaign's subnet:**

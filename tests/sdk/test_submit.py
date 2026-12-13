@@ -25,10 +25,10 @@ def test_submit_rejects_mismatched_payment_ref_flags(tmp_path):
     zp = tmp_path / "solution.zip"
     zp.write_bytes(b"")
     with pytest.raises(ValueError, match="together"):
-        submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=292,
+        submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=706,
                wallet_name="w", wallet_hotkey="h", payment_block=100, payment_tx=None)
     with pytest.raises(ValueError, match="together"):
-        submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=292,
+        submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=706,
                wallet_name="w", wallet_hotkey="h", payment_block=None, payment_tx=3)
 
 
@@ -88,14 +88,14 @@ def test_submit_rejects_zip_replaced_after_check_receipt(tmp_path, monkeypatch):
     def mutating_http(method, url, body=None):
         # Simulate another `prepare` replacing solution.zip after check_receipt ran.
         zp.write_bytes(b"replaced-bytes")
-        return {"network": "test", "netuid": 292}
+        return {"network": "test", "netuid": 706}
 
     monkeypatch.setattr(sub_mod, "_http", mutating_http)
     import bittensor as bt
 
     monkeypatch.setattr(bt, "Subtensor", lambda network=None: SimpleNamespace(block=10))
     with pytest.raises(ValueError, match="zip changed"):
-        submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=292,
+        submit(zp, "testnet-cxr-01", api_url="http://localhost:8080", network="test", netuid=706,
                wallet_name="w", wallet_hotkey="h", dry_run=True)
 
 
@@ -201,7 +201,7 @@ def test_reused_payment_untrusted_historical_recipient_fails_before_upload_with_
         calls.append((method, url))
         if method == "POST":
             pytest.fail("must refuse untrusted historical recipient before requesting upload URL")
-        return {"network": "test", "netuid": 292}
+        return {"network": "test", "netuid": 706}
 
     monkeypatch.setattr(sub_mod, "_http", fake_http)
     import bittensor as bt
@@ -213,7 +213,7 @@ def test_reused_payment_untrusted_historical_recipient_fails_before_upload_with_
             "testnet-cxr-01",
             api_url="http://localhost:8080",
             network="test",
-            netuid=292,
+            netuid=706,
             wallet_name="w",
             wallet_hotkey="h",
             payment_block=123,
