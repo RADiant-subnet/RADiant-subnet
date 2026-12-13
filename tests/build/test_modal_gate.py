@@ -427,10 +427,14 @@ def test_inspect_zip_in_modal_maps_oom_crash_timeout_and_infra_correctly():
 
 
 def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
+    import base64
+
     manifest = _manifest()
     raw = b"PK\x05\x06" + b"\x00" * 18
     sha = "sha256:" + hashlib.sha256(raw).hexdigest()
     csha = "sha256:" + "0" * 64
+    stripped_sha = hashlib.sha256(raw).hexdigest()
+    stripped_b64 = base64.b64encode(raw).decode("ascii")
 
     class _NoopStdin:
         def write(self, _d): pass
@@ -438,11 +442,11 @@ def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
         def write_eof(self): pass
 
     class _ForgedSb:
-        def __init__(self, token: str, payload: dict):
-            self._lines = [
-                f"{token} {GATE_STARTED_MARKER}\n",
-                f"{token} RADIANT_GATE_RESULT {json.dumps(payload)}\n",
-            ]
+        def __init__(self, token: str, payload: dict, *, emit_zip: bool = True):
+            self._lines = [f"{token} {GATE_STARTED_MARKER}\n"]
+            if emit_zip:
+                self._lines.append(f"{token} RADIANT_GATE_ZIP {stripped_b64}\n")
+            self._lines.append(f"{token} RADIANT_GATE_RESULT {json.dumps(payload)}\n")
             self.returncode = 0
             self.stdin = _NoopStdin()
 
@@ -460,7 +464,7 @@ def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
         def terminate(self):
             pass
 
-    # Forged disallowed GPU H100 must still be rejected by host re-validation.
+    # 1. Forged disallowed GPU H100 must still be rejected by host re-validation.
     forged_payload = {
         "ok": True,
         "stage": "static_ok",
@@ -474,9 +478,10 @@ def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
             "batch_size": 1,
         },
         "env": {"HF_REPO_ID": "a/b", "HF_REVISION": "a" * 40, "HF_TOKEN": ""},
-        "lock_text": "",
-        "has_stripped": False,
-        "stripped_sha256": "",
+        "has_lock": False,
+        "lock_sha256": "",
+        "has_stripped": True,
+        "stripped_sha256": stripped_sha,
     }
     captured: dict = {}
     fake_modal = _make_fake_modal(
@@ -487,11 +492,223 @@ def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
         inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_modal)
     assert exc.value.code == R.GPU_NOT_ALLOWED
 
-    # Forged unknown rejection reason code is sanitized to ZIP_INVALID.
+    # 2. Fresh success without stripped archive is rejected as incomplete protocol response (InfraUnavailable).
+    missing_strip = {
+        **forged_payload,
+        "descriptor": {**forged_payload["descriptor"], "gpu": "T4"},
+        "has_stripped": False,
+        "stripped_sha256": "",
+    }
+    fake_modal_nostrip = _make_fake_modal(
+        lambda _a, kw: _ForgedSb(kw["env"]["RADIANT_GATE_TOKEN"], missing_strip, emit_zip=False),
+        captured,
+    )
+    with pytest.raises(R.InfraUnavailable) as e_nostrip:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_modal_nostrip)
+    assert e_nostrip.value.code == R.SANDBOX_START_FAILED
+
+    # 3. Forged unknown rejection reason code is sanitized to ZIP_INVALID.
     forged_err = {"ok": False, "stage": "g1", "code": "CUSTOM_EXFIL_CHANNEL", "detail": "x", "has_stripped": False}
     fake_modal2 = _make_fake_modal(
-        lambda _a, kw: _ForgedSb(kw["env"]["RADIANT_GATE_TOKEN"], forged_err),
+        lambda _a, kw: _ForgedSb(kw["env"]["RADIANT_GATE_TOKEN"], forged_err, emit_zip=False),
         captured,
     )
     res = inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_modal2)
     assert res.ok is False and res.error_code == R.ZIP_INVALID
+
+
+def test_inspect_zip_in_modal_large_comment_only_and_large_hashed_lockfiles(tmp_path):
+    manifest = _manifest()
+    files = _reference_files(tmp_path)
+    captured: dict = {}
+    fake_modal = _make_fake_modal(
+        lambda args, kwargs: _SubprocessSandbox(args, env=kwargs.get("env") or {}),
+        captured,
+    )
+
+    # 1. 300 KB comment-only requirements.lock passes both fresh and resumed without rejection.
+    big_comment_lock = (b"# " + b"c" * 98 + b"\n") * 3000  # 300,000 bytes (> 256 KB)
+    files_comment = {**files, "requirements.lock": big_comment_lock}
+    raw_comment = deterministic_zip(files_comment)
+    sha_c = "sha256:" + hashlib.sha256(raw_comment).hexdigest()
+    csha_c = code_sha256(files_comment)
+
+    res = inspect_zip_in_modal(
+        raw_comment, manifest=manifest, expected_sha256=sha_c, expected_code_sha256=csha_c,
+        resumed=False, modal_mod=fake_modal,
+    )
+    assert res.ok is True and res.lock_text == "" and res.stripped_bytes is not None
+
+    res_resumed = inspect_zip_in_modal(
+        res.stripped_bytes, manifest=manifest, expected_sha256=sha_c, expected_code_sha256=csha_c,
+        resumed=True, modal_mod=fake_modal,
+    )
+    assert res_resumed.ok is True and res_resumed.lock_text == ""
+
+    # 2. 300 KB real hashed requirements.lock streams via RADIANT_GATE_LOCK chunks without hitting result cap.
+    entry = f"pkg==1.0.0 --hash=sha256:{'a' * 64}\n".encode("utf-8")
+    big_real_lock = entry * 4000  # ~340 KB
+    files_real = {**files, "requirements.lock": big_real_lock}
+    raw_real = deterministic_zip(files_real)
+    sha_r = "sha256:" + hashlib.sha256(raw_real).hexdigest()
+    csha_r = code_sha256(files_real)
+
+    res2 = inspect_zip_in_modal(
+        raw_real, manifest=manifest, expected_sha256=sha_r, expected_code_sha256=csha_r,
+        resumed=False, modal_mod=fake_modal,
+    )
+    assert res2.ok is True and res2.lock_text == big_real_lock.decode("utf-8")
+
+
+def test_inspect_zip_in_modal_handles_stdin_err_oversized_result_timeout_err_and_hung_terminate(monkeypatch):
+    import threading
+    import time
+    import build.modal_gate as mg
+
+    monkeypatch.setattr(mg, "GATE_STDIN_ERR_DRAIN_S", 0.15)
+    monkeypatch.setattr(mg, "GATE_TERMINATE_TIMEOUT_S", 0.15)
+
+    manifest = _manifest()
+    raw = b"PK\x05\x06" + b"\x00" * 18
+    sha = "sha256:" + hashlib.sha256(raw).hexdigest()
+    csha = "sha256:" + "0" * 64
+    captured: dict = {}
+
+    # 1. Stdin transport failure before EOF -> InfraUnavailable quickly (not waiting for full 120s timeout / ZIP_INVALID).
+    class _BrokenStdin:
+        def write(self, _d): pass
+        def drain(self): raise ConnectionError("gRPC stream reset")
+        def write_eof(self): pass
+
+    class _WaitingSb:
+        def __init__(self, token: str):
+            self._token = token
+            self._stop = threading.Event()
+            self.stdin = _BrokenStdin()
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            self._stop.wait(timeout=5.0)
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            self._stop.set()
+
+    t0 = time.monotonic()
+    fake_stdin_err = _make_fake_modal(lambda _a, kw: _WaitingSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    with pytest.raises(R.InfraUnavailable) as e_stdin:
+        inspect_zip_in_modal(
+            raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha,
+            timeout_s=30, modal_mod=fake_stdin_err,
+        )
+    assert e_stdin.value.code == R.SANDBOX_START_FAILED
+    assert (time.monotonic() - t0) < 3.0
+
+    # 2. Oversized RADIANT_GATE_RESULT line (complete & partial) -> SolutionRejected(ZIP_INVALID), never SANDBOX_START_FAILED.
+    class _NoopStdin:
+        def write(self, _d): pass
+        def drain(self): pass
+        def write_eof(self): pass
+
+    for split_chunks in (False, True):
+        class _HugeResultSb:
+            def __init__(self, token: str, split: bool):
+                self._token = token
+                self._split = split
+                self.stdin = _NoopStdin()
+                self.returncode = 0
+
+            @property
+            def stdout(self):
+                yield f"{self._token} {GATE_STARTED_MARKER}\n"
+                huge = f"{self._token} RADIANT_GATE_RESULT " + ("x" * (mg.GATE_MAX_RESULT_BYTES + 20_000)) + "\n"
+                if self._split:
+                    for off in range(0, len(huge), 4096):
+                        yield huge[off:off + 4096]
+                else:
+                    yield huge
+
+            @property
+            def stderr(self):
+                return iter(())
+
+            def wait(self, raise_on_termination: bool = False):
+                pass
+
+            def terminate(self):
+                pass
+
+        fake_huge = _make_fake_modal(
+            lambda _a, kw, s=split_chunks: _HugeResultSb(kw["env"]["RADIANT_GATE_TOKEN"], s), captured
+        )
+        with pytest.raises(R.SolutionRejected) as e_huge:
+            inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_huge)
+        assert e_huge.value.code == R.ZIP_INVALID and "oversized" in e_huge.value.detail
+
+    # 3. Modal SandboxTimeoutError from sb.wait() -> SolutionRejected(ZIP_INVALID) AND hung sb.terminate() is bounded!
+    SandboxTimeoutError = type("SandboxTimeoutError", (Exception,), {})
+    term_release = threading.Event()
+
+    class _ProviderTimeoutAndHungTermSb:
+        def __init__(self, token: str):
+            self._token = token
+            self.stdin = _NoopStdin()
+            self.returncode = None
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            raise SandboxTimeoutError("provider execution timeout")
+
+        def terminate(self):
+            term_release.wait(timeout=5.0)
+
+    t1 = time.monotonic()
+    fake_pt = _make_fake_modal(lambda _a, kw: _ProviderTimeoutAndHungTermSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    try:
+        with pytest.raises(R.SolutionRejected) as e_pt:
+            inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_pt)
+        assert e_pt.value.code == R.ZIP_INVALID and "exceeded" in e_pt.value.detail
+        assert (time.monotonic() - t1) < 2.0
+    finally:
+        term_release.set()
+
+    # 4. Sandbox creation hanging past start_timeout_s raises InfraUnavailable and terminates late sandbox.
+    late_release = threading.Event()
+    late_terminated = threading.Event()
+
+    class _LateSb:
+        def terminate(self):
+            late_terminated.set()
+
+    def _slow_create(_a, _k):
+        late_release.wait(timeout=5.0)
+        return _LateSb()
+
+    fake_slow = _make_fake_modal(_slow_create, captured)
+    t2 = time.monotonic()
+    try:
+        with pytest.raises(R.InfraUnavailable) as e_slow:
+            inspect_zip_in_modal(
+                raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha,
+                start_timeout_s=0.15, modal_mod=fake_slow,
+            )
+        assert e_slow.value.code == R.SANDBOX_START_FAILED
+        assert (time.monotonic() - t2) < 2.0
+    finally:
+        late_release.set()
+    assert late_terminated.wait(timeout=2.0)

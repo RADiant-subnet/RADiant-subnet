@@ -584,3 +584,36 @@ def test_build_image_and_child_support_opaque_code_zip_bytes_without_code_dir(tm
     assert captured["code_zip"] == code_zip_path
     assert captured["expected_code_sha256"] == csha
     assert captured["max_zip_mb"] == 10 and captured["max_unzipped_mb"] == 50
+
+    # Verify partial temp code zip is still cleaned up if writing fails mid-write.
+    import tempfile
+
+    created_paths: list[str] = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    class _FailingWriteFile:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def write(self, _data):
+            raise OSError("disk full")
+
+    def _failing_ntf(*a, **k):
+        f = real_ntf(*a, **k)
+        if k.get("prefix") == "radiant-code-":
+            created_paths.append(f.name)
+            return _FailingWriteFile(f)
+        return f
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _failing_ntf)
+    with pytest.raises(OSError, match="disk full"):
+        build_image(None, None, timeout_s=10, code_zip_bytes=b"abc")
+    assert len(created_paths) == 1 and not os.path.exists(created_paths[0])

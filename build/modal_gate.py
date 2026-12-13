@@ -32,6 +32,7 @@ from radiant_sdk.redact import redact_text
 
 GATE_STARTED_MARKER = "RADIANT_GATE_STARTED"
 GATE_ZIP_PREFIX = "RADIANT_GATE_ZIP "
+GATE_LOCK_PREFIX = "RADIANT_GATE_LOCK "
 GATE_RESULT_PREFIX = "RADIANT_GATE_RESULT "
 
 GATE_SANDBOX_CPU = (1.0, 1.0)
@@ -39,10 +40,10 @@ GATE_SANDBOX_MEMORY_MIB = 2048
 GATE_SANDBOX_TIMEOUT_S = 120
 GATE_SANDBOX_START_TIMEOUT_S = 90.0
 GATE_POST_EOF_WAIT_S = 30.0
+GATE_TERMINATE_TIMEOUT_S = 10.0
+GATE_STDIN_ERR_DRAIN_S = 2.0
 GATE_STDIN_CHUNK_BYTES = 256 * 1024
 GATE_MAX_RESULT_BYTES = 512_000
-GATE_MAX_LOCK_BYTES = 256_000
-GATE_MAX_NON_PROTO_LINE_CHARS = 4096
 GATE_MAX_STDERR_BYTES = 32_000
 
 STATIC_GATE_REASON_CODES = frozenset({
@@ -97,6 +98,13 @@ class GateInspectResult:
     stripped_bytes: bytes | None = None
 
 
+class _StdinWriteError:
+    """Sentinel placed on the receive queue when streaming zip bytes to stdin fails before EOF."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+
 _GATE_SANDBOX_PY = """\
 import base64
 import hashlib
@@ -115,11 +123,11 @@ from radiant_sdk.packaging import deterministic_zip
 def emit_result(payload):
     print(prefix + "RADIANT_GATE_RESULT " + json.dumps(payload, separators=(",", ":"), sort_keys=True), flush=True)
 
-def emit_zip(data):
+def emit_stream(tag, data):
     step = 48 * 1024
     for off in range(0, len(data), step):
         chunk = base64.b64encode(data[off:off + step]).decode("ascii")
-        print(prefix + "RADIANT_GATE_ZIP " + chunk, flush=True)
+        print(prefix + tag + chunk, flush=True)
     return hashlib.sha256(data).hexdigest()
 
 stage = "g1"
@@ -180,7 +188,7 @@ try:
         if code_sha256(verify_files) != expected_code_sha256:
             raise RuntimeError("stripped zip does not match code_sha256")
         del verify_files
-        stripped_sha256 = emit_zip(stripped)
+        stripped_sha256 = emit_stream("RADIANT_GATE_ZIP ", stripped)
         has_stripped = True
         del stripped
 
@@ -189,30 +197,31 @@ try:
         if "radiant_solution.json" not in files:
             raise R.SolutionRejected(R.MISSING_FILE, "radiant_solution.json")
         descriptor = check_descriptor(files["radiant_solution.json"].decode("utf-8"), manifest)
-        lock_bytes = files.get("requirements.lock", b"")
-        try:
-            lock_text = lock_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            raise R.SolutionRejected(R.OPAQUE_BINARY, "requirements.lock is not UTF-8 text") from None
         emit_result({
             "ok": True,
             "stage": "static_ok",
             "files": {p: len(c) for p, c in sorted(files.items())},
             "descriptor": descriptor,
             "env": {},
-            "lock_text": lock_text,
+            "has_lock": False,
+            "lock_sha256": "",
             "has_stripped": False,
             "stripped_sha256": "",
         })
     else:
         report = run_static_checks_on_files(files, manifest, sha256=expected_sha256)
+        lock_bytes = files["requirements.lock"]
+        lock_text = lock_bytes.decode("utf-8")
+        has_lock = any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines())
+        lock_sha256 = emit_stream("RADIANT_GATE_LOCK ", lock_bytes) if has_lock else ""
         emit_result({
             "ok": True,
             "stage": "static_ok",
             "files": report.files,
             "descriptor": report.descriptor,
             "env": report.env,
-            "lock_text": files["requirements.lock"].decode("utf-8"),
+            "has_lock": has_lock,
+            "lock_sha256": lock_sha256,
             "has_stripped": True,
             "stripped_sha256": stripped_sha256,
         })
@@ -277,7 +286,9 @@ def _validate_host_result(
     manifest: dict[str, Any],
     resumed: bool,
     stripped_bytes: bytes | None,
+    lock_bytes: bytes | None,
     cap_bytes: int,
+    max_unzipped_bytes: int,
 ) -> GateInspectResult:
     if not isinstance(parsed, dict) or not isinstance(parsed.get("ok"), bool):
         raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "gate sandbox emitted malformed result object")
@@ -310,7 +321,13 @@ def _validate_host_result(
             stripped_bytes=stripped_bytes if stage == "g2_g4" else None,
         )
 
-    # Host-side defense-in-depth validation of the small metadata fields returned by the sandbox
+    if not resumed and (not has_stripped or stripped_bytes is None):
+        raise R.InfraUnavailable(
+            R.SANDBOX_START_FAILED,
+            "gate sandbox returned fresh static_ok without a stripped archive",
+        )
+
+    # Host-side defense-in-depth validation of the metadata returned by the sandbox
     # (zero zip decompression or untrusted code parsing on the validator host).
     raw_descriptor = parsed.get("descriptor")
     if not isinstance(raw_descriptor, dict):
@@ -325,11 +342,31 @@ def _validate_host_result(
         raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "gate sandbox returned invalid file table")
     files = {str(k): int(v) for k, v in sorted(raw_files.items())}
 
-    raw_lock = parsed.get("lock_text")
-    if not isinstance(raw_lock, str) or len(raw_lock.encode("utf-8")) > GATE_MAX_LOCK_BYTES:
-        raise R.SolutionRejected(R.LOCK_INVALID, "requirements.lock invalid or oversized")
+    lock_text = ""
     if not resumed:
-        check_lock(raw_lock)
+        has_lock = bool(parsed.get("has_lock"))
+        expected_lock_sha = str(parsed.get("lock_sha256") or "")
+        if has_lock:
+            if lock_bytes is None:
+                raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "gate sandbox omitted requirements.lock stream")
+            if len(lock_bytes) > max_unzipped_bytes:
+                raise R.SolutionRejected(R.UNZIPPED_TOO_LARGE, "requirements.lock exceeds archive unzipped cap")
+            if not expected_lock_sha or hashlib.sha256(lock_bytes).hexdigest() != expected_lock_sha:
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    "requirements.lock checksum mismatch across sandbox stream",
+                )
+            try:
+                lock_text = lock_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raise R.SolutionRejected(R.OPAQUE_BINARY, "requirements.lock is not UTF-8 text") from None
+            check_lock(lock_text)
+        elif isinstance(parsed.get("lock_text"), str) and parsed["lock_text"]:
+            # Backward-compatibility with legacy unit test payloads that inline a small lock_text.
+            lock_text = parsed["lock_text"]
+            if len(lock_text.encode("utf-8")) > max_unzipped_bytes:
+                raise R.SolutionRejected(R.UNZIPPED_TOO_LARGE, "requirements.lock exceeds archive unzipped cap")
+            check_lock(lock_text)
 
     env: dict[str, str] = {}
     if not resumed:
@@ -352,12 +389,13 @@ def _validate_host_result(
         files=files,
         descriptor=descriptor,
         env=env,
-        lock_text=raw_lock,
+        lock_text=lock_text,
         stripped_bytes=stripped_bytes,
     )
 
 
-def _bounded_wait(sb, timeout_s: float = GATE_POST_EOF_WAIT_S) -> tuple[bool, BaseException | None]:
+def _bounded_wait(sb, timeout_s: float | None = None) -> tuple[bool, BaseException | None]:
+    limit = GATE_POST_EOF_WAIT_S if timeout_s is None else timeout_s
     err_box: list[BaseException] = []
 
     def _run() -> None:
@@ -368,10 +406,95 @@ def _bounded_wait(sb, timeout_s: float = GATE_POST_EOF_WAIT_S) -> tuple[bool, Ba
 
     th = threading.Thread(target=_run, daemon=True)
     th.start()
-    th.join(max(0.0, timeout_s))
+    th.join(max(0.0, limit))
     if th.is_alive():
         return False, None
     return True, (err_box[0] if err_box else None)
+
+
+def _bounded_terminate(sb, timeout_s: float | None = None) -> None:
+    """Terminate a sandbox in a daemon thread so a hung terminate RPC never blocks cleanup."""
+    limit = GATE_TERMINATE_TIMEOUT_S if timeout_s is None else timeout_s
+
+    def _run() -> None:
+        try:
+            sb.terminate()
+        except Exception:
+            pass
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(max(0.0, limit))
+
+
+def _create_sandbox_bounded(
+    modal_mod: Any,
+    *,
+    app_name: str,
+    environment: str | None,
+    timeout_s: int,
+    start_timeout_s: float,
+    start_deadline: float,
+    token: str,
+):
+    """Run App.lookup + Sandbox.create within the shared startup deadline, terminating late sandboxes."""
+    box: dict[str, Any] = {}
+    box_lock = threading.Lock()
+
+    def _create() -> None:
+        sb_created = None
+        err = None
+        try:
+            app = modal_mod.App.lookup(app_name, create_if_missing=True, environment_name=environment or None)
+            img = gate_sandbox_image(modal_mod)
+            sb_created = modal_mod.Sandbox.create(
+                "python", "-P", "-c", _GATE_SANDBOX_PY,
+                app=app,
+                image=img,
+                cpu=GATE_SANDBOX_CPU,
+                memory=(GATE_SANDBOX_MEMORY_MIB, GATE_SANDBOX_MEMORY_MIB),
+                block_network=True,
+                timeout=int(timeout_s + start_timeout_s),
+                secrets=[],
+                include_oidc_identity_token=False,
+                env={"RADIANT_GATE_TOKEN": token},
+                tags={"purpose": "radiant-static-gate"},
+            )
+        except BaseException as exc:
+            err = exc
+        terminate_now = False
+        with box_lock:
+            if err is not None:
+                box["error"] = err
+            elif box.get("abandoned"):
+                terminate_now = True
+            else:
+                box["sb"] = sb_created
+        if terminate_now and sb_created is not None:
+            _bounded_terminate(sb_created)
+
+    th = threading.Thread(target=_create, daemon=True)
+    th.start()
+    th.join(max(0.0, start_deadline - time.monotonic()))
+    with box_lock:
+        if "sb" not in box and "error" not in box:
+            box["abandoned"] = True
+            abandoned = True
+        else:
+            abandoned = False
+        err = box.get("error")
+        sb = box.get("sb")
+    if abandoned:
+        raise R.InfraUnavailable(
+            R.SANDBOX_START_FAILED,
+            f"static gate sandbox creation exceeded {start_timeout_s:.0f}s",
+        )
+    if err is not None:
+        raise R.InfraUnavailable(
+            R.SANDBOX_START_FAILED,
+            f"could not start static gate sandbox: {type(err).__name__}: {redact_text(str(err))[:500]}",
+        ) from None
+    return sb
 
 
 def _read_stderr_tail(sb, max_bytes: int = GATE_MAX_STDERR_BYTES) -> str:
@@ -403,6 +526,7 @@ def inspect_zip_in_modal(
 
     limits = manifest["limits"]
     cap_bytes = int(limits["max_solution_zip_mb"]) * 1_000_000
+    max_unzipped_bytes = int(limits["max_solution_unzipped_mb"]) * 1_000_000
     if len(zip_bytes) > cap_bytes:
         raise R.SolutionRejected(R.ZIP_TOO_LARGE, f"{len(zip_bytes)} bytes, over {cap_bytes}")
 
@@ -410,32 +534,23 @@ def inspect_zip_in_modal(
     prefix = f"{token} "
     started_marker = prefix + GATE_STARTED_MARKER
     zip_prefix = prefix + GATE_ZIP_PREFIX
+    lock_prefix = prefix + GATE_LOCK_PREFIX
     result_prefix = prefix + GATE_RESULT_PREFIX
     max_b64_bytes = math.ceil(cap_bytes * 4 / 3) + 65_536
+    max_lock_b64_bytes = math.ceil(max_unzipped_bytes * 4 / 3) + 65_536
 
-    try:
-        app = modal_mod.App.lookup(app_name, create_if_missing=True, environment_name=environment or None)
-        img = gate_sandbox_image(modal_mod)
-        sb = modal_mod.Sandbox.create(
-            "python", "-P", "-c", _GATE_SANDBOX_PY,
-            app=app,
-            image=img,
-            cpu=GATE_SANDBOX_CPU,
-            memory=(GATE_SANDBOX_MEMORY_MIB, GATE_SANDBOX_MEMORY_MIB),
-            block_network=True,
-            timeout=int(timeout_s + start_timeout_s),
-            secrets=[],
-            include_oidc_identity_token=False,
-            env={"RADIANT_GATE_TOKEN": token},
-            tags={"purpose": "radiant-static-gate"},
-        )
-    except Exception as exc:
-        raise R.InfraUnavailable(
-            R.SANDBOX_START_FAILED,
-            f"could not start static gate sandbox: {type(exc).__name__}: {redact_text(str(exc))[:500]}",
-        ) from None
+    start_deadline = time.monotonic() + start_timeout_s
+    sb = _create_sandbox_bounded(
+        modal_mod,
+        app_name=app_name,
+        environment=environment,
+        timeout_s=timeout_s,
+        start_timeout_s=start_timeout_s,
+        start_deadline=start_deadline,
+        token=token,
+    )
 
-    q: queue.Queue[str | BaseException | None] = queue.Queue(maxsize=128)
+    q: queue.Queue[str | BaseException | _StdinWriteError | None] = queue.Queue(maxsize=128)
     reader_stop = threading.Event()
 
     def _drain_stdout() -> None:
@@ -465,16 +580,27 @@ def inspect_zip_in_modal(
     reader.start()
 
     writer: threading.Thread | None = None
-    write_errors: list[BaseException] = []
+    stdin_err: BaseException | None = None
+    stdin_err_deadline: float | None = None
     started = False
     started_at = 0.0
     zip_b64_parts: list[str] = []
     zip_b64_bytes = 0
+    lock_b64_parts: list[str] = []
+    lock_b64_bytes = 0
     result_line: str | None = None
     pending_line = ""
     discard_line = False
     max_line_chars = max(GATE_MAX_RESULT_BYTES + len(result_prefix) + 64, 128 * 1024)
     timed_out = False
+
+    def _check_oversized_protocol_line(sample: str) -> None:
+        if sample.startswith(result_prefix):
+            raise R.SolutionRejected(R.ZIP_INVALID, "gate sandbox emitted oversized result")
+        if sample.startswith(zip_prefix):
+            raise R.SolutionRejected(R.ZIP_TOO_LARGE, "stripped archive stream chunk exceeded cap")
+        if sample.startswith(lock_prefix):
+            raise R.SolutionRejected(R.UNZIPPED_TOO_LARGE, "requirements.lock stream chunk exceeded cap")
 
     def _start_stdin_writer() -> threading.Thread:
         header = (
@@ -501,14 +627,17 @@ def inspect_zip_in_modal(
                 sb.stdin.write_eof()
                 sb.stdin.drain()
             except BaseException as exc:
-                write_errors.append(exc)
+                try:
+                    q.put(_StdinWriteError(exc), timeout=1.0)
+                except queue.Full:
+                    pass
 
         th = threading.Thread(target=_feed, daemon=True)
         th.start()
         return th
 
     def _handle_line(line: str) -> None:
-        nonlocal started, started_at, writer, zip_b64_bytes, result_line
+        nonlocal started, started_at, writer, zip_b64_bytes, lock_b64_bytes, result_line
         clean = line.rstrip("\r\n")
         if not started:
             if clean.strip() == started_marker:
@@ -523,6 +652,13 @@ def inspect_zip_in_modal(
             zip_b64_parts.append(payload)
             zip_b64_bytes += len(payload)
             return
+        if clean.startswith(lock_prefix):
+            payload = clean[len(lock_prefix):]
+            if lock_b64_bytes + len(payload) > max_lock_b64_bytes:
+                raise R.SolutionRejected(R.UNZIPPED_TOO_LARGE, "requirements.lock stream exceeded cap")
+            lock_b64_parts.append(payload)
+            lock_b64_bytes += len(payload)
+            return
         if clean.startswith(result_prefix):
             payload = clean[len(result_prefix):]
             if len(payload) > GATE_MAX_RESULT_BYTES:
@@ -530,16 +666,23 @@ def inspect_zip_in_modal(
             result_line = payload
 
     try:
-        start_deadline = time.monotonic() + start_timeout_s
         while True:
             now = time.monotonic()
             deadline = (started_at + timeout_s) if started else start_deadline
+            if stdin_err_deadline is not None:
+                deadline = min(deadline, stdin_err_deadline)
             left = deadline - now
             if left <= 0:
                 if not started:
                     raise R.InfraUnavailable(
                         R.SANDBOX_START_FAILED,
                         f"static gate sandbox did not start within {start_timeout_s:.0f}s",
+                    )
+                if stdin_err is not None and result_line is None:
+                    raise R.InfraUnavailable(
+                        R.SANDBOX_START_FAILED,
+                        f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
+                        f"{redact_text(str(stdin_err))[:300]}",
                     )
                 timed_out = True
                 break
@@ -551,8 +694,20 @@ def inspect_zip_in_modal(
                         R.SANDBOX_START_FAILED,
                         f"static gate sandbox did not start within {start_timeout_s:.0f}s",
                     )
+                if stdin_err is not None and result_line is None:
+                    raise R.InfraUnavailable(
+                        R.SANDBOX_START_FAILED,
+                        f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
+                        f"{redact_text(str(stdin_err))[:300]}",
+                    )
                 timed_out = True
                 break
+            if isinstance(chunk, _StdinWriteError):
+                if stdin_err is None:
+                    stdin_err = chunk.exc
+                    # Allow a short drain window in case the sandbox already rejected and wrote a result before EOF.
+                    stdin_err_deadline = time.monotonic() + GATE_STDIN_ERR_DRAIN_S
+                continue
             if isinstance(chunk, BaseException):
                 raise R.InfraUnavailable(
                     R.SANDBOX_START_FAILED,
@@ -576,11 +731,13 @@ def inspect_zip_in_modal(
                     if rem > 0:
                         pending_line += chunk[pos:pos + rem]
                     if len(chunk) - pos > rem:
+                        _check_oversized_protocol_line(pending_line)
                         pending_line = ""
                         discard_line = True
                     break
                 segment = chunk[pos:nl]
                 if len(pending_line) + len(segment) > max_line_chars:
+                    _check_oversized_protocol_line(pending_line + segment[:len(result_prefix) + 16])
                     pending_line = ""
                 else:
                     _handle_line(pending_line + segment)
@@ -609,6 +766,11 @@ def inspect_zip_in_modal(
                 f"static gate sandbox did not exit within {GATE_POST_EOF_WAIT_S:.0f}s after stdout EOF",
             )
         if wait_err is not None:
+            if type(wait_err).__name__ == "SandboxTimeoutError" and result_line is None and stdin_err is None:
+                raise R.SolutionRejected(
+                    R.ZIP_INVALID,
+                    f"archive static inspection exceeded {timeout_s}s in sandbox",
+                )
             raise R.InfraUnavailable(
                 R.SANDBOX_START_FAILED,
                 f"static gate sandbox wait failed: {type(wait_err).__name__}: {redact_text(str(wait_err))[:300]}",
@@ -629,12 +791,30 @@ def inspect_zip_in_modal(
                         R.SANDBOX_START_FAILED,
                         f"malformed stripped archive stream from gate sandbox: {exc}",
                     ) from None
+            lock_bytes: bytes | None = None
+            if lock_b64_parts:
+                try:
+                    lock_bytes = base64.b64decode("".join(lock_b64_parts), validate=True)
+                except ValueError as exc:
+                    raise R.InfraUnavailable(
+                        R.SANDBOX_START_FAILED,
+                        f"malformed requirements.lock stream from gate sandbox: {exc}",
+                    ) from None
             return _validate_host_result(
                 parsed,
                 manifest=manifest,
                 resumed=resumed,
                 stripped_bytes=stripped_bytes,
+                lock_bytes=lock_bytes,
                 cap_bytes=cap_bytes,
+                max_unzipped_bytes=max_unzipped_bytes,
+            )
+
+        if stdin_err is not None:
+            raise R.InfraUnavailable(
+                R.SANDBOX_START_FAILED,
+                f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
+                f"{redact_text(str(stdin_err))[:300]}",
             )
 
         if rc in (137, -9):
@@ -649,17 +829,8 @@ def inspect_zip_in_modal(
                 detail += f": {tail[-500:]}"
             raise R.SolutionRejected(R.ZIP_INVALID, detail)
 
-        if write_errors:
-            exc = write_errors[0]
-            raise R.InfraUnavailable(
-                R.SANDBOX_START_FAILED,
-                f"failed streaming archive to gate sandbox: {type(exc).__name__}: {redact_text(str(exc))[:300]}",
-            )
         raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "static gate sandbox exited without a result")
     finally:
         reader_stop.set()
-        try:
-            sb.terminate()
-        except Exception:
-            pass
+        _bounded_terminate(sb)
         reader.join(timeout=2.0)

@@ -141,9 +141,9 @@ def build_image(
         resolved_code_zip = str(code_zip) if code_zip is not None else None
         if code_zip_bytes is not None:
             with tempfile.NamedTemporaryFile("wb", prefix="radiant-code-", suffix=".zip", delete=False) as zf:
+                temp_code_zip = zf.name
                 os.chmod(zf.name, 0o600)
                 zf.write(code_zip_bytes)
-                temp_code_zip = zf.name
                 resolved_code_zip = zf.name
         spec = {
             "code_dir": str(code_dir) if code_dir is not None else None,
