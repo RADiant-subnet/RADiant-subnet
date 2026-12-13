@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import requests
-from psycopg.types.json import Json
+from psycopg.types.json import Jsonb
 
 from .adapter import InvalidImageError, decode_strip_uint16, opaque_item_id, random_volume_token
 from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
@@ -192,7 +192,7 @@ def _log_fetch(conn, event_type: str, *, filename: str | None = None, draw_id: i
                detail: dict[str, Any] | None = None) -> None:
     conn.execute(
         "INSERT INTO datahive_fetch_log (event_type, filename, draw_id, detail) VALUES (%s, %s, %s, %s)",
-        (event_type, filename, draw_id, Json(detail or {})),
+        (event_type, filename, draw_id, Jsonb(detail or {})),
     )
 
 
@@ -304,14 +304,14 @@ def prepare_and_upload_round_volume(
             seed_block_hash,
             selection.draw_seed,
             client.mode,
-            Json(sorted(listing, key=lambda e: str(e["filename"]))),
+            Jsonb(sorted(listing, key=lambda e: str(e["filename"]))),
             selection.listing_sha256,
             volume_name,
-            Json(list(selection.eligible_labels)),
-            Json(list(selection.skipped_labels)),
+            Jsonb(list(selection.eligible_labels)),
+            Jsonb(list(selection.skipped_labels)),
             selection.policy,
-            Json(selection.policy_params),
-            Json(draw_inputs),
+            Jsonb(selection.policy_params),
+            Jsonb(draw_inputs),
         ),
     ).fetchone()
     draw_id = int(row["id"])
@@ -430,7 +430,7 @@ def prepare_and_upload_round_volume(
                     feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
                 WHERE id = %s
                 """,
-                (Json(list(labels)), bool(invalid_files), bool(invalid_files), Json(invalid_files), draw_id),
+                (Jsonb(list(labels)), bool(invalid_files), bool(invalid_files), Jsonb(invalid_files), draw_id),
             )
             raise RuntimeError(f"all {len(selection.candidates)} downloaded images were invalid for draw {draw_id}")
 
@@ -479,8 +479,8 @@ def prepare_and_upload_round_volume(
                         it["raw_bytes"],
                         it["country"],
                         it["study_date"],
-                        Json(it["findings"]),
-                        Json(it["labels"]),
+                        Jsonb(it["findings"]),
+                        Jsonb(it["labels"]),
                     ),
                 )
                 conn.execute(
@@ -500,7 +500,7 @@ def prepare_and_upload_round_volume(
                     skipped_labels = %s
                 WHERE id = %s AND volume_state = 'pending'
                 """,
-                (Json(eligible_labels), Json(skipped_labels), draw_id),
+                (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
             )
             if getattr(cur, "rowcount", 1) == 0:
                 raise _DrawTornDownError(f"draw {draw_id} was torn down before volume upload committed")
@@ -541,7 +541,7 @@ def prepare_and_upload_round_volume(
                                 feedback_invalid_json = %s
                             WHERE id = %s AND feedback_sent_at IS NULL
                             """,
-                            (Json(recovery_feedback), draw_id),
+                            (Jsonb(recovery_feedback), draw_id),
                         )
             else:
                 conn.execute(
@@ -552,7 +552,7 @@ def prepare_and_upload_round_volume(
                         feedback_invalid_json = CASE WHEN feedback_sent_at IS NULL AND %s THEN %s ELSE feedback_invalid_json END
                     WHERE id = %s AND volume_state = 'pending'
                     """,
-                    (bool(recovery_feedback), bool(recovery_feedback), Json(recovery_feedback), draw_id),
+                    (bool(recovery_feedback), bool(recovery_feedback), Jsonb(recovery_feedback), draw_id),
                 )
         except Exception:
             logger.exception("failed to mark draw %s failed", draw_id)
