@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
-from psycopg.types.json import Json
+from psycopg.types.json import Jsonb
 
 import config
 from db.connection import connect
@@ -142,7 +142,7 @@ def run_usage_audit(
             INSERT INTO datahive_breach_alerts (window_from, window_to, findings_count, findings_json)
             VALUES (%s, %s, %s, %s)
             """,
-            (window_from, window_to, len(findings), Json([f.to_dict() for f in findings])),
+            (window_from, window_to, len(findings), Jsonb([f.to_dict() for f in findings])),
         )
     return findings
 

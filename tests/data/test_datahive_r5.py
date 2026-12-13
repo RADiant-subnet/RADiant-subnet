@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 from PIL import Image, PngImagePlugin
+from psycopg.types.json import Json
 
 from data import adapter, draw, round_volume, standin, usage_audit
 from data.datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
@@ -202,6 +203,10 @@ class _FakeDB:
         self._next_draw_id = 1
 
     def execute(self, sql: str, params=()):
+        # All schema JSON columns are JSONB; passing psycopg's Json (type `json`) fails in
+        # Postgres CASE/WHEN expressions with CannotCoerce ("could not convert type json to jsonb").
+        for p in params:
+            assert not isinstance(p, Json), f"use Jsonb instead of Json for JSONB columns in: {sql}"
         q = " ".join(sql.split())
         if q.startswith("INSERT INTO datahive_fetch_log"):
             raw_detail = params[3] if len(params) > 3 else {}
