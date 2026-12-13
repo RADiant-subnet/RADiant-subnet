@@ -2,6 +2,8 @@
 
 Exploratory Data Analysis pipeline to test how pretrained chest X-ray vector embedding models organize **3,000 South Africa (`country="ZA"`) studies** from the DataHive staging API — both across target pathologies (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`, `co-occurring`, `normal`) and across clinical/demographic metadata factors (**laterality**, **certainty**, **sex/gender**, **anatomical location**, **radiographic descriptors**, and **acquisition month**).
 
+> **Staging Experiment Report:** See [`STAGING_EDA_FINDINGS.md`](./STAGING_EDA_FINDINGS.md) for the live results and analysis from our `2,000`-study South Africa staging run across RAD-DINO, BiomedCLIP, BioViL-T, and TXRV DenseNet-121.
+
 ---
 
 ## Quick Start (Recycling the Owner Validator `.env`)
