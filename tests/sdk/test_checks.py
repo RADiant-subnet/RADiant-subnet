@@ -91,7 +91,20 @@ def test_banned_import_in_src_module(miner_dir, manifest):
     ({"gpu": "L4"}, R.GPU_NOT_ALLOWED),
     ({"sdk_version": "2.0.0"}, R.SDK_VERSION_MISMATCH),
     ({"base_class": "radiant_sdk.models.v2:ChestXRayClassifier"}, R.BASE_CLASS_MISMATCH),
+    ({"cpus": 0}, R.CPUS_OVER_LIMIT),
+    ({"cpus": -1}, R.CPUS_OVER_LIMIT),
     ({"cpus": 64}, R.CPUS_OVER_LIMIT),
+    ({"cpus": True}, R.CPUS_OVER_LIMIT),
+    ({"cpus": 2.5}, R.CPUS_OVER_LIMIT),
+    ({"cpus": "4"}, R.CPUS_OVER_LIMIT),
+    ({"memory_mib": 0}, R.MEMORY_INVALID),
+    ({"memory_mib": -512}, R.MEMORY_INVALID),
+    ({"memory_mib": 64}, R.MEMORY_INVALID),
+    ({"memory_mib": 127}, R.MEMORY_INVALID),
+    ({"memory_mib": 32769}, R.MEMORY_INVALID),
+    ({"memory_mib": True}, R.MEMORY_INVALID),
+    ({"memory_mib": 4096.5}, R.MEMORY_INVALID),
+    ({"memory_mib": "4096"}, R.MEMORY_INVALID),
     ({"batch_size": 0}, R.BATCH_SIZE_INVALID),
     ({"batch_size": 6}, R.BATCH_SIZE_INVALID),
     ({"extra": 1}, R.DESCRIPTOR_INVALID),
@@ -100,7 +113,26 @@ def test_descriptor_rejections(miner_dir, manifest, change, code):
     files = reference_files(miner_dir)
     d = {**json.loads(files["radiant_solution.json"]), **change}
     files["radiant_solution.json"] = json.dumps(d).encode()
-    assert code_of(run_static_checks, zip_of(files), manifest) == code
+    data = zip_of(files)
+    assert code_of(run_static_checks, data, manifest) == code
+    validator_code, _ = static_gates(data, manifest)
+    assert validator_code == code
+
+
+def test_descriptor_missing_memory_mib_rejected_and_bounds_accepted(miner_dir, manifest):
+    files = reference_files(miner_dir)
+    base = json.loads(files["radiant_solution.json"])
+    assert base["memory_mib"] == 4096
+
+    missing = {k: v for k, v in base.items() if k != "memory_mib"}
+    assert code_of(run_static_checks, zip_of({**files, "radiant_solution.json": json.dumps(missing).encode()}), manifest) == R.DESCRIPTOR_INVALID
+
+    for mem in (128, 4096, manifest["hardware"]["max_memory_mib"]):
+        for cpus in (1, manifest["hardware"]["max_cpus"]):
+            ok = {**base, "cpus": cpus, "memory_mib": mem}
+            rep = run_static_checks(zip_of({**files, "radiant_solution.json": json.dumps(ok).encode()}), manifest)
+            assert rep.descriptor["cpus"] == cpus
+            assert rep.descriptor["memory_mib"] == mem
 
 
 @pytest.mark.parametrize("env,code", [

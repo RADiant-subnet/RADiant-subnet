@@ -45,11 +45,12 @@ from campaign.manifest import compute_manifest_hash, normalise_pins
 from round.quality import compute_entry_quality
 from round.rank import rank_round
 from round.score import EntryMetrics, score_round_entries
+from sandbox.pricing import compute_cost_usd
 from scripts import auditor
 from weights.build import _allocate_weights, linear_decay_share
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_FIXTURE_MANIFEST = REPO_ROOT / "campaign" / "fixtures" / "testnet-cxr-01.json"
+DEFAULT_FIXTURE_MANIFEST = REPO_ROOT / "campaign" / "fixtures" / "testnet-cxr-001.json"
 _FORBIDDEN_EVIDENCE_FIELDS = (
     "volume_token",
     "image_sha256",
@@ -124,9 +125,11 @@ def _synthetic_round(
         eligible_labels=list(labels),
     )
 
+    leader_cost = compute_cost_usd("T4", 14.0, cpus=4, memory_mib=4096)
+    challenger_cost = compute_cost_usd("T4", 11.0, cpus=2, memory_mib=4096)
     metrics = [
-        EntryMetrics(leader_sub, "leader", "scored", q_leader.quality, 14.0, 0.008, seed_block - 200),
-        EntryMetrics(challenger_sub, "challenger", "scored", q_challenger.quality, 11.0, 0.006, seed_block - 100),
+        EntryMetrics(leader_sub, "leader", "scored", q_leader.quality, 14.0, leader_cost, seed_block - 200),
+        EntryMetrics(challenger_sub, "challenger", "scored", q_challenger.quality, 11.0, challenger_cost, seed_block - 100),
     ]
     scored = score_round_entries(metrics, manifest["scoring_rule"])
     decision = rank_round(
@@ -148,10 +151,13 @@ def _synthetic_round(
             "reason_code": None,
             "gpu_requested": "T4",
             "gpu_observed": "T4",
+            "cpus_requested": 4,
+            "memory_mib_requested": 4096,
+            "pricing_version": "modal-sandbox-v2",
             "host_load_s": 2.0,
             "host_eval_s": 12.0,
             "sandbox_wall_s": 14.0,
-            "cost_usd": 0.008,
+            "cost_usd": leader_cost,
             "quality_score": scored[leader_sub].quality,
             "speed_score": scored[leader_sub].speed,
             "cost_score": scored[leader_sub].cost,
@@ -173,10 +179,13 @@ def _synthetic_round(
             "reason_code": None,
             "gpu_requested": "T4",
             "gpu_observed": "T4",
+            "cpus_requested": 2,
+            "memory_mib_requested": 4096,
+            "pricing_version": "modal-sandbox-v2",
             "host_load_s": 1.8,
             "host_eval_s": 9.2,
             "sandbox_wall_s": 11.0,
-            "cost_usd": 0.006,
+            "cost_usd": challenger_cost,
             "quality_score": scored[challenger_sub].quality,
             "speed_score": scored[challenger_sub].speed,
             "cost_score": scored[challenger_sub].cost,

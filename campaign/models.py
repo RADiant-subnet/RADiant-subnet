@@ -238,7 +238,7 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 
 # ── scoring ─────────────────────────────────────────────────────────────────
 
-SCORING_KEYS = {"name", "metric", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon"}
+SCORING_KEYS = {"name", "metric", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon", "pricing_version"}
 CURVE_KEYS = {"chance", "knee", "knee_value", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
 
@@ -361,9 +361,18 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         label_weights = {k: _num(lw[k], f"scoring_rule.label_weights.{k}", lo=0.0, hi=100.0, lo_open=True)
                          for k in labels}
 
+    from sandbox.pricing import CURRENT_PRICING_VERSION, PRICING_SCHEDULES
+
+    pricing_version = v.get("pricing_version", CURRENT_PRICING_VERSION)
+    if not isinstance(pricing_version, str) or pricing_version not in PRICING_SCHEDULES:
+        raise ManifestError(
+            f"scoring_rule.pricing_version must be one of {sorted(PRICING_SCHEDULES)}, got {pricing_version!r}"
+        )
+
     out: dict[str, Any] = {
         "name": name,
         "metric": metric,
+        "pricing_version": pricing_version,
         "weights": weights,
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),

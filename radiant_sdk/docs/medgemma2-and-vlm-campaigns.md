@@ -14,7 +14,7 @@
 - **Access & license:** Distributed via gated Hugging Face repositories under Google's **Health AI Developer Foundations (HAI-DEF)** Terms of Use.
 
 ### Published chest X-ray benchmarks (metric caveat)
-- **Metric difference:** Google reports **Macro-F1** on MIMIC-CXR top-5 conditions (atelectasis, cardiomegaly, consolidation, edema, pleural effusion), while RADiant's v1 campaigns ([campaign/fixtures/testnet-cxr-01.json](../../campaign/fixtures/testnet-cxr-01.json)) score a per-label hybrid of **80% AUROC + 20% chance-adjusted F2 (`threshold = 0.5`)** mapped through diminishing-returns knee curves (`0.70 quality + 0.15 speed + 0.15 cost`).
+- **Metric difference:** Google reports **Macro-F1** on MIMIC-CXR top-5 conditions (atelectasis, cardiomegaly, consolidation, edema, pleural effusion), while RADiant's v1 campaigns ([campaign/fixtures/testnet-cxr-001.json](../../campaign/fixtures/testnet-cxr-001.json)) score a per-label hybrid of **80% AUROC + 20% chance-adjusted F2 (`threshold = 0.5`)** mapped through diminishing-returns knee curves (`0.70 quality + 0.15 speed + 0.15 cost`).
 - **MIMIC-CXR top-5 Macro-F1 (published by Google):**
   - MedGemma 2 4B (E4B): **86.3** *(vs. Gemma 4 E4B base: 74.2, MedGemma 1.5 4B: 89.5)*
   - MedGemma 2 26B MoE: **89.8** *(vs. Gemma 4 26B base: 84.9)*
@@ -45,11 +45,11 @@ Miners are already allowed to use any architecture inside their `radiant_sdk.mod
 
 ## 4. Current SDK 1.0.0 / Manifest Blockers for Full E4B + vLLM / SGLang
 
-Under the current `testnet-cxr-01` manifest and SDK `1.0.0` rules, a full MedGemma 2 E4B + vLLM/SGLang submission is blocked at five independent layers:
+Under the current `testnet-cxr-001` manifest and SDK `1.0.0` rules, a full MedGemma 2 E4B + vLLM/SGLang submission is blocked at five independent layers:
 
 | Layer | Current Limit / Rule | Why Full E4B + vLLM / SGLang Fails |
 | :--- | :--- | :--- |
-| **Weight cap** | `max_weights_mb: 2048` ([testnet-cxr-01.json](../../campaign/fixtures/testnet-cxr-01.json)) | Full MedGemma 2 E4B is ~15–16 GB BF16 (~4–6 GB quantized), over the 2 GB cap. |
+| **Weight cap** | `max_weights_mb: 2048` ([testnet-cxr-001.json](../../campaign/fixtures/testnet-cxr-001.json)) | Full MedGemma 2 E4B is ~15–16 GB BF16 (~4–6 GB quantized), over the 2 GB cap. |
 | **Image size & PyTorch pin** | `image_cap_gb: 10`; SDK base image pins `torch==2.5.1` ([radiant_sdk/base_image/requirements.in](../base_image/requirements.in)) with `--only-binary=:all:` + `.pth` hook ban ([radiant_sdk/validate.py](../validate.py)) | Gemma 4 / MedGemma 2 support in vLLM & SGLang requires newer PyTorch (`>=2.6`/`2.7+`), newer `transformers`, and heavy CUDA wheels that ABI-conflict with `torch==2.5.1` and push past 10 GB. |
 | **Static import bans** | `BANNED_MODULES` forbids `subprocess`, `multiprocessing`, `asyncio`, `socket`, `http`, `requests`, `httpx`, `grpc`, `ctypes` ([radiant_sdk/checks.py](../checks.py)) | Miner code cannot launch `vllm serve` / `sglang.launch_server` or talk over localhost HTTP; even in-process `vllm.LLM` spawns multiprocessing workers and adds heavy cold-load latency against `model_load_timeout_s: 60`. |
 | **Lower-end GPU (`T4`)** | `T4` is 16 GB VRAM, Turing SM75 | No native BF16 and no FlashAttention-2; Gemma models commonly overflow in FP16, and modern vLLM/SGLang kernels target Ada/Hopper (`L4` 24 GB / `L40S` 48 GB). |

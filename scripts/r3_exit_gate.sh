@@ -96,7 +96,7 @@ RADIANT_FEE_RECIPIENT=${RECIPIENT}
 RADIANT_FEE_TAO=0.01
 RADIANT_POLL_INTERVAL_S=12
 RADIANT_S3_PRESIGN_ENDPOINT_URL=http://127.0.0.1:${MINIO_PORT}
-RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-01.json
+RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-001.json
 EOF
   )
   if [[ "$STORAGE" == "hippius" ]]; then
@@ -141,9 +141,9 @@ if [[ -z "$RESUME" || "$STORAGE" != "minio" ]]; then
   dc down -v --remove-orphans >/dev/null 2>&1 || true
 fi
 dc up -d --build --wait >/dev/null
-dc run --rm --no-deps init python -m campaign.set_status testnet-cxr-01 open >/dev/null
+dc run --rm --no-deps init python -m campaign.set_status testnet-cxr-001 open >/dev/null
 curl -fsS "$API/v1/info" | grep -q '"netuid":292' || fail "/v1/info does not report netuid 292"
-SEEDED=$(curl -fsS "$API/v1/campaigns/testnet-cxr-01" | python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_fee"]["recipient"])')
+SEEDED=$(curl -fsS "$API/v1/campaigns/testnet-cxr-001" | python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_fee"]["recipient"])')
 [[ "$SEEDED" == "$RECIPIENT" ]] || fail "campaign fee recipient is $SEEDED, .env says $RECIPIENT"
 pass "API at $API on test/292; campaign fee goes to ${RECIPIENT:0:8}… (from .env)"
 # The API presigns only for registered hotkeys, which the watcher syncs.
@@ -170,12 +170,12 @@ else
     "$API" "$WALLET" "$HOTKEY" > "$W/miner/miner.env"
   sdk() { (cd "$W/miner" && uv run --project "$REPO" --extra sdk radiant-sdk "$@"); }
   sdk prepare . --out build >/dev/null
-  sdk validate build/solution.zip --campaign testnet-cxr-01 > "$W/validate.json" 2> "$W/validate.log" \
+  sdk validate build/solution.zip --campaign testnet-cxr-001 > "$W/validate.json" 2> "$W/validate.log" \
     || { tail -25 "$W/validate.log"; fail "validate did not pass"; }
   pass "validate passed; receipt written"
 
   echo "3. submit: upload, pay (you will be asked to confirm and for the coldkey password), commit"
-  sdk submit build/solution.zip --campaign testnet-cxr-01 \
+  sdk submit build/solution.zip --campaign testnet-cxr-001 \
     | tee "$W/submit.json"
   SHA=$(python3 -c 'import json,re,sys; t=open(sys.argv[1]).read(); print(json.loads(t[t.index("{"):t.rindex("}")+1])["sha256"])' "$W/submit.json")
   pass "committed $SHA"

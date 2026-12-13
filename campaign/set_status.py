@@ -1,6 +1,6 @@
 """Move a campaign along draft -> open <-> closed -> archived.
 
-    python -m campaign.set_status testnet-cxr-01 open
+    python -m campaign.set_status testnet-cxr-001 open
 
 The database trigger refuses any other move, and refuses opening a campaign
 when the open campaigns' emission start weights would sum past 1.

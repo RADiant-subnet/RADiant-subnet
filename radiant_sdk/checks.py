@@ -138,7 +138,8 @@ def check_layout(files: Mapping[str, bytes]) -> None:
 
 # ── descriptor, .env, lockfile ──────────────────────────────────────────────
 
-DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "batch_size"}
+MIN_MEMORY_MIB = 128  # Modal Sandbox minimum memory allocation (MiB)
+DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib", "batch_size"}
 
 
 def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -158,6 +159,13 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
     cpus = d["cpus"]
     if isinstance(cpus, bool) or not isinstance(cpus, int) or not 1 <= cpus <= hw["max_cpus"]:
         raise R.SolutionRejected(R.CPUS_OVER_LIMIT, f"cpus must be an integer from 1 to {hw['max_cpus']}")
+    mem = d["memory_mib"]
+    max_mem = hw["max_memory_mib"]
+    if isinstance(mem, bool) or not isinstance(mem, int) or not MIN_MEMORY_MIB <= mem <= max_mem:
+        raise R.SolutionRejected(
+            R.MEMORY_INVALID,
+            f"memory_mib must be an integer from {MIN_MEMORY_MIB} to {max_mem} MiB (e.g. 4096 for 4 GiB)",
+        )
     bs = d["batch_size"]
     if isinstance(bs, bool) or not isinstance(bs, int) or not 1 <= bs <= harness["max_batch_size"]:
         raise R.SolutionRejected(R.BATCH_SIZE_INVALID, f"batch_size must be an integer from 1 to {harness['max_batch_size']}")

@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
-  "campaign_id": "testnet-cxr-01",
-  "title": "Testnet chest X-ray 01: TB, silicosis, pneumonia, fibrosis",
+  "campaign_id": "testnet-cxr-001",
+  "title": "Testnet chest X-ray 001: TB, silicosis, pneumonia, fibrosis",
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
   "solution": {
     "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
@@ -32,6 +32,7 @@
   "scoring_rule": {
     "name": "weighted_quality_speed_cost_v1",
     "metric": "auroc_fbeta",
+    "pricing_version": "modal-sandbox-v2",
     "auroc": {
       "weight": 0.8,
       "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0}

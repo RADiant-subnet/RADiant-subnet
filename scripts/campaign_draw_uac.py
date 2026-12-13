@@ -1,6 +1,6 @@
 """Pre-launch Campaign Draw UAC (User Acceptance Check) for ``balanced-v2``.
 
-Read-only verification that a campaign manifest (default: ``campaign/fixtures/testnet-cxr-01.json``)
+Read-only verification that a campaign manifest (default: ``campaign/fixtures/testnet-cxr-001.json``)
 and the live DataHive unserved pool (or an offline ``--listing-json`` snapshot) satisfy
 RADiant's ``balanced-v2`` stratified draw requirements before opening a campaign:
 
@@ -15,10 +15,10 @@ Examples:
     export DATAHIVE_API_KEY="..."   # or omit on a TTY to be prompted securely
     uv run python -m scripts.campaign_draw_uac
     uv run python -m scripts.campaign_draw_uac \\
-        --manifest campaign/fixtures/testnet-cxr-01.json \\
+        --manifest campaign/fixtures/testnet-cxr-001.json \\
         --simulate-rounds 3 \\
-        --out /tmp/testnet-cxr-01-draw-uac.md \\
-        --json-out /tmp/testnet-cxr-01-draw-uac.json
+        --out /tmp/testnet-cxr-001-draw-uac.md \\
+        --json-out /tmp/testnet-cxr-001-draw-uac.json
     uv run python -m scripts.campaign_draw_uac --listing-json /tmp/listing.json
 """
 
@@ -52,7 +52,7 @@ from data.draw import (
     select_round_studies,
 )
 
-DEFAULT_MANIFEST = "campaign/fixtures/testnet-cxr-01.json"
+DEFAULT_MANIFEST = "campaign/fixtures/testnet-cxr-001.json"
 DEFAULT_SEED_HASH = "0x" + "a5" * 32
 
 

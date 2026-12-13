@@ -112,8 +112,8 @@ Seed and open a campaign when ready:
 sudo bash -c '
   set -a; source /etc/radiant/admin.env; set +a
   cd /opt/radiant
-  .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
-  .venv/bin/python -m campaign.set_status testnet-cxr-01 open
+  .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
+  .venv/bin/python -m campaign.set_status testnet-cxr-001 open
 '
 ```
 

@@ -26,7 +26,7 @@ from radiant_sdk import reasons as R
 from radiant_sdk.harness import HARNESS_PYTHON, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
 from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
 
-from .pricing import compute_cost_usd, normalize_observed_gpu
+from .pricing import CURRENT_PRICING_VERSION, compute_cost_usd, normalize_observed_gpu
 
 logger = logging.getLogger("radiant.sandbox")
 POST_EOF_WAIT_S = 30.0
@@ -182,6 +182,9 @@ class SandboxEvalOutcome:
     cost_usd: float
     predictions: dict[str, dict[str, float] | None]  # volume_token -> {label: prob} | None
     failed_items: int
+    cpus_requested: int = 0
+    memory_mib_requested: int = 0
+    pricing_version: str = CURRENT_PRICING_VERSION
 
 
 def run_round_entry(
@@ -194,6 +197,7 @@ def run_round_entry(
     manifest: dict[str, Any],
     total_megapixels: float,
     order_seed: str,
+    memory_mib: int | None = None,
     expected_item_count: int | None = None,
     gpu_wait_s: float = 900.0,
     restart_after_s: float = 120.0,
@@ -204,6 +208,9 @@ def run_round_entry(
 
     limits = manifest["limits"]
     harness_cfg = manifest["harness"]
+    max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
+    resolved_mem_mib = int(memory_mib) if memory_mib is not None else max_mem_mib
+    pricing_version = str((manifest.get("scoring_rule") or {}).get("pricing_version") or CURRENT_PRICING_VERSION)
     load_limit = float(limits["model_load_timeout_s"])
     eval_timeout_s = eval_timeout_for(limits, total_megapixels)
 
@@ -242,6 +249,8 @@ def run_round_entry(
             cost_usd=0.0,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     kwargs = dict(
@@ -249,7 +258,7 @@ def run_round_entry(
         image=image,
         gpu=gpu,
         cpu=(float(cpus), float(cpus)),
-        memory=(min(4096, manifest["hardware"]["max_memory_mib"]), manifest["hardware"]["max_memory_mib"]),
+        memory=(resolved_mem_mib, resolved_mem_mib),
         volumes={"/inputs": vol.read_only()},
         block_network=True,
         timeout=int(load_limit + eval_timeout_s + 120),
@@ -282,6 +291,8 @@ def run_round_entry(
             cost_usd=0.0,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     lines: list[str] = []
@@ -409,11 +420,22 @@ def run_round_entry(
             cost_usd=0.0,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     wall_s = max(0.001, (finished_at or time.monotonic()) - started)
-    host_load_s = round((loaded_at - started), 4) if loaded_at is not None else round(wall_s, 4)
+    rounded_wall_s = round(wall_s, 4)
+    host_load_s = round((loaded_at - started), 4) if loaded_at is not None else rounded_wall_s
     host_eval_s = round(max(0.001, (finished_at or time.monotonic()) - loaded_at), 4) if loaded_at is not None else 0.0
+    # Price from host-requested GPU/CPU/RAM and persisted rounded_wall_s so auditors reproduce cost_usd bit-for-bit.
+    cost_usd = compute_cost_usd(
+        gpu,
+        rounded_wall_s,
+        cpus=cpus,
+        memory_mib=resolved_mem_mib,
+        pricing_version=pricing_version,
+    )
 
     if timeout_reason is not None or result_overflow:
         return SandboxEvalOutcome(
@@ -423,10 +445,12 @@ def run_round_entry(
             gpu_observed=gpu,
             host_load_s=host_load_s,
             host_eval_s=host_eval_s,
-            sandbox_wall_s=round(wall_s, 4),
-            cost_usd=compute_cost_usd(gpu, wall_s, cpus=cpus),
+            sandbox_wall_s=rounded_wall_s,
+            cost_usd=cost_usd,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     try:
@@ -439,15 +463,15 @@ def run_round_entry(
             gpu_observed=gpu,
             host_load_s=host_load_s,
             host_eval_s=host_eval_s,
-            sandbox_wall_s=round(wall_s, 4),
-            cost_usd=compute_cost_usd(gpu, wall_s, cpus=cpus),
+            sandbox_wall_s=rounded_wall_s,
+            cost_usd=cost_usd,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     observed_gpu = normalize_observed_gpu(result.get("observed_gpu"), gpu)
-    # Price from the host-chosen GPU tier; keep sandbox-reported observed_gpu for reporting only.
-    cost_usd = compute_cost_usd(gpu, wall_s, cpus=cpus)
 
     if result.get("status") != "completed":
         return SandboxEvalOutcome(
@@ -457,10 +481,12 @@ def run_round_entry(
             gpu_observed=observed_gpu,
             host_load_s=host_load_s,
             host_eval_s=host_eval_s,
-            sandbox_wall_s=round(wall_s, 4),
+            sandbox_wall_s=rounded_wall_s,
             cost_usd=cost_usd,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     if exit_code != 0:
@@ -476,10 +502,12 @@ def run_round_entry(
             gpu_observed=observed_gpu,
             host_load_s=host_load_s,
             host_eval_s=host_eval_s,
-            sandbox_wall_s=round(wall_s, 4),
+            sandbox_wall_s=rounded_wall_s,
             cost_usd=cost_usd,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     if loaded_at is None or host_load_s > load_limit:
@@ -490,10 +518,12 @@ def run_round_entry(
             gpu_observed=observed_gpu,
             host_load_s=host_load_s,
             host_eval_s=host_eval_s,
-            sandbox_wall_s=round(wall_s, 4),
+            sandbox_wall_s=rounded_wall_s,
             cost_usd=cost_usd,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     raw_preds = result.get("predictions")
@@ -519,15 +549,17 @@ def run_round_entry(
             gpu_observed=observed_gpu,
             host_load_s=host_load_s,
             host_eval_s=host_eval_s,
-            sandbox_wall_s=round(wall_s, 4),
+            sandbox_wall_s=rounded_wall_s,
             cost_usd=cost_usd,
             predictions={},
             failed_items=0,
+            cpus_requested=cpus,
+            memory_mib_requested=resolved_mem_mib,
         )
 
     # Validate external host eval time is finite and positive (used for relative speed S_i).
     if not math.isfinite(host_eval_s) or host_eval_s <= 0:
-        host_eval_s = max(0.001, wall_s)
+        host_eval_s = max(0.001, rounded_wall_s)
 
     raw_failed = result.get("failed_items")
     failed_items = raw_failed if isinstance(raw_failed, int) and not isinstance(raw_failed, bool) else 0
@@ -540,8 +572,11 @@ def run_round_entry(
         gpu_observed=observed_gpu,
         host_load_s=host_load_s,
         host_eval_s=host_eval_s,
-        sandbox_wall_s=round(wall_s, 4),
+        sandbox_wall_s=rounded_wall_s,
         cost_usd=cost_usd,
         predictions=clean_preds,
         failed_items=failed_items,
+        cpus_requested=cpus,
+        memory_mib_requested=resolved_mem_mib,
+        pricing_version=pricing_version,
     )

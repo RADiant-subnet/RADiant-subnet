@@ -106,8 +106,10 @@ Miners never see validator evaluation images (which come fresh from DataHive on 
 
 ## 5. Gate & Sandbox Quick-Reference
 
-| Constraint | v1 Rule (see `testnet-cxr-01.json` & `radiant_sdk/checks.py`) |
+| Constraint | v1 Rule (see `testnet-cxr-001.json` & `radiant_sdk/checks.py`) |
 | :--- | :--- |
+| **Hardware descriptor (`radiant_solution.json`)** | Must contain exactly `base_class`, `sdk_version`, `gpu`, `cpus`, `memory_mib`, and `batch_size`. `gpu` must be in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`), `cpus` integer `1..max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer `128..max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both Modal request and hard cap), and `batch_size` integer `1..max_batch_size` (`BATCH_SIZE_INVALID`). |
+| **Sandbox cost formula (`0.15 C`)** | Priced on total external `sandbox_wall_s` at locked Modal Sandbox rates (including Modal's **3× Sandbox multiplier** on CPU and RAM): `wall_s * (gpu_rate + cpus * $0.00003942/core-s + (memory_mib / 1024) * $0.00000667/GiB-s)` (`T4 = $0.000150/s`, `L40S = $0.000553/s`). Right-size `cpus` and `memory_mib` to avoid wasting cost score. |
 | **Weight format (g5)** | `.safetensors` only (plus `.json`, `.txt`, `.md`, `.yaml`, `.yml`, `LICENSE`, `README`, `.gitattributes`). No `.pt`, `.pth`, `.bin`, `.ckpt`, `.pkl`, or `.npy` in the HF weights repo. |
 | **Weight cap (g5)** | `max_weights_mb: 2048` (measured on disk after download). |
 | **Dependencies (`requirements.lock`)** | Default Python 3.12 environment ships `torch==2.5.1`, `torchvision==0.20.1`, `numpy==2.2.6`, `pillow==11.3.0`, `safetensors==0.8.0`. Miners may pin extra packages or override `torch`/`numpy` with newer or custom binary wheels (`--only-binary=:all:` + `--require-hashes`); `.pth` / `sitecustomize.py` hooks and `radiant_sdk` shadowing are refused. The trusted parent harness runs from its own hermetic venv (`/opt/radiant-venv`), completely isolated from miner dependencies. |

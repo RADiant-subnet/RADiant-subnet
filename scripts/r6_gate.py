@@ -91,8 +91,8 @@ def _insert_queued_submission(conn, campaign_id: str, hotkey: str, tag: str, com
         """
         INSERT INTO submissions
           (campaign_id, hotkey, coldkey, sha256, code_sha256, object_key, size_bytes,
-           commit_block, fee_exempt, state, gpu, image_id, qualification)
-        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', 'T4', %s, '{"cpus":4,"batch_size":5}'::jsonb)
+           commit_block, fee_exempt, state, gpu, cpus, memory_mib, image_id, qualification)
+        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', 'T4', 4, 4096, %s, '{"cpus":4,"memory_mib":4096,"batch_size":5}'::jsonb)
         RETURNING id
         """,
         (campaign_id, hotkey, sha, csha, f"r6/{tag}.code.zip", commit_block, image_id),
@@ -180,7 +180,7 @@ def main() -> int:
     dedicated_dbname = f"radiant_r6gate_{run_hex}"
     use_current_db = os.environ.get("R6_USE_CURRENT_DB", "").strip() == "1"
     raw_manifest = load_manifest_file(
-        Path("campaign/fixtures/testnet-cxr-01.json"),
+        Path("campaign/fixtures/testnet-cxr-001.json"),
         submission_fee={"amount_tao": "0.01", "recipient": os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a")},
     )
     print(f"[r6_gate] 1/6 loading 10 real 16-bit chest X-rays from Demo API ({demo_base})...", flush=True)

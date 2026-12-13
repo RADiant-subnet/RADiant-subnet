@@ -244,7 +244,14 @@ def g2_to_g4(conn, run: Run):
         )
     report = run_static_checks(run.data, run.campaign["manifest"])
     with conn.transaction():
-        update(conn, run.sub["id"], expected_lease=run.lease_until, gpu=report.descriptor["gpu"])
+        update(
+            conn,
+            run.sub["id"],
+            expected_lease=run.lease_until,
+            gpu=report.descriptor["gpu"],
+            cpus=int(report.descriptor["cpus"]),
+            memory_mib=int(report.descriptor["memory_mib"]),
+        )
         event(conn, run, "static_ok", files=len(report.files))
     return report
 
@@ -392,6 +399,8 @@ def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> N
     host_meta: dict[str, int] = {}
     if "cpus" in descriptor:
         host_meta["cpus"] = int(descriptor["cpus"])
+    if "memory_mib" in descriptor:
+        host_meta["memory_mib"] = int(descriptor["memory_mib"])
     if "batch_size" in descriptor:
         host_meta["batch_size"] = int(descriptor["batch_size"])
     existing = run.sub.get("qualification")
@@ -412,7 +421,15 @@ def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> N
     qual_record = {**result, **host_meta}
     with conn.transaction():
         update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=qual_record)
-        event(conn, run, "qualified", load_s=qual_record.get("load_total_s"), gpu=descriptor["gpu"])
+        event(
+            conn,
+            run,
+            "qualified",
+            load_s=qual_record.get("load_total_s"),
+            gpu=descriptor["gpu"],
+            cpus=descriptor.get("cpus"),
+            memory_mib=descriptor.get("memory_mib"),
+        )
     run.sub["qualification"] = qual_record
 
 
