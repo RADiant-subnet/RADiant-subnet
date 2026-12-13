@@ -15,6 +15,7 @@ import logging
 import os
 import random
 import secrets
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -223,31 +224,53 @@ def fetch_and_stage_cohort(
     invalid_files: list[dict[str, str]] = []
     served_filenames: list[str] = []
     downloaded_records: dict[str, StudyMetadata] = {}
+    daily_limit_hit = threading.Event()
+
+    def _is_daily_limit_error(err_msg: str) -> bool:
+        low = err_msg.lower()
+        return "429" in low and ("daily" in low or "limit reached" in low)
 
     def _download_one(
         entry: dict[str, Any],
-    ) -> tuple[dict[str, Any], bytes | None, str | None, str | None, bool]:
+    ) -> tuple[dict[str, Any], bytes | None, str | None, str | None, bool, bool]:
+        if daily_limit_hit.is_set():
+            return entry, None, None, None, False, True
         fn = str(entry["filename"])
         exp_sha = entry.get("sha256") or None
         c = client.clone()
         try:
             dl = c.download_image(fn, expected_sha256=exp_sha)
-            return entry, dl.data, dl.sha256, None, True
+            return entry, dl.data, dl.sha256, None, True, False
         except (ChecksumMismatchError, DataHiveError, requests.RequestException, KeyError, ValueError) as exc:
+            err_text = str(exc)
             served = bool(getattr(c, "last_url_served", False))
-            return entry, None, None, str(exc), served
+            if not served and _is_daily_limit_error(err_text):
+                daily_limit_hit.set()
+            return entry, None, None, err_text, served, False
 
     if to_download:
         workers = min(max(1, concurrency), len(to_download))
         logger.info("Downloading and stripping %d PNGs with %d workers...", len(to_download), workers)
+        skipped_after_limit = 0
+        logged_daily_limit = False
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for done_idx, (entry, raw_bytes, actual_sha, err, was_served) in enumerate(
+            for done_idx, (entry, raw_bytes, actual_sha, err, was_served, skipped_limit) in enumerate(
                 pool.map(_download_one, to_download), start=1
             ):
+                if skipped_limit:
+                    skipped_after_limit += 1
+                    continue
                 fn = str(entry["filename"])
                 if err or raw_bytes is None or actual_sha is None:
                     if was_served:
                         invalid_files.append({"filename": fn, "reason": (err or "download failed")[:180]})
+                    elif err and _is_daily_limit_error(err):
+                        if not logged_daily_limit:
+                            logger.warning(
+                                "DataHive daily download limit reached (%s); aborting remaining downloads and keeping all staged studies.",
+                                err,
+                            )
+                            logged_daily_limit = True
                     else:
                         logger.warning("Pre-serve fetch failure for %s: %s", fn, err)
                     continue
@@ -288,6 +311,13 @@ def fetch_and_stage_cohort(
                         len(downloaded_records),
                         len(invalid_files),
                     )
+        if skipped_after_limit:
+            logger.info(
+                "Skipped %d remaining downloads after DataHive daily limit was hit (%d newly staged + %d cached preserved on disk).",
+                skipped_after_limit,
+                len(downloaded_records),
+                len(cached_records),
+            )
 
     ordered_records: list[StudyMetadata] = []
     for entry in selected_entries:
