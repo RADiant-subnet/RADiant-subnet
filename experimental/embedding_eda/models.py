@@ -313,6 +313,21 @@ def _build_biomedclip_extractor(device: str) -> Callable[[Sequence[np.ndarray]],
     return _encode
 
 
+def _is_hf_auth_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if "gated" in cls_name or "unauthorized" in cls_name or any(
+            tok in msg for tok in ("401", "403", "gated", "unauthorized", "access to model", "cannot access gated")
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _build_medsiglip_extractor(device: str, *, hf_token: str | None) -> Callable[[Sequence[np.ndarray]], np.ndarray]:
     import torch
     from transformers import AutoImageProcessor, AutoModel
@@ -324,11 +339,10 @@ def _build_medsiglip_extractor(device: str, *, hf_token: str | None) -> Callable
         processor = AutoImageProcessor.from_pretrained(repo, token=token)
         model = AutoModel.from_pretrained(repo, token=token).to(device).eval()
     except Exception as exc:
-        msg = str(exc)
-        if any(tok in msg.lower() for tok in ("401", "403", "gated", "unauthorized", "access")):
+        if _is_hf_auth_error(exc):
             raise ModelUnavailableError(
-                f"{repo} is gated (HAI-DEF license). Accept the terms on Hugging Face and set HF_TOKEN "
-                f"(or HF_PIN_TOKEN) in your .env file. Underlying error: {msg[:200]}"
+                f"{repo} is gated (HAI-DEF license). Accept terms at https://huggingface.co/{repo} and ensure "
+                f"HF_TOKEN (or HF_PIN_TOKEN) in .env has gated-repo read access."
             ) from None
         raise
 
@@ -358,14 +372,21 @@ def _build_medgemma2_extractor(
     image's projected soft tokens following `Gemma4Model.get_image_features`.
     """
     import torch
-    from transformers import AutoImageProcessor, AutoModelForImageTextToText
+    from transformers import AutoImageProcessor, AutoModelForImageTextToText, AutoProcessor
 
     repo = (model_id or os.environ.get("EDA_MEDGEMMA2_MODEL") or "google/medgemma-2-E4B-it").strip()
     token = hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HF_PIN_TOKEN") or None
     use_bf16 = device.startswith("cuda") and torch.cuda.is_bf16_supported()
     load_dtype = torch.bfloat16 if use_bf16 else torch.float32
     try:
-        processor = AutoImageProcessor.from_pretrained(repo, token=token)
+        # MedGemma 2 ships `processor_config.json` (not `preprocessor_config.json`), so prefer AutoProcessor.image_processor.
+        try:
+            full_proc = AutoProcessor.from_pretrained(repo, token=token)
+            processor = getattr(full_proc, "image_processor", full_proc)
+        except Exception as proc_exc:
+            if _is_hf_auth_error(proc_exc):
+                raise
+            processor = AutoImageProcessor.from_pretrained(repo, token=token)
         full_model = AutoModelForImageTextToText.from_pretrained(
             repo,
             token=token,
@@ -373,11 +394,10 @@ def _build_medgemma2_extractor(
             low_cpu_mem_usage=True,
         )
     except Exception as exc:
-        msg = str(exc)
-        if any(tok in msg.lower() for tok in ("401", "403", "gated", "unauthorized", "access")):
+        if _is_hf_auth_error(exc):
             raise ModelUnavailableError(
-                f"{repo} is gated (HAI-DEF license). Accept the terms on Hugging Face and set HF_TOKEN "
-                f"(or HF_PIN_TOKEN) in your .env file. Underlying error: {msg[:200]}"
+                f"{repo} is gated (HAI-DEF license). Accept terms at https://huggingface.co/{repo} and ensure "
+                f"HF_TOKEN (or HF_PIN_TOKEN) in .env has gated-repo read access."
             ) from None
         raise
 
