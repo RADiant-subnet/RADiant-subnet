@@ -180,7 +180,7 @@ def test_reused_payment_untrusted_historical_recipient_fails_before_upload_with_
     zp = tmp_path / "solution.zip"
     zp.write_bytes(b"zip-bytes")
     sha = "sha256:" + hashlib.sha256(b"zip-bytes").hexdigest()
-    old_recipient = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    old_recipient = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
     new_recipient = "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
 
     monkeypatch.delenv("RADIANT_TRUSTED_FEE_RECIPIENTS", raising=False)

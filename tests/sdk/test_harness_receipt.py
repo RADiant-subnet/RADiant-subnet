@@ -445,9 +445,12 @@ def test_fee_recipient_trust_is_per_network_plus_miner_allowlist():
     from radiant_sdk.submit import trusted_recipients
 
     owner = "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
+    legacy_owner = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     assert owner in trusted_recipients("test", env={})
-    assert "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a" not in trusted_recipients("test", env={})
+    assert legacy_owner in trusted_recipients("test", env={})
+    assert "5UntrustedTestnetRecipient" not in trusted_recipients("test", env={})
     assert owner not in trusted_recipients("finney", env={})
+    assert legacy_owner not in trusted_recipients("finney", env={})
     assert "5Other" in trusted_recipients("finney", env={"RADIANT_TRUSTED_FEE_RECIPIENTS": "5Other, 5More"})
 
 
