@@ -343,6 +343,135 @@ def test_read_zip_maps_encrypted_corrupt_and_unsupported_entries_to_zip_invalid(
         read_zip(bytes(raw3), max_zip_mb=10, max_unzipped_mb=50)
     assert e.value.code == R.ZIP_INVALID
 
+    # 4. LZMA / BZIP2 compression methods are rejected (prevents LZMA dictionary RAM bombs)
+    for comp in (zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2):
+        buf4 = io.BytesIO()
+        with zipfile.ZipFile(buf4, "w", compression=comp) as zf:
+            zf.writestr("model.py", b"x = 1\n")
+        with pytest.raises(R.SolutionRejected) as e:
+            read_zip(buf4.getvalue(), max_zip_mb=10, max_unzipped_mb=50)
+        assert e.value.code == R.ZIP_INVALID and "compression method" in e.value.detail
+
+
+def test_solution_image_code_zip_mode_and_remote_unpack_script(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    from radiant_sdk.packaging import deterministic_zip
+    from radiant_sdk.validate import _CODE_UNPACK_PY, solution_image
+
+    files = {
+        "model.py": b"class M:\n    pass\n",
+        "radiant_solution.json": b"{}\n",
+        "requirements.lock": b"",
+        "src/helper.py": b"VAL = 42\n",
+    }
+    raw_zip = deterministic_zip(files)
+    csha = code_sha256(files)
+    code_zip = tmp_path / "code.zip"
+    code_zip.write_bytes(raw_zip)
+    spec_dir = tmp_path / "spec"
+
+    class _FakeImage:
+        def __init__(self):
+            self.local_files = []
+            self.local_dirs = []
+            self.commands = []
+
+        def pip_install_from_requirements(self, *_a, **_k):
+            return self
+
+        def add_local_file(self, src, dst, **_k):
+            self.local_files.append((src, dst))
+            return self
+
+        def add_local_dir(self, src, dst, **_k):
+            self.local_dirs.append((src, dst))
+            return self
+
+        def run_commands(self, cmd, **k):
+            self.commands.append((cmd, k))
+            return self
+
+        def env(self, _e):
+            return self
+
+    class _FakeModal:
+        class Image:
+            @staticmethod
+            def debian_slim(**_k):
+                return _FakeImage()
+
+        class Secret:
+            @staticmethod
+            def from_dict(d):
+                return ("secret", dict(d))
+
+    img = solution_image(
+        _FakeModal,
+        None,
+        None,
+        "numpy==2.2.6 --hash=sha256:" + "a" * 64 + "\n",
+        weights_spec={
+            "repo": "org/model",
+            "revision": "a" * 40,
+            "max_weights_mb": 100,
+            "expected_files": ["model.safetensors"],
+            "lfs_hashes": {},
+        },
+        spec_dir=spec_dir,
+        code_zip=code_zip,
+        expected_code_sha256=csha,
+        max_zip_mb=10,
+        max_unzipped_mb=50,
+    )
+    assert any(dst == "/tmp/radiant_code.zip" for _, dst in img.local_files)
+    assert any(dst == "/tmp/requirements.lock" for _, dst in img.local_files)
+    assert not any(dst == "/solution" for _, dst in img.local_dirs)
+    assert any(csha in cmd and "chmod -R a+rX /solution" in cmd for cmd, _ in img.commands)
+
+    # Execute the actual unpack script against temp paths (valid, .env present, hash mismatch).
+    repo_root = str(Path(__file__).resolve().parents[2])
+    out_dir = tmp_path / "solution_out"
+    zip_in = tmp_path / "in.zip"
+    patched_script = (
+        _CODE_UNPACK_PY
+        .replace('"/opt/radiant"', repr(repo_root))
+        .replace('"/tmp/radiant_code.zip"', repr(str(zip_in)))
+        .replace('"/solution"', repr(str(out_dir)))
+    )
+    zip_in.write_bytes(raw_zip)
+    ok = subprocess.run(
+        [sys.executable, "-P", "-c", patched_script, csha, "10", "50"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert not zip_in.exists()
+    assert (out_dir / "model.py").read_bytes() == files["model.py"]
+    assert (out_dir / "src/helper.py").read_bytes() == files["src/helper.py"]
+
+    # Wrong code_sha256 is refused.
+    zip_in.write_bytes(raw_zip)
+    bad_hash = subprocess.run(
+        [sys.executable, "-P", "-c", patched_script, "sha256:" + "0" * 64, "10", "50"],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_hash.returncode != 0 and "code_sha256 mismatch" in bad_hash.stderr
+
+    # Archive containing .env is refused.
+    zip_in.write_bytes(deterministic_zip({**files, ".env": b"HF_TOKEN=hf_secret\n"}))
+    bad_env = subprocess.run(
+        [sys.executable, "-P", "-c", patched_script, csha, "10", "50"],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_env.returncode != 0 and ".env" in bad_env.stderr
+
 
 def test_check_contract_maps_ast_recursion_and_memory_errors_to_syntax_error(miner_dir, manifest, monkeypatch):
     import ast

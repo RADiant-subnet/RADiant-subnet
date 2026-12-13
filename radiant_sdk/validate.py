@@ -26,6 +26,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import shutil
 import signal
@@ -417,10 +418,44 @@ for rel in expected:
 """
 _HF_WEIGHTS_FETCH_B64 = base64.b64encode(_HF_WEIGHTS_FETCH_PY.encode("utf-8")).decode("ascii")
 
+# Unpacks the already-verified stripped .code.zip inside Modal's remote image
+# builder (using the hermetic harness Python), verifying zero .env entries and
+# exact code_sha256 before populating /solution so miner archives are never
+# extracted on the validator host.
+_CODE_UNPACK_PY = """\
+import pathlib, shutil, sys
+sys.path.insert(0, "/opt/radiant")
+from radiant_sdk.checks import code_sha256, read_zip
+
+expected = sys.argv[1]
+max_zip_mb = int(sys.argv[2])
+max_unzipped_mb = int(sys.argv[3])
+zip_path = pathlib.Path("/tmp/radiant_code.zip")
+try:
+    raw = zip_path.read_bytes()
+finally:
+    zip_path.unlink(missing_ok=True)
+files = read_zip(raw, max_zip_mb=max_zip_mb, max_unzipped_mb=max_unzipped_mb)
+if any(name == ".env" or name.endswith("/.env") for name in files):
+    sys.exit("refusing code archive containing .env")
+actual = code_sha256(files)
+if actual != expected:
+    sys.exit(f"code_sha256 mismatch during image build: expected {expected}, got {actual}")
+root = pathlib.Path("/solution")
+shutil.rmtree(root, ignore_errors=True)
+root.mkdir(parents=True, exist_ok=True)
+for name, content in sorted(files.items()):
+    dest = root / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(content)
+"""
+_CODE_UNPACK_B64 = base64.b64encode(_CODE_UNPACK_PY.encode("utf-8")).decode("ascii")
+_CODE_SHA_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
 
 def solution_image(
     modal,
-    code_dir: Path,
+    code_dir: Path | None,
     weights_dir: Path | None,
     lock_text: str,
     *,
@@ -428,6 +463,10 @@ def solution_image(
     hf_token: str = "",
     hf_infra_marker: str = "",
     spec_dir: Path | None = None,
+    code_zip: Path | None = None,
+    expected_code_sha256: str = "",
+    max_zip_mb: int = 64,
+    max_unzipped_mb: int = 256,
 ):
     """Base, then hash-locked wheels, then weights (local or streamed on Modal), then SDK and code.
 
@@ -439,10 +478,29 @@ def solution_image(
     verifies ``/weights`` directly from Hugging Face (using an ephemeral
     build-time Secret when ``hf_token`` is set), so zero weight bytes touch the
     validator host and ``HF_TOKEN`` is never baked into the built image.
+
+    When ``code_zip`` is given (instead of ``code_dir``), Modal's remote cloud
+    builder unpacks and verifies ``/solution`` directly from the stripped
+    ``.code.zip`` archive so miner code is never extracted on the validator host.
     """
+    if code_zip is None and code_dir is None:
+        raise ValueError("solution_image requires either code_dir or code_zip")
     image = base_image(modal)
     if any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines()):
-        image = image.add_local_file(str(code_dir / "requirements.lock"), "/tmp/requirements.lock", copy=True) \
+        if code_dir is not None:
+            lock_file = code_dir / "requirements.lock"
+        elif spec_dir is not None:
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = spec_dir / "requirements.lock"
+            lock_file.write_text(lock_text)
+        else:
+            fd, tmp_lock = tempfile.mkstemp(prefix="radiant-lock-", suffix=".txt")
+            os.chmod(tmp_lock, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(lock_text)
+            lock_file = Path(tmp_lock)
+            atexit.register(lock_file.unlink, missing_ok=True)
+        image = image.add_local_file(str(lock_file), "/tmp/requirements.lock", copy=True) \
             .run_commands(_PIP_INSTALL_CMD)
     if weights_spec is not None:
         spec_payload = json.dumps(
@@ -486,8 +544,20 @@ def solution_image(
         image.env({"PYTHONPATH": "/opt/radiant", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(str(SDK_DIR), "/opt/radiant/radiant_sdk", copy=True,
                        ignore=["**/__pycache__", "reference_miner", "docs", "**/*.pyc", "**/*.md"])
-        .add_local_dir(str(code_dir), "/solution", copy=True)
     )
+    if code_zip is not None:
+        if not _CODE_SHA_RE.fullmatch(expected_code_sha256 or ""):
+            raise ValueError("solution_image(code_zip=...) requires a valid expected_code_sha256")
+        image = (
+            image.add_local_file(str(code_zip), "/tmp/radiant_code.zip", copy=True)
+            .run_commands(
+                f"{HARNESS_PYTHON} -P -c 'import base64; exec(base64.b64decode(\"{_CODE_UNPACK_B64}\"))' "
+                f"{expected_code_sha256} {int(max_zip_mb)} {int(max_unzipped_mb)} && chmod -R a+rX /solution"
+            )
+        )
+    else:
+        assert code_dir is not None
+        image = image.add_local_dir(str(code_dir), "/solution", copy=True)
     if weights_spec is None:
         image = image.add_local_dir(str(weights_dir), "/weights", copy=True)
     return image

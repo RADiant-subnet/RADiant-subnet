@@ -371,3 +371,191 @@ def test_g8_qualify_persists_host_descriptor_cpus_and_batch_size(tmp_path: Path)
     assert run2.sub["qualification"]["batch_size"] == 5
     backfill_updates = [q for q in conn2.queries if "qualification = %s" in q[0]]
     assert len(backfill_updates) == 1
+
+
+def test_modal_gate_pipeline_preserves_dashboard_events_with_zero_host_unzip(tmp_path: Path, monkeypatch):
+    import hashlib
+    import types
+    import zipfile
+
+    from build.modal_gate import GateInspectResult
+    from worker.pipeline import CodeArchive, real_deps
+
+    # Verify real_deps wires inspect_zip in production.
+    assert real_deps(config.settings()).inspect_zip is not None
+
+    lease = datetime(2026, 12, 13, 22, 0, tzinfo=timezone.utc)
+    raw_zip = b"opaque-miner-zip-bytes"
+    stripped_zip_bytes = b"opaque-stripped-code-zip-bytes"
+    sha = "sha256:" + hashlib.sha256(raw_zip).hexdigest()
+    csha = "sha256:" + "c" * 64
+    orig_key = "radiant/private/campaigns/c1/solutions/hk/u1.zip"
+    stripped_key = "radiant/private/campaigns/c1/solutions/hk/u1.code.zip"
+
+    manifest = {
+        "limits": {
+            "max_solution_zip_mb": 10,
+            "max_solution_unzipped_mb": 50,
+            "max_weights_mb": 2048,
+            "modal_build_timeout_s": 60,
+            "model_load_timeout_s": 60,
+            "eval_timeout_min_s": 60,
+        },
+        "gates": {"weights_formats": ["safetensors"], "obfuscation_rules": "radiant-v1"},
+    }
+    campaign = {"id": "c1", "status": "open", "manifest": manifest}
+
+    class _PipelineConn(_FakeConn):
+        def __init__(self):
+            super().__init__(lease_owned=True, lease_val=lease)
+            self.events: list[str] = []
+
+        def execute(self, sql: str, params=()):
+            q = " ".join(sql.split())
+            if q.startswith("INSERT INTO submission_events"):
+                self.events.append(params[1])
+            if "FROM campaign_disqualifications" in q:
+                return _FakeCur(row=None)
+            if q.startswith("SELECT commit_block"):
+                return _FakeCur(row={"commit_block": 100, "weights_repo": "org/m", "weights_revision": "a" * 40})
+            if q.startswith("SELECT id FROM submissions"):
+                return _FakeCur(row=None)
+            return super().execute(sql, params)
+
+    monkeypatch.setattr("worker.pipeline.store.get_campaign", lambda _c, _cid: campaign)
+    monkeypatch.setattr("worker.pipeline.store.registration", lambda _c, _hk: (True, True))
+
+    # Forbid ANY host-side zip inflation or re-zipping during gating.
+    def _forbid(*_a, **_k):
+        raise AssertionError("validator host must never decompress or repack miner zips")
+
+    monkeypatch.setattr(pipeline_mod, "read_zip", _forbid)
+    monkeypatch.setattr(pipeline_mod, "stripped_zip", _forbid)
+    monkeypatch.setattr(zipfile, "ZipFile", _forbid)
+
+    s = replace(config.settings(), worker_scratch=str(tmp_path / "scratch"))
+    descriptor = {"gpu": "T4", "cpus": 2, "memory_mib": 4096, "batch_size": 1}
+
+    # 1. Happy path: exact dashboard event sequence, CodeArchive passed to build, zero scratch extraction.
+    bucket = {orig_key: raw_zip}
+    build_inputs: list[object] = []
+
+    def _inspect_ok(data, *, manifest, expected_sha256, expected_code_sha256, resumed=False):
+        assert data == raw_zip and resumed is False
+        return GateInspectResult(
+            ok=True,
+            stage="static_ok",
+            files={"model.py": 10, ".env": 20, "radiant_solution.json": 50, "requirements.lock": 0},
+            descriptor=descriptor,
+            env={"HF_REPO_ID": "org/m", "HF_REVISION": "a" * 40, "HF_TOKEN": "hf_tok"},
+            lock_text="",
+            stripped_bytes=stripped_zip_bytes,
+        )
+
+    def _build(code_arg, weights_ref, timeout):
+        build_inputs.append(code_arg)
+        # Ensure zero files were written to scratch/solution.zip or scratch/code on the host.
+        assert not (tmp_path / "scratch" / "sub-1" / "solution.zip").exists()
+        assert not (tmp_path / "scratch" / "sub-1" / "code").exists()
+        return types.SimpleNamespace(image_id="im-remote-1", log="built ok")
+
+    deps = Deps(
+        head_size=lambda k: len(bucket[k]) if k in bucket else None,
+        fetch=lambda k, n: bucket[k],
+        put=lambda k, d: bucket.__setitem__(k, d),
+        delete=lambda k: bucket.pop(k, None),
+        fetch_weights=lambda env, max_mb, _cache, formats: (None, {"repo": "org/m", "revision": "a" * 40, "bytes": 10}),
+        build=_build,
+        qualify=lambda image_id, desc, man, sink: {"status": "passed", "load_total_s": 1.0},
+        pin=lambda image_id, cid, hk, sid: types.SimpleNamespace(repo="pins/r", revision="b" * 40, files={}),
+        inspect_zip=_inspect_ok,
+    )
+    conn = _PipelineConn()
+    sub = {
+        "id": 1, "campaign_id": "c1", "hotkey": "hk", "state": "gating", "lease_until": lease,
+        "sha256": sha, "code_sha256": csha, "object_key": orig_key, "infra_failures": 0,
+    }
+    assert process(conn, sub, deps, s) == "queued"
+    assert conn.events == [
+        "identity_ok", "fetched", "static_ok", "weights_ok", "unique",
+        "built", "stripped", "qualified", "pinned", "queued",
+    ]
+    assert len(build_inputs) == 1 and isinstance(build_inputs[0], CodeArchive)
+    assert build_inputs[0].zip_bytes == stripped_zip_bytes
+    assert orig_key not in bucket and bucket[stripped_key] == stripped_zip_bytes
+
+    # 2. g1 rejection (e.g. PATH_ESCAPE): no "fetched" event, original zip deleted, no .code.zip.
+    bucket2 = {orig_key: raw_zip}
+    conn2 = _PipelineConn()
+    deps_g1_fail = Deps(**{
+        **deps.__dict__,
+        "head_size": lambda k: len(bucket2[k]) if k in bucket2 else None,
+        "fetch": lambda k, n: bucket2[k],
+        "put": lambda k, d: bucket2.__setitem__(k, d),
+        "delete": lambda k: bucket2.pop(k, None),
+        "inspect_zip": lambda *a, **k: GateInspectResult(
+            ok=False, stage="g1", error_code=R.PATH_ESCAPE, error_detail="../../evil.py", stripped_bytes=None
+        ),
+    })
+    assert process(conn2, dict(sub, id=2), deps_g1_fail, s) == "rejected"
+    assert conn2.events == ["identity_ok", "rejected"]
+    assert bucket2 == {}
+
+    # 3. g2_g4 rejection (e.g. OBFUSCATED): emits "fetched" then "rejected" then "stripped" (replaces .env zip).
+    bucket3 = {orig_key: raw_zip}
+    conn3 = _PipelineConn()
+    deps_g2_fail = Deps(**{
+        **deps.__dict__,
+        "head_size": lambda k: len(bucket3[k]) if k in bucket3 else None,
+        "fetch": lambda k, n: bucket3[k],
+        "put": lambda k, d: bucket3.__setitem__(k, d),
+        "delete": lambda k: bucket3.pop(k, None),
+        "inspect_zip": lambda *a, **k: GateInspectResult(
+            ok=False, stage="g2_g4", error_code=R.OBFUSCATED, error_detail="exec()", stripped_bytes=stripped_zip_bytes
+        ),
+    })
+    assert process(conn3, dict(sub, id=3), deps_g2_fail, s) == "rejected"
+    assert conn3.events == ["identity_ok", "fetched", "rejected", "stripped"]
+    assert orig_key not in bucket3 and bucket3[stripped_key] == stripped_zip_bytes
+
+    # 4. Resumed retry after stripped_object_key + image_id saved: runs inspect_zip(resumed=True), skips static_ok/g7.
+    bucket4 = {stripped_key: stripped_zip_bytes}
+    conn4 = _PipelineConn()
+    resumed_flags: list[bool] = []
+
+    def _inspect_resumed(data, *, manifest, expected_sha256, expected_code_sha256, resumed=False):
+        resumed_flags.append(resumed)
+        return GateInspectResult(ok=True, stage="static_ok", files={"model.py": 10}, descriptor=descriptor)
+
+    deps_resumed = Deps(**{
+        **deps.__dict__,
+        "head_size": lambda k: len(bucket4[k]) if k in bucket4 else None,
+        "fetch": lambda k, n: bucket4[k],
+        "put": lambda k, d: bucket4.__setitem__(k, d),
+        "delete": lambda k: bucket4.pop(k, None),
+        "inspect_zip": _inspect_resumed,
+    })
+    sub_resumed = {
+        **sub,
+        "id": 4,
+        "stripped_object_key": stripped_key,
+        "image_id": "im-already-built",
+        "weights_repo": "org/m",
+        "weights_revision": "a" * 40,
+    }
+    assert process(conn4, sub_resumed, deps_resumed, s) == "queued"
+    assert resumed_flags == [True]
+    assert conn4.events == ["identity_ok", "fetched", "unique", "qualified", "pinned", "queued"]
+
+    # 5. Pre-start Modal outage during inspect_zip -> infra_failed / pending (not miner rejection).
+    bucket5 = {orig_key: raw_zip}
+    conn5 = _PipelineConn()
+    deps_infra = Deps(**{
+        **deps.__dict__,
+        "head_size": lambda k: len(bucket5[k]) if k in bucket5 else None,
+        "fetch": lambda k, n: bucket5[k],
+        "inspect_zip": lambda *a, **k: (_ for _ in ()).throw(R.InfraUnavailable(R.SANDBOX_START_FAILED, "modal down")),
+    })
+    assert process(conn5, dict(sub, id=5), deps_infra, s) == "pending"
+    assert conn5.events == ["identity_ok", "infra_failed"]
+    assert orig_key in bucket5  # preserved for retry

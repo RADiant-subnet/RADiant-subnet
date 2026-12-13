@@ -1,0 +1,497 @@
+"""Unit tests for build/modal_gate.py: isolated Modal CPU static-gate sandbox."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import types
+import zipfile
+
+import pytest
+
+from build.modal_gate import (
+    GATE_SANDBOX_CPU,
+    GATE_SANDBOX_MEMORY_MIB,
+    GATE_STARTED_MARKER,
+    _GATE_SANDBOX_PY,
+    inspect_zip_in_modal,
+)
+from radiant_sdk import reasons as R
+from radiant_sdk.checks import code_sha256, read_zip
+from radiant_sdk.packaging import collect, deterministic_zip
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
+
+
+def _manifest() -> dict:
+    from campaign.manifest import normalise_pins
+
+    return normalise_pins(json.loads(FIXTURE.read_text()))
+
+
+def _reference_files(tmp_path: Path) -> dict[str, bytes]:
+    d = tmp_path / "miner"
+    shutil.copytree(REPO / "radiant_sdk/reference_miner", d, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(d / ".env.template", d / ".env")
+    files, _ = collect(d)
+    return files
+
+
+class _SubprocessStreamWriter:
+    def __init__(self, proc: subprocess.Popen):
+        self._proc = proc
+
+    def write(self, data: bytes | str) -> None:
+        assert self._proc.stdin is not None
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        self._proc.stdin.write(raw)
+
+    def drain(self) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.flush()
+
+    def write_eof(self) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.close()
+
+
+class _SubprocessTextReader:
+    def __init__(self, pipe):
+        self._pipe = pipe
+
+    def __iter__(self):
+        while True:
+            chunk = self._pipe.read1(4096)
+            if not chunk:
+                break
+            yield chunk.decode("utf-8", "replace")
+
+
+class _SubprocessSandbox:
+    """Runs the real _GATE_SANDBOX_PY in a local child Python process, mimicking Modal Sandbox."""
+
+    def __init__(self, args: tuple[str, ...], *, env: dict[str, str]):
+        child_env = {
+            **os.environ,
+            **env,
+            "PYTHONPATH": str(REPO),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        cmd = [sys.executable, *args[1:]]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+        )
+        self.stdin = _SubprocessStreamWriter(self._proc)
+        self.stdout = _SubprocessTextReader(self._proc.stdout)
+        self.stderr = _SubprocessTextReader(self._proc.stderr)
+        self.terminated = False
+
+    @property
+    def returncode(self):
+        return self._proc.returncode
+
+    def wait(self, raise_on_termination: bool = False):
+        self._proc.wait()
+
+    def terminate(self):
+        self.terminated = True
+        if self._proc.poll() is None:
+            self._proc.kill()
+            self._proc.wait()
+
+
+def _make_fake_modal(sandbox_factory, captured: dict):
+    class _FakeImage:
+        def add_local_file(self, *a, **k):
+            return self
+
+        def run_commands(self, *a, **k):
+            return self
+
+        def env(self, *a, **k):
+            return self
+
+        def add_local_dir(self, *a, **k):
+            return self
+
+    class _FakeModal:
+        class App:
+            @staticmethod
+            def lookup(name, *, create_if_missing=False, environment_name=None):
+                captured["app_lookup"] = (name, create_if_missing, environment_name)
+                return "fake-app"
+
+        class Image:
+            @staticmethod
+            def debian_slim(**kwargs):
+                captured["debian_slim"] = kwargs
+                return _FakeImage()
+
+        class Sandbox:
+            @staticmethod
+            def create(*args, **kwargs):
+                captured["create_args"] = args
+                captured["create_kwargs"] = kwargs
+                return sandbox_factory(args, kwargs)
+
+    return _FakeModal
+
+
+def test_inspect_zip_in_modal_end_to_end_and_zero_host_unzip(tmp_path, monkeypatch):
+    manifest = _manifest()
+    files = _reference_files(tmp_path)
+    raw_zip = deterministic_zip(files)
+    sha = "sha256:" + hashlib.sha256(raw_zip).hexdigest()
+    csha = code_sha256(files)
+
+    captured: dict = {}
+    fake_modal = _make_fake_modal(
+        lambda args, kwargs: _SubprocessSandbox(args, env=kwargs.get("env") or {}),
+        captured,
+    )
+
+    # Prove the validator host never touches zipfile.ZipFile while gating.
+    def _forbid_zipfile(*_a, **_k):
+        raise AssertionError("validator host must not decompress miner zips")
+
+    monkeypatch.setattr(zipfile, "ZipFile", _forbid_zipfile)
+
+    res = inspect_zip_in_modal(
+        raw_zip,
+        manifest=manifest,
+        expected_sha256=sha,
+        expected_code_sha256=csha,
+        resumed=False,
+        environment="staging",
+        modal_mod=fake_modal,
+    )
+
+    assert res.ok is True
+    assert res.stage == "static_ok"
+    assert res.descriptor["gpu"] == "T4"
+    assert res.env["HF_REPO_ID"] == "radiant-bittensor/densenet121-res224-all-safetensors"
+    assert res.stripped_bytes is not None
+    assert "model.py" in res.files and ".env" in res.files
+    assert isinstance(res.lock_text, str)
+
+    # Verify strict sandbox isolation parameters.
+    kw = captured["create_kwargs"]
+    assert kw["block_network"] is True
+    assert kw["secrets"] == []
+    assert kw["include_oidc_identity_token"] is False
+    assert kw["cpu"] == GATE_SANDBOX_CPU
+    assert kw["memory"] == (GATE_SANDBOX_MEMORY_MIB, GATE_SANDBOX_MEMORY_MIB)
+    assert kw["tags"] == {"purpose": "radiant-static-gate"}
+    assert "RADIANT_GATE_TOKEN" in kw["env"]
+    assert captured["app_lookup"] == ("radiant-validator", True, "staging")
+
+    # Verify the returned stripped archive via resumed=True (still without host zipfile).
+    res2 = inspect_zip_in_modal(
+        res.stripped_bytes,
+        manifest=manifest,
+        expected_sha256=sha,
+        expected_code_sha256=csha,
+        resumed=True,
+        modal_mod=fake_modal,
+    )
+    assert res2.ok is True
+    assert res2.stage == "static_ok"
+    assert res2.descriptor == res.descriptor
+    assert res2.env == {}
+    assert ".env" not in res2.files
+    assert res2.stripped_bytes is None
+
+    # Undo monkeypatch to verify the stripped zip content directly.
+    monkeypatch.undo()
+    unpacked = read_zip(res.stripped_bytes, max_zip_mb=10, max_unzipped_mb=50)
+    assert ".env" not in unpacked
+    assert code_sha256(unpacked) == csha
+
+
+@pytest.mark.parametrize("case,expected_stage,expected_code,expect_stripped", [
+    ("zip_slip", "g1", R.PATH_ESCAPE, False),
+    ("symlink", "g1", R.SYMLINK, False),
+    ("lzma", "g1", R.ZIP_INVALID, False),
+    ("code_sha_mismatch", "g1", R.CODE_SHA256_MISMATCH, False),
+    ("zip_bomb", "g1", R.UNZIPPED_TOO_LARGE, False),
+    ("pyc", "g2_g4", R.OPAQUE_BINARY, True),
+    ("missing_override", "g2_g4", R.CONTRACT_MISSING_OVERRIDE, True),
+    ("obfuscated", "g2_g4", R.OBFUSCATED, True),
+])
+def test_inspect_zip_in_modal_rejects_malicious_fixtures_at_exact_stage(
+    tmp_path, case, expected_stage, expected_code, expect_stripped
+):
+    manifest = _manifest()
+    files = _reference_files(tmp_path)
+    csha = code_sha256(files)
+
+    if case == "zip_slip":
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for k, v in files.items():
+                zf.writestr(k, v)
+            zf.writestr("../../evil.py", b"x = 1\n")
+        raw = buf.getvalue()
+    elif case == "symlink":
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for k, v in files.items():
+                zf.writestr(k, v)
+            info = zipfile.ZipInfo("src/link.py")
+            info.external_attr = 0o120777 << 16
+            zf.writestr(info, b"/etc/passwd")
+        raw = buf.getvalue()
+    elif case == "lzma":
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_LZMA) as zf:
+            for k, v in files.items():
+                zf.writestr(k, v)
+        raw = buf.getvalue()
+    elif case == "code_sha_mismatch":
+        raw = deterministic_zip(files)
+        csha = "sha256:" + "1" * 64
+    elif case == "zip_bomb":
+        bomb = {**files, "src/big.txt": b"a" * 51_000_000}
+        raw = deterministic_zip(bomb)
+        csha = code_sha256(bomb)
+    elif case == "pyc":
+        bad = {**files, "src/cache.pyc": b"\x55\x0d\x0d\x0a\x00\x00\x00\x00\xe3binary"}
+        raw = deterministic_zip(bad)
+        csha = code_sha256(bad)
+    elif case == "missing_override":
+        src = files["model.py"].decode()
+        bad = {**files, "model.py": src[:src.index("    def map_to_labels")].encode()}
+        raw = deterministic_zip(bad)
+        csha = code_sha256(bad)
+    elif case == "obfuscated":
+        bad = {**files, "model.py": files["model.py"] + b"\nimport base64\nexec(base64.b64decode('cHJpbnQoMSk='))\n"}
+        raw = deterministic_zip(bad)
+        csha = code_sha256(bad)
+    else:
+        raise AssertionError(case)
+
+    sha = "sha256:" + hashlib.sha256(raw).hexdigest()
+    captured: dict = {}
+    fake_modal = _make_fake_modal(
+        lambda args, kwargs: _SubprocessSandbox(args, env=kwargs.get("env") or {}),
+        captured,
+    )
+
+    res = inspect_zip_in_modal(
+        raw,
+        manifest=manifest,
+        expected_sha256=sha,
+        expected_code_sha256=csha,
+        resumed=False,
+        modal_mod=fake_modal,
+    )
+
+    assert res.ok is False
+    assert res.stage == expected_stage
+    assert res.error_code == expected_code
+    if expect_stripped:
+        assert res.stripped_bytes is not None
+        unpacked = read_zip(res.stripped_bytes, max_zip_mb=10, max_unzipped_mb=50)
+        assert ".env" not in unpacked
+        assert code_sha256(unpacked) == csha
+    else:
+        assert res.stripped_bytes is None
+
+
+def test_inspect_zip_in_modal_resumed_rejects_unexpected_env(tmp_path):
+    manifest = _manifest()
+    files = _reference_files(tmp_path)
+    raw = deterministic_zip(files)  # still has .env!
+    sha = "sha256:" + hashlib.sha256(raw).hexdigest()
+    csha = code_sha256(files)
+    captured: dict = {}
+    fake_modal = _make_fake_modal(
+        lambda args, kwargs: _SubprocessSandbox(args, env=kwargs.get("env") or {}),
+        captured,
+    )
+    res = inspect_zip_in_modal(
+        raw,
+        manifest=manifest,
+        expected_sha256=sha,
+        expected_code_sha256=csha,
+        resumed=True,
+        modal_mod=fake_modal,
+    )
+    assert res.ok is False and res.stage == "g1" and res.error_code == R.ZIP_INVALID
+
+
+def test_inspect_zip_in_modal_maps_oom_crash_timeout_and_infra_correctly():
+    manifest = _manifest()
+    raw = b"PK\x05\x06" + b"\x00" * 18
+    sha = "sha256:" + hashlib.sha256(raw).hexdigest()
+    csha = "sha256:" + "0" * 64
+
+    class _NoopStdin:
+        def write(self, _d): pass
+        def drain(self): pass
+        def write_eof(self): pass
+
+    class _FakeSb:
+        def __init__(self, lines: list[str], rc: int, stderr_lines: list[str] = (), delay_s: float = 0.0):
+            self._lines = lines
+            self.returncode = rc
+            self._stderr = list(stderr_lines)
+            self._delay_s = delay_s
+            self.stdin = _NoopStdin()
+            self.terminated = False
+
+        @property
+        def stdout(self):
+            import time
+
+            for ln in self._lines:
+                yield ln
+            if self._delay_s:
+                time.sleep(self._delay_s)
+
+        @property
+        def stderr(self):
+            return iter(self._stderr)
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            self.terminated = True
+
+    # 1. Pre-start sandbox creation error -> InfraUnavailable(SANDBOX_START_FAILED)
+    captured: dict = {}
+    modal_err = _make_fake_modal(lambda _a, _k: (_ for _ in ()).throw(RuntimeError("modal 503")), captured)
+    with pytest.raises(R.InfraUnavailable) as e_infra:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=modal_err)
+    assert e_infra.value.code == R.SANDBOX_START_FAILED
+
+    # 2. Exit before start marker -> InfraUnavailable(SANDBOX_START_FAILED)
+    modal_nostart = _make_fake_modal(lambda _a, _k: _FakeSb([], rc=1), captured)
+    with pytest.raises(R.InfraUnavailable) as e_nostart:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=modal_nostart)
+    assert e_nostart.value.code == R.SANDBOX_START_FAILED
+
+    # 3. OOM-kill (exit 137) AFTER start marker -> SolutionRejected(UNZIPPED_TOO_LARGE)
+    modal_oom = _make_fake_modal(
+        lambda _a, kw: _FakeSb([f"{kw['env']['RADIANT_GATE_TOKEN']} {GATE_STARTED_MARKER}\n"], rc=137),
+        captured,
+    )
+    with pytest.raises(R.SolutionRejected) as e_oom:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=modal_oom)
+    assert e_oom.value.code == R.UNZIPPED_TOO_LARGE
+
+    # 4. Non-zero crash AFTER start marker -> SolutionRejected(ZIP_INVALID)
+    modal_crash = _make_fake_modal(
+        lambda _a, kw: _FakeSb(
+            [f"{kw['env']['RADIANT_GATE_TOKEN']} {GATE_STARTED_MARKER}\n"],
+            rc=2,
+            stderr_lines=["Segmentation fault\n"],
+        ),
+        captured,
+    )
+    with pytest.raises(R.SolutionRejected) as e_crash:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=modal_crash)
+    assert e_crash.value.code == R.ZIP_INVALID and "Segmentation fault" in e_crash.value.detail
+
+    # 5. Timeout AFTER start marker -> SolutionRejected(ZIP_INVALID)
+    modal_timeout = _make_fake_modal(
+        lambda _a, kw: _FakeSb(
+            [f"{kw['env']['RADIANT_GATE_TOKEN']} {GATE_STARTED_MARKER}\n"],
+            rc=0,
+            delay_s=2.0,
+        ),
+        captured,
+    )
+    with pytest.raises(R.SolutionRejected) as e_to:
+        inspect_zip_in_modal(
+            raw,
+            manifest=manifest,
+            expected_sha256=sha,
+            expected_code_sha256=csha,
+            timeout_s=0.2,
+            modal_mod=modal_timeout,
+        )
+    assert e_to.value.code == R.ZIP_INVALID and "exceeded" in e_to.value.detail
+
+
+def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
+    manifest = _manifest()
+    raw = b"PK\x05\x06" + b"\x00" * 18
+    sha = "sha256:" + hashlib.sha256(raw).hexdigest()
+    csha = "sha256:" + "0" * 64
+
+    class _NoopStdin:
+        def write(self, _d): pass
+        def drain(self): pass
+        def write_eof(self): pass
+
+    class _ForgedSb:
+        def __init__(self, token: str, payload: dict):
+            self._lines = [
+                f"{token} {GATE_STARTED_MARKER}\n",
+                f"{token} RADIANT_GATE_RESULT {json.dumps(payload)}\n",
+            ]
+            self.returncode = 0
+            self.stdin = _NoopStdin()
+
+        @property
+        def stdout(self):
+            return iter(self._lines)
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    # Forged disallowed GPU H100 must still be rejected by host re-validation.
+    forged_payload = {
+        "ok": True,
+        "stage": "static_ok",
+        "files": {"model.py": 10},
+        "descriptor": {
+            "base_class": manifest["solution"]["base_class"],
+            "sdk_version": manifest["solution"]["sdk_version"],
+            "gpu": "H100",
+            "cpus": 2,
+            "memory_mib": 4096,
+            "batch_size": 1,
+        },
+        "env": {"HF_REPO_ID": "a/b", "HF_REVISION": "a" * 40, "HF_TOKEN": ""},
+        "lock_text": "",
+        "has_stripped": False,
+        "stripped_sha256": "",
+    }
+    captured: dict = {}
+    fake_modal = _make_fake_modal(
+        lambda _a, kw: _ForgedSb(kw["env"]["RADIANT_GATE_TOKEN"], forged_payload),
+        captured,
+    )
+    with pytest.raises(R.SolutionRejected) as exc:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_modal)
+    assert exc.value.code == R.GPU_NOT_ALLOWED
+
+    # Forged unknown rejection reason code is sanitized to ZIP_INVALID.
+    forged_err = {"ok": False, "stage": "g1", "code": "CUSTOM_EXFIL_CHANNEL", "detail": "x", "has_stripped": False}
+    fake_modal2 = _make_fake_modal(
+        lambda _a, kw: _ForgedSb(kw["env"]["RADIANT_GATE_TOKEN"], forged_err),
+        captured,
+    )
+    res = inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_modal2)
+    assert res.ok is False and res.error_code == R.ZIP_INVALID
