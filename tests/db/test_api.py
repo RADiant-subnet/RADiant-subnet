@@ -18,7 +18,16 @@ def client(db_url):
 def test_health_info_and_campaigns(client):
     assert client.get("/health").json()["ok"] is True
     info = client.get("/v1/info").json()
-    assert info == {"network": "test", "netuid": 292, "sdk_versions": ["1.0.0"], "fee_currency": "testTAO"}
+    assert info == {
+        "network": "test",
+        "netuid": 292,
+        "sdk_versions": ["1.0.0"],
+        "fee_currency": "testTAO",
+        "pricing_version": "modal-sandbox-v2",
+    }
+    pricing = client.get("/v1/pricing")
+    assert pricing.status_code == 200
+    assert pricing.json()["pricing_version"] == "modal-sandbox-v2"
     assert client.get("/v1/campaigns").json() == []  # drafts hidden by default
     listed = client.get("/v1/campaigns", params={"include_drafts": 1}).json()
     assert [c["manifest_hash"] for c in listed] == [FIXTURE_HASH]
