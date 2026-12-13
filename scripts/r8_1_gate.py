@@ -57,7 +57,7 @@ from scripts import campaign_draw_uac
 from scripts.r0 import datahive as r0_datahive
 from scripts.r0.report import GateStatus
 
-DEFAULT_MANIFEST = "campaign/fixtures/testnet-cxr-01.json"
+DEFAULT_MANIFEST = "campaign/fixtures/testnet-cxr-001.json"
 DEFAULT_FEE_RECIPIENT = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
 
 

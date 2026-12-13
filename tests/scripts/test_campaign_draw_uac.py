@@ -14,7 +14,7 @@ from PIL import Image
 from data import standin
 from scripts import campaign_draw_uac
 
-TESTNET_MANIFEST = Path("campaign/fixtures/testnet-cxr-01.json")
+TESTNET_MANIFEST = Path("campaign/fixtures/testnet-cxr-001.json")
 LABELS = ("tuberculosis", "silicosis", "pneumonia", "fibrosis")
 
 

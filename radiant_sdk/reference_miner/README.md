@@ -15,7 +15,7 @@ cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.
 cd my-miner
 cp .env.template .env
 radiant-sdk prepare . --out build
-radiant-sdk validate build/solution.zip --campaign testnet-cxr-01
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-001
 ```
 
 To improve it, fine-tune on your own data, push the weights to a private

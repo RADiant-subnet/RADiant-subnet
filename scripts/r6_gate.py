@@ -180,7 +180,7 @@ def main() -> int:
     dedicated_dbname = f"radiant_r6gate_{run_hex}"
     use_current_db = os.environ.get("R6_USE_CURRENT_DB", "").strip() == "1"
     raw_manifest = load_manifest_file(
-        Path("campaign/fixtures/testnet-cxr-01.json"),
+        Path("campaign/fixtures/testnet-cxr-001.json"),
         submission_fee={"amount_tao": "0.01", "recipient": os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a")},
     )
     print(f"[r6_gate] 1/6 loading 10 real 16-bit chest X-rays from Demo API ({demo_base})...", flush=True)

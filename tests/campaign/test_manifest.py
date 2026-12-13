@@ -10,11 +10,11 @@ from campaign.manifest import build_manifest, canonical_json, compute_manifest_h
 from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 13 Dec 2026 (model_load_timeout_s=60, max_batch_size=5, scoring_rule.pricing_version='modal-sandbox-v2').
+FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
+# Pinned on 13 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule.pricing_version='modal-sandbox-v2').
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:8fb4c10dd4ab968232249d9a47b87f9ebbd0f17c6fe0f6d3f60011fb2b77867b"
+FIXTURE_HASH = "sha256:1d84f4758fd3381854bc472a1a3042bffde0732c2e0b68455fc4f66a90817044"
 
 
 def raw():

@@ -438,8 +438,8 @@ def test_cache_kill_switch_and_default_rate_limit(monkeypatch) -> None:
     monkeypatch.setenv("RADIANT_API_CACHE_ENABLED", "0")
     client = TestClient(server.app)
 
-    r1 = client.get("/v1/campaigns/testnet-cxr-01")
-    r2 = client.get("/v1/campaigns/testnet-cxr-01")
+    r1 = client.get("/v1/campaigns/testnet-cxr-001")
+    r2 = client.get("/v1/campaigns/testnet-cxr-001")
     assert r1.status_code == 200 and r2.status_code == 200
     assert r1.headers["x-cache"] == "BYPASS" and r2.headers["x-cache"] == "BYPASS"
     assert connect_calls[0] == 2

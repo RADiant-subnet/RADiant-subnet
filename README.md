@@ -67,11 +67,11 @@ pip install "radiant-subnet[sdk] @ git+https://github.com/RADiant-subnet/RADiant
 modal setup
 cp -r radiant_sdk/reference_miner my-miner && cp my-miner/.env.template my-miner/.env
 radiant-sdk prepare my-miner --out build
-radiant-sdk validate build/solution.zip --campaign testnet-cxr-01 --api-url https://api.joinradiant.app
-radiant-sdk submit build/solution.zip --campaign testnet-cxr-01 --wait 300
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-001 --api-url https://api.joinradiant.app
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --wait 300
 
 # Fork any revealed submission:
-radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --api-url https://api.joinradiant.app --out my-fork
+radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-001 --api-url https://api.joinradiant.app --out my-fork
 ```
 
 ### Auditor Validator (non-owner)

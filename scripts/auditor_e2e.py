@@ -50,7 +50,7 @@ from scripts import auditor
 from weights.build import _allocate_weights, linear_decay_share
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_FIXTURE_MANIFEST = REPO_ROOT / "campaign" / "fixtures" / "testnet-cxr-01.json"
+DEFAULT_FIXTURE_MANIFEST = REPO_ROOT / "campaign" / "fixtures" / "testnet-cxr-001.json"
 _FORBIDDEN_EVIDENCE_FIELDS = (
     "volume_token",
     "image_sha256",

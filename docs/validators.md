@@ -325,8 +325,8 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
      cd /opt/radiant
      .venv/bin/python -m db.migrate
      .venv/bin/python -m storage.bucket
-     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
-     .venv/bin/python -m campaign.set_status testnet-cxr-01 open
+     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
+     .venv/bin/python -m campaign.set_status testnet-cxr-001 open
    ' && sudo systemctl enable --now \
      radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights \
      radiant-usage-audit.timer radiant-db-backup.timer caddy \
@@ -455,7 +455,7 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 .venv/bin/python -m db.migrate --status
 
 # Campaign lifecycle
-.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
+.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
 .venv/bin/python -m campaign.set_status <campaign_id> open      # draft -> open <-> closed -> archived
 .venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-block <block>
 

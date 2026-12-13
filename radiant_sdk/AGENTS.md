@@ -58,7 +58,7 @@ curl -s "https://api.joinradiant.app/v1/pricing"
 ```
 
 Extract and note for the user:
-- **`campaign_id`** (e.g., `testnet-cxr-01` or active mainnet campaign ID) and `status` (`open`).
+- **`campaign_id`** (e.g., `testnet-cxr-001` or active mainnet campaign ID) and `status` (`open`).
 - **Target `labels`** (e.g., `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), **`hardware`** (`allowed_gpus`, `max_cpus`, `max_memory_mib`), and **`limits`**.
 - **Active `network` & `netuid`** from `/v1/info` (`test` / `testTAO` on testnet, or `finney` / `TAO` on mainnet), plus the active submission fee from `submission_fee_history`.
 

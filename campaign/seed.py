@@ -1,6 +1,6 @@
 """Seed a campaign from a manifest file. Safe to rerun.
 
-    python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
+    python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
     python -m campaign.seed --manifest FILE --check     # print the hash, no database
 
 Behaviour on rerun:

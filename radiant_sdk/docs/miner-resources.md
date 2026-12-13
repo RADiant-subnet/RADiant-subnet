@@ -106,7 +106,7 @@ Miners never see validator evaluation images (which come fresh from DataHive on 
 
 ## 5. Gate & Sandbox Quick-Reference
 
-| Constraint | v1 Rule (see `testnet-cxr-01.json` & `radiant_sdk/checks.py`) |
+| Constraint | v1 Rule (see `testnet-cxr-001.json` & `radiant_sdk/checks.py`) |
 | :--- | :--- |
 | **Hardware descriptor (`radiant_solution.json`)** | Must contain exactly `base_class`, `sdk_version`, `gpu`, `cpus`, `memory_mib`, and `batch_size`. `gpu` must be in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`), `cpus` integer `1..max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer `128..max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both Modal request and hard cap), and `batch_size` integer `1..max_batch_size` (`BATCH_SIZE_INVALID`). |
 | **Sandbox cost formula (`0.15 C`)** | Priced on total external `sandbox_wall_s` at locked Modal Sandbox rates (including Modal's **3× Sandbox multiplier** on CPU and RAM): `wall_s * (gpu_rate + cpus * $0.00003942/core-s + (memory_mib / 1024) * $0.00000667/GiB-s)` (`T4 = $0.000150/s`, `L40S = $0.000553/s`). Right-size `cpus` and `memory_mib` to avoid wasting cost score. |

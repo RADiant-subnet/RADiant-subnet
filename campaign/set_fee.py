@@ -1,6 +1,6 @@
 """Append a block-effective fee change to a campaign.
 
-    python -m campaign.set_fee testnet-cxr-01 --amount-tao 0.05 --effective-from-block 123456
+    python -m campaign.set_fee testnet-cxr-001 --amount-tao 0.05 --effective-from-block 123456
 
 The recipient defaults to the current one. History is append-only: the new
 block must be above every earlier entry's.

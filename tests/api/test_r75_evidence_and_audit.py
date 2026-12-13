@@ -35,7 +35,7 @@ from storage.visibility import RevealEligibility
 from weights.build import _allocate_weights, linear_decay_share
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
+FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
 
 
 def _load_fixture_campaign() -> tuple[dict[str, Any], str]:

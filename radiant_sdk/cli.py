@@ -2,11 +2,11 @@
 
     radiant-sdk lock requirements.in --out requirements.lock
     radiant-sdk prepare ./my-miner --out build
-    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --out my-fork
-    radiant-sdk validate build/solution.zip --campaign testnet-cxr-01 [--api-url URL | --manifest FILE]
-    radiant-sdk submit build/solution.zip --campaign testnet-cxr-01
+    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-001 --out my-fork
+    radiant-sdk validate build/solution.zip --campaign testnet-cxr-001 [--api-url URL | --manifest FILE]
+    radiant-sdk submit build/solution.zip --campaign testnet-cxr-001
     radiant-sdk status <sha256>
-    radiant-sdk rounds --campaign testnet-cxr-01 [--round latest|<id>]
+    radiant-sdk rounds --campaign testnet-cxr-001 [--round latest|<id>]
 
 ``submit`` checks the validation receipt before it does anything else: it
 refuses to presign, upload or pay unless a passing receipt for this exact
