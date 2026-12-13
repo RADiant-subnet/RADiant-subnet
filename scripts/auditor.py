@@ -345,14 +345,32 @@ def verify_round_evidence(
             wall_s = float(entry.get("sandbox_wall_s") or 0.0)
             cpus_req = entry.get("cpus_requested")
             mem_req = entry.get("memory_mib_requested")
-            if cpus_req is not None and mem_req is not None:
-                gpu_req = str(entry.get("gpu_requested") or "")
-                entry_pv = (
-                    entry.get("pricing_version")
-                    or (scoring_rule.get("pricing_version") if isinstance(scoring_rule, Mapping) else None)
-                    or CURRENT_PRICING_VERSION
+            manifest_pv = scoring_rule.get("pricing_version") if isinstance(scoring_rule, Mapping) else None
+            entry_pv_raw = entry.get("pricing_version")
+            if manifest_pv is not None and entry_pv_raw is not None and str(entry_pv_raw) != str(manifest_pv):
+                raise AuditMismatchError(
+                    f"round {round_id} sub {sub_id}: pricing_version mismatch "
+                    f"(entry={entry_pv_raw!r}, manifest={manifest_pv!r})"
                 )
-                entry_pv_str = str(entry_pv)
+            requires_cost_check = (
+                entry_pv_raw is not None
+                or manifest_pv is not None
+                or cpus_req is not None
+                or mem_req is not None
+            )
+            if requires_cost_check:
+                if (
+                    cpus_req is None
+                    or mem_req is None
+                    or isinstance(cpus_req, bool)
+                    or isinstance(mem_req, bool)
+                ):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: missing or invalid cpus_requested/memory_mib_requested "
+                        f"for independent cost verification"
+                    )
+                gpu_req = str(entry.get("gpu_requested") or "")
+                entry_pv_str = str(entry_pv_raw or manifest_pv or CURRENT_PRICING_VERSION)
                 if verified_pricing is not None and entry_pv_str not in verified_pricing:
                     raise AuditMismatchError(
                         f"round {round_id} sub {sub_id}: pricing_version {entry_pv_str!r} not in verified /v1/pricing schedules"
@@ -845,8 +863,8 @@ def audit_owner_weights(
     pricing_url = f"{base}/v1/pricing"
     try:
         disclosed_pricing = getter(pricing_url)
-    except _HttpStatusError as exc:
-        if exc.status != 404:
+    except (_HttpStatusError, urllib.error.HTTPError) as exc:
+        if not _is_http_not_found(exc):
             raise
         logger.debug("owner API %s returned 404; using local locked pricing schedules", pricing_url)
     except KeyError:

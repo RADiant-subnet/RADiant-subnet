@@ -103,15 +103,23 @@ def _build_synthetic_round_fixture(
         items=items_db, predictions_by_key=challenger_preds, key_field="opaque_item_id", manifest=manifest,
     )
 
+    from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+
+    leader_eval_s = 20.0
+    chal_eval_s = 18.0 if challenger_better else 24.0
+    pricing_version = str(manifest["scoring_rule"].get("pricing_version") or CURRENT_PRICING_VERSION)
+
     m_leader = EntryMetrics(
         submission_id=leader_sub, role="leader", status="scored",
-        quality=q_leader.quality, eval_s=20.0, cost_usd=0.005, commit_block=seed_block - 100,
+        quality=q_leader.quality, eval_s=leader_eval_s,
+        cost_usd=compute_cost_usd("T4", leader_eval_s, cpus=4, memory_mib=4096, pricing_version=pricing_version),
+        commit_block=seed_block - 100,
     )
     m_chal = EntryMetrics(
         submission_id=challenger_sub, role="challenger", status="scored",
         quality=q_chal.quality,
-        eval_s=18.0 if challenger_better else 24.0,
-        cost_usd=0.0045 if challenger_better else 0.006,
+        eval_s=chal_eval_s,
+        cost_usd=compute_cost_usd("T4", chal_eval_s, cpus=4, memory_mib=4096, pricing_version=pricing_version),
         commit_block=seed_block - 50,
     )
     m_failed = EntryMetrics(
@@ -171,6 +179,9 @@ def _build_synthetic_round_fixture(
             "reason_code": None,
             "gpu_requested": "T4",
             "gpu_observed": "T4",
+            "cpus_requested": 4,
+            "memory_mib_requested": 4096,
+            "pricing_version": pricing_version,
             "host_load_s": 10.0,
             "host_eval_s": 8.0,
             "sandbox_wall_s": m_chal.eval_s,
@@ -197,6 +208,9 @@ def _build_synthetic_round_fixture(
             "reason_code": None,
             "gpu_requested": "T4",
             "gpu_observed": "T4",
+            "cpus_requested": 4,
+            "memory_mib_requested": 4096,
+            "pricing_version": pricing_version,
             "host_load_s": 11.0,
             "host_eval_s": 9.0,
             "sandbox_wall_s": m_leader.eval_s,
@@ -1701,13 +1715,38 @@ def test_auditor_recomputes_sandbox_cost_from_gpu_cpu_and_ram(monkeypatch) -> No
     with pytest.raises(auditor.AuditMismatchError, match="cost_usd mismatch"):
         auditor.verify_round_evidence(tampered, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
 
-    # 3. Legacy pre-0004 evidence without cpus_requested / memory_mib_requested stays backward-compatible.
+    # 3. Missing hardware fields on a versioned manifest (or entry carrying pricing_version) MUST fail audit
+    # so version-skewed / rolled-back APIs cannot silently skip independent cost verification.
+    stripped_versioned = copy.deepcopy(ev)
+    for e in stripped_versioned["entries"]:
+        e["cpus_requested"] = None
+        e["memory_mib_requested"] = None
+    with pytest.raises(auditor.AuditMismatchError, match="missing or invalid cpus_requested/memory_mib_requested"):
+        auditor.verify_round_evidence(stripped_versioned, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+
+    # 4. Partial hardware fields (one set, one null) MUST also fail audit even on legacy unversioned manifests.
+    legacy_manifest = copy.deepcopy(fx["manifest"])
+    legacy_manifest["scoring_rule"].pop("pricing_version", None)
+    legacy_mhash = compute_manifest_hash(legacy_manifest)
+
+    partial_hw = copy.deepcopy(ev)
+    partial_hw["manifest_hash"] = legacy_mhash
+    for e in partial_hw["entries"]:
+        e["pricing_version"] = None
+        if e["submission_id"] == 101:
+            e["memory_mib_requested"] = None
+    with pytest.raises(auditor.AuditMismatchError, match="missing or invalid cpus_requested/memory_mib_requested"):
+        auditor.verify_round_evidence(partial_hw, legacy_manifest, expected_manifest_hash=legacy_mhash)
+
+    # 5. Truly legacy pre-0004 evidence (unversioned manifest AND null hardware/pricing_version) stays compatible.
     legacy = copy.deepcopy(ev)
+    legacy["manifest_hash"] = legacy_mhash
     for e in legacy["entries"]:
         e["cpus_requested"] = None
         e["memory_mib_requested"] = None
+        e["pricing_version"] = None
     assert (
-        auditor.verify_round_evidence(legacy, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])[
+        auditor.verify_round_evidence(legacy, legacy_manifest, expected_manifest_hash=legacy_mhash)[
             "winner_submission_id"
         ]
         == decision.winner_submission_id
@@ -1757,3 +1796,65 @@ def test_pricing_route_disclosure_and_auditor_verification() -> None:
         mutate(bad)
         with pytest.raises(auditor.AuditMismatchError, match=err_pat):
             auditor.verify_pricing_disclosure(bad)
+
+
+def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
+    """audit_owner_weights handles HTTP 404 on /v1/pricing via local schedules and propagates non-404 errors."""
+    burn_only_responses = {
+        "https://owner.example/v1/weights": {
+            "weight_set_id": 1,
+            "block_number": 9000000,
+            "burn_uid": 16,
+            "burn_hotkey": "5Burn",
+            "weights": {"16": 1.0},
+            "breakdown": [],
+        },
+        "https://owner.example/v1/campaigns": [],
+    }
+
+    def _get_404_pricing(url: str) -> Any:
+        if url == "https://owner.example/v1/pricing":
+            raise auditor._HttpStatusError(404, "GET https://owner.example/v1/pricing returned HTTP 404: Not Found")
+        return burn_only_responses[url]
+
+    res = auditor.audit_owner_weights(
+        "https://owner.example",
+        expected_burn_uid=16,
+        expected_burn_hotkey="5Burn",
+        uid_by_hotkey={"5Burn": 16},
+        get_json=_get_404_pricing,
+    )
+    assert res["verified"] is True
+    assert res["weights"] == {16: 1.0}
+
+    def _get_500_pricing(url: str) -> Any:
+        if url == "https://owner.example/v1/pricing":
+            raise auditor._HttpStatusError(500, "GET https://owner.example/v1/pricing returned HTTP 500: boom")
+        return burn_only_responses[url]
+
+    with pytest.raises(auditor._HttpStatusError, match="HTTP 500"):
+        auditor.audit_owner_weights(
+            "https://owner.example",
+            expected_burn_uid=16,
+            expected_burn_hotkey="5Burn",
+            uid_by_hotkey={"5Burn": 16},
+            get_json=_get_500_pricing,
+        )
+
+    def _get_tampered_pricing(url: str) -> Any:
+        if url == "https://owner.example/v1/pricing":
+            from sandbox.pricing import pricing_disclosure
+
+            bad = pricing_disclosure()
+            bad["cpu_usd_per_core_s"] = 0.0000131
+            return bad
+        return burn_only_responses[url]
+
+    with pytest.raises(auditor.AuditMismatchError, match="cpu_usd_per_core_s"):
+        auditor.audit_owner_weights(
+            "https://owner.example",
+            expected_burn_uid=16,
+            expected_burn_hotkey="5Burn",
+            uid_by_hotkey={"5Burn": 16},
+            get_json=_get_tampered_pricing,
+        )

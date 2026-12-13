@@ -209,7 +209,7 @@ def run_round_entry(
     limits = manifest["limits"]
     harness_cfg = manifest["harness"]
     max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
-    resolved_mem_mib = int(memory_mib) if memory_mib is not None else min(4096, max_mem_mib)
+    resolved_mem_mib = int(memory_mib) if memory_mib is not None else max_mem_mib
     pricing_version = str((manifest.get("scoring_rule") or {}).get("pricing_version") or CURRENT_PRICING_VERSION)
     load_limit = float(limits["model_load_timeout_s"])
     eval_timeout_s = eval_timeout_for(limits, total_megapixels)

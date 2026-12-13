@@ -287,13 +287,13 @@ def trigger_round(
 
     def _hw_tuple(row: dict[str, Any] | None) -> tuple[str, int, int]:
         if not row:
-            return default_gpu, min(4, max_cpus), min(4096, max_mem)
+            return default_gpu, min(4, max_cpus), max_mem
         qual = row.get("qualification") or {}
         gpu_val = str(row.get("gpu") or default_gpu)
         raw_cpus = row.get("cpus") if row.get("cpus") is not None else qual.get("cpus")
         cpus_val = min(int(raw_cpus), max_cpus) if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and raw_cpus >= 1 else min(4, max_cpus)
         raw_mem = row.get("memory_mib") if row.get("memory_mib") is not None else qual.get("memory_mib")
-        mem_val = min(int(raw_mem), max_mem) if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem >= 128 else min(4096, max_mem)
+        mem_val = min(int(raw_mem), max_mem) if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem >= 128 else max_mem
         return gpu_val, cpus_val, mem_val
 
     if leader_sub_id is not None:

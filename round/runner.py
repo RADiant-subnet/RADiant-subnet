@@ -65,7 +65,9 @@ def _descriptor_for_submission(sub: dict[str, Any], manifest: dict[str, Any]) ->
     raw_cpus = sub.get("cpus") if sub.get("cpus") is not None else qual.get("cpus")
     raw_mem = sub.get("memory_mib") if sub.get("memory_mib") is not None else qual.get("memory_mib")
     cpus = _bounded_positive_int(raw_cpus, default=min(4, max_cpus), lo=1, hi=max_cpus)
-    memory_mib = _bounded_positive_int(raw_mem, default=min(4096, max_mem), lo=128, hi=max_mem)
+    # Legacy submissions without recorded memory_mib keep the full prior max_memory_mib cap
+    # so pinned memory=(m, m) does not shrink their envelope and cause surprise OOMs.
+    memory_mib = _bounded_positive_int(raw_mem, default=max_mem, lo=128, hi=max_mem)
     batch_size = _bounded_positive_int(qual.get("batch_size"), default=min(32, max_batch), lo=1, hi=max_batch)
     return gpu, cpus, memory_mib, batch_size
 

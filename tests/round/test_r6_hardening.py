@@ -1196,10 +1196,11 @@ def test_descriptor_for_submission_respects_cpus_and_bounds_invalid_values() -> 
     assert _descriptor_for_submission({"gpu": "H100", "cpus": 2, "memory_mib": 8192, "qualification": {"cpus": 1, "memory_mib": 4096, "batch_size": 2}}, m) == ("H100", 2, 8192, 2)
     assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "memory_mib": 2048, "batch_size": 2}}, m) == ("H100", 1, 2048, 2)
     assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "memory_mib": 32768, "batch_size": 5}}, m) == ("L40S", 8, 32768, 5)
-    # Clamps over-limit values and rejects bools/non-positive/below-128 values with safe defaults.
+    # Clamps over-limit values and rejects bools/non-positive/below-128 values with safe defaults
+    # (missing/invalid memory_mib falls back to campaign max_memory_mib to preserve legacy burst cap).
     assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072, "batch_size": 100}}, m) == ("L40S", 8, 32768, 5)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True, "batch_size": False}}, m) == ("L40S", 4, 4096, 5)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64, "batch_size": -3}}, m) == ("L40S", 4, 4096, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True, "batch_size": False}}, m) == ("L40S", 4, 32768, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64, "batch_size": -3}}, m) == ("L40S", 4, 32768, 5)
 
 
 def test_trigger_round_fallback_gpu_uses_campaign_allowed_gpus() -> None:
@@ -1253,4 +1254,10 @@ def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypat
     )
     assert outcome.status == "scored"
     assert outcome.predictions == preds
-    assert outcome.cost_usd == compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=1, memory_mib=4096)
+    assert outcome.memory_mib_requested == int(TEST_MANIFEST["hardware"]["max_memory_mib"])
+    assert outcome.cost_usd == compute_cost_usd(
+        "T4",
+        outcome.sandbox_wall_s,
+        cpus=1,
+        memory_mib=int(TEST_MANIFEST["hardware"]["max_memory_mib"]),
+    )
