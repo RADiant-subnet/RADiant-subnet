@@ -5,6 +5,12 @@ obfuscation scanning, and canonical ``.env`` stripping run inside an ephemeral,
 ``block_network=True``, zero-secret Modal CPU sandbox so crafted zip/LZMA/AST
 bombs or native parser bugs can never exhaust memory or execute inside the
 validator host process.
+
+Every payload returned over sandbox stdout (the stripped ``.code.zip``,
+``requirements.lock``, and the JSON verdict containing ``env`` / ``HF_TOKEN``)
+is authenticated-encrypted (Encrypt-then-MAC with SHA-256 CTR + HMAC-SHA256)
+using a per-run 256-bit ephemeral key sent only over ``stdin``, so Modal
+sandbox stdout/stderr logs never contain plaintext miner code or tokens.
 """
 
 from __future__ import annotations
@@ -12,8 +18,10 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import json
 import math
+import os
 import queue
 import secrets
 import threading
@@ -31,6 +39,7 @@ from radiant_sdk.checks import (
 from radiant_sdk.redact import redact_text
 
 GATE_STARTED_MARKER = "RADIANT_GATE_STARTED"
+GATE_RECEIVED_MARKER = "RADIANT_GATE_RECEIVED"
 GATE_ZIP_PREFIX = "RADIANT_GATE_ZIP "
 GATE_LOCK_PREFIX = "RADIANT_GATE_LOCK "
 GATE_RESULT_PREFIX = "RADIANT_GATE_RESULT "
@@ -45,6 +54,7 @@ GATE_STDIN_ERR_DRAIN_S = 2.0
 GATE_STDIN_CHUNK_BYTES = 256 * 1024
 GATE_MAX_RESULT_BYTES = 512_000
 GATE_MAX_STDERR_BYTES = 32_000
+_SEAL_OVERHEAD_BYTES = 16 + 32  # 16-byte nonce + 32-byte HMAC-SHA256 tag
 
 STATIC_GATE_REASON_CODES = frozenset({
     R.ZIP_TOO_LARGE,
@@ -99,46 +109,121 @@ class GateInspectResult:
 
 
 class _StdinWriteError:
-    """Sentinel placed on the receive queue when streaming zip bytes to stdin fails before EOF."""
+    """Wakeup sentinel placed on the receive queue when streaming zip bytes to stdin fails."""
 
     def __init__(self, exc: BaseException) -> None:
         self.exc = exc
 
 
+def _keystream(enc_key: bytes, nonce: bytes, n: int) -> bytes:
+    if n <= 0:
+        return b""
+    out = bytearray()
+    ctr = 0
+    prefix = enc_key + nonce
+    while len(out) < n:
+        out.extend(hashlib.sha256(prefix + ctr.to_bytes(8, "big")).digest())
+        ctr += 1
+    return bytes(out[:n])
+
+
+def _seal_blob(key: bytes, domain: bytes, plaintext: bytes) -> bytes:
+    """Encrypt-then-MAC using SHA-256 CTR and HMAC-SHA256 (stdlib-only)."""
+    enc_key = hashlib.sha256(key + b":enc:" + domain).digest()
+    mac_key = hashlib.sha256(key + b":mac:" + domain).digest()
+    nonce = os.urandom(16)
+    if plaintext:
+        ks = _keystream(enc_key, nonce, len(plaintext))
+        ct = (int.from_bytes(plaintext, "little") ^ int.from_bytes(ks, "little")).to_bytes(len(plaintext), "little")
+    else:
+        ct = b""
+    tag = hmac.new(mac_key, domain + b"\0" + nonce + ct, hashlib.sha256).digest()
+    return nonce + tag + ct
+
+
+def _open_blob(key: bytes, domain: bytes, blob: bytes) -> bytes:
+    """Authenticate and decrypt a blob produced by ``_seal_blob``."""
+    if len(blob) < _SEAL_OVERHEAD_BYTES:
+        raise ValueError("sealed payload too short")
+    nonce = blob[:16]
+    tag = blob[16:48]
+    ct = blob[48:]
+    enc_key = hashlib.sha256(key + b":enc:" + domain).digest()
+    mac_key = hashlib.sha256(key + b":mac:" + domain).digest()
+    expected = hmac.new(mac_key, domain + b"\0" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("sealed payload MAC verification failed")
+    if not ct:
+        return b""
+    ks = _keystream(enc_key, nonce, len(ct))
+    return (int.from_bytes(ct, "little") ^ int.from_bytes(ks, "little")).to_bytes(len(ct), "little")
+
+
 _GATE_SANDBOX_PY = """\
 import base64
 import hashlib
+import hmac
 import json
 import os
 import sys
+
+# Import radiant_sdk BEFORE emitting RADIANT_GATE_STARTED so any broken image or
+# initialization failure is classified as a retryable infra error, never a miner rejection.
+from radiant_sdk import reasons as R
+from radiant_sdk.checks import check_descriptor, code_sha256, read_zip, run_static_checks_on_files
+from radiant_sdk.packaging import deterministic_zip
 
 token = os.environ.pop("RADIANT_GATE_TOKEN", "")
 prefix = f"{token} " if token else ""
 print(prefix + "RADIANT_GATE_STARTED", flush=True)
 
-from radiant_sdk import reasons as R
-from radiant_sdk.checks import check_descriptor, code_sha256, read_zip, run_static_checks_on_files
-from radiant_sdk.packaging import deterministic_zip
+def _ks(enc_key, nonce, n):
+    if n <= 0:
+        return b""
+    out = bytearray()
+    ctr = 0
+    pfx = enc_key + nonce
+    while len(out) < n:
+        out.extend(hashlib.sha256(pfx + ctr.to_bytes(8, "big")).digest())
+        ctr += 1
+    return bytes(out[:n])
 
-def emit_result(payload):
-    print(prefix + "RADIANT_GATE_RESULT " + json.dumps(payload, separators=(",", ":"), sort_keys=True), flush=True)
+def _seal(key, domain, pt):
+    enc_key = hashlib.sha256(key + b":enc:" + domain).digest()
+    mac_key = hashlib.sha256(key + b":mac:" + domain).digest()
+    nonce = os.urandom(16)
+    if pt:
+        ks = _ks(enc_key, nonce, len(pt))
+        ct = (int.from_bytes(pt, "little") ^ int.from_bytes(ks, "little")).to_bytes(len(pt), "little")
+    else:
+        ct = b""
+    tag = hmac.new(mac_key, domain + b"\\0" + nonce + ct, hashlib.sha256).digest()
+    return nonce + tag + ct
 
-def emit_stream(tag, data):
+def emit_stream(tag, domain, key, data):
+    sealed = _seal(key, domain, data)
     step = 48 * 1024
-    for off in range(0, len(data), step):
-        chunk = base64.b64encode(data[off:off + step]).decode("ascii")
+    for off in range(0, len(sealed), step):
+        chunk = base64.b64encode(sealed[off:off + step]).decode("ascii")
         print(prefix + tag + chunk, flush=True)
     return hashlib.sha256(data).hexdigest()
+
+def emit_result(key, payload):
+    raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sealed = _seal(key, b"result", raw_json)
+    print(prefix + "RADIANT_GATE_RESULT " + base64.b64encode(sealed).decode("ascii"), flush=True)
 
 stage = "g1"
 has_stripped = False
 stripped_sha256 = ""
+resp_key = None
 
 try:
     hdr_line = sys.stdin.buffer.readline(1_000_000)
     if not hdr_line or not hdr_line.endswith(b"\\n"):
-        raise R.SolutionRejected(R.ZIP_INVALID, "missing gate request header")
+        sys.exit(2)
     req = json.loads(hdr_line.decode("utf-8"))
+    resp_key = base64.b64decode(req["response_key_b64"].encode("ascii"), validate=True)
     manifest = req["manifest"]
     expected_sha256 = str(req["expected_sha256"])
     expected_code_sha256 = str(req["expected_code_sha256"])
@@ -157,9 +242,11 @@ try:
         parts.append(chunk)
         total += len(chunk)
         if total > cap:
+            print(prefix + "RADIANT_GATE_RECEIVED", flush=True)
             raise R.SolutionRejected(R.ZIP_TOO_LARGE, f"{total} bytes, over {cap}")
     raw = b"".join(parts)
     del parts
+    print(prefix + "RADIANT_GATE_RECEIVED", flush=True)
 
     if not resumed:
         actual_sha = "sha256:" + hashlib.sha256(raw).hexdigest()
@@ -188,7 +275,7 @@ try:
         if code_sha256(verify_files) != expected_code_sha256:
             raise RuntimeError("stripped zip does not match code_sha256")
         del verify_files
-        stripped_sha256 = emit_stream("RADIANT_GATE_ZIP ", stripped)
+        stripped_sha256 = emit_stream("RADIANT_GATE_ZIP ", b"zip", resp_key, stripped)
         has_stripped = True
         del stripped
 
@@ -197,7 +284,7 @@ try:
         if "radiant_solution.json" not in files:
             raise R.SolutionRejected(R.MISSING_FILE, "radiant_solution.json")
         descriptor = check_descriptor(files["radiant_solution.json"].decode("utf-8"), manifest)
-        emit_result({
+        emit_result(resp_key, {
             "ok": True,
             "stage": "static_ok",
             "files": {p: len(c) for p, c in sorted(files.items())},
@@ -213,8 +300,8 @@ try:
         lock_bytes = files["requirements.lock"]
         lock_text = lock_bytes.decode("utf-8")
         has_lock = any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines())
-        lock_sha256 = emit_stream("RADIANT_GATE_LOCK ", lock_bytes) if has_lock else ""
-        emit_result({
+        lock_sha256 = emit_stream("RADIANT_GATE_LOCK ", b"lock", resp_key, lock_bytes) if has_lock else ""
+        emit_result(resp_key, {
             "ok": True,
             "stage": "static_ok",
             "files": report.files,
@@ -226,7 +313,9 @@ try:
             "stripped_sha256": stripped_sha256,
         })
 except R.SolutionRejected as exc:
-    emit_result({
+    if resp_key is None:
+        sys.exit(2)
+    emit_result(resp_key, {
         "ok": False,
         "stage": stage,
         "code": exc.code,
@@ -235,7 +324,9 @@ except R.SolutionRejected as exc:
         "stripped_sha256": stripped_sha256,
     })
 except MemoryError:
-    emit_result({
+    if resp_key is None:
+        sys.exit(2)
+    emit_result(resp_key, {
         "ok": False,
         "stage": stage,
         "code": R.UNZIPPED_TOO_LARGE,
@@ -244,7 +335,9 @@ except MemoryError:
         "stripped_sha256": stripped_sha256,
     })
 except RecursionError:
-    emit_result({
+    if resp_key is None:
+        sys.exit(2)
+    emit_result(resp_key, {
         "ok": False,
         "stage": stage,
         "code": R.SYNTAX_ERROR,
@@ -362,7 +455,6 @@ def _validate_host_result(
                 raise R.SolutionRejected(R.OPAQUE_BINARY, "requirements.lock is not UTF-8 text") from None
             check_lock(lock_text)
         elif isinstance(parsed.get("lock_text"), str) and parsed["lock_text"]:
-            # Backward-compatibility with legacy unit test payloads that inline a small lock_text.
             lock_text = parsed["lock_text"]
             if len(lock_text.encode("utf-8")) > max_unzipped_bytes:
                 raise R.SolutionRejected(R.UNZIPPED_TOO_LARGE, "requirements.lock exceeds archive unzipped cap")
@@ -531,13 +623,16 @@ def inspect_zip_in_modal(
         raise R.SolutionRejected(R.ZIP_TOO_LARGE, f"{len(zip_bytes)} bytes, over {cap_bytes}")
 
     token = secrets.token_hex(16)
+    response_key = secrets.token_bytes(32)
     prefix = f"{token} "
     started_marker = prefix + GATE_STARTED_MARKER
+    received_marker = prefix + GATE_RECEIVED_MARKER
     zip_prefix = prefix + GATE_ZIP_PREFIX
     lock_prefix = prefix + GATE_LOCK_PREFIX
     result_prefix = prefix + GATE_RESULT_PREFIX
-    max_b64_bytes = math.ceil(cap_bytes * 4 / 3) + 65_536
-    max_lock_b64_bytes = math.ceil(max_unzipped_bytes * 4 / 3) + 65_536
+    max_b64_bytes = math.ceil((cap_bytes + _SEAL_OVERHEAD_BYTES) * 4 / 3) + 65_536
+    max_lock_b64_bytes = math.ceil((max_unzipped_bytes + _SEAL_OVERHEAD_BYTES) * 4 / 3) + 65_536
+    max_result_b64_bytes = math.ceil((GATE_MAX_RESULT_BYTES + _SEAL_OVERHEAD_BYTES) * 4 / 3) + 64
 
     start_deadline = time.monotonic() + start_timeout_s
     sb = _create_sandbox_bounded(
@@ -580,9 +675,12 @@ def inspect_zip_in_modal(
     reader.start()
 
     writer: threading.Thread | None = None
+    stdin_lock = threading.Lock()
+    stdin_state: dict[str, Any] = {"done": False, "error": None}
     stdin_err: BaseException | None = None
     stdin_err_deadline: float | None = None
     started = False
+    input_received = False
     started_at = 0.0
     zip_b64_parts: list[str] = []
     zip_b64_bytes = 0
@@ -591,7 +689,7 @@ def inspect_zip_in_modal(
     result_line: str | None = None
     pending_line = ""
     discard_line = False
-    max_line_chars = max(GATE_MAX_RESULT_BYTES + len(result_prefix) + 64, 128 * 1024)
+    max_line_chars = max(max_result_b64_bytes + len(result_prefix) + 64, 128 * 1024)
     timed_out = False
 
     def _check_oversized_protocol_line(sample: str) -> None:
@@ -610,6 +708,7 @@ def inspect_zip_in_modal(
                     "expected_sha256": expected_sha256,
                     "expected_code_sha256": expected_code_sha256,
                     "resumed": resumed,
+                    "response_key_b64": base64.b64encode(response_key).decode("ascii"),
                 },
                 separators=(",", ":"),
                 sort_keys=True,
@@ -626,9 +725,13 @@ def inspect_zip_in_modal(
                     sb.stdin.drain()
                 sb.stdin.write_eof()
                 sb.stdin.drain()
+                with stdin_lock:
+                    stdin_state["done"] = True
             except BaseException as exc:
+                with stdin_lock:
+                    stdin_state["error"] = exc
                 try:
-                    q.put(_StdinWriteError(exc), timeout=1.0)
+                    q.put(_StdinWriteError(exc), timeout=0.5)
                 except queue.Full:
                     pass
 
@@ -637,13 +740,16 @@ def inspect_zip_in_modal(
         return th
 
     def _handle_line(line: str) -> None:
-        nonlocal started, started_at, writer, zip_b64_bytes, lock_b64_bytes, result_line
+        nonlocal started, input_received, started_at, writer, zip_b64_bytes, lock_b64_bytes, result_line
         clean = line.rstrip("\r\n")
         if not started:
             if clean.strip() == started_marker:
                 started = True
                 started_at = time.monotonic()
                 writer = _start_stdin_writer()
+            return
+        if clean.strip() == received_marker:
+            input_received = True
             return
         if clean.startswith(zip_prefix):
             payload = clean[len(zip_prefix):]
@@ -661,15 +767,57 @@ def inspect_zip_in_modal(
             return
         if clean.startswith(result_prefix):
             payload = clean[len(result_prefix):]
-            if len(payload) > GATE_MAX_RESULT_BYTES:
+            if len(payload) > max_result_b64_bytes:
                 raise R.SolutionRejected(R.ZIP_INVALID, "gate sandbox emitted oversized result")
             result_line = payload
+
+    def _decode_and_validate_result() -> GateInspectResult:
+        assert result_line is not None
+        try:
+            sealed_result = base64.b64decode(result_line, validate=True)
+            plain_result = _open_blob(response_key, b"result", sealed_result)
+            parsed = json.loads(plain_result.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise R.InfraUnavailable(
+                R.SANDBOX_START_FAILED,
+                f"malformed or unauthenticated gate sandbox result: {exc}",
+            ) from None
+        stripped_bytes: bytes | None = None
+        if zip_b64_parts:
+            try:
+                sealed_zip = base64.b64decode("".join(zip_b64_parts), validate=True)
+                stripped_bytes = _open_blob(response_key, b"zip", sealed_zip)
+            except ValueError as exc:
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"malformed or unauthenticated stripped archive stream: {exc}",
+                ) from None
+        lock_bytes: bytes | None = None
+        if lock_b64_parts:
+            try:
+                sealed_lock = base64.b64decode("".join(lock_b64_parts), validate=True)
+                lock_bytes = _open_blob(response_key, b"lock", sealed_lock)
+            except ValueError as exc:
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"malformed or unauthenticated requirements.lock stream: {exc}",
+                ) from None
+        return _validate_host_result(
+            parsed,
+            manifest=manifest,
+            resumed=resumed,
+            stripped_bytes=stripped_bytes,
+            lock_bytes=lock_bytes,
+            cap_bytes=cap_bytes,
+            max_unzipped_bytes=max_unzipped_bytes,
+        )
 
     try:
         while True:
             now = time.monotonic()
             deadline = (started_at + timeout_s) if started else start_deadline
-            if stdin_err_deadline is not None:
+            # Only apply the short stdin-error grace window while we do not yet have a verdict.
+            if stdin_err_deadline is not None and result_line is None:
                 deadline = min(deadline, stdin_err_deadline)
             left = deadline - now
             if left <= 0:
@@ -705,7 +853,6 @@ def inspect_zip_in_modal(
             if isinstance(chunk, _StdinWriteError):
                 if stdin_err is None:
                     stdin_err = chunk.exc
-                    # Allow a short drain window in case the sandbox already rejected and wrote a result before EOF.
                     stdin_err_deadline = time.monotonic() + GATE_STDIN_ERR_DRAIN_S
                 continue
             if isinstance(chunk, BaseException):
@@ -746,8 +893,30 @@ def inspect_zip_in_modal(
 
         if writer is not None:
             writer.join(timeout=5.0)
+        with stdin_lock:
+            recorded_stdin_err = stdin_state["error"]
+            stdin_done = bool(stdin_state["done"])
+        if stdin_err is None and recorded_stdin_err is not None:
+            stdin_err = recorded_stdin_err
+        input_delivered = input_received or stdin_done
+
+        # Always honor a complete, authenticated verdict before timeout or stdin-cleanup checks.
+        if result_line is not None:
+            return _decode_and_validate_result()
+
+        if stdin_err is not None:
+            raise R.InfraUnavailable(
+                R.SANDBOX_START_FAILED,
+                f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
+                f"{redact_text(str(stdin_err))[:300]}",
+            )
 
         if timed_out:
+            if not input_delivered:
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"archive transfer to static gate sandbox stalled past {timeout_s}s before delivery",
+                )
             raise R.SolutionRejected(
                 R.ZIP_INVALID,
                 f"archive static inspection exceeded {timeout_s}s in sandbox",
@@ -759,14 +928,14 @@ def inspect_zip_in_modal(
                 "static gate sandbox exited before start marker",
             )
 
-        completed, wait_err = _bounded_wait(sb, GATE_POST_EOF_WAIT_S)
+        completed, wait_err = _bounded_wait(sb)
         if not completed:
             raise R.InfraUnavailable(
                 R.SANDBOX_START_FAILED,
                 f"static gate sandbox did not exit within {GATE_POST_EOF_WAIT_S:.0f}s after stdout EOF",
             )
         if wait_err is not None:
-            if type(wait_err).__name__ == "SandboxTimeoutError" and result_line is None and stdin_err is None:
+            if type(wait_err).__name__ == "SandboxTimeoutError" and input_delivered:
                 raise R.SolutionRejected(
                     R.ZIP_INVALID,
                     f"archive static inspection exceeded {timeout_s}s in sandbox",
@@ -777,44 +946,10 @@ def inspect_zip_in_modal(
             )
         rc = sb.returncode
 
-        if result_line is not None:
-            try:
-                parsed = json.loads(result_line)
-            except json.JSONDecodeError as exc:
-                raise R.InfraUnavailable(R.SANDBOX_START_FAILED, f"malformed gate sandbox JSON: {exc}") from None
-            stripped_bytes: bytes | None = None
-            if zip_b64_parts:
-                try:
-                    stripped_bytes = base64.b64decode("".join(zip_b64_parts), validate=True)
-                except ValueError as exc:
-                    raise R.InfraUnavailable(
-                        R.SANDBOX_START_FAILED,
-                        f"malformed stripped archive stream from gate sandbox: {exc}",
-                    ) from None
-            lock_bytes: bytes | None = None
-            if lock_b64_parts:
-                try:
-                    lock_bytes = base64.b64decode("".join(lock_b64_parts), validate=True)
-                except ValueError as exc:
-                    raise R.InfraUnavailable(
-                        R.SANDBOX_START_FAILED,
-                        f"malformed requirements.lock stream from gate sandbox: {exc}",
-                    ) from None
-            return _validate_host_result(
-                parsed,
-                manifest=manifest,
-                resumed=resumed,
-                stripped_bytes=stripped_bytes,
-                lock_bytes=lock_bytes,
-                cap_bytes=cap_bytes,
-                max_unzipped_bytes=max_unzipped_bytes,
-            )
-
-        if stdin_err is not None:
+        if not input_delivered:
             raise R.InfraUnavailable(
                 R.SANDBOX_START_FAILED,
-                f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
-                f"{redact_text(str(stdin_err))[:300]}",
+                f"static gate sandbox exited (exit {rc}) before archive delivery completed",
             )
 
         if rc in (137, -9):

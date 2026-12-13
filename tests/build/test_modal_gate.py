@@ -47,6 +47,7 @@ def _reference_files(tmp_path: Path) -> dict[str, bytes]:
 class _SubprocessStreamWriter:
     def __init__(self, proc: subprocess.Popen):
         self._proc = proc
+        self._eof = False
 
     def write(self, data: bytes | str) -> None:
         assert self._proc.stdin is not None
@@ -55,29 +56,35 @@ class _SubprocessStreamWriter:
 
     def drain(self) -> None:
         assert self._proc.stdin is not None
-        self._proc.stdin.flush()
+        if not self._proc.stdin.closed:
+            self._proc.stdin.flush()
+            if self._eof:
+                self._proc.stdin.close()
 
     def write_eof(self) -> None:
-        assert self._proc.stdin is not None
-        self._proc.stdin.close()
+        self._eof = True
 
 
 class _SubprocessTextReader:
-    def __init__(self, pipe):
+    def __init__(self, pipe, sink: list[str] | None = None):
         self._pipe = pipe
+        self._sink = sink
 
     def __iter__(self):
         while True:
             chunk = self._pipe.read1(4096)
             if not chunk:
                 break
-            yield chunk.decode("utf-8", "replace")
+            text = chunk.decode("utf-8", "replace")
+            if self._sink is not None:
+                self._sink.append(text)
+            yield text
 
 
 class _SubprocessSandbox:
     """Runs the real _GATE_SANDBOX_PY in a local child Python process, mimicking Modal Sandbox."""
 
-    def __init__(self, args: tuple[str, ...], *, env: dict[str, str]):
+    def __init__(self, args: tuple[str, ...], *, env: dict[str, str], stdout_sink: list[str] | None = None):
         child_env = {
             **os.environ,
             **env,
@@ -93,7 +100,7 @@ class _SubprocessSandbox:
             env=child_env,
         )
         self.stdin = _SubprocessStreamWriter(self._proc)
-        self.stdout = _SubprocessTextReader(self._proc.stdout)
+        self.stdout = _SubprocessTextReader(self._proc.stdout, sink=stdout_sink)
         self.stderr = _SubprocessTextReader(self._proc.stderr)
         self.terminated = False
 
@@ -151,13 +158,20 @@ def _make_fake_modal(sandbox_factory, captured: dict):
 def test_inspect_zip_in_modal_end_to_end_and_zero_host_unzip(tmp_path, monkeypatch):
     manifest = _manifest()
     files = _reference_files(tmp_path)
+    secret_hf_token = "hf_SuperSecretMinerToken1234567890"
+    files[".env"] = (
+        b"HF_REPO_ID=radiant-bittensor/densenet121-res224-all-safetensors\n"
+        b"HF_REVISION=" + b"a" * 40 + b"\n"
+        b"HF_TOKEN=" + secret_hf_token.encode() + b"\n"
+    )
     raw_zip = deterministic_zip(files)
     sha = "sha256:" + hashlib.sha256(raw_zip).hexdigest()
     csha = code_sha256(files)
 
     captured: dict = {}
+    raw_stdout_chunks: list[str] = []
     fake_modal = _make_fake_modal(
-        lambda args, kwargs: _SubprocessSandbox(args, env=kwargs.get("env") or {}),
+        lambda args, kwargs: _SubprocessSandbox(args, env=kwargs.get("env") or {}, stdout_sink=raw_stdout_chunks),
         captured,
     )
 
@@ -181,9 +195,17 @@ def test_inspect_zip_in_modal_end_to_end_and_zero_host_unzip(tmp_path, monkeypat
     assert res.stage == "static_ok"
     assert res.descriptor["gpu"] == "T4"
     assert res.env["HF_REPO_ID"] == "radiant-bittensor/densenet121-res224-all-safetensors"
+    assert res.env["HF_TOKEN"] == secret_hf_token
     assert res.stripped_bytes is not None
     assert "model.py" in res.files and ".env" in res.files
     assert isinstance(res.lock_text, str)
+
+    # Confidentiality: raw Modal sandbox stdout must NEVER contain plaintext HF_TOKEN, env repo, or unrevealed code.
+    raw_stdout = "".join(raw_stdout_chunks)
+    assert secret_hf_token not in raw_stdout
+    assert "densenet121-res224-all-safetensors" not in raw_stdout
+    assert "ChestXRayClassifier" not in raw_stdout
+    assert "UEsDB" not in raw_stdout  # base64("PK\x03\x04") must not appear unencrypted on stdout
 
     # Verify strict sandbox isolation parameters.
     kw = captured["create_kwargs"]
@@ -428,31 +450,58 @@ def test_inspect_zip_in_modal_maps_oom_crash_timeout_and_infra_correctly():
 
 def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
     import base64
+    import threading
+    from build.modal_gate import _seal_blob
 
     manifest = _manifest()
     raw = b"PK\x05\x06" + b"\x00" * 18
     sha = "sha256:" + hashlib.sha256(raw).hexdigest()
     csha = "sha256:" + "0" * 64
     stripped_sha = hashlib.sha256(raw).hexdigest()
-    stripped_b64 = base64.b64encode(raw).decode("ascii")
 
-    class _NoopStdin:
-        def write(self, _d): pass
-        def drain(self): pass
-        def write_eof(self): pass
+    class _KeyCaptureStdin:
+        def __init__(self, key_ready: threading.Event, key_box: list[bytes]):
+            self._buf = bytearray()
+            self._ready = key_ready
+            self._box = key_box
+
+        def write(self, data):
+            self._buf.extend(data if isinstance(data, (bytes, bytearray)) else data.encode("utf-8"))
+            if not self._ready.is_set() and b"\n" in self._buf:
+                line = bytes(self._buf.split(b"\n", 1)[0])
+                hdr = json.loads(line.decode("utf-8"))
+                self._box.append(base64.b64decode(hdr["response_key_b64"]))
+                self._ready.set()
+
+        def drain(self):
+            pass
+
+        def write_eof(self):
+            pass
 
     class _ForgedSb:
-        def __init__(self, token: str, payload: dict, *, emit_zip: bool = True):
-            self._lines = [f"{token} {GATE_STARTED_MARKER}\n"]
-            if emit_zip:
-                self._lines.append(f"{token} RADIANT_GATE_ZIP {stripped_b64}\n")
-            self._lines.append(f"{token} RADIANT_GATE_RESULT {json.dumps(payload)}\n")
+        def __init__(self, token: str, payload: dict, *, emit_zip: bool = True, wrong_key: bool = False):
+            self._token = token
+            self._payload = payload
+            self._emit_zip = emit_zip
+            self._wrong_key = wrong_key
+            self._key_ready = threading.Event()
+            self._key_box: list[bytes] = []
             self.returncode = 0
-            self.stdin = _NoopStdin()
+            self.stdin = _KeyCaptureStdin(self._key_ready, self._key_box)
 
         @property
         def stdout(self):
-            return iter(self._lines)
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            assert self._key_ready.wait(timeout=5.0)
+            key = (b"\xff" * 32) if self._wrong_key else self._key_box[0]
+            if self._emit_zip:
+                sealed_zip = base64.b64encode(_seal_blob(key, b"zip", raw)).decode("ascii")
+                yield f"{self._token} RADIANT_GATE_ZIP {sealed_zip}\n"
+            sealed_res = base64.b64encode(
+                _seal_blob(key, b"result", json.dumps(self._payload).encode("utf-8"))
+            ).decode("ascii")
+            yield f"{self._token} RADIANT_GATE_RESULT {sealed_res}\n"
 
         @property
         def stderr(self):
@@ -515,6 +564,15 @@ def test_inspect_zip_in_modal_host_revalidates_forged_sandbox_metadata():
     )
     res = inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_modal2)
     assert res.ok is False and res.error_code == R.ZIP_INVALID
+
+    # 4. Unauthenticated / wrong-key result fails MAC verification -> InfraUnavailable.
+    fake_bad_mac = _make_fake_modal(
+        lambda _a, kw: _ForgedSb(kw["env"]["RADIANT_GATE_TOKEN"], forged_err, emit_zip=False, wrong_key=True),
+        captured,
+    )
+    with pytest.raises(R.InfraUnavailable) as e_mac:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_bad_mac)
+    assert e_mac.value.code == R.SANDBOX_START_FAILED
 
 
 def test_inspect_zip_in_modal_large_comment_only_and_large_hashed_lockfiles(tmp_path):
@@ -629,7 +687,7 @@ def test_inspect_zip_in_modal_handles_stdin_err_oversized_result_timeout_err_and
             @property
             def stdout(self):
                 yield f"{self._token} {GATE_STARTED_MARKER}\n"
-                huge = f"{self._token} RADIANT_GATE_RESULT " + ("x" * (mg.GATE_MAX_RESULT_BYTES + 20_000)) + "\n"
+                huge = f"{self._token} RADIANT_GATE_RESULT " + ("x" * (mg.GATE_MAX_RESULT_BYTES * 2)) + "\n"
                 if self._split:
                     for off in range(0, len(huge), 4096):
                         yield huge[off:off + 4096]
@@ -712,3 +770,144 @@ def test_inspect_zip_in_modal_handles_stdin_err_oversized_result_timeout_err_and
     finally:
         late_release.set()
     assert late_terminated.wait(timeout=2.0)
+
+    # 5. Stdin failure arriving AFTER stdout EOF (with nonzero exit) still reports InfraUnavailable, not ZIP_INVALID.
+    eof_sent = threading.Event()
+
+    class _LateFailStdin:
+        def write(self, _d): pass
+        def drain(self):
+            eof_sent.wait(timeout=2.0)
+            time.sleep(0.05)
+            raise ConnectionError("late stdin failure after stdout EOF")
+        def write_eof(self): pass
+
+    class _EarlyEofSb:
+        def __init__(self, token: str):
+            self._token = token
+            self.stdin = _LateFailStdin()
+            self.returncode = 2
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            eof_sent.set()
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    fake_late_stdin = _make_fake_modal(lambda _a, kw: _EarlyEofSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    with pytest.raises(R.InfraUnavailable) as e_late_stdin:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_late_stdin)
+    assert e_late_stdin.value.code == R.SANDBOX_START_FAILED
+
+    # 6. Final stdin drain error + complete verdict whose stdout EOF lags past GATE_STDIN_ERR_DRAIN_S still returns verdict!
+    import base64
+
+    class _FinalDrainFailStdin:
+        def __init__(self, key_ready: threading.Event, key_box: list[bytes]):
+            self._buf = bytearray()
+            self._ready = key_ready
+            self._box = key_box
+            self._eof = False
+
+        def write(self, data):
+            self._buf.extend(data if isinstance(data, (bytes, bytearray)) else data.encode("utf-8"))
+            if not self._ready.is_set() and b"\n" in self._buf:
+                line = bytes(self._buf.split(b"\n", 1)[0])
+                hdr = json.loads(line.decode("utf-8"))
+                self._box.append(base64.b64decode(hdr["response_key_b64"]))
+                self._ready.set()
+
+        def drain(self):
+            if self._eof:
+                raise ConnectionError("final EOF drain reset")
+
+        def write_eof(self):
+            self._eof = True
+
+    class _SlowEofVerdictSb:
+        def __init__(self, token: str):
+            self._token = token
+            self._key_ready = threading.Event()
+            self._key_box: list[bytes] = []
+            self.stdin = _FinalDrainFailStdin(self._key_ready, self._key_box)
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            assert self._key_ready.wait(timeout=5.0)
+            key = self._key_box[0]
+            verdict = {"ok": False, "stage": "g1", "code": R.PATH_ESCAPE, "detail": "bad path", "has_stripped": False}
+            sealed = base64.b64encode(mg._seal_blob(key, b"result", json.dumps(verdict).encode("utf-8"))).decode("ascii")
+            yield f"{self._token} RADIANT_GATE_RESULT {sealed}\n"
+            # Lag EOF beyond GATE_STDIN_ERR_DRAIN_S (0.15s) to prove the verdict is preserved.
+            time.sleep(0.35)
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    fake_verdict_lag = _make_fake_modal(lambda _a, kw: _SlowEofVerdictSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    res_lag = inspect_zip_in_modal(
+        raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha,
+        timeout_s=5, modal_mod=fake_verdict_lag,
+    )
+    assert res_lag.ok is False and res_lag.stage == "g1" and res_lag.error_code == R.PATH_ESCAPE
+
+    # 7. Stalled stdin transfer (drain hangs until timeout without delivery) -> InfraUnavailable, never ZIP_INVALID.
+    stall_release = threading.Event()
+
+    class _StalledStdin:
+        def write(self, _d): pass
+        def drain(self):
+            stall_release.wait(timeout=5.0)
+        def write_eof(self): pass
+
+    class _StalledTransferSb:
+        def __init__(self, token: str):
+            self._token = token
+            self._stop = threading.Event()
+            self.stdin = _StalledStdin()
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            self._stop.wait(timeout=5.0)
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            self._stop.set()
+            stall_release.set()
+
+    fake_stall = _make_fake_modal(lambda _a, kw: _StalledTransferSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    try:
+        with pytest.raises(R.InfraUnavailable) as e_stall:
+            inspect_zip_in_modal(
+                raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha,
+                timeout_s=0.2, modal_mod=fake_stall,
+            )
+        assert e_stall.value.code == R.SANDBOX_START_FAILED
+    finally:
+        stall_release.set()
