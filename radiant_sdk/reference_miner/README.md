@@ -21,3 +21,8 @@ radiant-sdk validate build/solution.zip --campaign testnet-cxr-01
 To improve it, fine-tune on your own data, push the weights to a private
 Hugging Face repo, point `.env` at that repo's commit with a fine-grained
 read-only token, and change `map_to_labels`.
+
+Tune your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`,
+`memory_mib`, `batch_size`) within the campaign manifest's `hardware` and
+`harness` caps. Round cost accounts for GPU + 3× Modal Sandbox CPU and RAM
+rates, so keep `cpus` and `memory_mib` right-sized for your model.

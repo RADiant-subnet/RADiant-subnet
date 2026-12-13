@@ -1,16 +1,19 @@
-"""Locked Modal GPU/CPU pricing for deterministic round cost accounting.
+"""Locked Modal Sandbox GPU/CPU/RAM pricing for deterministic round cost accounting.
 
-Cost is computed from the host-requested Modal GPU tier (matching actual Modal
-billing and preventing sandbox code from spoofing a cheaper GPU tier). The
-sandbox-reported ``observed_gpu`` is normalized and recorded for reporting only.
-Rates are locked in code so every rerun reproduces the exact same cost score.
+Cost is computed from the host-requested Modal Sandbox hardware tier
+(GPU + physical CPU cores + RAM in GiB), matching actual Modal Sandbox billing
+(which applies a 3x multiplier to CPU and memory rates relative to regular
+Modal Functions) and preventing sandbox code from spoofing a cheaper tier.
+The sandbox-reported ``observed_gpu`` is normalized and recorded for reporting only.
+Rates are locked in code (verified via ``modal billing rates --json``) so every
+rerun and independent audit reproduces the exact same cost score.
 """
 
 from __future__ import annotations
 
 import re
 
-# Locked Modal list prices (USD per second) per GPU tier (https://modal.com/pricing, verified Dec 2026).
+# Locked Modal list prices (USD per second) per GPU tier (`modal billing rates --json`, verified Dec 2026).
 LOCKED_GPU_USD_PER_S: dict[str, float] = {
     "T4": 0.000150,
     "L4": 0.000206,
@@ -23,8 +26,13 @@ LOCKED_GPU_USD_PER_S: dict[str, float] = {
     "B200": 0.002081,
 }
 
-# Locked Modal CPU rate (USD per physical-core-second, https://modal.com/pricing).
-LOCKED_CPU_USD_PER_S: float = 0.0000131
+# Modal Sandbox CPU and memory rates include Modal's 3x Sandbox multiplier
+# (`modal billing rates --json`, verified Dec 2026):
+#   - Regular Function CPU:  $0.04730/core-hr  -> Sandbox CPU (3x):  $0.141900/core-hr = $0.00003942/core-s
+#   - Regular Function RAM:  $0.00800/GiB-hr   -> Sandbox RAM (3x):  $0.024000/GiB-hr  = $0.00000667/GiB-s
+SANDBOX_CPU_MEM_MULTIPLIER: float = 3.0
+LOCKED_CPU_USD_PER_S: float = 0.00003942
+LOCKED_MEMORY_USD_PER_GIB_S: float = 0.00000667
 
 _GPU_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bB200\b", re.I), "B200"),
@@ -52,11 +60,23 @@ def normalize_observed_gpu(observed_name: str | None, fallback_gpu: str) -> str:
     return fallback_gpu
 
 
-def compute_cost_usd(gpu_tier: str, wall_s: float, *, cpus: float = 0.0) -> float:
-    """Compute locked USD cost for a round entry from external wall time and host-requested GPU tier."""
+def compute_cost_usd(
+    gpu_tier: str,
+    wall_s: float,
+    *,
+    cpus: float = 0.0,
+    memory_mib: float = 0.0,
+) -> float:
+    """Compute locked USD cost for a round entry from external wall time and host-requested Modal Sandbox resources."""
     if wall_s <= 0:
         return 0.0
     gpu_rate = LOCKED_GPU_USD_PER_S.get(gpu_tier)
     if gpu_rate is None:
         raise ValueError(f"unknown GPU tier for locked pricing: {gpu_tier!r}")
-    return round(wall_s * (gpu_rate + max(0.0, float(cpus)) * LOCKED_CPU_USD_PER_S), 8)
+    mem_gib = max(0.0, float(memory_mib)) / 1024.0
+    rate_per_s = (
+        gpu_rate
+        + max(0.0, float(cpus)) * LOCKED_CPU_USD_PER_S
+        + mem_gib * LOCKED_MEMORY_USD_PER_GIB_S
+    )
+    return round(wall_s * rate_per_s, 8)

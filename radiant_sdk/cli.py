@@ -175,7 +175,7 @@ def format_round_detail(payload: dict) -> str:
     winner_id = payload.get("winner_submission_id")
     lines.append(
         f"{'RANK':<5} {'ROLE':<11} {'SUB':<6} {'HOTKEY':<14} {'STATUS':<13} "
-        f"{'FINAL':<8} {'QUALITY':<8} {'SPEED':<8} {'COST':<8} {'GPU':<6} {'EVAL_S':<8} COST_USD"
+        f"{'FINAL':<8} {'QUALITY':<8} {'SPEED':<8} {'COST':<8} {'GPU':<6} {'CPU':<4} {'RAM':<7} {'EVAL_S':<8} COST_USD"
     )
     for idx, e in enumerate(entries, start=1):
         tags = []
@@ -185,11 +185,20 @@ def format_round_detail(payload: dict) -> str:
             tags.append(f"({e['reason_code']})")
         tag_str = ("  " + " ".join(tags)) if tags else ""
         cost_str = f"${float(e['cost_usd']):.5f}" if e.get("cost_usd") is not None else "-"
+        cpu_str = str(e["cpus_requested"]) if e.get("cpus_requested") is not None else "-"
+        mem_raw = e.get("memory_mib_requested")
+        if mem_raw is None:
+            ram_str = "-"
+        elif int(mem_raw) % 1024 == 0:
+            ram_str = f"{int(mem_raw) // 1024}GiB"
+        else:
+            ram_str = f"{int(mem_raw)}MiB"
         lines.append(
             f"{idx:<5} {e['role']:<11} #{e['submission_id']:<5} {_short_hk(e.get('hotkey')):<14} {e['status']:<13} "
             f"{_fmt_num(e.get('final_score')):<8} {_fmt_num(e.get('quality_score')):<8} "
             f"{_fmt_num(e.get('speed_score')):<8} {_fmt_num(e.get('cost_score')):<8} "
             f"{(e.get('gpu_observed') or e.get('gpu_requested') or '-'):<6} "
+            f"{cpu_str:<4} {ram_str:<7} "
             f"{_fmt_num(e.get('host_eval_s'), '.2f', 's'):<8} {cost_str}{tag_str}"
         )
         plm = e.get("per_label_metrics") or {}

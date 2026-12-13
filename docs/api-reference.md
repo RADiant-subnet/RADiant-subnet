@@ -403,6 +403,8 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
       "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
       "code_sha256": "sha256:cccc...",
       "gpu": "T4",
+      "cpus": 4,
+      "memory_mib": 4096,
       "size_bytes": 451230,
       "state": "scored",
       "commit_block": 8549050,
@@ -442,6 +444,8 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
           "reason_code": null,
           "gpu_requested": "T4",
           "gpu_observed": "T4",
+          "cpus_requested": 4,
+          "memory_mib_requested": 4096,
           "host_load_s": 11.2,
           "host_eval_s": 8.34,
           "sandbox_wall_s": 19.54,
@@ -639,6 +643,8 @@ Full scorecard for the campaign's latest round, a campaign round addressed by 1-
       "reason_code": null,
       "gpu_requested": "T4",
       "gpu_observed": "T4",
+      "cpus_requested": 4,
+      "memory_mib_requested": 4096,
       "host_load_s": 11.2,
       "host_eval_s": 8.34,
       "sandbox_wall_s": 19.54,
@@ -967,6 +973,8 @@ export interface SubmissionsPage {
     code_sha256: string;
     state: string;
     gpu: string | null;
+    cpus: number | null;
+    memory_mib: number | null;
     commit_block: number;
     reason_code: string | null;
     revealed: boolean;
@@ -1035,6 +1043,8 @@ export interface RoundEntry {
   reason_code: string | null;
   gpu_requested: string;
   gpu_observed: string | null;
+  cpus_requested: number | null;
+  memory_mib_requested: number | null;
   host_load_s: number | null;
   host_eval_s: number | null;
   sandbox_wall_s: number | null;

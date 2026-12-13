@@ -50,7 +50,8 @@ RECEIPT_MAX_AGE = timedelta(hours=24)
 SDK_DIR = Path(__file__).resolve().parent
 BASE_REQUIREMENTS = SDK_DIR / "base_image" / "requirements.txt"
 HARNESS_REQUIREMENTS = SDK_DIR / "base_image" / "harness-requirements.txt"
-# Approximate Modal list prices (USD per second, https://modal.com/pricing, verified Dec 2026) for the cost line only.
+# Locked Modal Sandbox list prices (USD per second, `modal billing rates --json`, verified Dec 2026)
+# matching sandbox/pricing.py (including Modal's 3x Sandbox multiplier on CPU and memory).
 APPROX_USD_PER_S = {
     "T4": 0.000150,
     "L4": 0.000206,
@@ -62,6 +63,28 @@ APPROX_USD_PER_S = {
     "H200": 0.001386,
     "B200": 0.002081,
 }
+APPROX_CPU_USD_PER_S = 0.00003942        # $0.1419/core-hr (3x Sandbox rate)
+APPROX_MEMORY_USD_PER_GIB_S = 0.00000667  # $0.0240/GiB-hr  (3x Sandbox rate)
+
+
+def approx_sandbox_cost_usd(
+    gpu: str,
+    wall_s: float,
+    *,
+    cpus: float = 0.0,
+    memory_mib: float = 0.0,
+) -> float:
+    """Estimate Modal Sandbox USD cost from GPU tier, physical CPUs, and RAM (MiB)."""
+    if wall_s <= 0:
+        return 0.0
+    gpu_rate = APPROX_USD_PER_S.get(gpu, 0.0)
+    mem_gib = max(0.0, float(memory_mib)) / 1024.0
+    rate = (
+        gpu_rate
+        + max(0.0, float(cpus)) * APPROX_CPU_USD_PER_S
+        + mem_gib * APPROX_MEMORY_USD_PER_GIB_S
+    )
+    return round(wall_s * rate, 8)
 
 Log = Callable[[str, str], None]
 
@@ -694,10 +717,12 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
     if check_isolation:
         cmd += ["--check-isolation"]
+    max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
+    mem_mib = int(descriptor.get("memory_mib") or min(4096, max_mem_mib))
     kwargs = dict(
         app=app, image=image, gpu=descriptor["gpu"],
         cpu=(float(descriptor["cpus"]), float(descriptor["cpus"])),
-        memory=(min(4096, manifest["hardware"]["max_memory_mib"]), manifest["hardware"]["max_memory_mib"]),
+        memory=(mem_mib, mem_mib),
         block_network=True,
         timeout=int(limits["model_load_timeout_s"] + eval_timeout_s + 120),
         secrets=[], include_oidc_identity_token=False, workdir="/solution",
@@ -827,12 +852,16 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     wall = time.monotonic() - started
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
     result["cpus"] = int(descriptor["cpus"])
+    result["memory_mib"] = mem_mib
     result["batch_size"] = int(descriptor["batch_size"])
     result["sandbox_wall_s"] = round(wall, 1)
     result["gpu_wait_s"] = round(started - t0, 1)
     if host_load_s is not None:
         result["host_load_s"] = host_load_s
-    result["approx_cost_usd"] = round(wall * APPROX_USD_PER_S.get(descriptor["gpu"], 0.0), 4)
+    result["approx_cost_usd"] = round(
+        approx_sandbox_cost_usd(descriptor["gpu"], wall, cpus=descriptor["cpus"], memory_mib=mem_mib),
+        6,
+    )
     if result.get("status") != "passed":
         code = R.sanitize_sandbox_reason(result.get("reason_code"), default=R.SANDBOX_FAILED)
         raise R.SolutionRejected(code, str(result.get("detail", ""))[:2000])
@@ -1151,7 +1180,11 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
         )
         image = modal.Image.from_id(image_id)
         log("build", f"done in {time.monotonic() - t0:.0f}s")
-        log("qualify", f"offline sandbox on {descriptor['gpu']}, {descriptor['cpus']} CPUs; harness log follows")
+        log(
+            "qualify",
+            f"offline sandbox on {descriptor['gpu']}, {descriptor['cpus']} CPUs, "
+            f"{descriptor['memory_mib']} MiB RAM; harness log follows",
+        )
         qual = run_qualification(modal, app, image, descriptor, manifest, gpu_wait_s=opts.gpu_wait_s,
                                  token=secrets.token_hex(16), check_isolation=True)
     log("qualify", f"passed: load {qual['load_total_s']}s (limit {manifest['limits']['model_load_timeout_s']}s), "

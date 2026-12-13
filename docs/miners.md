@@ -115,7 +115,7 @@ example, `BT_WALLET_PASSWORD_FILE=/path/to/pw radiant-sdk submit ... --yes --wai
 ## What a solution is
 
 ```text
-radiant_solution.json   base_class, sdk_version, gpu, cpus, batch_size
+radiant_solution.json   base_class, sdk_version, gpu, cpus, memory_mib, batch_size
 .env                    HF_REPO_ID, HF_REVISION (full 40-char commit), HF_TOKEN (optional)
 requirements.lock       hash-locked extras beyond the base image (radiant-sdk lock)
 model.py                exactly one subclass of radiant_sdk.models.v1:ChestXRayClassifier
@@ -145,6 +145,11 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
   the campaign's labels; they are rounded to 3 decimals.
 - **The load clock** runs from importing your `model.py` until `load_model`
   returns (default limit 60 s). GPU queueing and container start never count.
+- **Hardware (`gpu`, `cpus`, `memory_mib` in `radiant_solution.json`):**
+  - `gpu` must be in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`).
+  - `cpus` (physical cores; 1 core = 2 vCPUs on Modal) must be an integer from `1` to `hardware.max_cpus` (`CPUS_OVER_LIMIT`).
+  - `memory_mib` (RAM in MiB, e.g. `4096` for 4 GiB) must be an integer from `128` to `hardware.max_memory_mib` (`MEMORY_INVALID`), pinned as both reservation and hard limit on Modal.
+  - Round cost (`cost_usd`) uses locked Modal Sandbox rates, including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).
 - **Batch size** (`batch_size` in `radiant_solution.json`) must be between 1 and
   the campaign's `harness.max_batch_size` (default 5).
 

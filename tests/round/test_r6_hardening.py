@@ -72,6 +72,7 @@ class _FakeModalFactory:
         self.stdout_factory = stdout_factory
         self.wait_fn = wait_fn or (lambda raise_on_termination=False: None)
         self.terminated = 0
+        self.last_kwargs: dict[str, Any] | None = None
 
     def build_module(self) -> types.ModuleType:
         factory = self
@@ -94,6 +95,7 @@ class _FakeModalFactory:
             @staticmethod
             def create(*cmd, **kwargs):
                 assert "--token" not in cmd, "protocol token must not be passed in argv"
+                factory.last_kwargs = kwargs
                 tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
                 return _FakeSb(tok)
 
@@ -131,6 +133,7 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
         volume_name="vol-test",
         gpu="L40S",
         cpus=4,
+        memory_mib=8192,
         batch_size=16,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
@@ -140,10 +143,15 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
     assert outcome.status == "scored"
     assert outcome.gpu_requested == "L40S"
     assert outcome.gpu_observed == "T4"
-    # Cost MUST match requested L40S tier, NOT forged T4 tier!
-    expected_l40s = compute_cost_usd("L40S", outcome.sandbox_wall_s, cpus=4)
-    expected_t4 = compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=4)
-    assert outcome.cost_usd == pytest.approx(expected_l40s, rel=1e-2)
+    assert outcome.cpus_requested == 4
+    assert outcome.memory_mib_requested == 8192
+    assert fac.last_kwargs is not None
+    assert fac.last_kwargs["cpu"] == (4.0, 4.0)
+    assert fac.last_kwargs["memory"] == (8192, 8192)
+    # Cost MUST match requested L40S + 4 CPUs + 8192 MiB RAM bit-for-bit, NOT forged T4 tier!
+    expected_l40s = compute_cost_usd("L40S", outcome.sandbox_wall_s, cpus=4, memory_mib=8192)
+    expected_t4 = compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=4, memory_mib=8192)
+    assert outcome.cost_usd == expected_l40s
     assert outcome.cost_usd > expected_t4
 
 
@@ -577,21 +585,40 @@ class _FakeRoundDB:
             for re_row in sorted(self.round_entries.values(), key=lambda x: (0 if x["role"] == "leader" else 1, x["id"])):
                 if re_row["round_id"] == params[0]:
                     s = self.submissions[re_row["submission_id"]]
-                    rows.append({**re_row, "hotkey": s["hotkey"], "commit_block": s["commit_block"],
-                                 "image_id": s["image_id"], "gpu": s["gpu"], "qualification": s.get("qualification")})
+                    rows.append({
+                        **re_row,
+                        "hotkey": s["hotkey"],
+                        "commit_block": s["commit_block"],
+                        "image_id": s["image_id"],
+                        "gpu": s["gpu"],
+                        "cpus": s.get("cpus"),
+                        "memory_mib": s.get("memory_mib"),
+                        "qualification": s.get("qualification"),
+                    })
             return _FakeCur(rows)
         if q.startswith("UPDATE round_entries SET status = 'running'"):
             self.round_entries[int(params[0])]["status"] = "running"
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'infra_failed'"):
-            re_row = self.round_entries[int(params[2])]
+            re_row = self.round_entries[int(params[-1])]
             re_row["status"] = "infra_failed"
             re_row["reason_code"] = params[0]
+            re_row["cpus_requested"] = params[2]
+            re_row["memory_mib_requested"] = params[3]
+            return _FakeCur([], rowcount=1)
+        if q.startswith("UPDATE round_entries SET status = 'failed'"):
+            re_row = self.round_entries[int(params[-1])]
+            re_row["status"] = "failed"
+            re_row["reason_code"] = params[0]
+            re_row["cpus_requested"] = params[2]
+            re_row["memory_mib_requested"] = params[3]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'scored'"):
-            re_row = self.round_entries[int(params[9])]
+            re_row = self.round_entries[int(params[-1])]
             re_row["status"] = "scored"
-            re_row["quality_score"] = params[5]
+            re_row["cpus_requested"] = params[1]
+            re_row["memory_mib_requested"] = params[2]
+            re_row["quality_score"] = params[7]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET quality_score = %s"):
             for re_row in self.round_entries.values():
@@ -610,7 +637,7 @@ class _FakeRoundDB:
             cutoff = params[0]
             n = sum(1 for r in self.rounds.values() if r.get("started_at") is not None and r["started_at"] >= cutoff)
             return _FakeCur([{"n": n}])
-        if "SELECT id, hotkey, gpu, commit_block, updated_at, created_at FROM submissions" in q:
+        if "FROM submissions WHERE campaign_id = %s AND state = 'queued'" in q:
             rows = [s for s in self.submissions.values() if s["campaign_id"] == params[0] and s["state"] == "queued"]
             return _FakeCur(sorted(rows, key=lambda s: (s["commit_block"], s["id"]))[: int(params[4])])
         if "SELECT COALESCE(MAX(round_ordinal), 0) + 1 AS next_ord" in q:
@@ -626,9 +653,15 @@ class _FakeRoundDB:
         if q.startswith("INSERT INTO round_entries"):
             eid = len(self.round_entries) + 1
             self.round_entries[eid] = {
-                "id": eid, "round_id": params[0], "submission_id": params[1],
+                "id": eid,
+                "round_id": params[0],
+                "submission_id": params[1],
                 "role": "leader" if "'leader'" in q else "challenger",
-                "status": "pending", "gpu_requested": params[2], "reason_code": None,
+                "status": "pending",
+                "gpu_requested": params[2],
+                "cpus_requested": params[3] if len(params) > 3 else None,
+                "memory_mib_requested": params[4] if len(params) > 4 else None,
+                "reason_code": None,
             }
             return _FakeCur([{"id": eid}])
         raise AssertionError(f"Unhandled SQL in _FakeRoundDB: {q}")
@@ -1157,12 +1190,13 @@ def test_descriptor_for_submission_respects_cpus_and_bounds_invalid_values() -> 
     m["hardware"] = {"allowed_gpus": ["L40S", "H100"], "max_cpus": 8, "max_memory_mib": 32768}
     m["harness"] = {"prediction_decimals": 3, "max_batch_size": 5}
 
-    assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "batch_size": 2}}, m) == ("H100", 1, 2)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "batch_size": 5}}, m) == ("L40S", 8, 5)
-    # Clamps over-limit values and rejects bools/non-positive values with safe defaults.
-    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "batch_size": 100}}, m) == ("L40S", 8, 5)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "batch_size": False}}, m) == ("L40S", 4, 5)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "batch_size": -3}}, m) == ("L40S", 4, 5)
+    assert _descriptor_for_submission({"gpu": "H100", "cpus": 2, "memory_mib": 8192, "qualification": {"cpus": 1, "memory_mib": 4096, "batch_size": 2}}, m) == ("H100", 2, 8192, 2)
+    assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "memory_mib": 2048, "batch_size": 2}}, m) == ("H100", 1, 2048, 2)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "memory_mib": 32768, "batch_size": 5}}, m) == ("L40S", 8, 32768, 5)
+    # Clamps over-limit values and rejects bools/non-positive/below-128 values with safe defaults.
+    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072, "batch_size": 100}}, m) == ("L40S", 8, 32768, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True, "batch_size": False}}, m) == ("L40S", 4, 4096, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64, "batch_size": -3}}, m) == ("L40S", 4, 4096, 5)
 
 
 def test_trigger_round_fallback_gpu_uses_campaign_allowed_gpus() -> None:
@@ -1216,4 +1250,4 @@ def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypat
     )
     assert outcome.status == "scored"
     assert outcome.predictions == preds
-    assert outcome.cost_usd == pytest.approx(compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=1), rel=1e-2)
+    assert outcome.cost_usd == compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=1, memory_mib=4096)

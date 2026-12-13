@@ -1616,3 +1616,99 @@ def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_ta
             get_json=lambda u: burn_only_responses[u],
             fetch_metagraph_fn=lambda _net, _uid: {"5Burn": 16},
         )
+
+
+def test_auditor_recomputes_sandbox_cost_from_gpu_cpu_and_ram(monkeypatch) -> None:
+    """Auditor verifies cost_usd bit-for-bit from (gpu_requested, cpus_requested, memory_mib_requested, sandbox_wall_s)."""
+    from sandbox.pricing import compute_cost_usd
+
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx = _build_synthetic_round_fixture(round_id=20, round_ordinal=1, challenger_better=True)
+
+    # Populate exact 0004 hardware columns and matching 3x Sandbox GPU+CPU+RAM cost_usd, then re-score.
+    hw_by_sub = {101: ("T4", 4, 8192), 102: ("T4", 2, 4096)}
+    metrics_list: list[EntryMetrics] = []
+    for e in fx["entries"]:
+        if e["status"] == "scored":
+            gpu, cpus, mem = hw_by_sub[e["submission_id"]]
+            e["gpu_requested"] = gpu
+            e["cpus_requested"] = cpus
+            e["memory_mib_requested"] = mem
+            e["cost_usd"] = compute_cost_usd(gpu, float(e["sandbox_wall_s"]), cpus=cpus, memory_mib=mem)
+            metrics_list.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status="scored",
+                    quality=float(e["quality_score"]),
+                    eval_s=float(e["sandbox_wall_s"]),
+                    cost_usd=float(e["cost_usd"]),
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+        else:
+            metrics_list.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status=e["status"],
+                    quality=0.0,
+                    eval_s=0.0,
+                    cost_usd=0.0,
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+    rescored = score_round_entries(metrics_list, fx["manifest"]["scoring_rule"])
+    decision = rank_round(metrics_list, rescored, overtake_epsilon=float(fx["manifest"]["scoring_rule"]["overtake_epsilon"]))
+    for e in fx["entries"]:
+        sc = rescored[e["submission_id"]]
+        e["quality_score"] = sc.quality
+        e["speed_score"] = sc.speed
+        e["cost_score"] = sc.cost
+        e["final_score"] = sc.final_score
+    fx["round"]["winner_submission_id"] = decision.winner_submission_id
+    fx["round"]["overtaken"] = decision.overtaken
+    fx["round"]["leader_quality"] = decision.leader_quality
+
+    conn = _EvidenceApiConn({20: fx}, fx["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    r = client.get("/v1/rounds/20/evidence")
+    assert r.status_code == 200
+    ev = r.json()
+    by_sub = {e["submission_id"]: e for e in ev["entries"]}
+    assert by_sub[101]["cpus_requested"] == 4
+    assert by_sub[101]["memory_mib_requested"] == 8192
+    assert by_sub[102]["cpus_requested"] == 2
+    assert by_sub[102]["memory_mib_requested"] == 4096
+
+    # 1. Clean evidence passes bit-for-bit cost + score verification.
+    verdict = auditor.verify_round_evidence(ev, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+    assert verdict["winner_submission_id"] == decision.winner_submission_id
+
+    # 2. Tampering cost_usd (e.g., omitting RAM or 3x sandbox multiplier) MUST fail audit.
+    tampered = copy.deepcopy(ev)
+    for e in tampered["entries"]:
+        if e["submission_id"] == 101:
+            e["cost_usd"] = round(float(e["cost_usd"]) * 0.5, 8)
+    with pytest.raises(auditor.AuditMismatchError, match="cost_usd mismatch"):
+        auditor.verify_round_evidence(tampered, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+
+    # 3. Legacy pre-0004 evidence without cpus_requested / memory_mib_requested stays backward-compatible.
+    legacy = copy.deepcopy(ev)
+    for e in legacy["entries"]:
+        e["cpus_requested"] = None
+        e["memory_mib_requested"] = None
+    assert (
+        auditor.verify_round_evidence(legacy, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])[
+            "winner_submission_id"
+        ]
+        == decision.winner_submission_id
+    )

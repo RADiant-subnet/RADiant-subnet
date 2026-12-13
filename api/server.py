@@ -353,6 +353,7 @@ def _submission_detail_payload(
         """
         SELECT re.id AS entry_id, re.round_id, rd.round_ordinal, rd.status AS round_status,
                re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+               re.cpus_requested, re.memory_mib_requested,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                re.quality_score, re.speed_score, re.cost_score, re.final_score,
                re.per_label_metrics, re.failed_items, rd.settled_at
@@ -373,6 +374,8 @@ def _submission_detail_payload(
         "hotkey": r["hotkey"],
         "code_sha256": r.get("code_sha256"),
         "gpu": r.get("gpu"),
+        "cpus": r.get("cpus"),
+        "memory_mib": r.get("memory_mib"),
         "size_bytes": int(r["size_bytes"]) if r.get("size_bytes") is not None else None,
         "state": r["state"],
         "commit_block": r["commit_block"],
@@ -398,6 +401,8 @@ def _submission_detail_payload(
                 "reason_code": e["reason_code"],
                 "gpu_requested": e["gpu_requested"],
                 "gpu_observed": e["gpu_observed"],
+                "cpus_requested": e.get("cpus_requested"),
+                "memory_mib_requested": e.get("memory_mib_requested"),
                 "host_load_s": e["host_load_s"],
                 "host_eval_s": e["host_eval_s"],
                 "sandbox_wall_s": e["sandbox_wall_s"],
@@ -430,7 +435,7 @@ def submission(sha256: str) -> Response:
                 """
                 SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
                        commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
-                       gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
+                       gpu, cpus, memory_mib, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
                 FROM submissions WHERE sha256 = %s ORDER BY id
                 """,
                 (sha256,),
@@ -470,7 +475,7 @@ def campaign_submission_detail(campaign_id: str, sha256: str) -> Response:
                 """
                 SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
                        commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
-                       gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
+                       gpu, cpus, memory_mib, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
                 FROM submissions
                 WHERE campaign_id = %s AND sha256 = %s
                 ORDER BY id DESC LIMIT 1
@@ -811,6 +816,8 @@ def _entry_public(
         "reason_code": row["reason_code"],
         "gpu_requested": row["gpu_requested"],
         "gpu_observed": row["gpu_observed"],
+        "cpus_requested": row.get("cpus_requested"),
+        "memory_mib_requested": row.get("memory_mib_requested"),
         "host_load_s": row["host_load_s"],
         "host_eval_s": row["host_eval_s"],
         "sandbox_wall_s": row["sandbox_wall_s"],
@@ -839,6 +846,7 @@ def _round_detail_payload(
         """
         SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+               re.cpus_requested, re.memory_mib_requested,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                re.quality_score, re.speed_score, re.cost_score, re.final_score,
                re.per_label_metrics, re.failed_items, re.completed_at
@@ -904,7 +912,7 @@ def campaign_submissions(
             total = int(total_row["n"]) if total_row else 0
             rows = conn.execute(
                 f"""
-                SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu,
+                SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu, s.cpus, s.memory_mib,
                        s.commit_block, s.reason_code, s.revealed_at, s.created_at, s.updated_at,
                        le.round_id AS latest_round_id, le.final_score AS latest_score,
                        le.quality_score AS latest_quality
@@ -935,6 +943,8 @@ def campaign_submissions(
                     "code_sha256": r["code_sha256"],
                     "state": r["state"],
                     "gpu": r["gpu"],
+                    "cpus": r.get("cpus"),
+                    "memory_mib": r.get("memory_mib"),
                     "commit_block": int(r["commit_block"]),
                     "reason_code": r["reason_code"],
                     "revealed": r["revealed_at"] is not None,
@@ -1137,6 +1147,7 @@ def round_entry_report(round_id: int, entry_id: int) -> Response:
                 """
                 SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                        re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+                       re.cpus_requested, re.memory_mib_requested,
                        re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                        re.quality_score, re.speed_score, re.cost_score, re.final_score,
                        re.per_label_metrics, re.failed_items, re.completed_at,
@@ -1407,7 +1418,8 @@ def _round_evidence_payload(
         """
         SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
-               re.gpu_observed, re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
+               re.gpu_observed, re.cpus_requested, re.memory_mib_requested,
+               re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
                re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
                re.final_score, re.per_label_metrics, re.failed_items,
                re.predictions_json, re.completed_at

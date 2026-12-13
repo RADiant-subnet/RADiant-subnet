@@ -42,13 +42,15 @@ class FakeModal:
     def __init__(self, sb):
         self.sb = sb
         self.Sandbox = self
+        self.last_kwargs = None
 
     def create(self, *a, **kw):
         assert kw["block_network"] is True and kw["secrets"] == []
+        self.last_kwargs = kw
         return self.sb
 
 
-DESCRIPTOR = {"gpu": "L4", "cpus": 4, "batch_size": 8}
+DESCRIPTOR = {"gpu": "L4", "cpus": 4, "memory_mib": 4096, "batch_size": 8}
 PASSED = {"status": "passed", "load_total_s": 3.0, "single_s": 0.01, "batch_s": 0.1, "images": 8}
 
 
@@ -353,16 +355,28 @@ def test_load_timeout_allows_small_marker_skew_but_rejects_overruns_and_lies(man
     assert e.value.code == R.LOAD_TIMEOUT
 
 
-def test_run_qualification_records_host_descriptor_cpus_and_batch_size(manifest):
-    desc = {"gpu": "L40S", "cpus": 7, "batch_size": 3}
-    # Even if sandbox omits cpus and tries to report a bogus batch_size, host descriptor wins.
+def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(manifest):
+    from sandbox.pricing import compute_cost_usd
+
+    desc = {"gpu": "L40S", "cpus": 7, "memory_mib": 8192, "batch_size": 3}
+    # Even if sandbox omits cpus/memory_mib and tries to report a bogus batch_size, host descriptor wins.
     payload = {**PASSED, "batch_size": 999}
     out = f"tok1 {STARTED_MARKER}\ntok1 {LOADED_MARKER}\ntok1 {RESULT_PREFIX}{json.dumps(payload)}\n"
-    res = run_qualification(FakeModal(FakeSandbox([out])), None, None, desc, manifest,
+    fm = FakeModal(FakeSandbox([out]))
+    res = run_qualification(fm, None, None, desc, manifest,
                             gpu_wait_s=5, echo=False, token="tok1")
     assert res["status"] == "passed"
     assert res["cpus"] == 7
+    assert res["memory_mib"] == 8192
     assert res["batch_size"] == 3
+    assert fm.last_kwargs is not None
+    assert fm.last_kwargs["cpu"] == (7.0, 7.0)
+    assert fm.last_kwargs["memory"] == (8192, 8192)
+    # approx_cost_usd must match sandbox.pricing (GPU + 3x Sandbox CPU + 3x Sandbox RAM)
+    assert res["approx_cost_usd"] == pytest.approx(
+        compute_cost_usd("L40S", res["sandbox_wall_s"], cpus=7, memory_mib=8192),
+        abs=1e-4,
+    )
 
 
 def test_run_qualification_reassembles_chunk_split_markers_and_result(manifest):

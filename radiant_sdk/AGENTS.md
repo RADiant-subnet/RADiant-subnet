@@ -56,7 +56,7 @@ curl -s "https://api.joinradiant.app/v1/info"
 
 Extract and note for the user:
 - **`campaign_id`** (e.g., `testnet-cxr-01` or active mainnet campaign ID) and `status` (`open`).
-- **Target `labels`** (e.g., `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), **`hardware.allowed_gpus`**, and **`limits`**.
+- **Target `labels`** (e.g., `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), **`hardware`** (`allowed_gpus`, `max_cpus`, `max_memory_mib`), and **`limits`**.
 - **Active `network` & `netuid`** from `/v1/info` (`test` / `testTAO` on testnet, or `finney` / `TAO` on mainnet), plus the active submission fee from `submission_fee_history`.
 
 ---
@@ -184,6 +184,19 @@ Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/R
   - Inputs are raw 2-D `uint16` `MONOCHROME2` arrays (often 12-bit `[0, 4095]` or 16-bit `[0, 65535]`). Use **per-image percentile clipping** (e.g., `[p0.5, p99.5]` in `float32`) rather than blindly dividing by `65535.0`.
   - Project MONAI is great for offline 16-bit training/augmentations, while keeping `model.py` inference lean (`timm` + PyTorch/NumPy) keeps load time and wall-clock speed fast.
 - **Public offline training datasets:** NIH ChestX-ray14, CheXpert, MIMIC-CXR v2, PadChest, Shenzhen & Montgomery (TB), TBX11K, RSNA Pneumonia, VinDr-CXR.
+- **Choose your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`, `memory_mib`, `batch_size`):**
+  ```json
+  {
+    "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
+    "sdk_version": "1.0.0",
+    "gpu": "T4",
+    "cpus": 4,
+    "memory_mib": 4096,
+    "batch_size": 5
+  }
+  ```
+  - Every field is required and validated by `radiant-sdk validate`: `gpu` in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`), `cpus` integer in `1..hardware.max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer in `128..hardware.max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both reservation and hard cap), and `batch_size` integer in `1..harness.max_batch_size` (`BATCH_SIZE_INVALID`).
+  - **Pricing matters for `0.15 * cost`:** Modal Sandboxes bill **3×** regular Function rates on CPU and RAM (`$0.1419/core-hr` = `$0.00003942/core-s` per physical core, `$0.024/GiB-hr` = `$0.00000667/GiB-s` for RAM) on top of the GPU rate (`T4`: `$0.54/hr` = `$0.000150/s`, `L40S`: `$1.99/hr` = `$0.000553/s`). Round cost is `sandbox_wall_s * (gpu_rate + cpus * 0.00003942 + (memory_mib / 1024) * 0.00000667)`. Don't over-allocate `cpus` or `memory_mib`—on a `T4`, 4 physical cores cost more per second than the GPU itself, and 32 GiB RAM costs `1.42×` the GPU.
 - **Sandbox & gate rules to never violate:**
   - Weights in `.safetensors` only (`<= 2048 MB`); pin extra packages with `radiant-sdk lock requirements.in --out requirements.lock` (binary wheels only, `--only-binary=:all:`).
   - Strictly offline sandbox (`block_network=True`, no `socket`/`requests`/`subprocess`/`huggingface_hub`, never `pretrained=True` in `model.py`).

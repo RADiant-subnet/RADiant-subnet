@@ -41,6 +41,7 @@ from chain.weights import submit_weights_on_chain, validate_weight_vector
 from round.quality import compute_entry_quality
 from round.rank import rank_round
 from round.score import EntryMetrics, score_round_entries
+from sandbox.pricing import compute_cost_usd
 from weights.build import _allocate_weights, linear_decay_share
 
 logger = logging.getLogger("radiant.auditor")
@@ -289,14 +290,38 @@ def verify_round_evidence(
                         f"round {round_id} sub {sub_id} label {lbl!r}: exclusion reason mismatch "
                         f"(recomputed={rec.get('reason')!r}, reported={rep.get('reason')!r})"
                     )
+            wall_s = float(entry.get("sandbox_wall_s") or 0.0)
+            cpus_req = entry.get("cpus_requested")
+            mem_req = entry.get("memory_mib_requested")
+            if cpus_req is not None and mem_req is not None:
+                gpu_req = str(entry.get("gpu_requested") or "")
+                try:
+                    recomputed_cost = compute_cost_usd(
+                        gpu_req,
+                        wall_s,
+                        cpus=int(cpus_req),
+                        memory_mib=int(mem_req),
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: invalid hardware for cost verification ({exc})"
+                    ) from None
+                if not _close(recomputed_cost, entry.get("cost_usd")):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: cost_usd mismatch "
+                        f"(recomputed={recomputed_cost}, reported={entry.get('cost_usd')})"
+                    )
+                verified_cost = recomputed_cost
+            else:
+                verified_cost = float(entry.get("cost_usd") or 0.0)
             metrics_list.append(
                 EntryMetrics(
                     submission_id=sub_id,
                     role=role,
                     status="scored",
                     quality=q_rep.quality,
-                    eval_s=float(entry.get("sandbox_wall_s") or 0.0),
-                    cost_usd=float(entry.get("cost_usd") or 0.0),
+                    eval_s=wall_s,
+                    cost_usd=verified_cost,
                     commit_block=commit_block,
                 )
             )
