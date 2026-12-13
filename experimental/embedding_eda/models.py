@@ -6,6 +6,7 @@ with zero imports from validator/DataHive/Postgres modules.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import logging
 import math
@@ -70,6 +71,15 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         external_checkpoint_env=None,
         notes="Google MedSigLIP-448 SigLIP-SO400M medical dual-encoder (448x448, 1152-d). Requires HF_TOKEN with HAI-DEF access.",
     ),
+    "medgemma2": ModelSpec(
+        name="medgemma2",
+        display_name="MedGemma 2 (E4B Vision)",
+        source="google/medgemma-2-E4B-it",
+        license="HAI-DEF (gated)",
+        gated=True,
+        external_checkpoint_env=None,
+        notes="Google MedGemma 2 Gemma4 vision_tower + embed_vision soft-token mean-pooled embedding (aspect-preserving). Requires HF_TOKEN with HAI-DEF access; override repo via --medgemma2-model or EDA_MEDGEMMA2_MODEL.",
+    ),
     "txrv_densenet": ModelSpec(
         name="txrv_densenet",
         display_name="TXRV DenseNet-121",
@@ -104,6 +114,7 @@ DEFAULT_MODELS: tuple[str, ...] = (
     "biomedclip",
     "biovil_t",
     "medsiglip",
+    "medgemma2",
     "txrv_densenet",
     "chexzero",
     "mavl",
@@ -310,7 +321,110 @@ def _build_medsiglip_extractor(device: str, *, hf_token: str | None) -> Callable
         inputs = processor(images=imgs, return_tensors="pt")
         pixel_values = inputs["pixel_values"].to(device)
         with torch.inference_mode(), torch.autocast(device_type="cuda" if device.startswith("cuda") else "cpu", enabled=device.startswith("cuda")):
-            feats = model.get_image_features(pixel_values=pixel_values)
+            out = model.get_image_features(pixel_values=pixel_values)
+            feats = out.pooler_output if hasattr(out, "pooler_output") and out.pooler_output is not None else out
+        return feats.detach().float().cpu().numpy()
+
+    return _encode
+
+
+def _build_medgemma2_extractor(
+    device: str,
+    *,
+    hf_token: str | None,
+    model_id: str | None = None,
+) -> Callable[[Sequence[np.ndarray]], np.ndarray]:
+    """Extract image embeddings from MedGemma 2's vision encoder + multimodal vision embedder.
+
+    Loads `google/medgemma-2-E4B-it` (Gemma 4 architecture, or any compatible MedGemma repo passed
+    via `--medgemma2-model` / `EDA_MEDGEMMA2_MODEL`), strips the text/audio backbones on CPU so
+    only the vision tower + multimodal projection live on GPU (< 2 GB VRAM), and mean-pools each
+    image's projected soft tokens following `Gemma4Model.get_image_features`.
+    """
+    import torch
+    from transformers import AutoImageProcessor, AutoModelForImageTextToText
+
+    repo = (model_id or os.environ.get("EDA_MEDGEMMA2_MODEL") or "google/medgemma-2-E4B-it").strip()
+    token = hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HF_PIN_TOKEN") or None
+    use_bf16 = device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    load_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    try:
+        processor = AutoImageProcessor.from_pretrained(repo, token=token)
+        full_model = AutoModelForImageTextToText.from_pretrained(
+            repo,
+            token=token,
+            dtype=load_dtype,
+            low_cpu_mem_usage=True,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if any(tok in msg.lower() for tok in ("401", "403", "gated", "unauthorized", "access")):
+            raise ModelUnavailableError(
+                f"{repo} is gated (HAI-DEF license). Accept the terms on Hugging Face and set HF_TOKEN "
+                f"(or HF_PIN_TOKEN) in your .env file. Underlying error: {msg[:200]}"
+            ) from None
+        raise
+
+    inner = getattr(full_model, "model", full_model)
+    vision_tower = getattr(inner, "vision_tower", None)
+    if vision_tower is None:
+        raise RuntimeError(f"{repo} does not expose a vision_tower module (got {type(full_model).__name__})")
+    embed_vision = getattr(inner, "embed_vision", None)
+    mm_projector = getattr(inner, "multi_modal_projector", None)
+    vision_cfg = getattr(full_model.config, "vision_config", None)
+    pooling_kernel_size = int(getattr(vision_cfg, "pooling_kernel_size", 3) or 3)
+
+    # Move only the vision encoder + projection to GPU and release the LLM/audio weights immediately.
+    vision_tower = vision_tower.to(device).eval()
+    if embed_vision is not None:
+        embed_vision = embed_vision.to(device).eval()
+    if mm_projector is not None:
+        mm_projector = mm_projector.to(device).eval()
+    del inner
+    del full_model
+    gc.collect()
+
+    def _encode(batch_u16: Sequence[np.ndarray]) -> np.ndarray:
+        imgs = [uint16_to_rgb_pil(a) for a in batch_u16]
+        inputs = processor(images=imgs, return_tensors="pt")
+        pixel_values = inputs["pixel_values"].to(device=device, dtype=load_dtype)
+        image_position_ids = inputs.get("image_position_ids")
+        if image_position_ids is not None:
+            image_position_ids = image_position_ids.to(device=device)
+
+        with torch.inference_mode():
+            if image_position_ids is not None:
+                # Gemma 4 (MedGemma 2): exact `Gemma4Model.get_image_features` pathway.
+                vision_outputs = vision_tower(
+                    pixel_values=pixel_values,
+                    pixel_position_ids=image_position_ids,
+                )
+                hidden = vision_outputs.last_hidden_state
+                projected = embed_vision(inputs_embeds=hidden) if embed_vision is not None else hidden
+
+                output_length = pixel_values.shape[-2] // (pooling_kernel_size**2)
+                k_squared = max(1, int((image_position_ids.shape[1] // max(1, output_length)) ** 0.5) ** 2)
+                non_pad_mask = (image_position_ids != -1).all(dim=-1)
+                split_sizes = [int(s) for s in (non_pad_mask.sum(dim=-1) // k_squared).tolist()]
+                if sum(split_sizes) == projected.shape[0] and all(s > 0 for s in split_sizes):
+                    per_image = torch.split(projected, split_sizes, dim=0)
+                    feats = torch.stack([t.float().mean(dim=0) for t in per_image], dim=0)
+                elif projected.ndim == 3:
+                    feats = projected.float().mean(dim=1)
+                else:
+                    raise RuntimeError(
+                        f"Unexpected MedGemma 2 soft-token split {split_sizes} for projected shape {tuple(projected.shape)}"
+                    )
+            else:
+                # Gemma 3 / MedGemma 1.5 compatibility fallback when overridden via --medgemma2-model.
+                vision_outputs = vision_tower(pixel_values=pixel_values)
+                hidden = vision_outputs.last_hidden_state
+                if mm_projector is not None:
+                    hidden = mm_projector(hidden)
+                elif embed_vision is not None:
+                    hidden = embed_vision(inputs_embeds=hidden)
+                feats = hidden.float().mean(dim=1) if hidden.ndim == 3 else hidden.float()
+
         return feats.detach().float().cpu().numpy()
 
     return _encode
@@ -659,9 +773,11 @@ def build_extractor(
     device: str = "cuda",
     hf_token: str | None = None,
     checkpoints: dict[str, str] | None = None,
+    model_overrides: dict[str, str] | None = None,
 ) -> Callable[[Sequence[np.ndarray]], np.ndarray]:
     """Instantiate a batched `uint16 -> float32 (B, D)` embedding extractor for ``model_name``."""
     ckpts = checkpoints or {}
+    overrides = model_overrides or {}
     if model_name == "rad_dino":
         return _build_rad_dino_extractor(device)
     if model_name == "biomedclip":
@@ -670,6 +786,8 @@ def build_extractor(
         return _build_biovil_t_extractor(device, hf_token=hf_token)
     if model_name == "medsiglip":
         return _build_medsiglip_extractor(device, hf_token=hf_token)
+    if model_name == "medgemma2":
+        return _build_medgemma2_extractor(device, hf_token=hf_token, model_id=overrides.get("medgemma2"))
     if model_name == "txrv_densenet":
         return _build_txrv_densenet_extractor(device)
     if model_name == "chexzero":
@@ -688,13 +806,20 @@ def extract_model_embeddings_from_dir(
     device: str = "cuda",
     hf_token: str | None = None,
     checkpoints: dict[str, str] | None = None,
+    model_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Load `<token>.npy` files in order, run ``model_name``, and return L2-normalized float32 embeddings."""
     import time
 
     t0 = time.perf_counter()
     try:
-        encode_fn = build_extractor(model_name, device=device, hf_token=hf_token, checkpoints=checkpoints)
+        encode_fn = build_extractor(
+            model_name,
+            device=device,
+            hf_token=hf_token,
+            checkpoints=checkpoints,
+            model_overrides=model_overrides,
+        )
     except ModelUnavailableError as exc:
         return {
             "model": model_name,

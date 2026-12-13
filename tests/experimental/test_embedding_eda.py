@@ -252,16 +252,17 @@ def test_uint16_windowing_and_modal_preflight_skips(tmp_path: Path):
     u8 = np.asarray(pil)
     assert int(u8.min()) == 0 and int(u8.max()) == 255
 
-    # Pre-flight skip: gated medsiglip without HF token + chexzero/mavl without checkpoints skip locally with zero Modal calls.
+    # Pre-flight skip: gated medsiglip/medgemma2 without HF token + chexzero/mavl without checkpoints skip locally with zero Modal calls.
     res = modal_worker.run_modal_embedding_extraction(
         npy_dir=tmp_path,
         tokens=[],
-        models=["medsiglip", "chexzero", "mavl"],
+        models=["medsiglip", "medgemma2", "chexzero", "mavl"],
         embeddings_dir=tmp_path / "emb",
         hf_token="",
         checkpoints={},
     )
     assert res["medsiglip"]["status"] == "skipped"
+    assert res["medgemma2"]["status"] == "skipped"
     assert res["chexzero"]["status"] == "skipped"
     assert res["mavl"]["status"] == "skipped"
 
@@ -346,6 +347,61 @@ def test_biovil_t_mavl_and_chexzero_synthetic_checkpoint_loaders(tmp_path: Path,
     chexzero_out = chexzero_encode(dummy_imgs)
     assert chexzero_out.shape == (2, 512)
     assert np.isfinite(chexzero_out).all()
+
+    # 4) MedGemma 2 (Gemma 4 vision_tower + embed_vision variable soft-token split & mean-pool)
+    import types
+
+    transformers = pytest.importorskip("transformers")
+
+    class _FakeGemma4Processor:
+        def __call__(self, images, return_tensors="pt"):
+            bsz = len(images)
+            # Simulate max_patches=36, pooling_kernel_size=3 -> 4 soft tokens max; img0 has 36 valid (4 tokens), img1 has 18 valid (2 tokens).
+            pv = torch.randn(bsz, 36, 768)
+            pos = torch.full((bsz, 36, 2), -1, dtype=torch.long)
+            pos[0, :36] = 1
+            pos[1, :18] = 1
+            return {"pixel_values": pv, "image_position_ids": pos}
+
+    class _FakeGemma4VisionTower(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(768, 32)
+
+        def forward(self, pixel_values, pixel_position_ids):
+            # Mirror Gemma4VisionModel: flatten valid pooled soft tokens across the batch (4 + 2 = 6 tokens).
+            non_pad = (pixel_position_ids != -1).all(dim=-1)
+            counts = (non_pad.sum(dim=-1) // 9).tolist()
+            chunks = [self.proj(pixel_values[i, :c]) for i, c in enumerate(counts)]
+            return types.SimpleNamespace(last_hidden_state=torch.cat(chunks, dim=0))
+
+    class _FakeGemma4EmbedVision(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embedding_projection = nn.Linear(32, 64, bias=False)
+
+        def forward(self, inputs_embeds):
+            return self.embedding_projection(inputs_embeds)
+
+    class _FakeGemma4FullModel:
+        def __init__(self):
+            self.config = types.SimpleNamespace(vision_config=types.SimpleNamespace(pooling_kernel_size=3))
+            self.model = types.SimpleNamespace(
+                vision_tower=_FakeGemma4VisionTower(),
+                embed_vision=_FakeGemma4EmbedVision(),
+                language_model="large-llm-stripped-on-cpu",
+            )
+
+    monkeypatch.setattr(transformers.AutoImageProcessor, "from_pretrained", classmethod(lambda cls, *a, **k: _FakeGemma4Processor()))
+    monkeypatch.setattr(
+        transformers.AutoModelForImageTextToText,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **k: _FakeGemma4FullModel()),
+    )
+    mg2_encode = models.build_extractor("medgemma2", device="cpu", hf_token="hf_dummy")
+    mg2_out = mg2_encode(dummy_imgs)
+    assert mg2_out.shape == (2, 64)
+    assert np.isfinite(mg2_out).all()
 
 
 def test_analysis_detects_condition_sex_laterality_certainty_zones_and_writes_report(tmp_path: Path):
@@ -438,9 +494,9 @@ def test_analysis_detects_condition_sex_laterality_certainty_zones_and_writes_re
     assert "Thesis Scorecard" in report_text
     assert "Sex M/F (Normal-Only)" in report_text
 
-    # When matplotlib is available (e.g. via `uv run --with matplotlib`), verify all PNG plots render cleanly.
+    # When seaborn is available (e.g. via `uv run --with seaborn`), verify all Seaborn PNG plots render cleanly.
     try:
-        import matplotlib  # noqa: F401
+        import seaborn  # noqa: F401
     except ImportError:
         return
     created = plots.render_all_plots([res], records, out_dir / "plots")

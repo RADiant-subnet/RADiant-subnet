@@ -86,6 +86,7 @@ class EdaRuntimeConfig:
     hf_token: str
     chexzero_checkpoint: str
     mavl_checkpoint: str
+    medgemma2_model: str
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "EdaRuntimeConfig":
@@ -104,8 +105,9 @@ class EdaRuntimeConfig:
             modal_token_id=e.get("MODAL_TOKEN_ID", "").strip(),
             modal_token_secret=e.get("MODAL_TOKEN_SECRET", "").strip(),
             modal_environment=e.get("RADIANT_MODAL_ENVIRONMENT", "").strip(),
-            # Recycle HF_TOKEN or validator's HF_PIN_TOKEN for optional gated HF models (e.g. MedSigLIP).
+            # Recycle HF_TOKEN or validator's HF_PIN_TOKEN for optional gated HF models (e.g. MedSigLIP, MedGemma 2).
             hf_token=(e.get("HF_TOKEN", "").strip() or e.get("HF_PIN_TOKEN", "").strip()),
             chexzero_checkpoint=e.get("EDA_CHEXZERO_CHECKPOINT", "").strip(),
             mavl_checkpoint=e.get("EDA_MAVL_CHECKPOINT", "").strip(),
+            medgemma2_model=e.get("EDA_MEDGEMMA2_MODEL", "").strip(),
         )

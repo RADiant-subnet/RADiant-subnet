@@ -27,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m experimental.embedding_eda",
         description=(
             "Exploratory Data Analysis of CXR vector embedding models (RAD-DINO, MedSigLIP, "
-            "BioViL-T, BiomedCLIP, TXRV DenseNet-121, CheXzero, MAVL) on South Africa (ZA) "
+            "MedGemma 2, BioViL-T, BiomedCLIP, TXRV DenseNet-121, CheXzero, MAVL) on South Africa (ZA) "
             "DataHive staging studies using an ephemeral Modal serverless GPU worker."
         ),
     )
@@ -98,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-resume", action="store_true", help="Re-download images and re-extract embeddings even if cached.")
     p.add_argument("--chexzero-checkpoint", default="", help="Optional CheXzero checkpoint path, https:// URL, gdrive://<id>, or hf:// URI.")
     p.add_argument("--mavl-checkpoint", default="", help="Optional MAVL checkpoint path, https:// URL, gdrive://<id>, or hf:// URI.")
+    p.add_argument("--medgemma2-model", default="", help="Optional Hugging Face repo override for medgemma2 (default: google/medgemma-2-E4B-it).")
     p.add_argument("--verbose", action="store_true", help="Enable DEBUG logging.")
     return p
 
@@ -198,6 +199,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "chexzero": args.chexzero_checkpoint or cfg.chexzero_checkpoint,
             "mavl": args.mavl_checkpoint or cfg.mavl_checkpoint,
         }
+        model_overrides = {
+            "medgemma2": args.medgemma2_model or cfg.medgemma2_model,
+        }
         run_results = run_modal_embedding_extraction(
             npy_dir=npy_dir,
             tokens=tokens,
@@ -209,6 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             modal_environment=cfg.modal_environment,
             hf_token=cfg.hf_token,
             checkpoints=checkpoints,
+            model_overrides=model_overrides,
             keep_volume=args.keep_volume,
             resume=not args.no_resume,
         )

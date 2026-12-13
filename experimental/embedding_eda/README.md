@@ -9,7 +9,7 @@ Exploratory Data Analysis pipeline to test how pretrained chest X-ray vector emb
 Run directly from the allowlisted validator host using your existing `.env` file (recycles `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE`, `DATAHIVE_FETCH_CONCURRENCY`, `DATAHIVE_MAX_RPM`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`, `RADIANT_MODAL_ENVIRONMENT`, and `HF_TOKEN`/`HF_PIN_TOKEN`):
 
 ```bash
-uv run --with scikit-learn --with matplotlib \
+uv run --with scikit-learn --with seaborn \
   python -m experimental.embedding_eda \
   --env-file .env \
   --country ZA \
@@ -22,7 +22,7 @@ uv run --with scikit-learn --with matplotlib \
 To also reset staging after fetching (`POST /reset`, staging hosts only):
 
 ```bash
-uv run --with scikit-learn --with matplotlib \
+uv run --with scikit-learn --with seaborn \
   python -m experimental.embedding_eda \
   --env-file .env \
   --country ZA \
@@ -39,7 +39,7 @@ Each stage caches its outputs under `--out-dir` (`cache/npy/`, `cache/metadata.j
 
 ```bash
 # Re-run plots/metrics locally with different t-SNE perplexity (+ optional UMAP)
-uv run --with scikit-learn --with matplotlib --with umap-learn \
+uv run --with scikit-learn --with seaborn --with umap-learn \
   python -m experimental.embedding_eda \
   --stage analyze \
   --out-dir /tmp/radiant-eda-za-3000 \
@@ -58,6 +58,7 @@ uv run --with scikit-learn --with matplotlib --with umap-learn \
 | `biovil_t` | **BioViL-T** | `microsoft/BiomedVLP-BioViL-T` | MIT, ungated — runs automatically (MultiImageEncoder ResNet-50 + `backbone_to_vit` + `missing_previous_emb` + MLP projector, 128-d) |
 | `txrv_densenet` | **TXRV DenseNet-121** | `torchxrayvision:densenet121-res224-all` | Apache-2.0, ungated — runs automatically (supervised CXR CNN baseline, 1024-d) |
 | `medsiglip` | **MedSigLIP-448** | `google/medsiglip-448` | Gated HAI-DEF (`gated=auto`) — accept terms once on HF and ensure `HF_TOKEN` (or `HF_PIN_TOKEN`) is in `.env`; skips cleanly if unauthorized |
+| `medgemma2` | **MedGemma 2 (E4B Vision)** | `google/medgemma-2-E4B-it` | Gated HAI-DEF (`gated=auto`, Gemma 4 architecture) — strips LLM/audio on CPU and runs `vision_tower` + `embed_vision` soft-token pooling on GPU (< 2 GB VRAM). Override repo via `--medgemma2-model` / `EDA_MEDGEMMA2_MODEL` (e.g. `google/medgemma-2-26B-A4B-it`); skips cleanly if unauthorized |
 | `chexzero` | **CheXzero** | `rajpurkarlab/CheXzero` | Official weights live on Rajpurkar Lab Google Drive (ViT-B/32-QuickGELU, 512-d). Pass via `--chexzero-checkpoint` or `EDA_CHEXZERO_CHECKPOINT` (`https://drive.google.com/...`, `gdrive://<file_id>`, `https://`, or `hf://`); skips cleanly if unset |
 | `mavl` | **MAVL** | `hieuvmphan/CVPR2024_MAVL` | Official weights (`checkpoint_full_46.pth`) live on Google Drive (ResNet-50 layer3 + AttentionPool2d, 256-d). Pass via `--mavl-checkpoint` or `EDA_MAVL_CHECKPOINT` (`https://drive.google.com/...`, `gdrive://<file_id>`, `https://`, or `hf://`); skips cleanly if unset |
 

@@ -38,33 +38,35 @@ def _build_modal_app():
     image = (
         modal.Image.debian_slim(python_version="3.12")
         .pip_install(
-            "torch==2.5.1",
-            "torchvision==0.20.1",
+            "torch==2.7.1",
+            "torchvision==0.22.1",
             "numpy==2.2.6",
             "pillow==11.3.0",
-            "transformers==4.49.0",
-            "timm==1.0.15",
-            "open-clip-torch==2.31.0",
+            "transformers==5.27.1",
+            "accelerate==1.16.0",
+            "timm==1.0.32",
+            "open-clip-torch==4.3.0",
             "torchxrayvision==1.5.7",
-            "huggingface-hub==0.29.3",
-            "safetensors==0.5.3",
+            "huggingface-hub==2.7.0",
+            "safetensors==0.8.0",
             "einops==0.8.1",
             "requests==2.32.3",
-            "sentencepiece==0.2.0",
-            "protobuf==5.29.3",
-            "gdown==5.2.0",
+            "sentencepiece==0.2.3",
+            "protobuf==7.37.0",
+            "gdown==6.5.2",
         )
         .add_local_python_source("experimental")
     )
 
     app = modal.App(MODAL_APP_NAME)
 
-    @app.function(image=image, gpu=DEFAULT_MODAL_GPU, timeout=DEFAULT_MODAL_TIMEOUT_S)
+    @app.function(image=image, gpu=DEFAULT_MODAL_GPU, memory=32768, timeout=DEFAULT_MODAL_TIMEOUT_S)
     def extract_single_model_remote(
         model_name: str,
         tokens: list[str],
         batch_size: int = 32,
         checkpoints: dict[str, str] | None = None,
+        model_overrides: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         import torch
 
@@ -78,6 +80,7 @@ def _build_modal_app():
             device=device,
             hf_token=os.environ.get("HF_TOKEN") or None,
             checkpoints=checkpoints,
+            model_overrides=model_overrides,
         )
         embeddings = res.pop("embeddings", None)
         npz_bytes: bytes | None = None
@@ -116,6 +119,7 @@ def run_modal_embedding_extraction(
     modal_environment: str = "",
     hf_token: str = "",
     checkpoints: dict[str, str] | None = None,
+    model_overrides: dict[str, str] | None = None,
     keep_volume: bool = False,
     resume: bool = True,
     volume_backend: VolumeBackend | None = None,
@@ -125,6 +129,7 @@ def run_modal_embedding_extraction(
     embeddings_dir.mkdir(parents=True, exist_ok=True)
     token_list = list(tokens)
     ckpts = {k: v for k, v in (checkpoints or {}).items() if v}
+    overrides = {k: v for k, v in (model_overrides or {}).items() if v}
 
     results: dict[str, dict[str, Any]] = {}
     pending_models: list[str] = []
@@ -224,6 +229,7 @@ def run_modal_embedding_extraction(
                         tokens=token_list,
                         batch_size=batch_size,
                         checkpoints=ckpts,
+                        model_overrides=overrides,
                     )
                 except Exception as exc:
                     logger.exception("Modal extraction failed for %s", name)
