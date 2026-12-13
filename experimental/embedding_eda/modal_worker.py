@@ -64,7 +64,7 @@ if _modal is not None:
 
     app = _modal.App(MODAL_APP_NAME)
 
-    @app.function(image=EDA_IMAGE, gpu=DEFAULT_MODAL_GPU, memory=32768, timeout=DEFAULT_MODAL_TIMEOUT_S)
+    @app.function(image=EDA_IMAGE, gpu=DEFAULT_MODAL_GPU, cpu=8.0, memory=32768, timeout=DEFAULT_MODAL_TIMEOUT_S)
     def extract_single_model_remote(
         model_name: str,
         tokens: list[str],
@@ -227,11 +227,7 @@ def run_modal_embedding_extraction(
             for name in pending_models:
                 spec = MODEL_REGISTRY[name]
                 logger.info("Running %s (%s) on Modal GPU=%s...", spec.display_name, spec.source, gpu)
-                secrets_list = (
-                    [_modal.Secret.from_dict({"HF_TOKEN": hf_token})]
-                    if (hf_token and (spec.gated or ckpts.get(name, "").startswith("hf://")))
-                    else []
-                )
+                secrets_list = [_modal.Secret.from_dict({"HF_TOKEN": hf_token})] if hf_token else []
                 remote_fn = extract_single_model_remote.with_options(
                     gpu=gpu,
                     timeout=timeout_s,
