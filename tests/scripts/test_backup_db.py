@@ -55,7 +55,7 @@ class _FakeS3Client:
 def _test_settings() -> config.Settings:
     return config.Settings.from_env({
         "RADIANT_NETWORK": "test",
-        "RADIANT_NETUID": "292",
+        "RADIANT_NETUID": "706",
         "RADIANT_S3_BUCKET": "radiant-test-bucket",
         "RADIANT_S3_PREFIX": "radiant",
     })

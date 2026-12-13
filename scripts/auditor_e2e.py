@@ -15,7 +15,7 @@ Two modes:
 2. Live owner validator verification:
        uv run --extra chain python -m scripts.auditor_e2e \\
            --api-url https://api.joinradiant.app \\
-           --network test --netuid 292 --check-metagraph
+           --network test --netuid 706 --check-metagraph
 
    Verifies live ``/health``, ``/v1/info``, ``/v1/weights``, ``/v1/campaigns``,
    ``/v1/campaigns/{id}/leader-history``, and 1-hop
@@ -459,7 +459,7 @@ def run_simulation() -> dict[str, Any]:
         recorded_paths.clear()
         # Real TCP dry-run directly against loopback URL (no get_json wrapper)
         dry_r1 = auditor.run_once(
-            api_url=base_url, network="test", netuid=292,
+            api_url=base_url, network="test", netuid=706,
             wallet_name="", wallet_hotkey="", dry_run=True, verify=True,
             uid_by_hotkey=uid_by_hotkey, expected_burn_hotkey=burn_hk,
         )
@@ -469,7 +469,7 @@ def run_simulation() -> dict[str, Any]:
 
         submitted_r1: list[dict[int, float]] = []
         live_r1 = auditor.run_once(
-            api_url="https://api.radiant.e2e", network="test", netuid=292,
+            api_url="https://api.radiant.e2e", network="test", netuid=706,
             wallet_name="aud", wallet_hotkey="hk", dry_run=False, verify=True,
             state_file=state_file, uid_by_hotkey=uid_by_hotkey, expected_burn_hotkey=burn_hk,
             get_json=_http_proxy,
@@ -500,7 +500,7 @@ def run_simulation() -> dict[str, Any]:
         recorded_paths.clear()
         submitted_r2: list[dict[int, float]] = []
         live_r2 = auditor.run_once(
-            api_url="https://api.radiant.e2e", network="test", netuid=292,
+            api_url="https://api.radiant.e2e", network="test", netuid=706,
             wallet_name="aud", wallet_hotkey="hk", dry_run=False, verify=True,
             state_file=state_file, uid_by_hotkey=uid_by_hotkey, expected_burn_hotkey=burn_hk,
             get_json=_http_proxy,
@@ -532,7 +532,7 @@ def run_simulation() -> dict[str, Any]:
         recorded_paths.clear()
         submitted_r3: list[dict[int, float]] = []
         live_r3 = auditor.run_once(
-            api_url="https://api.radiant.e2e", network="test", netuid=292,
+            api_url="https://api.radiant.e2e", network="test", netuid=706,
             wallet_name="aud", wallet_hotkey="hk", dry_run=False, verify=True,
             state_file=state_file, uid_by_hotkey=uid_by_hotkey, expected_burn_hotkey=burn_hk,
             get_json=_http_proxy,
@@ -554,7 +554,7 @@ def run_simulation() -> dict[str, Any]:
 
         submitted_fb: list[dict[int, float]] = []
         fb = auditor.run_once(
-            api_url="https://api.radiant.e2e", network="test", netuid=292,
+            api_url="https://api.radiant.e2e", network="test", netuid=706,
             wallet_name="aud", wallet_hotkey="hk", dry_run=False, verify=True,
             state_file=state_file, uid_by_hotkey=uid_by_hotkey, expected_burn_hotkey=burn_hk,
             get_json=_tampered_proxy,
@@ -565,7 +565,7 @@ def run_simulation() -> dict[str, Any]:
         blocked = False
         try:
             auditor.run_once(
-                api_url="https://api.radiant.e2e", network="test", netuid=292,
+                api_url="https://api.radiant.e2e", network="test", netuid=706,
                 wallet_name="aud", wallet_hotkey="hk", dry_run=False, verify=True,
                 state_file=state_file,
                 uid_by_hotkey={burn_hk: burn_uid, "5DifferentMinerB11111111111111111111111111111111": miner_b_uid},
@@ -689,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m scripts.auditor_e2e")
     p.add_argument("--api-url", default="", help="live owner validator API URL (omit to run local multi-round simulation)")
     p.add_argument("--network", default="test", help="Bittensor network for live --check-metagraph (default: test)")
-    p.add_argument("--netuid", type=int, default=292, help="Bittensor netuid for live --check-metagraph (default: 292)")
+    p.add_argument("--netuid", type=int, default=706, help="Bittensor netuid for live --check-metagraph (default: 706)")
     p.add_argument("--burn-uid", type=int, default=None, help="expected burn UID for live verification")
     p.add_argument("--burn-hotkey", default="", help="expected burn hotkey for live verification")
     p.add_argument("--check-metagraph", action="store_true", help="also fetch live Bittensor metagraph and verify UID ownership")

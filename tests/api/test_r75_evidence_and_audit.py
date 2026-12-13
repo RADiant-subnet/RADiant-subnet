@@ -658,7 +658,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
     res = auditor.run_once(
         api_url="https://api.radiant.test",
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="aud",
         wallet_hotkey="hk",
         dry_run=True,
@@ -719,7 +719,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
     fb_res = auditor.run_once(
         api_url="https://api.radiant.test",
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="aud",
         wallet_hotkey="hk",
         dry_run=False,
@@ -741,7 +741,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         auditor.run_once(
             api_url="https://api.radiant.test",
             network="test",
-            netuid=292,
+            netuid=706,
             wallet_name="aud",
             wallet_hotkey="hk",
             dry_run=False,
@@ -778,7 +778,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         auditor.run_once(
             api_url="https://api.radiant.test",
             network="test",
-            netuid=292,
+            netuid=706,
             wallet_name="aud",
             wallet_hotkey="hk",
             dry_run=False,
@@ -1341,14 +1341,14 @@ def test_auditor_cli_once_loads_metagraph_for_live_verification(monkeypatch) -> 
     rc = auditor.main([
         "--api-url", "https://api.radiant.test",
         "--network", "test",
-        "--netuid", "292",
+        "--netuid", "706",
         "--wallet-name", "aud",
         "--wallet-hotkey", "hk",
         "--burn-hotkey", "5OwnerBurn",
         "--once",
     ])
     assert rc == 0
-    assert captured["metagraph_netuid"] == 292
+    assert captured["metagraph_netuid"] == 706
     assert captured["uid_by_hotkey"] == {"5OwnerBurn": 0, "5MinerA": 1}
     assert captured["expected_burn_hotkey"] == "5OwnerBurn"
 
@@ -1376,8 +1376,8 @@ def test_auditor_fetch_metagraph_uses_bittensor_11x_async_client(monkeypatch) ->
     monkeypatch.setitem(__import__("sys").modules, "bittensor", fake_bt)
     monkeypatch.setitem(__import__("sys").modules, "bittensor.metagraph", fake_mg_mod)
 
-    uid_map = auditor._fetch_metagraph_hotkeys("test", 292)
-    assert calls == [("test", 292, False)]
+    uid_map = auditor._fetch_metagraph_hotkeys("test", 706)
+    assert calls == [("test", 706, False)]
     assert uid_map == {"5OwnerBurn": 0, "5MinerA": 1, "5MinerB": 2}
 
 
@@ -1403,7 +1403,7 @@ def test_auditor_cli_does_not_pin_default_burn_uid_0_on_testnet(monkeypatch) -> 
     rc = auditor.main([
         "--api-url", "https://api.radiant.test",
         "--network", "test",
-        "--netuid", "292",
+        "--netuid", "706",
         "--wallet-name", "aud",
         "--wallet-hotkey", "hk",
         "--once",
@@ -1475,7 +1475,7 @@ def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(m
         auditor.main([
             "--api-url", "https://api.radiant.test",
             "--network", "test",
-            "--netuid", "292",
+            "--netuid", "706",
             "--burn-uid", "16",
             "--wallet-name", "aud",
             "--wallet-hotkey", "hk",
@@ -1600,7 +1600,7 @@ def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_ta
 
     burn_only_responses = {
         "https://api.radiant.test/health": {"ok": True, "migrations": 3},
-        "https://api.radiant.test/v1/info": {"network": "test", "netuid": 292, "sdk_versions": ["1.0.0"]},
+        "https://api.radiant.test/v1/info": {"network": "test", "netuid": 706, "sdk_versions": ["1.0.0"]},
         "https://api.radiant.test/v1/weights": {
             "weight_set_id": 1, "block_number": 100, "burn_uid": 16,
             "weights": {"16": 1.0}, "breakdown": [],
@@ -1613,7 +1613,7 @@ def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_ta
         auditor_e2e.run_live_check(
             api_url="https://api.radiant.test",
             network="test",
-            netuid=292,
+            netuid=706,
             burn_uid=16,
             require_ordinal_route=True,
             get_json=lambda u: burn_only_responses[u],

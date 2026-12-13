@@ -105,7 +105,7 @@ def cmd_submit(args) -> int:
 
     try:
         network = args.network or os.environ.get("RADIANT_NETWORK", "test")
-        raw_netuid = args.netuid or os.environ.get("RADIANT_NETUID", "292" if network == "test" else "")
+        raw_netuid = args.netuid or os.environ.get("RADIANT_NETUID", "706" if network == "test" else "")
         if not raw_netuid:
             raise ValueError(f"--netuid or RADIANT_NETUID must be set for network {network!r}")
         netuid = int(raw_netuid)
@@ -293,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--manifest", help="a saved GET /v1/campaigns/{id} response, instead of the API")
         if name == "submit":
             sp.add_argument("--network", help="default: RADIANT_NETWORK from miner.env (test)")
-            sp.add_argument("--netuid", help="default: RADIANT_NETUID from miner.env (292)")
+            sp.add_argument("--netuid", help="default: RADIANT_NETUID from miner.env (706)")
             sp.add_argument("--wallet-name", help="default: WALLET_NAME from miner.env")
             sp.add_argument("--wallet-hotkey", help="default: WALLET_HOTKEY from miner.env")
             sp.add_argument("--yes", action="store_true", help="pay without the confirmation prompt")

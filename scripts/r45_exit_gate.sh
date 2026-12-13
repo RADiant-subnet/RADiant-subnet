@@ -303,7 +303,7 @@ push_env() {
 
 push_env admin "$(cat <<EOF
 RADIANT_NETWORK=test
-RADIANT_NETUID=292
+RADIANT_NETUID=706
 RADIANT_DATABASE_URL='${NEON_OWNER_DIRECT_URL}'
 RADIANT_DB_READONLY_ROLE=radiant_readonly
 RADIANT_DB_READONLY_PASSWORD='${RADIANT_DB_READONLY_PASSWORD}'
@@ -326,7 +326,7 @@ EOF
 
 push_env api "$(cat <<EOF
 RADIANT_NETWORK=test
-RADIANT_NETUID=292
+RADIANT_NETUID=706
 RADIANT_DATABASE_URL='${NEON_API_DATABASE_URL}'
 RADIANT_S3_ENDPOINT_URL='${RADIANT_S3_ENDPOINT_URL}'
 RADIANT_S3_PRESIGN_ENDPOINT_URL='${RADIANT_S3_PRESIGN_ENDPOINT_URL}'
@@ -345,7 +345,7 @@ EOF
 
 push_env watcher "$(cat <<EOF
 RADIANT_NETWORK=test
-RADIANT_NETUID=292
+RADIANT_NETUID=706
 RADIANT_DATABASE_URL='${NEON_WATCHER_DATABASE_URL}'
 RADIANT_S3_ENDPOINT_URL='${RADIANT_S3_ENDPOINT_URL}'
 RADIANT_S3_REGION='${RADIANT_S3_REGION}'
@@ -361,7 +361,7 @@ EOF
 
 push_env worker "$(cat <<EOF
 RADIANT_NETWORK=test
-RADIANT_NETUID=292
+RADIANT_NETUID=706
 RADIANT_DATABASE_URL='${NEON_WORKER_DATABASE_URL}'
 RADIANT_S3_ENDPOINT_URL='${RADIANT_S3_ENDPOINT_URL}'
 RADIANT_S3_REGION='${RADIANT_S3_REGION}'
@@ -421,7 +421,7 @@ echo "--- local API /v1/info ---"
 curl -fsS http://127.0.0.1:8000/v1/info; echo
 REMOTE_BOOT
 
-info "Waiting for radiant-watcher.service to sync netuid 292 metagraph into Neon..."
+info "Waiting for radiant-watcher.service to sync netuid 706 metagraph into Neon..."
 for i in $(seq 1 30); do
   COUNT="$(uv run --extra validator python -c "
 from db.connection import connect
@@ -459,7 +459,7 @@ cp "\$WORK/miner/.env.template" "\$WORK/miner/.env"
 cat > "\$WORK/miner/miner.env" <<MEOF
 RADIANT_API_URL=http://127.0.0.1:8000
 RADIANT_NETWORK=test
-RADIANT_NETUID=292
+RADIANT_NETUID=706
 MEOF
 # Clean HOME ensures no ~/.modal.toml exists; auth MUST come from MODAL_TOKEN_ID/SECRET.
 export HOME="\$WORK/home"
@@ -512,12 +512,12 @@ if [[ -z "$RESUME_SHA" ]]; then
     --campaign "${R45_CAMPAIGN_ID}" \
     --api-url "${API_URL}" \
     --network test \
-    --netuid 292 \
+    --netuid 706 \
     --wallet-name "${R45_MINER_WALLET}" \
     --wallet-hotkey "${R45_MINER_HOTKEY}" \
     --yes | tee "$SUBMIT_OUT"
   SHA="$(python3 -c 'import json,sys; t=open(sys.argv[1]).read(); print(json.loads(t[t.index("{"):t.rindex("}")+1])["sha256"])' "$SUBMIT_OUT")"
-  pass "Committed ${SHA} on testnet 292"
+  pass "Committed ${SHA} on testnet 706"
 fi
 
 info "Polling ${API_URL}/v1/submissions/${SHA} through watcher -> worker -> queued..."
