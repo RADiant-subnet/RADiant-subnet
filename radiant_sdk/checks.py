@@ -253,10 +253,20 @@ REPO_TEXT_NAMES = (".gitattributes", "LICENSE", "README")
 def check_weight_files(filenames: list[str], formats: list[str]) -> None:
     """Every file is a weight file in an allowed format or small text (config, card).
 
-    Pickle-based checkpoints (.pt, .pth, .bin, .ckpt, .pkl) run code when
-    loaded, so they are refused even though the sandbox would contain them:
-    anyone who forks a revealed solution loads these weights on their own machine.
+    Under ``["safetensors"]`` (v1 default), pickle-based checkpoints (.pt, .pth,
+    .bin, .ckpt, .pkl) are refused so revealed weights can be loaded directly on
+    local machines without code execution. Under ``["any"]`` (opt-in sandbox-only
+    campaigns), any non-empty weight file set is permitted while path-escape,
+    symlink, total-size, and LFS SHA-256 checks still apply.
     """
+    if "any" in formats:
+        non_meta = [
+            n for n in filenames
+            if PurePosixPath(n).name not in REPO_TEXT_NAMES and not n.lower().endswith(".md")
+        ]
+        if not non_meta:
+            raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, "weights repo contains no model weight files")
+        return
     allowed = tuple(sfx for f in formats for sfx in WEIGHT_SUFFIXES[f])
     bad = [n for n in filenames
            if not n.lower().endswith(allowed + REPO_TEXT_SUFFIXES) and PurePosixPath(n).name not in REPO_TEXT_NAMES]
@@ -275,7 +285,9 @@ def _module_root(name: str) -> str:
     return name.split(".", 1)[0]
 
 
-def _banned_imports(tree: ast.AST, path: str) -> None:
+def _banned_imports(tree: ast.AST, path: str, *, banned: frozenset[str] = BANNED_MODULES) -> None:
+    if not banned:
+        return
     for node in ast.walk(tree):
         names: list[str] = []
         if isinstance(node, ast.Import):
@@ -292,7 +304,7 @@ def _banned_imports(tree: ast.AST, path: str) -> None:
                 if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
                     names = [arg_node.value]
         for n in names:
-            if _module_root(n) in BANNED_MODULES:
+            if _module_root(n) in banned:
                 raise R.SolutionRejected(R.BANNED_IMPORT, f"{path}:{node.lineno} imports {n}")
 
 
@@ -325,7 +337,7 @@ def _base_aliases(tree: ast.Module, module: str, cls: str) -> tuple[set[str], se
     return direct, modules
 
 
-def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
+def check_contract(files: Mapping[str, bytes], base_class: str, *, rule_set: str = "radiant-v1") -> str:
     """Return the name of the one subclass in model.py that overrides every required method."""
     trees = {}
     for path, content in files.items():
@@ -336,8 +348,14 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
                 raise R.SolutionRejected(R.SYNTAX_ERROR, f"{path}:{exc.lineno}: {exc.msg}") from None
             except (RecursionError, MemoryError):
                 raise R.SolutionRejected(R.SYNTAX_ERROR, f"{path}: source could not be parsed") from None
+    if rule_set == "radiant-v1":
+        banned = BANNED_MODULES
+    elif rule_set == "radiant-v2":
+        banned = frozenset()
+    else:
+        raise ValueError(f"unknown obfuscation rule set {rule_set!r}")
     for path, tree in sorted(trees.items()):
-        _banned_imports(tree, path)
+        _banned_imports(tree, path, banned=banned)
 
     module, cls = base_class.split(":")
     tree = trees["model.py"]
@@ -377,10 +395,11 @@ def run_static_checks_on_files(
     descriptor = check_descriptor(files["radiant_solution.json"].decode(), manifest)
     env = parse_env(files[".env"].decode())
     check_lock(files["requirements.lock"].decode())
-    check_contract(files, manifest["solution"]["base_class"])
+    rule_set = manifest["gates"]["obfuscation_rules"]
+    check_contract(files, manifest["solution"]["base_class"], rule_set=rule_set)
     from .obfuscation import check as check_obfuscation
 
-    check_obfuscation(files, manifest["gates"]["obfuscation_rules"])  # g4
+    check_obfuscation(files, rule_set)  # g4
     return StaticReport(
         sha256=sha256,
         code_sha256=code_sha256(files),

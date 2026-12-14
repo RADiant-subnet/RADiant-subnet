@@ -191,10 +191,19 @@ def test_default_curve_slopes():
 
 def test_weights_formats_default_and_validation():
     assert build_manifest(minimal()).pinned["gates"]["weights_formats"] == ["safetensors"]
+    assert build_manifest(minimal()).pinned["gates"]["obfuscation_rules"] == "radiant-v1"
     r = minimal()
     r["gates"] = {"weights_formats": ["pickle"]}
     with pytest.raises(ValueError, match="weights_formats"):
         build_manifest(r)
+    r_combo = minimal()
+    r_combo["gates"] = {"weights_formats": ["any", "safetensors"]}
+    with pytest.raises(ValueError, match="cannot combine 'any'"):
+        build_manifest(r_combo)
+    r_v2 = minimal()
+    r_v2["gates"] = {"obfuscation_rules": "radiant-v2", "weights_formats": ["any"]}
+    pinned_v2 = build_manifest(r_v2).pinned["gates"]
+    assert pinned_v2 == {"obfuscation_rules": "radiant-v2", "weights_formats": ["any"]}
 
 
 def test_fee_recipient_comes_from_env_when_the_file_has_none(monkeypatch):

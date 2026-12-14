@@ -203,16 +203,57 @@ class _Watchdog:
         self._timer.cancel()
 
 
+def _cuda_disabled_by_env() -> bool:
+    if "CUDA_VISIBLE_DEVICES" not in os.environ:
+        return False
+    val = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip().lower()
+    return val in ("", "-1", "none", "nodevfiles")
+
+
+def _probe_host_device() -> tuple[str, str | None]:
+    """Probe CUDA availability without importing PyTorch.
+
+    Runs in the trusted parent process before ``STARTED_MARKER`` so non-PyTorch
+    miners (C/C++/CUDA/Rust/ONNX/TensorRT) do not pay PyTorch's cold-import tax
+    inside ``sandbox_wall_s`` and untrusted worker code cannot spoof ``device``
+    or ``observed_gpu``.
+    """
+    if _cuda_disabled_by_env():
+        return "cpu", None
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            res = subprocess.run(
+                [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+                if lines:
+                    return "cuda", lines[0]
+        except Exception:
+            pass
+    if sys.platform.startswith("linux") and Path("/dev/nvidia0").exists():
+        return "cuda", None
+    return "cpu", None
+
+
 def _device_info() -> tuple[str, str | None]:
+    device, name = _probe_host_device()
+    if device == "cuda":
+        return device, name
     try:
         import torch
 
         if torch.cuda.is_available():
             try:
-                name = str(torch.cuda.get_device_name(0))
+                tname = str(torch.cuda.get_device_name(0))
             except Exception:
-                name = None
-            return "cuda", name
+                tname = None
+            return "cuda", tname
         return "cpu", None
     except ImportError:
         return "cpu", None
@@ -469,6 +510,7 @@ def _worker_main(argv: list[str]) -> int:
     p.add_argument("--weights", required=True)
     p.add_argument("--labels", required=True)
     p.add_argument("--batch-size", type=int, required=True)
+    p.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     args = p.parse_args(argv)
 
     # Clear sys.argv so model.py never sees internal IPC fd numbers either.
@@ -484,8 +526,9 @@ def _worker_main(argv: list[str]) -> int:
             return 1
         load_nonce = cmd["nonce"]
 
-        # Probe CUDA device info before importing untrusted solution code.
-        device, observed_gpu = _device_info()
+        # Device is probed by the trusted parent before STARTED_MARKER so non-PyTorch
+        # solutions never pay PyTorch's cold-import cost inside sandbox_wall_s.
+        device = args.device
         t0 = time.monotonic()
         try:
             cls = import_solution(Path(args.solution))
@@ -512,7 +555,6 @@ def _worker_main(argv: list[str]) -> int:
             "nonce": load_nonce,
             "import_s": round(t_import, 3),
             "device": device,
-            "observed_gpu": observed_gpu,
         })
 
         while True:
@@ -628,6 +670,7 @@ def _ensure_world_readable(root: Path) -> None:
 
 def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[str, Any]]:
     """Emit STARTED_MARKER, spawn the isolated miner worker, and supervise import + load_model."""
+    host_device, host_observed_gpu = _probe_host_device()
     req_r, req_w = os.pipe()
     res_r, res_w = os.pipe()
     worker_python = str(getattr(args, "worker_python", "") or sys.executable)
@@ -638,6 +681,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "--weights", str(args.weights),
         "--labels", str(args.labels),
         "--batch-size", str(args.batch_size),
+        "--device", host_device,
     ]
     child_env = {
         k: v for k, v in os.environ.items()
@@ -740,8 +784,8 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         import_s = round(min(max(float(raw_import), 0.0), load_total_s), 3)
     else:
         import_s = load_total_s
-    device = msg.get("device") if msg.get("device") in ("cuda", "cpu") else "cpu"
-    observed_gpu = msg.get("observed_gpu")
+    device = host_device
+    observed_gpu = host_observed_gpu
     timing: dict[str, Any] = {
         "import_s": import_s,
         "load_total_s": load_total_s,
