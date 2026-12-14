@@ -1387,14 +1387,14 @@ def test_auditor_cli_does_not_pin_default_burn_uid_0_on_testnet(monkeypatch) -> 
     monkeypatch.delenv("RADIANT_BURN_HOTKEY", raising=False)
     captured: dict[str, Any] = {}
 
-    monkeypatch.setattr(auditor, "_fetch_metagraph_hotkeys", lambda _net, _uid, **_kw: {"5Burn16": 16})
+    monkeypatch.setattr(auditor, "_fetch_metagraph_hotkeys", lambda _net, _uid, **_kw: {"5Burn7": 7})
     monkeypatch.setitem(__import__("sys").modules, "bittensor", types.SimpleNamespace(Subtensor=object))
     monkeypatch.setattr(
         auditor,
         "run_once",
         lambda **kw: (captured.update(kw) or {
-            "weight_set_id": 175, "owner_block_number": 8644658, "burn_uid": 16, "burn_hotkey": None,
-            "weights": {"16": 1.0}, "uid_holders": {},
+            "weight_set_id": 175, "owner_block_number": 8644658, "burn_uid": 7, "burn_hotkey": None,
+            "weights": {"7": 1.0}, "uid_holders": {},
             "verified": True, "verified_rounds": [1], "fallback_used": False, "audit_error": None,
             "dry_run": False, "set_on_chain": True, "message": "ok",
         }),
@@ -1410,7 +1410,7 @@ def test_auditor_cli_does_not_pin_default_burn_uid_0_on_testnet(monkeypatch) -> 
     ])
     assert rc == 0
     assert captured["expected_burn_uid"] is None
-    assert captured["uid_by_hotkey"] == {"5Burn16": 16}
+    assert captured["uid_by_hotkey"] == {"5Burn7": 7}
 
 
 def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(monkeypatch) -> None:
@@ -1437,7 +1437,7 @@ def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(m
     monkeypatch.setattr(
         auditor,
         "_fetch_metagraph_hotkeys",
-        lambda _net, _uid, **_kw: (metagraph_calls.append(len(metagraph_calls) + 1) or {"5Burn16": 16, "5MinerA": 17}),
+        lambda _net, _uid, **_kw: (metagraph_calls.append(len(metagraph_calls) + 1) or {"5Burn0": 0, "5MinerA": 17}),
     )
 
     def _fake_run_once(**kw):
@@ -1446,9 +1446,9 @@ def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(m
         return {
             "weight_set_id": 100 + idx,
             "owner_block_number": 1000 if idx == 1 else 1360,
-            "burn_uid": 16,
+            "burn_uid": 0,
             "burn_hotkey": None,
-            "weights": {"16": 0.9, "17": 0.1},
+            "weights": {"0": 0.9, "17": 0.1},
             "uid_holders": {"17": "5MinerA"},
             "verified": True,
             "verified_rounds": [idx],
@@ -1476,7 +1476,6 @@ def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(m
             "--api-url", "https://api.radiant.test",
             "--network", "test",
             "--netuid", "706",
-            "--burn-uid", "16",
             "--wallet-name", "aud",
             "--wallet-hotkey", "hk",
             "--interval-blocks", "360",
@@ -1602,8 +1601,8 @@ def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_ta
         "https://api.radiant.test/health": {"ok": True, "migrations": 3},
         "https://api.radiant.test/v1/info": {"network": "test", "netuid": 706, "sdk_versions": ["1.0.0"]},
         "https://api.radiant.test/v1/weights": {
-            "weight_set_id": 1, "block_number": 100, "burn_uid": 16,
-            "weights": {"16": 1.0}, "breakdown": [],
+            "weight_set_id": 1, "block_number": 100, "burn_uid": 0,
+            "weights": {"0": 1.0}, "breakdown": [],
         },
         "https://api.radiant.test/v1/campaigns": [],
     }
@@ -1614,7 +1613,7 @@ def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_ta
             api_url="https://api.radiant.test",
             network="test",
             netuid=706,
-            burn_uid=16,
+            burn_uid=0,
             require_ordinal_route=True,
             get_json=lambda u: burn_only_responses[u],
         )
@@ -1625,10 +1624,10 @@ def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_ta
             api_url="https://api.radiant.test",
             network="finney",
             netuid=99,
-            burn_uid=16,
+            burn_uid=0,
             check_metagraph=True,
             get_json=lambda u: burn_only_responses[u],
-            fetch_metagraph_fn=lambda _net, _uid: {"5Burn": 16},
+            fetch_metagraph_fn=lambda _net, _uid: {"5Burn": 0},
         )
 
 
@@ -1857,9 +1856,9 @@ def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
         "https://owner.example/v1/weights": {
             "weight_set_id": 1,
             "block_number": 9000000,
-            "burn_uid": 16,
+            "burn_uid": 0,
             "burn_hotkey": "5Burn",
-            "weights": {"16": 1.0},
+            "weights": {"0": 1.0},
             "breakdown": [],
         },
         "https://owner.example/v1/campaigns": [],
@@ -1872,13 +1871,13 @@ def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
 
     res = auditor.audit_owner_weights(
         "https://owner.example",
-        expected_burn_uid=16,
+        expected_burn_uid=0,
         expected_burn_hotkey="5Burn",
-        uid_by_hotkey={"5Burn": 16},
+        uid_by_hotkey={"5Burn": 0},
         get_json=_get_404_pricing,
     )
     assert res["verified"] is True
-    assert res["weights"] == {16: 1.0}
+    assert res["weights"] == {0: 1.0}
 
     def _get_500_pricing(url: str) -> Any:
         if url == "https://owner.example/v1/pricing":
@@ -1888,9 +1887,9 @@ def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
     with pytest.raises(auditor._HttpStatusError, match="HTTP 500"):
         auditor.audit_owner_weights(
             "https://owner.example",
-            expected_burn_uid=16,
+            expected_burn_uid=0,
             expected_burn_hotkey="5Burn",
-            uid_by_hotkey={"5Burn": 16},
+            uid_by_hotkey={"5Burn": 0},
             get_json=_get_500_pricing,
         )
 
@@ -1906,8 +1905,8 @@ def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
     with pytest.raises(auditor.AuditMismatchError, match="cpu_usd_per_core_s"):
         auditor.audit_owner_weights(
             "https://owner.example",
-            expected_burn_uid=16,
+            expected_burn_uid=0,
             expected_burn_hotkey="5Burn",
-            uid_by_hotkey={"5Burn": 16},
+            uid_by_hotkey={"5Burn": 0},
             get_json=_get_tampered_pricing,
         )
