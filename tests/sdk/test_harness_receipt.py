@@ -51,6 +51,56 @@ def test_harness_qualifies_a_well_behaved_model(tmp_path):
     assert r["status"] == "passed" and r["images"] == 8 and set(r["example_output"]) == {"tuberculosis", "pneumonia"}
 
 
+def test_harness_device_cpu_skips_importing_torch(tmp_path):
+    """When --device cpu is passed (GPU-less sandboxes), the harness never imports torch before model.py."""
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    check_load = (
+        'import sys\n'
+        '        assert device == "cpu", f"expected cpu, got {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch despite --device cpu"'
+    )
+    (sol / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_load, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30", "--device", "cpu",
+        ],
+        cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    res = json.loads(line[len(RESULT_PREFIX):])
+    assert res["status"] == "passed"
+    assert res["device"] == "cpu"
+    assert "observed_gpu" not in res
+
+    # Also verify round `run` mode with --device cpu skips importing torch.
+    import numpy as np
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    np.save(inputs / "item001.npy", np.zeros((64, 64), dtype=np.uint16))
+    run_out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "run",
+            "--solution", str(sol), "--weights", str(tmp_path), "--inputs", str(inputs),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30", "--device", "cpu",
+        ],
+        cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    run_line = [ln for ln in run_out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    run_res = json.loads(run_line[len(RESULT_PREFIX):])
+    assert run_res["status"] == "completed"
+    assert run_res["device"] == "cpu"
+    assert "observed_gpu" not in run_res
+    assert set(run_res["predictions"]["item001"]) == {"tuberculosis", "pneumonia"}
+
+
 @pytest.mark.parametrize("kw,code", [
     ({"mapping": "return {'tuberculosis': 0.5}"}, "BAD_OUTPUT"),
     ({"mapping": "return {l: 1.5 for l in self.labels}"}, "BAD_OUTPUT"),

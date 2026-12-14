@@ -236,6 +236,8 @@ def run_round_entry(
         "--order-seed", order_seed,
         "--check-isolation",
     ]
+    if gpu is None:
+        cmd += ["--device", "cpu"]
 
     env_name = modal_environment or None
     campaign_id = manifest.get("campaign_id")

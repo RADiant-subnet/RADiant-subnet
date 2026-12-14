@@ -72,6 +72,7 @@ class _FakeModalFactory:
         self.stdout_factory = stdout_factory
         self.wait_fn = wait_fn or (lambda raise_on_termination=False: None)
         self.terminated = 0
+        self.last_cmd: tuple[Any, ...] | None = None
         self.last_kwargs: dict[str, Any] | None = None
 
     def build_module(self) -> types.ModuleType:
@@ -95,6 +96,7 @@ class _FakeModalFactory:
             @staticmethod
             def create(*cmd, **kwargs):
                 assert "--token" not in cmd, "protocol token must not be passed in argv"
+                factory.last_cmd = cmd
                 factory.last_kwargs = kwargs
                 tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
                 return _FakeSb(tok)
@@ -1279,6 +1281,7 @@ def test_modal_runner_supports_cpu_only_null_gpu(monkeypatch: pytest.MonkeyPatch
     assert outcome.gpu_observed is None
     assert fac.last_kwargs is not None
     assert fac.last_kwargs["gpu"] is None
+    assert fac.last_cmd is not None and list(fac.last_cmd)[-2:] == ["--device", "cpu"]
     assert outcome.cost_usd == compute_cost_usd(None, outcome.sandbox_wall_s, cpus=2, memory_mib=2048)
 
 
@@ -1314,6 +1317,7 @@ def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypat
     )
     assert outcome.status == "scored"
     assert outcome.predictions == preds
+    assert fac.last_cmd is not None and "--device" not in fac.last_cmd
     assert outcome.memory_mib_requested == int(TEST_MANIFEST["hardware"]["max_memory_mib"])
     assert outcome.cost_usd == compute_cost_usd(
         "T4",

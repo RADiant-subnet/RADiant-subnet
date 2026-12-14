@@ -24,5 +24,7 @@ read-only token, and change `map_to_labels`.
 
 Tune your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`,
 `memory_mib`, `batch_size`) within the campaign manifest's `hardware` and
-`harness` caps. Round cost accounts for GPU + 3× Modal Sandbox CPU and RAM
-rates, so keep `cpus` and `memory_mib` right-sized for your model.
+`harness` caps. You may also set `"gpu": null` for a GPU-less CPU-only
+submission (always allowed, with `$0` GPU cost and no `torch` pre-import in the
+harness). Round cost accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so
+keep `cpus` and `memory_mib` right-sized for your model.

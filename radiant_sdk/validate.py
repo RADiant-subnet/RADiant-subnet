@@ -788,6 +788,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
     if check_isolation:
         cmd += ["--check-isolation"]
+    if descriptor.get("gpu") is None:
+        cmd += ["--device", "cpu"]
     max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
     mem_mib = int(descriptor.get("memory_mib") or min(4096, max_mem_mib))
     sandbox_tags = {"purpose": "radiant-qualification"}

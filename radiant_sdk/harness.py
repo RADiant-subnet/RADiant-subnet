@@ -203,7 +203,9 @@ class _Watchdog:
         self._timer.cancel()
 
 
-def _device_info() -> tuple[str, str | None]:
+def _device_info(device: str = "auto") -> tuple[str, str | None]:
+    if device == "cpu":
+        return "cpu", None
     try:
         import torch
 
@@ -236,7 +238,7 @@ def load(args) -> tuple[ChestXRayClassifier, dict[str, float]]:
         except Exception:
             fail(R.INIT_FAILED, traceback.format_exc())
         t_import = time.monotonic() - t0
-        device, observed_gpu = _device_info()
+        device, observed_gpu = _device_info(getattr(args, "device", "auto"))
         try:
             model.load_model(Path(args.weights), device)
         except Exception:
@@ -469,6 +471,7 @@ def _worker_main(argv: list[str]) -> int:
     p.add_argument("--weights", required=True)
     p.add_argument("--labels", required=True)
     p.add_argument("--batch-size", type=int, required=True)
+    p.add_argument("--device", choices=("auto", "cpu"), default="auto")
     args = p.parse_args(argv)
 
     # Clear sys.argv so model.py never sees internal IPC fd numbers either.
@@ -484,8 +487,8 @@ def _worker_main(argv: list[str]) -> int:
             return 1
         load_nonce = cmd["nonce"]
 
-        # Probe CUDA device info before importing untrusted solution code.
-        device, observed_gpu = _device_info()
+        # Probe CUDA device info before importing untrusted solution code (skipped for CPU-only sandboxes).
+        device, observed_gpu = _device_info(args.device)
         t0 = time.monotonic()
         try:
             cls = import_solution(Path(args.solution))
@@ -639,6 +642,8 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "--labels", str(args.labels),
         "--batch-size", str(args.batch_size),
     ]
+    if getattr(args, "device", "auto") == "cpu":
+        cmd += ["--device", "cpu"]
     child_env = {
         k: v for k, v in os.environ.items()
         if k != _PROTO_TOKEN_ENV and k not in _FORBIDDEN_ENV
@@ -966,6 +971,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--eval-timeout", type=float, default=600.0)
     p.add_argument("--order-seed", default="", help="per-sandbox hex seed for shuffling --inputs order")
     p.add_argument("--worker-python", default="", help="Python interpreter for the isolated miner worker")
+    p.add_argument("--device", choices=("auto", "cpu"), default="auto",
+                   help="set to 'cpu' on GPU-less sandboxes to skip importing torch before model.py")
     p.add_argument("--token", default="")
     p.add_argument("--check-isolation", action="store_true")
     args = p.parse_args(argv)

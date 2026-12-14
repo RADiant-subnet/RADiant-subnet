@@ -42,10 +42,12 @@ class FakeModal:
     def __init__(self, sb):
         self.sb = sb
         self.Sandbox = self
+        self.last_cmd = None
         self.last_kwargs = None
 
     def create(self, *a, **kw):
         assert kw["block_network"] is True and kw["secrets"] == []
+        self.last_cmd = a
         self.last_kwargs = kw
         return self.sb
 
@@ -372,6 +374,7 @@ def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(ma
     assert fm.last_kwargs is not None
     assert fm.last_kwargs["cpu"] == (7.0, 7.0)
     assert fm.last_kwargs["memory"] == (8192, 8192)
+    assert fm.last_cmd is not None and "--device" not in fm.last_cmd
     # approx_cost_usd must match sandbox.pricing (GPU + 3x Sandbox CPU + 3x Sandbox RAM)
     assert res["approx_cost_usd"] == pytest.approx(
         compute_cost_usd("L40S", res["sandbox_wall_s"], cpus=7, memory_mib=8192),
@@ -392,6 +395,7 @@ def test_run_qualification_supports_null_gpu_cpu_only(manifest):
     assert fm.last_kwargs["gpu"] is None
     assert fm.last_kwargs["cpu"] == (2.0, 2.0)
     assert fm.last_kwargs["memory"] == (2048, 2048)
+    assert fm.last_cmd is not None and list(fm.last_cmd)[-2:] == ["--device", "cpu"]
     assert res["approx_cost_usd"] == pytest.approx(
         compute_cost_usd(None, res["sandbox_wall_s"], cpus=2, memory_mib=2048),
         abs=1e-4,
