@@ -202,7 +202,7 @@ Medical imaging sits at the foundation of modern clinical triage and diagnosis, 
 Five architectural invariants govern \Radiant{}:
 
 \begin{itemize}
-  \item \textbf{Open Hill-Climbing via Adaptive Reveals.} Every evaluated submission---winner or challenger---has its credentials stripped and its code and pinned weights published after a bounded delay (48 hours by default, shortening to 6 hours while frontier quality remains below threshold). Anyone can fork the live frontier in a single command (\code{radiant-sdk prepare -{}-from}), turning private alpha into permanent public clinical infrastructure.
+  \item \textbf{Open Hill-Climbing via Adaptive Reveals.} Every evaluated submission---winner or challenger---has its credentials stripped and its code and pinned weights published after a bounded delay (48 hours by default, shortening to 6 hours while frontier quality remains below threshold). Both human researchers and autonomous AI coding agents (via the bundled \code{radiant\_sdk/AGENTS.md} playbook) can fork the live frontier in a single command (\code{radiant-sdk prepare -{}-from}), turning private alpha into permanent public clinical infrastructure.
   \item \textbf{Decaying Crown Emissions.} Each open campaign pays a single crown holder whose emission share decays linearly from $w_{\text{start}}$ down to $w_{\text{floor}}$ over $B_{\text{decay}}$ blocks ($\approx 28$ days). Defending a crown never resets the clock; only a genuine improvement exceeding $(1+\varepsilon)$ resets emissions to $w_{\text{start}}$. Residual weight is burned, ensuring the network pays strictly for sustained progress rather than entrenchment.
   \item \textbf{Fresh, Stratified, Single-Use Clinical Evaluation.} Studies are never sealed into a static test archive. Each round draws a fresh, stratified batch from live clinical inventory (\code{DataHive API v1}), strips patient metadata and labels into RAM-only scratch storage, and mounts only bare pixel arrays into ephemeral, network-blocked GPU sandboxes.
   \item \textbf{Joint Optimisation of Quality, Speed, and Cost.} Models receive raw 16-bit imaging arrays and own their full preprocessing and inference stack. Scoring jointly rewards prevalence-fair diagnostic quality (AUROC plus chance-adjusted $F_\beta$ through diminishing-returns curves), externally measured wall-clock speed, and deterministic locked-rate compute cost.
@@ -317,7 +317,7 @@ To minimise blast radius under both external API exposure and untrusted miner co
 
   % Lane 1 (y = 2.95): Auditor -> API (dashed teal, white fill with teal text!)
   \draw[darr] ([xshift=-16pt]auditor.south) -- (15.44, 2.95) -- (0.56, 2.95)
-    node[lbl, pos=0.22, text=RadiantTeal] {HTTPS \code{/v1/weights} + \code{/evidence}}
+    node[lbl, pos=0.25, text=RadiantTeal] {HTTPS \code{/v1/weights}, \code{/pricing}, \code{/evidence}}
     -- ([xshift=16pt]api.north);
 
   % Lane 2 (y = 2.35): Chain -> Watcher
@@ -347,7 +347,7 @@ To minimise blast radius under both external API exposure and untrusted miner co
 
   % Worker & Round-Worker -> Modal (y = -1.55 and y = -1.95, non-overlapping right corridor)
   \draw[arr] ([xshift=22pt]worker.south) -- (8.78, -1.55) -- (16.55, -1.55)
-    node[lbl, pos=0.35] {Build + $g_8$ Qual.}
+    node[lbl, pos=0.65] {$g_1$--$g_4$ Gate, Build, $g_8$, $g_9$}
     -- ([xshift=16pt]modal.north);
   \draw[arr] ([xshift=22pt]rworker.south) -- (12.78, -1.95) -- (15.55, -1.95)
     node[lbl, midway] {Bare \code{uint16} Vol.}
@@ -401,22 +401,22 @@ commits immutably to the twelve pinned scientific and economic fields of the cam
 
 \begin{table}[!htbp]
 \centering
-\caption{Canonical campaign manifest schema and inaugural profile defaults (\code{testnet-cxr-01}). Pinned fields enter \code{manifest\_hash}; operational fields sit outside the hash.}
+\caption{Canonical campaign manifest schema and inaugural profile defaults (\code{testnet-cxr-001}). Pinned fields enter \code{manifest\_hash}; operational fields sit outside the hash.}
 \label{tab:manifest}
 \footnotesize
 \renewcommand{\arraystretch}{1.16}
-\begin{tabularx}{\textwidth}{@{}l l l >{\raggedright\arraybackslash}X@{}}
+\begin{tabularx}{\textwidth}{@{}l c >{\raggedright\arraybackslash}p{6.6cm} >{\raggedright\arraybackslash}X@{}}
 \toprule
 \textbf{Section} & \textbf{Pinned} & \textbf{Default / Inaugural Values} & \textbf{Role} \\
 \midrule
 \code{labels} & Yes & \code{[fibrosis, pneumonia, silicosis, tuberculosis]} & Exact target diagnostic taxonomy \\
 \code{solution} & Yes & \code{ChestXRayClassifier}, SDK \code{1.0.0}, \code{r1} & Abstract base class \& solution format \\
 \code{data\_pool} & Yes & DataHive \code{v1}, \code{[definite, probable]} & Clinical source, country filter, certainty map \\
-\code{hardware} & Yes & GPUs \code{[L40S, T4]}, $\le 8$ CPUs, $\le 32$\,GiB RAM & Miner-selectable compute envelope \\
+\code{hardware} & Yes & GPUs \code{[L40S, T4]}, $\le 8$ CPUs, $128$\,MiB--$32$\,GiB RAM & Miner-selectable GPU, CPU \& RAM envelope \\
 \code{limits} & Yes & 10\,MB ZIP, 2,048\,MB weights, 60\,s load, 300\,s min eval & Anti-DoS \& timeout bounds \\
 \code{harness} & Yes & \code{uint16} pixels, batch $\le 5$, 3 decimals & Raw tensor contract \& rounding precision \\
 \code{rounds} & Yes & 10--15 challengers, 36\,h max wait, 100 studies & Queue batching \& quota floors ($m_+=15, m_-=20$) \\
-\code{scoring\_rule} & Yes & \code{auroc\_fbeta} (0.8/0.2), $w=(0.70,0.15,0.15)$, $\varepsilon=0.01$ & Quality curves, speed/cost weights, margin \\
+\code{scoring\_rule} & Yes & \code{auroc\_fbeta} (0.8/0.2), $w=(0.70,0.15,0.15)$, $\varepsilon=0.01$, \code{modal-sandbox-v2} & Quality curves, speed/cost weights, pricing pin, margin \\
 \code{gates} & Yes & \code{radiant-v1} obfuscation, \code{safetensors} only & Security \& weight-format invariants \\
 \code{emission\_rule} & Yes & \code{linear\_decay}: $0.10 \to 0.02$ over $201{,}600$ blocks & Crown decay schedule \\
 \code{submission\_fee} & No & 0.01\,TAO (block-versioned history) & Anti-spam coldkey transfer proof \\
@@ -458,7 +458,7 @@ Edge \& Low-Cost Inference & Modality-specific raw tensors & T4 / compact tiers 
 
 \subsection{Miner Workflow and Cryptographic Binding}
 
-Miners develop against \code{radiant-sdk}, which shares exact static checks, obfuscation rules, and harness code with the validator so rejections are deterministic and locally reproducible before spending TAO. A solution archive (\code{solution.zip}) contains exactly four required top-level artefacts: \code{radiant\_solution.json} (declaring \code{base\_class}, \code{sdk\_version}, \code{gpu}, \code{cpus}, \code{batch\_size}), \code{.env} (pointing to a 40-character commit-pinned Hugging Face repository and optional read-only fine-grained \code{HF\_TOKEN}), \code{requirements.lock} (hash-locked \code{-{}-hash=sha256:...} binary-wheel-only extras beyond the base image), and \code{model.py} (plus optional source files under \code{src/}).
+Miners develop against \code{radiant-sdk}, which shares exact static checks, obfuscation rules, and harness code with the validator so rejections are deterministic and locally reproducible before spending TAO; the SDK also bundles an AI-agent mining playbook (\code{radiant\_sdk/AGENTS.md}) with explicit prompt-injection, offline-sandbox fork-hygiene, and spend-confirmation guardrails so autonomous coding agents can participate safely alongside human teams. A solution archive (\code{solution.zip}) contains exactly four required top-level artefacts: \code{radiant\_solution.json} (declaring \code{base\_class}, \code{sdk\_version}, \code{gpu}, \code{cpus}, \code{memory\_mib}, \code{batch\_size}), \code{.env} (pointing to a 40-character commit-pinned Hugging Face repository and optional read-only fine-grained \code{HF\_TOKEN}), \code{requirements.lock} (hash-locked \code{-{}-hash=sha256:...} binary-wheel-only extras beyond the base image), and \code{model.py} (plus optional source files under \code{src/}).
 
 Two distinct SHA-256 digests bind the submission from upload through public reveal:
 \begin{align}
@@ -483,11 +483,11 @@ The \code{watcher} daemon polls chain commitments in block order, verifying that
 
 \subsection{The Ten-Stage Fail-Fast Gate Pipeline ($g_0$--$g_9$)}
 
-Once ingested as \code{pending}, a submission is claimed under a transactional lease (\code{FOR UPDATE SKIP LOCKED}) by \code{worker} and processed sequentially through gates $g_0$--$g_9$ (Table~\ref{tab:gates}). Any deterministic violation immediately settles the submission as \code{rejected} (or \code{rejected\_duplicate}) with a stable reason code and strips \code{.env}. By contrast, transient cloud or storage faults (such as Modal GPU capacity exhaustion within \code{SANDBOX\_GPU\_WAIT\_S}, default 900\,s) are classified as \emph{infrastructure failures} (\code{infra\_failed}): they never penalise the miner, automatically requeue once after backoff, and require operator intervention only on a second consecutive infrastructure failure.
+Once ingested as \code{pending}, submissions are claimed under transactional leases (\code{FOR UPDATE SKIP LOCKED}) with commit-order duplicate serialisation on \code{code\_sha256} and processed concurrently by \code{worker} in a bounded thread pool (up to \code{RADIANT\_MAX\_MODAL\_BUILDS\_PARALLEL}, default~5, each worker thread holding its own DB connection and releasing unstarted claims on connection failure) through fail-fast gates $g_0$--$g_9$ (Table~\ref{tab:gates}). To isolate billing attribution, sandbox tagging, and run history per submission and lifecycle phase, each submission executes across \textbf{three phase-scoped Modal Apps} (\code{radiant-<campaign>-s<id>-<phase>}): \code{unzip} ($g_1$--$g_4$ static ZIP inspection), \code{build} ($g_7$ image build and $g_9$ HF weight pinning), and \code{eval} ($g_8$ GPU qualification and round evaluation). Crucially, untrusted miner ZIPs are \emph{never} decompressed or extracted on the validator host. Any deterministic violation immediately settles the submission as \code{rejected} (or \code{rejected\_duplicate}) with a stable reason code and strips \code{.env}. By contrast, transient cloud or storage faults (such as Modal GPU capacity exhaustion within \code{SANDBOX\_GPU\_WAIT\_S}, default 900\,s) are classified as \emph{infrastructure failures} (\code{infra\_failed}): they never penalise the miner, automatically requeue once after backoff, and require operator intervention only on a second consecutive infrastructure failure.
 
 \begin{table}[!htbp]
 \centering
-\caption{Fail-fast submission gating pipeline (\code{worker/pipeline.py}). Gates run strictly in order; \code{.env} is scrubbed from S3 and scratch immediately after $g_7$, prior to qualification and reveal.}
+\caption{Fail-fast submission gating pipeline (\code{worker/pipeline.py}). Untrusted ZIP gating ($g_1$--$g_4$) and remote code unpacking ($g_7$) run inside phase-scoped Modal Apps (\code{unzip}, \code{build}, \code{eval}) so miner archives are never extracted on the validator host; \code{.env} is scrubbed from S3 and scratch immediately after $g_7$.}
 \label{tab:gates}
 \footnotesize
 \renewcommand{\arraystretch}{1.15}
@@ -496,15 +496,15 @@ Once ingested as \code{pending}, a submission is claimed under a transactional l
 \textbf{Gate} & \textbf{Stage} & \textbf{Checks \& Enforcement} & \textbf{Failure Class} \\
 \midrule
 $g_0$ & Identity & Metagraph registration, campaign \code{open}, hotkey not disqualified & \code{rejected} / \code{infra} \\
-$g_1$ & Integrity & S3 fetch under zip size cap; exact \code{sha256} and \code{code\_sha256} match & \code{rejected} / \code{infra} \\
-$g_2$ & Archive Safety & Decompression-bomb guard, no path escapes/symlinks/nested archives/encrypted entries, valid descriptor \& hash-locked binary-only \code{requirements.lock} & \code{rejected} \\
-$g_3$ & Contract (AST) & Parses \code{model.py} without executing it: verifies exact subclass of campaign \code{base\_class}, all required overrides, and banned module imports & \code{rejected} \\
-$g_4$ & Obfuscation & Deterministic \code{radiant-v1} scan: blocks \code{exec/eval}, dynamic imports, pickle/marshal loaders, base64/hex blobs, reflection, runtime C++/CUDA compilation, non-ASCII identifiers, and prompt-injection strings & \code{rejected} \\
+$g_1$ & Integrity & S3 fetch under zip size cap; exact \code{sha256} check; streams raw ZIP to isolated \code{unzip} Modal CPU sandbox (\code{block\_network=True}, zero secrets) to verify \code{code\_sha256} and emit Encrypt-then-MAC (SHA-256 CTR + HMAC-SHA256) sealed artefacts under an ephemeral 256-bit \code{stdin} key & \code{rejected} / \code{infra} \\
+$g_2$ & Archive Safety & Runs in \code{unzip} sandbox: stored/deflate-only ZIP enforcement, decompression-bomb guard, no path escapes/symlinks/nested archives/encrypted entries, valid descriptor (incl.\ \code{memory\_mib}) \& hash-locked binary-only \code{requirements.lock} & \code{rejected} \\
+$g_3$ & Contract (AST) & Runs in \code{unzip} sandbox: parses \code{model.py} without executing it; verifies exact subclass of campaign \code{base\_class}, required overrides, and banned module imports & \code{rejected} \\
+$g_4$ & Obfuscation & Runs in \code{unzip} sandbox: deterministic \code{radiant-v1} scan blocking \code{exec/eval}, dynamic imports, pickle/marshal loaders, base64/hex blobs, reflection, runtime C++/CUDA compilation, non-ASCII identifiers, and prompt-injection strings & \code{rejected} \\
 $g_5$ & Weights Metadata & Metadata-only HF inspection (zero weight bytes downloaded onto validator CVM): verifies read-only \code{HF\_TOKEN} scope, exact 40-char commit, safe paths, \code{safetensors}-only format~\cite{safetensors2023}, \code{max\_weights\_mb} cap, and LFS SHA-256 hashes & \code{rejected} / \code{infra} \\
 $g_6$ & Deduplication & Transactional advisory lock on $(\text{campaign}, h_{\text{code}}, \text{weights\_repo}, \text{weights\_rev})$ in chain commit order; rejects copies of earlier valid entries & \code{rejected\_duplicate} \\
-$g_7$ & Image Build & Killable child process group under \code{modal\_build\_timeout\_s}: downloads \& LFS-verifies weights inside Modal build (\code{.env} excluded); immediately scrubs original ZIP into \code{.code.zip} & \code{rejected} / \code{infra} \\
-$g_8$ & Qualification & Runs offline Modal sandbox on miner-chosen GPU: active isolation probe, timed import + \code{load\_model} ($\le 60$\,s), synthetic \code{uint16} single/batch contract check; redacted build/qual logs saved & \code{rejected} / \code{infra} \\
-$g_9$ & Weight Pinning & Pins \code{/weights} from the built Modal image via a hermetic Modal CPU sandbox (\code{/opt/radiant-pin-venv}, zero host weight bytes) into private HF repo \code{rad-<campaign>-<hotkey>-s<id>-<attempt>} with LFS hash \& privacy checks & \code{infra} \\
+$g_7$ & Image Build & Killable child process group in \code{build} App under \code{modal\_build\_timeout\_s}: remotely unpacks \& \code{code\_sha256}-verifies stripped \code{.code.zip} (zero host extraction), downloads \& LFS-verifies weights inside Modal build (\code{.env} excluded), and scrubs original ZIP from S3 into \code{.code.zip} & \code{rejected} / \code{infra} \\
+$g_8$ & Qualification & Runs offline Modal sandbox in \code{eval} App on miner-chosen GPU, CPUs, and \code{memory\_mib}: active isolation probe, timed import + \code{load\_model} ($\le 60$\,s), synthetic \code{uint16} single/batch contract check; redacted build/qual logs saved & \code{rejected} / \code{infra} \\
+$g_9$ & Weight Pinning & Pins \code{/weights} from the built Modal image via a hermetic Modal CPU sandbox in the \code{build} App (\code{/opt/radiant-pin-venv}, zero host weight bytes) into private HF repo \code{rad-<campaign>-<hotkey>-s<id>-<attempt>} with LFS hash \& privacy checks & \code{infra} \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -548,7 +548,7 @@ To enforce strict clinical data isolation, \Radiant{} implements a zero-label, e
 \begin{itemize}
   \item \textbf{RAM Staging \& Metadata Stripping.} Downloaded clinical images are decoded inside \code{tmpfs}-backed scratch memory (with host swap disabled and \code{tmpfs} mounts verified by \code{scripts/\allowbreak{}preflight.py} in production) into raw 2-D \code{uint16} \code{.npy} arrays named by random 32-hex per-round tokens (\code{volume\_token}). All DICOM/PNG headers, filenames, patient metadata, and clinical findings are discarded from the pixel files; ground-truth labels and token-to-opaque-ID mappings live exclusively in Postgres.
   \item \textbf{Ephemeral Label-Free Modal Volume.} Bare \code{.npy} arrays are uploaded to a freshly created per-round Modal Volume v2 (\path{radiant-round-<campaign>-r<ord>-<rand>}), mounted strictly read-only at \path{/inputs}, and torn down unconditionally in a \code{finally} block upon round settlement or error.
-  \item \textbf{Hermetic Parent / Unprivileged Worker Split.} Inside each fresh per-entry Modal Sandbox---configured with \code{block\_network=True}, \code{secrets=[]}, and \code{include\_oidc\_identity\_token=False}---the trusted harness runs from an isolated Python environment (\code{/opt/\allowbreak{}radiant-venv/\allowbreak{}bin/\allowbreak{}python -P}, containing only hash-pinned \code{numpy}) that miner dependency wheels cannot shadow. Before spawning the unprivileged worker process (which drops privileges and imports miner code), the parent emits a cryptographically tokenised \code{STARTED\_MARKER}, runs an active isolation probe confirming zero network/DNS/secret reachability, and shuffles study order using a per-sandbox \code{-{}-order-seed}.
+  \item \textbf{Hermetic Parent / Unprivileged Worker Split.} Inside each fresh per-entry Modal Sandbox---launched in the submission's phase-scoped \code{eval} App with the miner-declared $(\text{gpu}, \text{cpus}, \text{memory\_mib})$ envelope, \code{block\_network=True}, \code{secrets=[]}, and \code{include\_oidc\_identity\_token=False}---the trusted harness runs from an isolated Python environment (\code{/opt/\allowbreak{}radiant-venv/\allowbreak{}bin/\allowbreak{}python -P}, containing only hash-pinned \code{numpy}) that miner dependency wheels cannot shadow. Before spawning the unprivileged worker process (which drops privileges and imports miner code), the parent emits a cryptographically tokenised \code{STARTED\_MARKER}, runs an active isolation probe confirming zero network/DNS/secret reachability, and shuffles study order using a per-sandbox \code{-{}-order-seed}.
   \item \textbf{External Wall-Clock Timing \& Megapixel Deadlines.} Round execution time $t_i = \code{sandbox\_wall\_s}_i$ is measured strictly from the validator host clock between \code{STARTED\_MARKER} and sandbox exit, bounded by a non-expandable total deadline combining \code{model\_load\_timeout\_s} ($T_{\text{load}} = 60$\,s) and a megapixel-scaled evaluation allowance:
   \begin{equation}
     T_{\text{eval}} = \max\!\left(T_{\min},\; \tau_{\text{MP}} \cdot \sum_{k=1}^{N} \frac{H_k W_k}{10^6}\right),
@@ -689,15 +689,15 @@ with defaults $\alpha_{\text{AUROC}} = 0.80$, $\alpha_{F_\beta} = 0.20$, and uni
 
 \subsection{Relative Speed, Locked-Rate Cost, and Composite Round Score}
 
-For every surviving entry $i \in \mathcal{S}$ with externally measured wall time $t_i = \code{sandbox\_wall\_s}_i > 0$, host-requested GPU tier $g_i$, and CPU count $n_{\text{CPU},i}$, deterministic USD compute cost is calculated from locked list rates (Table~\ref{tab:pricing}):
+For every surviving entry $i \in \mathcal{S}$ with externally measured wall time $t_i = \code{sandbox\_wall\_s}_i > 0$, host-requested GPU tier $g_i$, physical CPU cores $n_{\text{CPU},i}$, and miner-chosen RAM allocation $m_i = \code{memory\_mib}_i / 1024$ (in GiB), deterministic USD compute cost is calculated from an append-only, versioned Modal Sandbox pricing schedule (currently \code{modal-sandbox-v2}, Table~\ref{tab:pricing}) pinned inside \code{scoring\_rule.pricing\_version} ($H_{\text{manifest}}$) and publicly disclosed via \code{GET /v1/pricing}:
 \begin{equation}
-  c_i = t_i \cdot \bigl(r_{\text{GPU}}(g_i) + n_{\text{CPU},i}\cdot r_{\text{CPU}}\bigr).
+  c_i = t_i \cdot \bigl(r_{\text{GPU}}(g_i) + n_{\text{CPU},i}\cdot r_{\text{CPU}} + m_i \cdot r_{\text{RAM}}\bigr).
 \end{equation}
-Billing on the \emph{host-requested} GPU tier (rather than sandbox-reported device strings) prevents untrusted code from spoofing a cheaper GPU tier to inflate cost scores, while locking rates in code guarantees exact historical replay.
+To match actual Modal Sandbox billing (verified via \code{modal billing rates -{}-json}), $r_{\text{CPU}}$ and $r_{\text{RAM}}$ incorporate Modal's $3\times$ Sandbox multiplier relative to standard Modal Functions. Billing strictly on \emph{host-requested} hardware prevents untrusted code from spoofing a cheaper GPU tier to inflate cost scores, while immutable versioned schedules guarantee exact historical audit replay across future cloud price revisions.
 
 \begin{table}[!htbp]
 \centering
-\caption{Locked Modal compute rates (\code{sandbox/pricing.py}, USD/second) used for deterministic round cost accounting. CPU allocation is billed at $r_{\text{CPU}} = \$0.0000131/\text{core-second}$.}
+\caption{Locked Modal Sandbox compute rates (\code{sandbox/pricing.py}, schedule \code{modal-sandbox-v2}, USD/second) used for deterministic round cost accounting. Reflecting Modal's $3\times$ Sandbox multiplier, CPU cores are billed at $r_{\text{CPU}} = \$0.00003942/\text{core-s}$ ($\$0.1419/\text{core-hr}$) and RAM at $r_{\text{RAM}} = \$0.00000667/\text{GiB-s}$ ($\$0.0240/\text{GiB-hr}$).}
 \label{tab:pricing}
 \footnotesize
 \renewcommand{\arraystretch}{1.14}
@@ -751,24 +751,24 @@ Because every round draws fresh clinical studies, the incumbent crown holder is 
 \end{itemize}
 
 \paragraph{Worked Round Walkthrough.}
-Table~\ref{tab:worked-round} illustrates a four-contender 100-study round (20 positives and 80 negatives per label, $c_0 = 0.5556$, $w = (0.70, 0.15, 0.15)$, $\varepsilon = 0.01$, 4 CPUs each) computed directly under \Radiant{}'s scoring and locked-pricing equations. Three mechanism properties appear simultaneously: (i)~Challenger~A (an FP16-optimised model on a commodity T4) defeats the heavier L40S Challenger~B despite trailing by $0.008$ AUROC because diminishing returns past the knee ($0.8$) and $4.5\times$ lower compute cost outweigh marginal accuracy; (ii)~Challenger~C's tiny improvement ($+0.55\%$ composite score) falls short of the $1.01\times$ overtake threshold ($0.7529$), preventing noise-level crown churn; and (iii)~by Proposition~\ref{prop:antitrivial}, any zero-intelligence constant baseline achieves $Q = 0$ and can never exceed $0.3000$.
+Table~\ref{tab:worked-round} illustrates a four-contender 100-study round (20 positives and 80 negatives per label, $c_0 = 0.5556$, $w = (0.70, 0.15, 0.15)$, $\varepsilon = 0.01$, 4 CPUs each, miner-chosen RAM) computed directly under \Radiant{}'s scoring and \code{modal-sandbox-v2} locked-pricing equations. Three mechanism properties appear simultaneously: (i)~Challenger~A (an FP16-optimised model on a commodity T4 right-sized to 4\,GiB RAM) defeats the heavier L40S / 16\,GiB Challenger~B despite trailing by $0.008$ AUROC because diminishing returns past the knee ($0.8$) and $3.7\times$ lower compute cost outweigh marginal accuracy; (ii)~Challenger~C's tiny improvement ($+0.54\%$ composite score) falls short of the $1.01\times$ overtake threshold ($0.7473$), preventing noise-level crown churn; and (iii)~by Proposition~\ref{prop:antitrivial}, any zero-intelligence constant baseline achieves $Q = 0$ and can never exceed $0.3000$.
 
 \begin{table}[!htbp]
 \centering
-\caption{Worked 100-study round under default campaign rules ($w=(0.70, 0.15, 0.15)$, $\varepsilon=0.01$, 4 CPUs, $P=20, N=80$ per label). Overtake threshold is $1.01 \times 0.7455 = 0.7529$; Challenger~A claims the crown.}
+\caption{Worked 100-study round under default campaign rules ($w=(0.70, 0.15, 0.15)$, $\varepsilon=0.01$, \code{modal-sandbox-v2}, 4 CPUs, $P=20, N=80$ per label). Overtake threshold is $1.01 \times 0.7399 = 0.7473$; Challenger~A claims the crown.}
 \label{tab:worked-round}
 \scriptsize
 \renewcommand{\arraystretch}{1.18}
-\setlength{\tabcolsep}{4.2pt}
+\setlength{\tabcolsep}{3.6pt}
 \begin{tabularx}{\textwidth}{@{} >{\raggedright\arraybackslash}X l r r r r r r r r l @{}}
 \toprule
-\textbf{Entry} & \textbf{GPU} & \textbf{AUROC} & \textbf{$F_2$} & \textbf{$Q_i$} & \textbf{$t_i$ (s)} & \textbf{Cost (\$)} & \textbf{$S_i$} & \textbf{$C_i$} & \textbf{Score} & \textbf{Outcome} \\
+\textbf{Entry} & \textbf{GPU / RAM} & \textbf{AUROC} & \textbf{$F_2$} & \textbf{$Q_i$} & \textbf{$t_i$ (s)} & \textbf{Cost (\$)} & \textbf{$S_i$} & \textbf{$C_i$} & \textbf{Score} & \textbf{Outcome} \\
 \midrule
-Incumbent (DenseNet) & T4 & 0.850 & 0.790 & 0.8507 & 48.0 & 0.00972 & 0.5000 & 0.5000 & 0.7455 & Overtaken \\
+Incumbent (DenseNet) & T4 / 8\,G & 0.850 & 0.790 & 0.8507 & 48.0 & 0.01733 & 0.5000 & 0.4631 & 0.7399 & Overtaken \\
 \rowcolor{RadiantTealBg}
-\textbf{Challenger A (FP16)} & \textbf{T4} & \textbf{0.892} & \textbf{0.848} & \textbf{0.9241} & \textbf{24.0} & \textbf{0.00486} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.9469} & \textbf{New Crown} \\
-Challenger B (ViT-L) & L40S & 0.900 & 0.855 & 0.9334 & 36.0 & 0.02179 & 0.6667 & 0.2229 & 0.7868 & 2nd (costly) \\
-Challenger C (Tweak) & T4 & 0.852 & 0.792 & 0.8543 & 47.5 & 0.00961 & 0.5053 & 0.5053 & 0.7496 & Below $1{+}\varepsilon$ \\
+\textbf{Challenger A (FP16)} & \textbf{T4 / 4\,G} & \textbf{0.892} & \textbf{0.848} & \textbf{0.9241} & \textbf{24.0} & \textbf{0.00802} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.9469} & \textbf{New Crown} \\
+Challenger B (ViT-L) & L40S / 16\,G & 0.900 & 0.855 & 0.9334 & 36.0 & 0.02943 & 0.6667 & 0.2727 & 0.7943 & 2nd (costly) \\
+Challenger C (Tweak) & T4 / 8\,G & 0.852 & 0.792 & 0.8543 & 47.5 & 0.01715 & 0.5053 & 0.4679 & 0.7440 & Below $1{+}\varepsilon$ \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -880,7 +880,7 @@ Together, linear emission decay, the $(1+\varepsilon)$ overtake rule, coldkey su
 \begin{enumerate}
   \item \textbf{Innovation Rent Without Entrenchment.} An innovator who overtakes a decaying crown immediately captures the full reset share $w_{\text{start}}$ and retains an unchallenged monopoly over their code and weights for at least $\Delta t_{\text{reveal}}$ (48\,h once mature) plus the engineering, training, queueing, and round-settlement interval required for challengers to improve upon their revealed frontier. Because defending never resets $b_{\text{won},c}$, an incumbent cannot extract permanent rent: every day without a genuine breakthrough erodes its payout toward $w_{\text{floor}}$, steadily increasing the reward available to challengers who can deliver a $>1\%$ step change.
   \item \textbf{Anti-Copying and Sybil Resistance.} Suppose an adversary forks a newly revealed crown holder and resubmits it unchanged (or with cosmetic renaming) across multiple hotkeys. Exact code+weight copies are rejected deterministically at gate $g_6$ (\code{rejected\_duplicate}) under a transactional advisory lock in chain commit order. Even if an adversary perturbs weights slightly to bypass $g_6$, each attempt burns a non-refundable coldkey TAO submission fee and fails to clear the strict $(1+\varepsilon)$ margin against the incumbent evaluated on the exact same clinical draw.
-  \item \textbf{Pareto-Frontier Training \& Inference Competition.} Because relative speed $S_i$ and locked-rate cost $C_i$ are benchmarked directly against the round's fastest and cheapest surviving contenders, \Radiant{} rewards \emph{both} better representation learning (raising $Q_i$) and systems engineering (fusing 16-bit preprocessing, quantising weights, right-sizing batch sizes, and matching model architecture to cost-effective GPU tiers). As Table~\ref{tab:worked-round} demonstrates, brute-force scaling onto expensive GPUs loses whenever a lean model captures the clinical knee at a fraction of the latency and cost.
+  \item \textbf{Pareto-Frontier Training \& Inference Competition.} Because relative speed $S_i$ and locked-rate cost $C_i$ are benchmarked directly against the round's fastest and cheapest surviving contenders, \Radiant{} rewards \emph{both} better representation learning (raising $Q_i$) and systems engineering (fusing 16-bit preprocessing, quantising weights, right-sizing batch sizes, CPU cores, and RAM allocations, and matching model architecture to cost-effective GPU tiers). As Table~\ref{tab:worked-round} demonstrates, brute-force scaling onto expensive GPUs and oversized RAM footprints loses whenever a lean model captures the clinical knee at a fraction of the latency and cost.
   \item \textbf{Budget-Bounded Burn as Quality Floor.} Whenever a campaign is dormant, seeded only with an owner baseline, or held by an aging model, unallocated emission share automatically flows to the burn UID rather than inflating rewards for stagnant submissions, aligning net TAO issuance strictly with active frontier advancement.
 \end{enumerate}
 
@@ -898,18 +898,18 @@ The database exposes a restricted SQL view \code{round\_evidence\_items} granted
 \begin{itemize}
   \item The round's \code{manifest\_hash}, \code{eligible\_labels}, and \code{skipped\_labels};
   \item Per-study \code{opaque\_item\_id} and binary ground-truth labels (\emph{never} images, DICOM headers, or upstream clinical filenames);
-  \item Every entry's rounded 3-decimal predictions, external \code{sandbox\_wall\_s}, locked \code{cost\_usd}, \code{failed\_items}, and reported per-label and composite metrics.
+  \item Every entry's rounded 3-decimal predictions, host-requested hardware (\code{gpu\_requested}, \code{cpus\_requested}, \code{memory\_mib\_requested}), \code{pricing\_version}, external \code{sandbox\_wall\_s}, locked \code{cost\_usd}, \code{failed\_items}, and reported per-label and composite metrics.
 \end{itemize}
 
 \subsection{Bit-for-Bit Auditor Recomputation Protocol}
 
 Every 360 blocks, each auditor validator executes an eight-step verification protocol before calling \code{bt.SetWeights}:
 \begin{enumerate}
-  \item Fetch the live Bittensor metagraph and the owner validator's latest \code{GET /v1/weights} snapshot (block $b_{\text{snap}}$).
+  \item Fetch the live Bittensor metagraph, the owner validator's latest \code{GET /v1/weights} snapshot (block $b_{\text{snap}}$), and the disclosed pricing schedule from \code{GET /v1/pricing}, asserting exact agreement with local locked \code{sandbox/pricing.py} schedules.
   \item Resolve the expected burn UID independently from the pinned mainnet burn hotkey (\code{-{}-burn-hotkey}) via the live metagraph, refusing unpinned or mismatched burn targets.
-  \item For every \code{open} campaign, fetch its manifest and verify $H_{\text{manifest}}$ locally.
+  \item For every \code{open} campaign, fetch its manifest and verify $H_{\text{manifest}}$ locally (including its pinned \code{pricing\_version}).
   \item Paginate \code{leader-history} up to the snapshot cutoff to identify the active crown origin and every subsequent settled round.
-  \item Fetch settled round evidence for each relevant round and independently recompute per-label AUROC, chance-adjusted $F_\beta$, quality curves $q(m)$, composite $Q_i$, relative $S_i, C_i$, final $\text{Score}_i$, and the $(1+\varepsilon)$ crown decision to within $10^{-6}$ tolerance.
+  \item Fetch settled round evidence for each relevant round and independently recompute per-label AUROC, chance-adjusted $F_\beta$, quality curves $q(m)$, composite $Q_i$, locked \code{cost\_usd} (from host-requested GPU/CPU/RAM and \code{sandbox\_wall\_s}), relative $S_i, C_i$, final $\text{Score}_i$, and the $(1+\varepsilon)$ crown decision to within $10^{-6}$ tolerance.
   \item Verify live metagraph UID ownership for every active crown hotkey and recompute linear-decay shares $w_c(b_{\text{snap}})$ plus integer-millionth burn allocation.
   \item Assert exact agreement between the recomputed weight vector and \code{/v1/weights}. Only on a clean match does the auditor persist the verified vector to its local state file and submit on chain (supporting both plaintext and timelocked commit-reveal weight submission according to subnet hyperparameters).
   \item On any \code{AuditMismatchError}, the auditor refuses the unverified owner vector and safely falls back to its last verified vector \emph{only} if chain, subnet, API identity, and current metagraph UID holders still match; otherwise it halts submission and alerts its operator.
@@ -937,10 +937,11 @@ Prior to testnet production rollout, \Radiant{} underwent a code-level adversari
 \toprule
 \textbf{Threat Vector} & \textbf{Attack Mechanism} & \textbf{Implemented Defence} \\
 \midrule
+Untrusted ZIP / parser exploit & Crafted ZIP/LZMA bombs or AST parser bugs attempt to exhaust RAM or execute code on the validator host during gating. & All $g_1$--$g_4$ decompression (stored/deflate-only), AST checks, and \code{.env} stripping run in an ephemeral, network-blocked, zero-secret Modal CPU sandbox (\code{unzip} App) with Encrypt-then-MAC \code{stdout} sealing; $g_7$ unpacks \code{.code.zip} remotely inside Modal's builder (zero host extraction). \\
 Dependency wheel takeover & Malicious hash-pinned wheel shadows \code{numpy} or \code{radiant\_sdk} imported by trusted parent harness before isolation boundaries. & Parent harness runs in hermetic \code{/opt/radiant-venv} isolated from miner site-packages; build-time checks block \code{radiant\_sdk} shadowing; unprivileged worker drops privileges. \\
 Pickle weight RCE & Malicious \code{.pt}/\code{.bin}/\code{.pkl} checkpoint executes arbitrary code during deserialisation. & Gate $g_5$ enforces \code{safetensors}-only weights and rejects any binary/pickle file. \\
 Forged IPC / load-clock spoofing & Untrusted worker writes synthetic \code{loaded} event to IPC pipe to move load time out of speed budget. & Speed scoring and wall budgets use total externally measured \code{sandbox\_wall\_s} (\code{STARTED\_MARKER} $\to$ exit) under a non-expandable \code{total\_deadline} (closing the scoring/budget exploit completely; load-phase reporting is non-authoritative); per-command random nonces and clean \code{exiting} handshakes correlate IPC against naive FD injection. \\
-GPU cost spoofing & Sandbox reports a fake cheaper CUDA device string to inflate relative cost score $C_i$. & Cost is computed strictly from host-requested Modal GPU tier and locked list pricing (\code{sandbox/pricing.py}). \\
+Hardware \& cost spoofing & Sandbox reports a fake cheaper CUDA device string or under-reports compute footprint to inflate relative cost score $C_i$. & Cost is computed strictly from host-requested Modal GPU tier, CPU cores, and RAM (\code{memory\_mib}) under the manifest-pinned versioned schedule (\code{modal-sandbox-v2}), disclosed at \code{/v1/pricing} and recomputed by auditors. \\
 Host memory \& stream DoS & Multi-GB weight hashing or unbounded unterminated sandbox \code{stdout}/\code{stderr} lines exhaust validator RAM. & Deduplication ($g_6$) keys on $(\text{repo}, \text{revision})$ with zero host weight reads; parent drains worker logs with hard 4\,KB/line and 200\,KB caps (\code{DEVNULL} in rounds); dynamic per-campaign result byte caps and bounded sandbox waits. \\
 Clinical image exfiltration & Miner sandbox attempts network egress, secret scraping, or disk persistence of clinical scans. & \code{block\_network=True}, \code{secrets=[]}, no OIDC token, active isolation probe, label-free read-only ephemeral Volume, RAM-only swapless \code{tmpfs} on AMD SEV-SNP CVM, daily DataHive \code{/usage} audit. \\
 Public output side channels & Crafting extreme predictions to encode single-study pixels via public AUROC or failure counts. & Single-use clinical studies eliminate cross-round label-oracle gaming; paid coldkey submission fees cap per-submission bandwidth ($\sim 500$\,B/paid entry on de-identified scans); settled-only SQL views block mid-round probes. \\
@@ -956,8 +957,8 @@ Static import and AST obfuscation scans ($g_3, g_4$) are explicitly treated as \
 
 \Radiant{} has completed full phased verification from feasibility (R0) through live testnet production operations (R8.2), validated by automated exit gates across real infrastructure:
 \begin{itemize}
-  \item \textbf{Live Staging Rounds (R8.1):} Executed 100/100-study rounds end-to-end against live DataHive staging (\code{1.0.0-draft.3}, synthetic 16-bit staging CXRs), Neon Postgres (6-role RBAC), ephemeral Modal Volume v2, and offline Modal T4 GPUs. Reference DenseNet-121 evaluation completed with $10.28$\,s load time, $40.83$\,s evaluation time ($51.11$\,s total wall time), and $\$0.0103$ total GPU/CPU compute cost per 100-study evaluation, achieving bit-for-bit draw and score replay and zero \code{/usage} breach findings.
-  \item \textbf{Production \code{systemd} Stack \& Auditor Verification (R8.2):} Passed 19/19 live host preflight checks on testnet subnet 292 (\code{https://api.joinradiant.app}), including hardened Caddy TLS termination, \code{tmpfs} scratch mounts, all eight checked \code{systemd} units (five core daemons, two timers, and Caddy), least-privilege \code{radiant\_readonly} \code{pg\_dump} backup ($526$\,KB) with SHA-256-verified isolated off-Neon restore drill, and live bit-for-bit recomputing auditor verification (\code{weight\_set\_id=176}, \code{fallback\_used=False}).
+  \item \textbf{Live Staging Rounds (R8.1):} Executed 100/100-study rounds end-to-end against live DataHive staging (\code{1.0.0-draft.3}, synthetic 16-bit staging CXRs), Neon Postgres (6-role RBAC), ephemeral Modal Volume v2, and offline Modal T4 GPUs. Reference DenseNet-121 evaluation completed with $10.28$\,s load time, $40.83$\,s evaluation time ($51.11$\,s total wall time), and $\$0.0103$ total compute cost per 100-study evaluation (recorded under the pre-v2 R8.1 pricing schedule), achieving bit-for-bit draw and score replay and zero \code{/usage} breach findings.
+  \item \textbf{Production \code{systemd} Stack \& Auditor Verification (R8.2):} Passed 19/19 live host preflight checks on testnet subnet 706 (\code{https://api.joinradiant.app}), including hardened Caddy TLS termination, \code{tmpfs} scratch mounts, all eight checked \code{systemd} units (five core daemons, two timers, and Caddy), least-privilege \code{radiant\_readonly} \code{pg\_dump} backup ($526$\,KB) with SHA-256-verified isolated off-Neon restore drill, and live bit-for-bit recomputing auditor verification (\code{weight\_set\_id=176}, \code{fallback\_used=False}).
 \end{itemize}
 
 % ═════════════════════════════════════════════════════════════════════════════
