@@ -55,14 +55,15 @@ def _bounded_positive_int(raw: Any, *, default: int, lo: int = 1, hi: int) -> in
     return min(raw, hi)
 
 
-def _descriptor_for_submission(sub: dict[str, Any], manifest: dict[str, Any]) -> tuple[str, int, int, int]:
+def _descriptor_for_submission(sub: dict[str, Any], manifest: dict[str, Any]) -> tuple[str | None, int, int, int]:
     """Resolve (gpu, cpus, memory_mib, batch_size) from submission columns, qualification metadata, or campaign defaults."""
     qual = sub.get("qualification") or {}
     hw = manifest["hardware"]
     max_cpus = int(hw["max_cpus"])
     max_mem = int(hw["max_memory_mib"])
     max_batch = int(manifest["harness"]["max_batch_size"])
-    gpu = str(sub.get("gpu") or hw["allowed_gpus"][0])
+    raw_gpu = sub.get("gpu")
+    gpu = str(raw_gpu) if raw_gpu is not None else None
     raw_cpus = sub.get("cpus") if sub.get("cpus") is not None else qual.get("cpus")
     raw_mem = sub.get("memory_mib") if sub.get("memory_mib") is not None else qual.get("memory_mib")
     cpus = _bounded_positive_int(raw_cpus, default=min(4, max_cpus), lo=1, hi=max_cpus)

@@ -177,8 +177,8 @@ def _sanitize_predictions(
 class SandboxEvalOutcome:
     status: str  # 'scored' | 'failed' | 'infra_failed'
     reason_code: str | None
-    gpu_requested: str
-    gpu_observed: str
+    gpu_requested: str | None
+    gpu_observed: str | None
     host_load_s: float
     host_eval_s: float
     sandbox_wall_s: float
@@ -194,7 +194,7 @@ def run_round_entry(
     *,
     image_id: str,
     volume_name: str,
-    gpu: str,
+    gpu: str | None,
     cpus: int,
     batch_size: int,
     manifest: dict[str, Any],
@@ -236,6 +236,8 @@ def run_round_entry(
         "--order-seed", order_seed,
         "--check-isolation",
     ]
+    if gpu is None:
+        cmd += ["--device", "cpu"]
 
     env_name = modal_environment or None
     campaign_id = manifest.get("campaign_id")

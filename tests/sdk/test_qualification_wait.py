@@ -42,10 +42,12 @@ class FakeModal:
     def __init__(self, sb):
         self.sb = sb
         self.Sandbox = self
+        self.last_cmd = None
         self.last_kwargs = None
 
     def create(self, *a, **kw):
         assert kw["block_network"] is True and kw["secrets"] == []
+        self.last_cmd = a
         self.last_kwargs = kw
         return self.sb
 
@@ -372,11 +374,38 @@ def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(ma
     assert fm.last_kwargs is not None
     assert fm.last_kwargs["cpu"] == (7.0, 7.0)
     assert fm.last_kwargs["memory"] == (8192, 8192)
+    assert fm.last_cmd is not None and "--device" not in fm.last_cmd
     # approx_cost_usd must match sandbox.pricing (GPU + 3x Sandbox CPU + 3x Sandbox RAM)
     assert res["approx_cost_usd"] == pytest.approx(
         compute_cost_usd("L40S", res["sandbox_wall_s"], cpus=7, memory_mib=8192),
         abs=1e-4,
     )
+
+
+def test_run_qualification_supports_null_gpu_cpu_only(manifest):
+    from sandbox.pricing import compute_cost_usd
+
+    desc = {"gpu": None, "cpus": 2, "memory_mib": 2048, "batch_size": 4}
+    payload = {**PASSED, "device": "cpu"}
+    out = f"tokcpu {STARTED_MARKER}\ntokcpu {LOADED_MARKER}\ntokcpu {RESULT_PREFIX}{json.dumps(payload)}\n"
+    fm = FakeModal(FakeSandbox([out]))
+    res = run_qualification(fm, None, None, desc, manifest, gpu_wait_s=5, echo=False, token="tokcpu")
+    assert res["status"] == "passed"
+    assert fm.last_kwargs is not None
+    assert fm.last_kwargs["gpu"] is None
+    assert fm.last_kwargs["cpu"] == (2.0, 2.0)
+    assert fm.last_kwargs["memory"] == (2048, 2048)
+    assert fm.last_cmd is not None and list(fm.last_cmd)[-2:] == ["--device", "cpu"]
+    assert res["approx_cost_usd"] == pytest.approx(
+        compute_cost_usd(None, res["sandbox_wall_s"], cpus=2, memory_mib=2048),
+        abs=1e-4,
+    )
+
+    # Start timeout for CPU-only uses SANDBOX_START_FAILED rather than GPU_UNAVAILABLE.
+    stuck = FakeModal(FakeSandbox([]))
+    with pytest.raises(R.InfraUnavailable) as exc:
+        run_qualification(stuck, None, None, desc, manifest, gpu_wait_s=0.05, restart_after_s=0.02, echo=False, token="tokcpu")
+    assert exc.value.code == R.SANDBOX_START_FAILED
 
 
 def test_run_qualification_reassembles_chunk_split_markers_and_result(manifest):

@@ -377,7 +377,7 @@ def run_simulation() -> dict[str, Any]:
         "updated_at": t0,
     }
 
-    burn_uid = 16
+    burn_uid = 0
     burn_hk = "5OwnerBurnHotkey11111111111111111111111111111111"
     seed_hk = "5SeedBaselineHotkey11111111111111111111111111111"
     miner_a_uid, miner_a_hk = 17, "5MinerAHotkey11111111111111111111111111111111111"

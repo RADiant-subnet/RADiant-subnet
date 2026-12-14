@@ -8,7 +8,7 @@
 
 # RADiant — Decentralized Radiology AI on Bittensor
 
-RADiant is a campaign-based Bittensor subnet for **clinical radiology AI** — and it is **built to be AI-agent mineable out of the box**. Miners (human or AI coding agents via [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)) submit self-contained Python models with `safetensors` weights pinned on Hugging Face instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so humans and agents can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
+RADiant is a campaign-based Bittensor subnet for **clinical radiology AI** — and it is **built to be AI-agent mineable out of the box**. Miners (human or AI coding agents via [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)) submit self-contained Python models with `safetensors` weights pinned on Hugging Face instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU or CPU-only sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so humans and agents can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
 
 > **Testnet live on Bittensor Subnet 706 (`test`)** · Dashboard: [`joinradiant.app/dashboard`](https://www.joinradiant.app/dashboard) · Public API: `https://api.joinradiant.app` · **Whitepaper:** [`radiant-whitepaper.pdf`](docs/whitepaper/radiant-whitepaper.pdf) · **Agent Mining Guide:** [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)
 
@@ -203,18 +203,16 @@ uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 706 \
-  --burn-uid 16 \
   --check-metagraph \
   --require-ordinal-route
 
 # Run continuously in the background every 360 blocks with nohup
-# (on mainnet `finney`, replace --burn-uid 16 with --burn-hotkey <owner-hotkey>)
+# (on mainnet `finney`, pass --burn-hotkey <owner-hotkey>)
 mkdir -p ~/.local/state/radiant
 nohup .venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 706 \
-  --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
   --state-file ~/.local/state/radiant/auditor-state.json \

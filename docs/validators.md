@@ -55,14 +55,13 @@ pm2 start .venv/bin/python \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 706 \
-  --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
   --state-file ~/.local/state/radiant/auditor-state.json \
   --interval-blocks 360
 
 pm2 save
-pm2 logs radiant-auditor
+pm2 logs radiant-auditor --nostream
 
 # 2. Install and enable the 60-second auto-update timer (pulls origin/main and runs `pm2 restart radiant-auditor`)
 ./ops/install_auditor_timer.sh
@@ -74,7 +73,7 @@ systemctl --user list-timers radiant-auditor-deploy.timer
 journalctl --user -u radiant-auditor-deploy.service -n 30 --no-pager
 ```
 
-*(On mainnet `finney`, remove/replace the testnet `--burn-uid 16` flag and pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
+*(On testnet `netuid 706`, the owner/burn UID is `0`, so no `--burn-uid` flag is needed. On mainnet `finney`, pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
 
 By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), cross-checks `GET /v1/pricing` against its local locked Modal Sandbox pricing schedules (including the 3× Sandbox CPU & RAM multiplier), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, `cost_usd` from `(gpu_requested, cpus_requested, memory_mib_requested, pricing_version, sandbox_wall_s)`, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
 
@@ -92,7 +91,6 @@ uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 706 \
-  --burn-uid 16 \
   --check-metagraph \
   --require-ordinal-route
 ```
