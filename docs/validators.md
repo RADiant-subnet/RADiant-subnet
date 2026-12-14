@@ -12,6 +12,7 @@ RADiant splits validator responsibilities into two roles:
 ### Prerequisites
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
+- [`pm2`](https://pm2.keymetrics.io/) (`npm install -g pm2`) for running the background daemon
 - A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=706`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
 - The owner validator's public HTTPS API URL (`RADIANT_API_URL`)
 
