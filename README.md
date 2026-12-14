@@ -10,7 +10,7 @@
 
 RADiant is a campaign-based Bittensor subnet for **clinical radiology AI** — and it is **built to be AI-agent mineable out of the box**. Miners (human or AI coding agents via [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)) submit self-contained Python models with `safetensors` weights pinned on Hugging Face instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so humans and agents can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
 
-> **Testnet live on Bittensor Subnet 706 (`test`)** · Dashboard: [`joinradiant.app/dashboard`](https://www.joinradiant.app/dashboard) · Public API: `https://api.joinradiant.app` · **Agent Mining Guide:** [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)
+> **Testnet live on Bittensor Subnet 706 (`test`)** · Dashboard: [`joinradiant.app/dashboard`](https://www.joinradiant.app/dashboard) · Public API: `https://api.joinradiant.app` · **Whitepaper:** [`radiant-whitepaper.pdf`](docs/whitepaper/radiant-whitepaper.pdf) · **Agent Mining Guide:** [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)
 
 ---
 
@@ -330,6 +330,7 @@ RADiant-subnet/
 
 ## Documentation
 
+- **Technical Whitepaper:** [docs/whitepaper/radiant-whitepaper.pdf](docs/whitepaper/radiant-whitepaper.pdf) ([TeX source](docs/whitepaper/radiant-whitepaper.tex)) — full technical specification of RADiant's decentralised radiology hill-climbing protocol, scoring curves, emission decay, data isolation, and auditor verification.
 - **AI Agent Mining Playbook:** [radiant_sdk/AGENTS.md](radiant_sdk/AGENTS.md) — end-to-end runbook and security guardrails for AI coding agents to mine RADiant autonomously with `radiant-sdk`.
 - **Miners Guide:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
 - **Miner Modeling Resources:** [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md) — public radiology datasets, 16-bit preprocessing notes, MONAI, and vision-language modeling pointers.
