@@ -89,6 +89,8 @@ def test_banned_import_in_src_module(miner_dir, manifest):
 @pytest.mark.parametrize("change,code", [
     ({"gpu": "H100"}, R.GPU_NOT_ALLOWED),
     ({"gpu": "L4"}, R.GPU_NOT_ALLOWED),
+    ({"gpu": ""}, R.GPU_NOT_ALLOWED),
+    ({"gpu": 0}, R.GPU_NOT_ALLOWED),
     ({"sdk_version": "2.0.0"}, R.SDK_VERSION_MISMATCH),
     ({"base_class": "radiant_sdk.models.v2:ChestXRayClassifier"}, R.BASE_CLASS_MISMATCH),
     ({"cpus": 0}, R.CPUS_OVER_LIMIT),
@@ -117,6 +119,31 @@ def test_descriptor_rejections(miner_dir, manifest, change, code):
     assert code_of(run_static_checks, data, manifest) == code
     validator_code, _ = static_gates(data, manifest)
     assert validator_code == code
+
+
+def test_descriptor_null_gpu_allowed_on_gpu_and_cpu_only_campaigns(miner_dir, manifest):
+    files = reference_files(miner_dir)
+    base = json.loads(files["radiant_solution.json"])
+
+    # gpu: null is accepted on standard GPU-allowing campaigns (e.g. ["L40S", "T4"]).
+    cpu_desc = {**base, "gpu": None}
+    cpu_zip = zip_of({**files, "radiant_solution.json": json.dumps(cpu_desc).encode()})
+    report = run_static_checks(cpu_zip, manifest)
+    assert report.descriptor["gpu"] is None
+    err, gate_report = static_gates(cpu_zip, manifest)
+    assert err is None and gate_report.descriptor["gpu"] is None
+
+    # On a CPU-only campaign (hardware.allowed_gpus = null), gpu: null passes and any GPU string is rejected.
+    cpu_only_manifest = {**manifest, "hardware": {**manifest["hardware"], "allowed_gpus": None}}
+    report2 = run_static_checks(cpu_zip, cpu_only_manifest)
+    assert report2.descriptor["gpu"] is None
+    err2, gate_report2 = static_gates(cpu_zip, cpu_only_manifest)
+    assert err2 is None and gate_report2.descriptor["gpu"] is None
+
+    gpu_zip = zip_of(files)  # reference_miner requests "T4"
+    assert code_of(run_static_checks, gpu_zip, cpu_only_manifest) == R.GPU_NOT_ALLOWED
+    validator_code, _ = static_gates(gpu_zip, cpu_only_manifest)
+    assert validator_code == R.GPU_NOT_ALLOWED
 
 
 def test_descriptor_missing_memory_mib_rejected_and_bounds_accepted(miner_dir, manifest):

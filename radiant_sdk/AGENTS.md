@@ -210,7 +210,7 @@ Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/R
     "batch_size": 5
   }
   ```
-  - Every field is required and validated by `radiant-sdk validate`: `gpu` in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`), `cpus` integer in `1..hardware.max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer in `128..hardware.max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both reservation and hard cap), and `batch_size` integer in `1..harness.max_batch_size` (`BATCH_SIZE_INVALID`).
+  - Every field is required and validated by `radiant-sdk validate`: `gpu` is `null` (CPU-only, always allowed) or a tier in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`; if `allowed_gpus` is `null`, only `null` is allowed), `cpus` integer in `1..hardware.max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer in `128..hardware.max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both reservation and hard cap), and `batch_size` integer in `1..harness.max_batch_size` (`BATCH_SIZE_INVALID`).
   - **Pricing matters for `0.15 * cost`:** Modal Sandboxes bill **3×** regular Function rates on CPU and RAM (`$0.1419/core-hr` = `$0.00003942/core-s` per physical core, `$0.024/GiB-hr` = `$0.00000667/GiB-s` for RAM) on top of the GPU rate (`T4`: `$0.54/hr` = `$0.000150/s`, `L40S`: `$1.99/hr` = `$0.000553/s`). Round cost is `sandbox_wall_s * (gpu_rate + cpus * 0.00003942 + (memory_mib / 1024) * 0.00000667)`. Don't over-allocate `cpus` or `memory_mib`—on a `T4`, 4 physical cores cost more per second than the GPU itself, and 32 GiB RAM costs `1.42×` the GPU.
 - **Sandbox & gate rules to never violate:**
   - Weights in `.safetensors` only (`<= 2048 MB`); pin extra packages with `radiant-sdk lock requirements.in --out requirements.lock` (binary wheels only, `--only-binary=:all:`).

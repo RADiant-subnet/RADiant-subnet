@@ -146,7 +146,7 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
 - **The load clock** runs from importing your `model.py` until `load_model`
   returns (default limit 60 s). GPU queueing and container start never count.
 - **Hardware (`gpu`, `cpus`, `memory_mib` in `radiant_solution.json`):**
-  - `gpu` must be in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`).
+  - `gpu` must be `null` (CPU-only sandbox, always allowed) or a tier listed in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`; when `allowed_gpus` is `null`, only `gpu: null` is accepted).
   - `cpus` (physical cores; 1 core = 2 vCPUs on Modal) must be an integer from `1` to `hardware.max_cpus` (`CPUS_OVER_LIMIT`).
   - `memory_mib` (RAM in MiB, e.g. `4096` for 4 GiB) must be an integer from `128` to `hardware.max_memory_mib` (`MEMORY_INVALID`), pinned as both reservation and hard limit on Modal.
   - Round cost (`cost_usd`) uses locked Modal Sandbox rates (disclosed live at `GET /v1/pricing`), including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).

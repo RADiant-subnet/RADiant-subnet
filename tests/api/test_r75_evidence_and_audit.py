@@ -1752,6 +1752,59 @@ def test_auditor_recomputes_sandbox_cost_from_gpu_cpu_and_ram(monkeypatch) -> No
         == decision.winner_submission_id
     )
 
+    # 6. CPU-only challenger (gpu_requested=None, gpu_observed=None) passes bit-for-bit audit on modal-sandbox-v2.
+    cpu_ev = copy.deepcopy(ev)
+    cpu_metrics: list[EntryMetrics] = []
+    for e in cpu_ev["entries"]:
+        if e["status"] == "scored":
+            if e["submission_id"] == 102:
+                e["gpu_requested"] = None
+                e["gpu_observed"] = None
+                e["cost_usd"] = compute_cost_usd(
+                    None,
+                    float(e["sandbox_wall_s"]),
+                    cpus=int(e["cpus_requested"]),
+                    memory_mib=int(e["memory_mib_requested"]),
+                )
+            cpu_metrics.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status="scored",
+                    quality=float(e["quality_score"]),
+                    eval_s=float(e["sandbox_wall_s"]),
+                    cost_usd=float(e["cost_usd"]),
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+        else:
+            cpu_metrics.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status=e["status"],
+                    quality=0.0,
+                    eval_s=0.0,
+                    cost_usd=0.0,
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+    cpu_rescored = score_round_entries(cpu_metrics, fx["manifest"]["scoring_rule"])
+    cpu_decision = rank_round(
+        cpu_metrics, cpu_rescored, overtake_epsilon=float(fx["manifest"]["scoring_rule"]["overtake_epsilon"])
+    )
+    for e in cpu_ev["entries"]:
+        sc = cpu_rescored[e["submission_id"]]
+        e["quality_score"] = sc.quality
+        e["speed_score"] = sc.speed
+        e["cost_score"] = sc.cost
+        e["final_score"] = sc.final_score
+    cpu_ev["winner_submission_id"] = cpu_decision.winner_submission_id
+    cpu_ev["overtaken"] = cpu_decision.overtaken
+    cpu_ev["leader_quality"] = cpu_decision.leader_quality
+    cpu_verdict = auditor.verify_round_evidence(cpu_ev, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+    assert cpu_verdict["winner_submission_id"] == cpu_decision.winner_submission_id
+
 
 def test_pricing_route_disclosure_and_auditor_verification() -> None:
     """GET /v1/pricing discloses locked 3x Modal Sandbox rates and auditor rejects any tampered disclosure."""

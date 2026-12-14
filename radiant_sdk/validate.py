@@ -69,16 +69,16 @@ APPROX_MEMORY_USD_PER_GIB_S = 0.00000667  # $0.0240/GiB-hr  (3x Sandbox rate)
 
 
 def approx_sandbox_cost_usd(
-    gpu: str,
+    gpu: str | None,
     wall_s: float,
     *,
     cpus: float = 0.0,
     memory_mib: float = 0.0,
 ) -> float:
-    """Estimate Modal Sandbox USD cost from GPU tier, physical CPUs, and RAM (MiB)."""
+    """Estimate Modal Sandbox USD cost from GPU tier (or None for CPU-only), physical CPUs, and RAM (MiB)."""
     if wall_s <= 0:
         return 0.0
-    gpu_rate = APPROX_USD_PER_S.get(gpu, 0.0)
+    gpu_rate = APPROX_USD_PER_S.get(gpu, 0.0) if gpu is not None else 0.0
     mem_gib = max(0.0, float(memory_mib)) / 1024.0
     rate = (
         gpu_rate
@@ -965,7 +965,7 @@ def _is_capacity_error(exc: Exception) -> bool:
     return "resourceexhausted" in name or "capacity" in msg or "insufficient" in msg
 
 
-def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: float, restart_after_s: float = 120,
+def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str | None, wait_s: float, restart_after_s: float = 120,
                   started_marker: str = STARTED_MARKER):
     """Create a sandbox and wait for the harness's start marker; (sandbox, output queue, started_at).
 
@@ -974,16 +974,23 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
     ``Sandbox.create`` itself can block while it waits. So create runs in a
     thread, and a request that hasn't started within ``restart_after_s`` is
     cancelled and made again, until ``wait_s`` is used up. Then it is
-    ``GPU_UNAVAILABLE``: infrastructure, never the miner's fault, and nothing
-    was billed for the wait. The queue carries everything the sandbox prints,
-    from the start marker on, then None when it exits.
+    ``GPU_UNAVAILABLE`` (or ``SANDBOX_START_FAILED`` for CPU-only): infrastructure,
+    never the miner's fault, and nothing was billed for the wait. The queue carries
+    everything the sandbox prints, from the start marker on, then None when it exits.
     """
     t0 = time.monotonic()
     deadline = t0 + wait_s
     attempt = 0
+    hw_label = gpu or "CPU-only"
     while True:
         now = time.monotonic()
         if now >= deadline:
+            if gpu is None:
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"Modal didn't start a CPU-only sandbox within {wait_s:.0f}s ({attempt} requests); nothing was "
+                    "billed for the wait. Retry later or raise --gpu-wait",
+                )
             raise R.InfraUnavailable(
                 R.GPU_UNAVAILABLE,
                 f"Modal didn't start a {gpu} sandbox within {wait_s:.0f}s ({attempt} requests); nothing was billed "
@@ -1026,13 +1033,13 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
             err = box.get("error")
             sb = box.get("sb")
         if abandoned:
-            log("qualify", f"no {gpu} scheduled after {time.monotonic() - t0:.0f}s; making a fresh request")
+            log("qualify", f"no {hw_label} scheduled after {time.monotonic() - t0:.0f}s; making a fresh request")
             continue
         if err is not None:
             if _is_capacity_error(err):
                 rem = deadline - time.monotonic()
                 if rem > 0:
-                    log("qualify", f"{gpu} capacity refused ({type(err).__name__}); retrying")
+                    log("qualify", f"{hw_label} capacity refused ({type(err).__name__}); retrying")
                     time.sleep(min(2.0, rem))
                 continue
             raise R.InfraUnavailable(R.SANDBOX_START_FAILED, f"{type(err).__name__}: {err}")
@@ -1130,7 +1137,7 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
             sb.terminate()
         except Exception:
             pass
-        log("qualify", f"{gpu} sandbox not started after {time.monotonic() - t0:.0f}s; making a fresh request")
+        log("qualify", f"{hw_label} sandbox not started after {time.monotonic() - t0:.0f}s; making a fresh request")
 
 
 # ── receipt ─────────────────────────────────────────────────────────────────
@@ -1256,7 +1263,7 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
         log("build", f"done in {time.monotonic() - t0:.0f}s")
         log(
             "qualify",
-            f"offline sandbox on {descriptor['gpu']}, {descriptor['cpus']} CPUs, "
+            f"offline sandbox on {descriptor['gpu'] or 'CPU-only'}, {descriptor['cpus']} CPUs, "
             f"{descriptor['memory_mib']} MiB RAM; harness log follows",
         )
         qual = run_qualification(modal, app, image, descriptor, manifest, gpu_wait_s=opts.gpu_wait_s,

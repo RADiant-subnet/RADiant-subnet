@@ -369,6 +369,8 @@ def test_locked_gpu_pricing():
     assert normalize_observed_gpu("NVIDIA A10G", "T4") == "A10G"
     assert normalize_observed_gpu("NVIDIA A100-SXM4-80GB", "T4") == "A100-80GB"
     assert normalize_observed_gpu(None, "T4") == "T4"
+    assert normalize_observed_gpu(None, None) is None
+    assert normalize_observed_gpu("Tesla T4", None) is None
     assert set(LOCKED_GPU_USD_PER_S) == set(KNOWN_GPUS)
     assert APPROX_USD_PER_S == LOCKED_GPU_USD_PER_S
     assert APPROX_CPU_USD_PER_S == LOCKED_CPU_USD_PER_S == 0.00003942
@@ -377,6 +379,12 @@ def test_locked_gpu_pricing():
     assert compute_cost_usd("T4", 100.0) == pytest.approx(0.0150)
     assert compute_cost_usd("L40S", 100.0) == pytest.approx(0.0553)
     assert compute_cost_usd("L40S", 100.0) > compute_cost_usd("T4", 100.0)
+    # CPU-only (gpu=None) prices CPU + RAM only without modifying modal-sandbox-v2 gpu_usd_per_s.
+    cpu_2c_2g = compute_cost_usd(None, 100.0, cpus=2, memory_mib=2048)
+    assert cpu_2c_2g == approx_sandbox_cost_usd(None, 100.0, cpus=2, memory_mib=2048)
+    assert cpu_2c_2g == pytest.approx(100.0 * (2 * 0.00003942 + 2 * 0.00000667))
+    with pytest.raises(ValueError, match="unknown GPU tier"):
+        compute_cost_usd("", 100.0, cpus=2, memory_mib=2048)
     # 3x Sandbox CPU and RAM materially affect cost and match SDK helper bit-for-bit.
     t4_4c_4g = compute_cost_usd("T4", 100.0, cpus=4, memory_mib=4096)
     t4_4c_32g = compute_cost_usd("T4", 100.0, cpus=4, memory_mib=32768)
