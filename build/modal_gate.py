@@ -589,14 +589,22 @@ def _create_sandbox_bounded(
     return sb
 
 
-def _read_stderr_tail(sb, max_bytes: int = GATE_MAX_STDERR_BYTES) -> str:
+def _read_stderr_tail(sb, max_bytes: int = GATE_MAX_STDERR_BYTES, timeout_s: float = 5.0) -> str:
     from radiant_sdk.validate import _read_stderr_bounded
 
-    try:
-        lines = _read_stderr_bounded(sb.stderr, max_bytes=max_bytes, max_lines=30, max_line_chars=1024)
-        return redact_text("\n".join(lines))
-    except Exception:
-        return ""
+    box: dict[str, str] = {}
+
+    def _run() -> None:
+        try:
+            lines = _read_stderr_bounded(sb.stderr, max_bytes=max_bytes, max_lines=30, max_line_chars=1024)
+            box["tail"] = redact_text("\n".join(lines))
+        except Exception:
+            box["tail"] = ""
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(max(0.0, timeout_s))
+    return box.get("tail", "")
 
 
 def inspect_zip_in_modal(
@@ -676,7 +684,7 @@ def inspect_zip_in_modal(
 
     writer: threading.Thread | None = None
     stdin_lock = threading.Lock()
-    stdin_state: dict[str, Any] = {"done": False, "error": None}
+    stdin_state: dict[str, Any] = {"done": False, "done_at": None, "error": None}
     stdin_err: BaseException | None = None
     stdin_err_deadline: float | None = None
     started = False
@@ -727,6 +735,7 @@ def inspect_zip_in_modal(
                 sb.stdin.drain()
                 with stdin_lock:
                     stdin_state["done"] = True
+                    stdin_state["done_at"] = time.monotonic()
             except BaseException as exc:
                 with stdin_lock:
                     stdin_state["error"] = exc
@@ -816,8 +825,8 @@ def inspect_zip_in_modal(
         while True:
             now = time.monotonic()
             deadline = (started_at + timeout_s) if started else start_deadline
-            # Only apply the short stdin-error grace window while we do not yet have a verdict.
-            if stdin_err_deadline is not None and result_line is None:
+            # Only apply the short stdin-error grace window while delivery is unconfirmed and no verdict arrived.
+            if stdin_err_deadline is not None and result_line is None and not input_received:
                 deadline = min(deadline, stdin_err_deadline)
             left = deadline - now
             if left <= 0:
@@ -826,7 +835,7 @@ def inspect_zip_in_modal(
                         R.SANDBOX_START_FAILED,
                         f"static gate sandbox did not start within {start_timeout_s:.0f}s",
                     )
-                if stdin_err is not None and result_line is None:
+                if stdin_err is not None and result_line is None and not input_received:
                     raise R.InfraUnavailable(
                         R.SANDBOX_START_FAILED,
                         f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
@@ -842,7 +851,7 @@ def inspect_zip_in_modal(
                         R.SANDBOX_START_FAILED,
                         f"static gate sandbox did not start within {start_timeout_s:.0f}s",
                     )
-                if stdin_err is not None and result_line is None:
+                if stdin_err is not None and result_line is None and not input_received:
                     raise R.InfraUnavailable(
                         R.SANDBOX_START_FAILED,
                         f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
@@ -890,21 +899,26 @@ def inspect_zip_in_modal(
                     _handle_line(pending_line + segment)
                     pending_line = ""
                 pos = nl + 1
+                if result_line is not None:
+                    break
+            if result_line is not None:
+                break
+
+        # Validate and return a complete, authenticated verdict immediately without waiting on writer/stdout EOF.
+        if result_line is not None:
+            return _decode_and_validate_result()
 
         if writer is not None:
             writer.join(timeout=5.0)
         with stdin_lock:
             recorded_stdin_err = stdin_state["error"]
             stdin_done = bool(stdin_state["done"])
+            stdin_done_at = stdin_state["done_at"]
         if stdin_err is None and recorded_stdin_err is not None:
             stdin_err = recorded_stdin_err
         input_delivered = input_received or stdin_done
 
-        # Always honor a complete, authenticated verdict before timeout or stdin-cleanup checks.
-        if result_line is not None:
-            return _decode_and_validate_result()
-
-        if stdin_err is not None:
+        if stdin_err is not None and not input_received:
             raise R.InfraUnavailable(
                 R.SANDBOX_START_FAILED,
                 f"failed streaming archive to gate sandbox: {type(stdin_err).__name__}: "
@@ -912,7 +926,10 @@ def inspect_zip_in_modal(
             )
 
         if timed_out:
-            if not input_delivered:
+            delivered_before_deadline = input_received or (
+                stdin_done and stdin_done_at is not None and stdin_done_at <= (started_at + timeout_s)
+            )
+            if not delivered_before_deadline:
                 raise R.InfraUnavailable(
                     R.SANDBOX_START_FAILED,
                     f"archive transfer to static gate sandbox stalled past {timeout_s}s before delivery",

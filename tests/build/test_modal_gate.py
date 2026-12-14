@@ -205,7 +205,17 @@ def test_inspect_zip_in_modal_end_to_end_and_zero_host_unzip(tmp_path, monkeypat
     assert secret_hf_token not in raw_stdout
     assert "densenet121-res224-all-safetensors" not in raw_stdout
     assert "ChestXRayClassifier" not in raw_stdout
-    assert "UEsDB" not in raw_stdout  # base64("PK\x03\x04") must not appear unencrypted on stdout
+    # Verify ZIP stream frames carry the sealed envelope (nonce + MAC + ciphertext), not raw base64 ZIP bytes.
+    import base64
+    from build.modal_gate import _SEAL_OVERHEAD_BYTES
+    zip_frames = [
+        line.split("RADIANT_GATE_ZIP ", 1)[1]
+        for line in raw_stdout.splitlines()
+        if "RADIANT_GATE_ZIP " in line
+    ]
+    assert zip_frames
+    sealed_zip_blob = base64.b64decode("".join(zip_frames), validate=True)
+    assert len(sealed_zip_blob) == len(res.stripped_bytes) + _SEAL_OVERHEAD_BYTES
 
     # Verify strict sandbox isolation parameters.
     kw = captured["create_kwargs"]
@@ -911,3 +921,165 @@ def test_inspect_zip_in_modal_handles_stdin_err_oversized_result_timeout_err_and
         assert e_stall.value.code == R.SANDBOX_START_FAILED
     finally:
         stall_release.set()
+
+    # 8. Stalled transfer completing *during* post-timeout writer.join() stays InfraUnavailable (not ZIP_INVALID).
+    class _PostDeadlineCompleteStdin:
+        def write(self, _d): pass
+        def drain(self):
+            time.sleep(0.35)
+        def write_eof(self): pass
+
+    class _PostDeadlineCompleteSb:
+        def __init__(self, token: str):
+            self._token = token
+            self._stop = threading.Event()
+            self.stdin = _PostDeadlineCompleteStdin()
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            self._stop.wait(timeout=5.0)
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            self._stop.set()
+
+    fake_late_done = _make_fake_modal(lambda _a, kw: _PostDeadlineCompleteSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    with pytest.raises(R.InfraUnavailable) as e_late_done:
+        inspect_zip_in_modal(
+            raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha,
+            timeout_s=0.15, modal_mod=fake_late_done,
+        )
+    assert e_late_done.value.code == R.SANDBOX_START_FAILED
+
+    # 9. Confirmed RADIANT_GATE_RECEIVED + failed final stdin drain + exit 137 -> UNZIPPED_TOO_LARGE (not InfraUnavailable).
+    class _ReceivedThenOomSb:
+        def __init__(self, token: str):
+            self._token = token
+            self._received_emitted = threading.Event()
+            self.returncode = 137
+            outer = self
+
+            class _LateAckErrStdin:
+                def __init__(self):
+                    self._eof = False
+
+                def write(self, _d): pass
+
+                def drain(self):
+                    if self._eof:
+                        outer._received_emitted.wait(timeout=2.0)
+                        raise ConnectionError("broken pipe on OOM")
+
+                def write_eof(self):
+                    self._eof = True
+
+            self.stdin = _LateAckErrStdin()
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            yield f"{self._token} RADIANT_GATE_RECEIVED\n"
+            self._received_emitted.set()
+            time.sleep(0.05)
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    fake_rcvd_oom = _make_fake_modal(lambda _a, kw: _ReceivedThenOomSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    with pytest.raises(R.SolutionRejected) as e_rcvd_oom:
+        inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_rcvd_oom)
+    assert e_rcvd_oom.value.code == R.UNZIPPED_TOO_LARGE
+
+    # 10. Complete verdict followed by stdout stream error before EOF still validates and returns the verdict.
+    class _PostVerdictStreamErrSb:
+        def __init__(self, token: str):
+            self._token = token
+            self._key_ready = threading.Event()
+            self._key_box: list[bytes] = []
+            self.stdin = _FinalDrainFailStdin(self._key_ready, self._key_box)
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            assert self._key_ready.wait(timeout=5.0)
+            verdict = {"ok": False, "stage": "g1", "code": R.PATH_ESCAPE, "detail": "bad path", "has_stripped": False}
+            sealed = base64.b64encode(
+                mg._seal_blob(self._key_box[0], b"result", json.dumps(verdict).encode("utf-8"))
+            ).decode("ascii")
+            yield f"{self._token} RADIANT_GATE_RESULT {sealed}\n"
+            raise ConnectionError("stdout log stream dropped after verdict")
+
+        @property
+        def stderr(self):
+            return iter(())
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    fake_post_verdict_err = _make_fake_modal(
+        lambda _a, kw: _PostVerdictStreamErrSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured
+    )
+    res_pve = inspect_zip_in_modal(
+        raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_post_verdict_err
+    )
+    assert res_pve.ok is False and res_pve.error_code == R.PATH_ESCAPE
+
+    # 11. Hung stderr stream on nonzero exit does not stall past _read_stderr_tail deadline.
+    stderr_release = threading.Event()
+
+    class _HungStderrSb:
+        def __init__(self, token: str):
+            self._token = token
+            self.stdin = _NoopStdin()
+            self.returncode = 2
+
+        @property
+        def stdout(self):
+            yield f"{self._token} {GATE_STARTED_MARKER}\n"
+            yield f"{self._token} RADIANT_GATE_RECEIVED\n"
+
+        @property
+        def stderr(self):
+            stderr_release.wait(timeout=5.0)
+            yield "late stderr\n"
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            stderr_release.set()
+
+    orig_read_stderr = mg._read_stderr_tail
+    monkeypatch.setattr(
+        mg,
+        "_read_stderr_tail",
+        lambda sb, max_bytes=mg.GATE_MAX_STDERR_BYTES: orig_read_stderr(sb, max_bytes=max_bytes, timeout_s=0.15),
+    )
+    fake_hung_stderr = _make_fake_modal(lambda _a, kw: _HungStderrSb(kw["env"]["RADIANT_GATE_TOKEN"]), captured)
+    t3 = time.monotonic()
+    try:
+        with pytest.raises(R.SolutionRejected) as e_hs:
+            inspect_zip_in_modal(raw, manifest=manifest, expected_sha256=sha, expected_code_sha256=csha, modal_mod=fake_hung_stderr)
+        assert e_hs.value.code == R.ZIP_INVALID
+        assert (time.monotonic() - t3) < 2.0
+    finally:
+        stderr_release.set()
