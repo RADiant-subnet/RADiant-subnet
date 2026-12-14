@@ -203,18 +203,16 @@ uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 706 \
-  --burn-uid 16 \
   --check-metagraph \
   --require-ordinal-route
 
 # Run continuously in the background every 360 blocks with nohup
-# (on mainnet `finney`, replace --burn-uid 16 with --burn-hotkey <owner-hotkey>)
+# (on mainnet `finney`, pass --burn-hotkey <owner-hotkey>)
 mkdir -p ~/.local/state/radiant
 nohup .venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
   --netuid 706 \
-  --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
   --state-file ~/.local/state/radiant/auditor-state.json \
