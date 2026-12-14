@@ -108,6 +108,7 @@ class Settings:
     api_cache_ttl_short_s: int = 30
     api_cache_ttl_settled_s: int = 300
     datahive_max_rpm: int = 0
+    max_modal_builds_parallel: int = 5
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
@@ -158,6 +159,7 @@ class Settings:
             infra_failed_retention_s=_int(e, "RADIANT_INFRA_FAILED_RETENTION_S", 7 * 86400),
             worker_scratch=e.get("RADIANT_WORKER_SCRATCH", "/tmp/radiant-worker"),
             modal_environment=e.get("RADIANT_MODAL_ENVIRONMENT", ""),
+            max_modal_builds_parallel=_int(e, "RADIANT_MAX_MODAL_BUILDS_PARALLEL", 5),
             hf_pin_org=e.get("HF_PIN_ORG", ""),
             hf_pin_token=e.get("HF_PIN_TOKEN", ""),
             burn_uid=_int(e, "RADIANT_BURN_UID", 0),
@@ -194,6 +196,8 @@ class Settings:
             raise ValueError("RADIANT_MAX_PAYMENT_AGE_BLOCKS must be non-negative")
         if s.infra_failed_retention_s < 0:
             raise ValueError("RADIANT_INFRA_FAILED_RETENTION_S must be non-negative")
+        if s.max_modal_builds_parallel < 1:
+            raise ValueError("RADIANT_MAX_MODAL_BUILDS_PARALLEL must be at least 1")
         if s.api_rate_limit_read_per_min < 0 or s.api_rate_limit_write_per_min < 0:
             raise ValueError("RADIANT_API_RATE_LIMIT_* must be non-negative")
         if s.api_cache_max_entries < 1 or s.api_cache_max_bytes < 1 or s.api_cache_max_entry_bytes < 1:

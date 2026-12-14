@@ -21,6 +21,8 @@ treatment; a zip that can't be read at all is deleted.
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager
 import hashlib
 import inspect
 import logging
@@ -898,15 +900,59 @@ def drain(
     limit: int | None = None,
     *,
     should_stop: Callable[[], bool] | None = None,
+    connect_fn: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> list[tuple[int, str]]:
-    """Process pending submissions until none are left (or ``limit``); [(id, final state)]."""
+    """Process pending submissions until none are left (or ``limit``); [(id, final state)].
+
+    When ``connect_fn`` is provided and ``s.max_modal_builds_parallel > 1``,
+    submissions are claimed sequentially on ``conn`` and processed concurrently
+    in a thread pool (one DB connection per worker thread) up to
+    ``s.max_modal_builds_parallel``.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    max_workers = max(1, int(getattr(s, "max_modal_builds_parallel", 5)))
+    if limit is not None:
+        max_workers = min(max_workers, limit)
+    if max_workers <= 1 or connect_fn is None:
+        done: list[tuple[int, str]] = []
+        while limit is None or len(done) < limit:
+            if should_stop is not None and should_stop():
+                break
+            sub = claim(conn)
+            if sub is None:
+                break
+            done.append((sub["id"], process(conn, sub, deps, s)))
+        return done
+
+    def _run_one(sub: dict) -> tuple[int, str]:
+        with connect_fn() as thread_conn:
+            return sub["id"], process(thread_conn, sub, deps, s)
+
     done = []
-    while limit is None or len(done) < limit:
-        if should_stop is not None and should_stop():
-            break
-        sub = claim(conn)
-        if sub is None:
-            break
-        done.append((sub["id"], process(conn, sub, deps, s)))
+    in_flight: dict[Future[tuple[int, str]], int] = {}
+    claimed = 0
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="radiant-gate") as pool:
+        while True:
+            while (
+                len(in_flight) < max_workers
+                and (limit is None or claimed < limit)
+                and not (should_stop is not None and should_stop())
+            ):
+                sub = claim(conn)
+                if sub is None:
+                    break
+                claimed += 1
+                in_flight[pool.submit(_run_one, sub)] = sub["id"]
+            if not in_flight:
+                break
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                sub_id = in_flight.pop(fut)
+                try:
+                    done.append(fut.result())
+                except Exception:
+                    logger.exception("submission %s: worker thread failed unexpectedly", sub_id)
+                    done.append((sub_id, "worker_error"))
     return done
 

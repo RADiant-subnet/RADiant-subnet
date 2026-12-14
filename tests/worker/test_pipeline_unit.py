@@ -559,3 +559,182 @@ def test_modal_gate_pipeline_preserves_dashboard_events_with_zero_host_unzip(tmp
     assert process(conn5, dict(sub, id=5), deps_infra, s) == "pending"
     assert conn5.events == ["identity_ok", "infra_failed"]
     assert orig_key in bucket5  # preserved for retry
+
+
+def test_settings_max_modal_builds_parallel_default_and_validation() -> None:
+    assert config.Settings.from_env({}).max_modal_builds_parallel == 5
+    assert config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": "3"}).max_modal_builds_parallel == 3
+    for bad in ("0", "-2", "abc"):
+        with pytest.raises(ValueError):
+            config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": bad})
+
+
+def test_drain_parallel_respects_cap_limit_and_per_thread_connections(monkeypatch) -> None:
+    import threading
+
+    queue = [{"id": i} for i in range(1, 8)]
+    coord_conn = object()
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    conn_seq = 0
+    seen_conns: set[int] = set()
+    first_wave = threading.Barrier(3, timeout=5)
+    barrier_passed = False
+
+    def fake_claim(conn):
+        assert conn is coord_conn
+        return queue.pop(0) if queue else None
+
+    @contextlib.contextmanager
+    def fake_connect():
+        nonlocal conn_seq
+        with lock:
+            conn_seq += 1
+            tok = conn_seq
+        yield tok
+
+    def fake_process(conn, sub, _deps, _s):
+        nonlocal active, peak_active, barrier_passed
+        assert conn is not coord_conn
+        with lock:
+            seen_conns.add(conn)
+            active += 1
+            peak_active = max(peak_active, active)
+            should_wait = not barrier_passed and sub["id"] <= 3
+        try:
+            if should_wait:
+                first_wave.wait()
+                with lock:
+                    barrier_passed = True
+            return "queued"
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(pipeline_mod, "claim", fake_claim)
+    monkeypatch.setattr(pipeline_mod, "process", fake_process)
+    s = config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": "3"})
+
+    done = pipeline_mod.drain(coord_conn, _dummy_deps({}), s, limit=6, connect_fn=fake_connect)
+
+    assert sorted(done) == [(i, "queued") for i in range(1, 7)]
+    assert [sub["id"] for sub in queue] == [7]
+    assert peak_active == 3
+    assert len(seen_conns) == 6
+
+
+def test_drain_parallel_stops_claiming_on_should_stop_and_finishes_in_flight(monkeypatch) -> None:
+    import threading
+
+    queue = [{"id": i} for i in range(1, 6)]
+    in_first_wave = threading.Barrier(2, timeout=5)
+    release = threading.Event()
+    stop = False
+
+    def fake_claim(_conn):
+        return queue.pop(0) if queue else None
+
+    @contextlib.contextmanager
+    def fake_connect():
+        yield object()
+
+    def fake_process(_conn, _sub, _deps, _s):
+        nonlocal stop
+        in_first_wave.wait()
+        stop = True
+        assert release.wait(timeout=5)
+        return "queued"
+
+    monkeypatch.setattr(pipeline_mod, "claim", fake_claim)
+    monkeypatch.setattr(pipeline_mod, "process", fake_process)
+    s = config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": "2"})
+
+    def _release_soon() -> None:
+        while not stop:
+            threading.Event().wait(0.01)
+        release.set()
+
+    releaser = threading.Thread(target=_release_soon, daemon=True)
+    releaser.start()
+    done = pipeline_mod.drain(
+        object(),
+        _dummy_deps({}),
+        s,
+        should_stop=lambda: stop,
+        connect_fn=fake_connect,
+    )
+    releaser.join(timeout=5)
+
+    assert sorted(done) == [(1, "queued"), (2, "queued")]
+    assert [sub["id"] for sub in queue] == [3, 4, 5]
+
+
+def test_drain_parallel_isolates_worker_thread_connection_failure(monkeypatch) -> None:
+    import threading
+
+    queue = [{"id": 1}, {"id": 2}, {"id": 3}]
+    lock = threading.Lock()
+    conn_calls = 0
+
+    def fake_claim(_conn):
+        return queue.pop(0) if queue else None
+
+    @contextlib.contextmanager
+    def flaky_connect():
+        nonlocal conn_calls
+        with lock:
+            conn_calls += 1
+            n = conn_calls
+        if n == 2:
+            raise RuntimeError("transient db failure")
+        yield object()
+
+    monkeypatch.setattr(pipeline_mod, "claim", fake_claim)
+    monkeypatch.setattr(pipeline_mod, "process", lambda _c, _sub, _d, _s: "queued")
+    s = config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": "2"})
+
+    done = pipeline_mod.drain(object(), _dummy_deps({}), s, connect_fn=flaky_connect)
+
+    states = sorted(state for _, state in done)
+    assert states == ["queued", "queued", "worker_error"]
+    assert sorted(sid for sid, _ in done) == [1, 2, 3]
+
+
+def test_worker_main_passes_connect_fn_and_scales_batch_limit(monkeypatch) -> None:
+    import worker.__main__ as wmain
+
+    seen: list[tuple[int | None, bool]] = []
+    connect_calls = 0
+
+    @contextlib.contextmanager
+    def fake_connect(_url, autocommit=True):
+        nonlocal connect_calls
+        connect_calls += 1
+        yield object()
+
+    def fake_drain(_conn, _deps, _s, limit=None, *, should_stop=None, connect_fn=None):
+        seen.append((limit, callable(connect_fn)))
+        if connect_fn is not None:
+            with connect_fn():
+                pass
+        return []
+
+    monkeypatch.setenv("RADIANT_DATABASE_URL", "postgresql://fake/db")
+    monkeypatch.setenv("RADIANT_MAX_MODAL_BUILDS_PARALLEL", "12")
+    monkeypatch.setattr(wmain, "connect", fake_connect)
+    monkeypatch.setattr("worker.pipeline.real_deps", lambda _s: object())
+    monkeypatch.setattr("worker.pipeline.drain", fake_drain)
+    monkeypatch.setattr("storage.visibility.sweep_reveals", lambda *_a, **_k: [])
+    monkeypatch.setattr("worker.reaper.reap", lambda *_a, **_k: [])
+    monkeypatch.setattr("worker.reaper.reap_infra_failed_archives", lambda *_a, **_k: [])
+
+    class _StopLoop(BaseException):
+        pass
+
+    monkeypatch.setattr(wmain.time, "sleep", lambda _sec: (_ for _ in ()).throw(_StopLoop()))
+    with pytest.raises(_StopLoop):
+        wmain.main([])
+
+    assert seen == [(12, True)]
+    assert connect_calls == 2  # coordinator conn + connect_fn() invocation
