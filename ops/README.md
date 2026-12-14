@@ -151,7 +151,7 @@ sudo journalctl -u radiant-api -u radiant-watcher -u radiant-worker -u radiant-r
 ### Upgrades (Manual & Pull-Based Auto-Deploy Timer)
 
 #### Automatic 60-Second Pull-Based Deploys (`radiant-deploy.timer`)
-`ops/install_systemd.sh` installs `radiant-deploy.timer` + `radiant-deploy.service` (backed by `/usr/local/bin/radiant-deploy`, an out-of-repo stdlib-only copy of `ops/deploy.py`):
+`ops/install_systemd.sh` installs `radiant-deploy.timer` + `radiant-deploy.service` (backed by `/usr/local/bin/radiant-deploy`, an out-of-repo stdlib-only copy of `ops/deploy.py`). *(For auditor hosts, see `./ops/install_auditor_timer.sh` in [`docs/validators.md`](../docs/validators.md#running-continuously-in-the-background-360-block-loop--60-second-auto-updates).)*
 
 ```bash
 # Enable automatic 60s deploys from origin/main
