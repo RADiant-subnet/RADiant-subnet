@@ -171,6 +171,7 @@ def pin_from_image(
     environment: str | None = None,
     timeout_s: int = 600,
     attempt: str | None = None,
+    app_name: str | None = None,
 ) -> Pinned:
     """Pin ``/weights`` directly from a built Modal image to the validator's private HF org.
 
@@ -181,15 +182,20 @@ def pin_from_image(
     import modal
 
     from radiant_sdk.harness import HARNESS_PYTHON
+    from sandbox import submission_app_name
 
     if not (org and token):
         raise RuntimeError("HF_PIN_ORG and HF_PIN_TOKEN must be set for gate g9")
     repo_name = pin_repo_name(campaign_id, hotkey, submission_id, attempt=attempt)
-    app = modal.App.lookup("radiant-validator", create_if_missing=True, environment_name=environment or None)
+    resolved_app_name = app_name or submission_app_name(campaign_id, submission_id, "build")
+    app = modal.App.lookup(resolved_app_name, create_if_missing=True, environment_name=environment or None)
     pin_img = modal.Image.from_id(image_id).run_commands(
         f"{HARNESS_PYTHON} -m venv {_PIN_VENV} && "
         f"{_PIN_VENV}/bin/pip install --no-cache-dir huggingface-hub==2.5.0"
     )
+    tags = {"purpose": "radiant-hf-pin", "submission_id": str(submission_id)}
+    if re.fullmatch(r"[a-zA-Z0-9._-]{1,63}", campaign_id):
+        tags["campaign_id"] = campaign_id
     sb = modal.Sandbox.create(
         f"{_PIN_VENV}/bin/python", "-P", "-c", _PIN_SANDBOX_PY,
         app=app,
@@ -205,7 +211,7 @@ def pin_from_image(
             "RADIANT_PIN_UNIQUE": "1" if attempt else "0",
         },
         include_oidc_identity_token=False,
-        tags={"purpose": "radiant-hf-pin"},
+        tags=tags,
     )
     try:
         stdout = sb.stdout.read()

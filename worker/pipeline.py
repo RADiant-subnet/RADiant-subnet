@@ -22,7 +22,9 @@ treatment; a zip that can't be read at all is deleted.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +37,7 @@ from campaign import store
 from radiant_sdk import reasons as R
 from radiant_sdk.checks import StaticReport, code_sha256, read_zip, run_static_checks_on_files
 from radiant_sdk.redact import redact_text
+from sandbox import submission_app_name
 
 logger = logging.getLogger("radiant.pipeline")
 
@@ -213,14 +216,20 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
         data = deps.fetch(stripped_key, cap)
         run.data = data
         if deps.inspect_zip is not None:
+            inspect_kw: dict[str, Any] = {
+                "manifest": run.campaign["manifest"],
+                "expected_sha256": run.sub["sha256"],
+                "expected_code_sha256": run.sub["code_sha256"],
+                "resumed": True,
+            }
+            unzip_app = _submission_modal_app(run, "unzip")
+            if unzip_app and _accepts_named_kwarg(deps.inspect_zip, "app_name"):
+                inspect_kw["app_name"] = unzip_app
+            sub_id = run.sub.get("id")
+            if isinstance(sub_id, int) and not isinstance(sub_id, bool) and _accepts_named_kwarg(deps.inspect_zip, "submission_id"):
+                inspect_kw["submission_id"] = sub_id
             try:
-                res = deps.inspect_zip(
-                    data,
-                    manifest=run.campaign["manifest"],
-                    expected_sha256=run.sub["sha256"],
-                    expected_code_sha256=run.sub["code_sha256"],
-                    resumed=True,
-                )
+                res = deps.inspect_zip(data, **inspect_kw)
             except R.InfraUnavailable as exc:
                 raise Infra(exc.code, exc.detail) from None
             if not res.ok:
@@ -247,14 +256,20 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
         if "sha256:" + hashlib.sha256(data).hexdigest() != run.sub["sha256"]:
             raise R.SolutionRejected(R.SHA256_MISMATCH, "the stored zip does not hash to the commitment")
         run.data = data
+        inspect_kw = {
+            "manifest": run.campaign["manifest"],
+            "expected_sha256": run.sub["sha256"],
+            "expected_code_sha256": run.sub["code_sha256"],
+            "resumed": False,
+        }
+        unzip_app = _submission_modal_app(run, "unzip")
+        if unzip_app and _accepts_named_kwarg(deps.inspect_zip, "app_name"):
+            inspect_kw["app_name"] = unzip_app
+        sub_id = run.sub.get("id")
+        if isinstance(sub_id, int) and not isinstance(sub_id, bool) and _accepts_named_kwarg(deps.inspect_zip, "submission_id"):
+            inspect_kw["submission_id"] = sub_id
         try:
-            res = deps.inspect_zip(
-                data,
-                manifest=run.campaign["manifest"],
-                expected_sha256=run.sub["sha256"],
-                expected_code_sha256=run.sub["code_sha256"],
-                resumed=False,
-            )
+            res = deps.inspect_zip(data, **inspect_kw)
         except R.InfraUnavailable as exc:
             raise Infra(exc.code, exc.detail) from None
         if not res.ok and res.stage == "g1":
@@ -460,6 +475,21 @@ def g6_duplicate(conn, run: Run) -> None:
         event(conn, run, "unique")
 
 
+def _accepts_named_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _submission_modal_app(run: Run, phase: str) -> str | None:
+    campaign_id = run.sub.get("campaign_id") or (run.campaign.get("manifest") or {}).get("campaign_id")
+    sub_id = run.sub.get("id")
+    if campaign_id and isinstance(sub_id, int) and not isinstance(sub_id, bool):
+        return submission_app_name(str(campaign_id), sub_id, phase)
+    return None
+
+
 def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | None) -> str:
     if run.sub.get("image_id"):
         return run.sub["image_id"]
@@ -485,8 +515,12 @@ def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | No
             p.write_bytes(content)
         code_target = code_dir
     timeout = limits["modal_build_timeout_s"]
+    app_name = _submission_modal_app(run, "build")
     try:
-        built = deps.build(code_target, weights_ref, timeout)
+        if app_name and _accepts_named_kwarg(deps.build, "app_name"):
+            built = deps.build(code_target, weights_ref, timeout, app_name=app_name)
+        else:
+            built = deps.build(code_target, weights_ref, timeout)
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     except R.SolutionRejected as exc:
@@ -517,8 +551,15 @@ def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> N
             run.sub["qualification"] = patched
         return
     sink: list[str] = []
+    app_name = _submission_modal_app(run, "eval")
+    qual_kw: dict[str, Any] = {}
+    if app_name and _accepts_named_kwarg(deps.qualify, "app_name"):
+        qual_kw["app_name"] = app_name
+    sub_id = run.sub.get("id")
+    if isinstance(sub_id, int) and not isinstance(sub_id, bool) and _accepts_named_kwarg(deps.qualify, "submission_id"):
+        qual_kw["submission_id"] = sub_id
     try:
-        result = deps.qualify(image_id, descriptor, run.campaign["manifest"], sink)
+        result = deps.qualify(image_id, descriptor, run.campaign["manifest"], sink, **qual_kw)
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     finally:
@@ -730,6 +771,8 @@ def real_deps(s: config.Settings) -> Deps:
         expected_sha256: str,
         expected_code_sha256: str,
         resumed: bool = False,
+        app_name: str | None = None,
+        submission_id: int | None = None,
     ):
         return inspect_zip_in_modal(
             zip_bytes,
@@ -737,23 +780,47 @@ def real_deps(s: config.Settings) -> Deps:
             expected_sha256=expected_sha256,
             expected_code_sha256=expected_code_sha256,
             resumed=resumed,
+            app_name=app_name,
+            submission_id=submission_id,
             environment=s.modal_environment or None,
         )
 
-    def qualify(image_id: str, descriptor: dict, manifest: dict, sink: list) -> dict:
+    def qualify(
+        image_id: str,
+        descriptor: dict,
+        manifest: dict,
+        sink: list,
+        *,
+        app_name: str | None = None,
+        submission_id: int | None = None,
+    ) -> dict:
         import modal
 
         from radiant_sdk.validate import run_qualification
 
         import secrets
 
-        app = modal.App.lookup("radiant-validator", create_if_missing=True,
+        app = modal.App.lookup(app_name or "radiant-validator", create_if_missing=True,
                                environment_name=s.modal_environment or None)
+        extra_tags: dict[str, str] = {}
+        if isinstance(submission_id, int) and not isinstance(submission_id, bool):
+            campaign_id = manifest.get("campaign_id")
+            if campaign_id and re.fullmatch(r"[a-zA-Z0-9._-]{1,63}", str(campaign_id)):
+                extra_tags["campaign_id"] = str(campaign_id)
+            extra_tags["submission_id"] = str(submission_id)
         return run_qualification(modal, app, modal.Image.from_id(image_id), descriptor, manifest,
                                  gpu_wait_s=s.sandbox_gpu_wait_s, sink=sink, echo=False,
-                                 token=secrets.token_hex(16), check_isolation=True)
+                                 token=secrets.token_hex(16), check_isolation=True,
+                                 tags=extra_tags or None)
 
-    def _build(code: Path | CodeArchive, weights_ref: Path | dict[str, Any] | None, timeout: float):
+    def _build(
+        code: Path | CodeArchive,
+        weights_ref: Path | dict[str, Any] | None,
+        timeout: float,
+        *,
+        app_name: str | None = None,
+    ):
+        resolved_app = app_name or "radiant-validator"
         code_dir: Path | None = None
         code_kwargs: dict[str, Any] = {}
         if isinstance(code, CodeArchive):
@@ -771,6 +838,7 @@ def real_deps(s: config.Settings) -> Deps:
             spec = {k: v for k, v in weights_ref.items() if k != "_hf_token"}
             return build_image(
                 code_dir, None, timeout,
+                app_name=resolved_app,
                 environment=s.modal_environment or None,
                 weights_spec=spec,
                 hf_token=hf_token,
@@ -778,6 +846,7 @@ def real_deps(s: config.Settings) -> Deps:
             )
         return build_image(
             code_dir, weights_ref, timeout,
+            app_name=resolved_app,
             environment=s.modal_environment or None,
             **code_kwargs,
         )
@@ -796,6 +865,7 @@ def real_deps(s: config.Settings) -> Deps:
                 submission_id=sid,
                 environment=s.modal_environment or None,
                 attempt=attempt,
+                app_name=submission_app_name(campaign, sid, "build"),
             )
         return pin(
             weights_or_image,

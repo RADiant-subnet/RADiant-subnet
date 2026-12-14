@@ -23,6 +23,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -37,6 +38,9 @@ from radiant_sdk.checks import (
     check_lock,
 )
 from radiant_sdk.redact import redact_text
+from sandbox import submission_app_name
+
+_VALID_TAG_RE = re.compile(r"^[a-zA-Z0-9._-]{1,63}$")
 
 GATE_STARTED_MARKER = "RADIANT_GATE_STARTED"
 GATE_RECEIVED_MARKER = "RADIANT_GATE_RECEIVED"
@@ -528,6 +532,7 @@ def _create_sandbox_bounded(
     start_timeout_s: float,
     start_deadline: float,
     token: str,
+    tags: dict[str, str],
 ):
     """Run App.lookup + Sandbox.create within the shared startup deadline, terminating late sandboxes."""
     box: dict[str, Any] = {}
@@ -550,7 +555,7 @@ def _create_sandbox_bounded(
                 secrets=[],
                 include_oidc_identity_token=False,
                 env={"RADIANT_GATE_TOKEN": token},
-                tags={"purpose": "radiant-static-gate"},
+                tags=tags,
             )
         except BaseException as exc:
             err = exc
@@ -614,7 +619,8 @@ def inspect_zip_in_modal(
     expected_sha256: str,
     expected_code_sha256: str,
     resumed: bool = False,
-    app_name: str = "radiant-validator",
+    submission_id: int | None = None,
+    app_name: str | None = None,
     environment: str | None = None,
     timeout_s: int = GATE_SANDBOX_TIMEOUT_S,
     start_timeout_s: float = GATE_SANDBOX_START_TIMEOUT_S,
@@ -642,15 +648,30 @@ def inspect_zip_in_modal(
     max_lock_b64_bytes = math.ceil((max_unzipped_bytes + _SEAL_OVERHEAD_BYTES) * 4 / 3) + 65_536
     max_result_b64_bytes = math.ceil((GATE_MAX_RESULT_BYTES + _SEAL_OVERHEAD_BYTES) * 4 / 3) + 64
 
+    campaign_id = manifest.get("campaign_id")
+    resolved_app_name = app_name
+    if not resolved_app_name:
+        if campaign_id and submission_id is not None:
+            resolved_app_name = submission_app_name(str(campaign_id), submission_id, "unzip")
+        else:
+            resolved_app_name = "radiant-validator"
+
+    tags: dict[str, str] = {"purpose": "radiant-static-gate"}
+    if isinstance(submission_id, int) and not isinstance(submission_id, bool):
+        if campaign_id and _VALID_TAG_RE.fullmatch(str(campaign_id)):
+            tags["campaign_id"] = str(campaign_id)
+        tags["submission_id"] = str(submission_id)
+
     start_deadline = time.monotonic() + start_timeout_s
     sb = _create_sandbox_bounded(
         modal_mod,
-        app_name=app_name,
+        app_name=resolved_app_name,
         environment=environment,
         timeout_s=timeout_s,
         start_timeout_s=start_timeout_s,
         start_deadline=start_deadline,
         token=token,
+        tags=tags,
     )
 
     q: queue.Queue[str | BaseException | _StdinWriteError | None] = queue.Queue(maxsize=128)
