@@ -94,7 +94,12 @@ def main(argv: list[str] | None = None) -> int:
                                       "pin_public": r.pin_public} for r in revealed],
                     }, indent=2))
                     return 0
-                if batch_limit is not None and len(done) >= batch_limit and not should_defer_new_work():
+                if (
+                    batch_limit is not None
+                    and len(done) >= batch_limit
+                    and not should_defer_new_work()
+                    and any(st not in ("pending", "worker_error") for _, st in done)
+                ):
                     continue
             except ClaimAborted as exc:
                 if args.once:
