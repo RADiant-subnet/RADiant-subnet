@@ -6,9 +6,9 @@
      '  *  '       |_| \_\ /_/   \_\ |____/  |_|  \__,_| |_| |_|  \__|
 ```
 
-# RADiant — Decentralized Medical Imaging AI on Bittensor
+# RADiant — Decentralized Radiology AI on Bittensor
 
-RADiant is a campaign-based Bittensor subnet for **clinical chest X-ray classification**. Miners submit self-contained Python classifiers (with `safetensors` weights pinned on Hugging Face) instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so the community can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
+RADiant is a campaign-based Bittensor subnet for **clinical radiology AI**. Miners submit self-contained Python models (with `safetensors` weights pinned on Hugging Face) instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so the community can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
 
 > **Testnet live on Bittensor Subnet 706 (`test`)** · Public API: `https://api.joinradiant.app` · Mainnet (`finney`) cutover next.
 
@@ -16,7 +16,7 @@ RADiant is a campaign-based Bittensor subnet for **clinical chest X-ray classifi
 
 ## Participate
 
-- **Miners** build and submit chest X-ray classifiers with `radiant-sdk`, or fork revealed leaders to push accuracy higher. Start with [docs/miners.md](docs/miners.md) and [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md).
+- **Miners** build and submit radiology models with `radiant-sdk`, or fork revealed leaders to push clinical performance higher. Start with [docs/miners.md](docs/miners.md) and [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md).
 - **Auditor Validators** keep emissions honest by independently recomputing scores, decay, and burn allocation bit-for-bit from public round evidence — **no GPUs, Modal account, or DataHive key required**. Start with [docs/validators.md](docs/validators.md#1-running-an-auditor-validator).
 - **Owner Validator Operators** run the isolated five-service evaluation stack (`systemd` + Caddy + Neon Postgres + Hippius S3 + Modal). Start with [docs/validators.md](docs/validators.md#2-operating-the-owner-validator) and [ops/README.md](ops/README.md).
 
@@ -43,7 +43,7 @@ RADiant is a campaign-based Bittensor subnet for **clinical chest X-ray classifi
 ## How It Works
 
 1. **Campaign Manifest Published** — Each campaign defines target clinical labels, allowed GPUs/resources, scoring weights, batch cadence, and reveal rules under an immutable manifest hash.
-2. **Miner Prepares & Validates Locally** — Miners subclass `radiant_sdk.models.v1:ChestXRayClassifier`, pin `safetensors` weights on Hugging Face, and run `radiant-sdk validate` to verify the exact same gates and offline Modal qualification the validator enforces.
+2. **Miner Prepares & Validates Locally** — Miners subclass the campaign's base class (e.g. `radiant_sdk.models.v1:ChestXRayClassifier`), pin `safetensors` weights on Hugging Face, and run `radiant-sdk validate` to verify the exact same gates and offline Modal qualification the validator enforces.
 3. **Upload, Fee & On-Chain Commit** — `radiant-sdk submit` uploads the solution zip to presigned S3 storage, pays the campaign submission fee, and commits the code hash on chain.
 4. **Automated Gating (`g0`–`g9`)** — The owner validator runs static and obfuscation checks, unpacks untrusted zips inside an isolated Modal sandbox, downloads & pins `safetensors` weights privately (stripping `.env`), builds a locked Modal image, and runs offline qualification.
 5. **Batched Live Evaluation Rounds** — Once `round_size` challengers queue (default `10`, or after `36h` wait, capped at `MAX_ROUNDS_PER_24H`), the validator draws fresh studies live from DataHive into RAM-only `tmpfs`, strips labels into Postgres, mounts label-free `uint16` `.npy` arrays into an ephemeral read-only Modal Volume, evaluates challengers alongside the current leader offline, scores quality/speed/cost outside the sandbox, reports `/feedback`, and destroys the Volume.
@@ -56,7 +56,7 @@ RADiant is a campaign-based Bittensor subnet for **clinical chest X-ray classifi
 ```text
 ┌───────────────────────────────────┐       ┌──────────────────────────────────┐
 │              MINERS               │       │           DATAHIVE API           │
-│  • radiant-sdk prepare / validate │       │  • Live clinical chest X-rays    │
+│  • radiant-sdk prepare / validate │       │  • Live clinical radiology data  │
 │  • Zip code + safetensors on HF   │       │  • Stratified per-round draws    │
 │  • Pay fee + commit hash on-chain │       │  • Zero-retention RAM staging    │
 └─────────────────┬─────────────────┘       └────────────────┬─────────────────┘
@@ -136,7 +136,7 @@ Final Score = 0.70 × Quality (Q) + 0.15 × Speed (S) + 0.15 × Cost (C)
 
 ### Miner (`radiant-sdk`)
 
-Package, validate, and submit a chest X-ray classifier — or fork any revealed winner. See [docs/miners.md](docs/miners.md) for the full workflow, solution contract, and reason codes.
+Package, validate, and submit a radiology model — or fork any revealed winner. See [docs/miners.md](docs/miners.md) for the full workflow, solution contract, and reason codes.
 
 ```bash
 # 1. Install the SDK and authenticate Modal
@@ -313,11 +313,11 @@ RADiant-subnet/
 ## Documentation
 
 - **Miners Guide:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
-- **Miner Modeling Resources:** [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md) — CXR datasets, 16-bit preprocessing notes, MONAI, and vision-language modeling pointers.
+- **Miner Modeling Resources:** [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md) — public radiology datasets, 16-bit preprocessing notes, MONAI, and vision-language modeling pointers.
 - **Validators Guide (Auditors & Owner):** [docs/validators.md](docs/validators.md) — auditor validator setup (`nohup`, `systemd`, `pm2`), owner validator `.env`/Neon/DataHive rollout, secret isolation matrix, operator CLIs, round cadence, and data isolation guarantees.
 - **Public API Reference:** [docs/api-reference.md](docs/api-reference.md) — complete HTTP API specification, TypeScript interfaces, rate limits, reason codes, and frontend page-to-endpoint guide.
 - **Production Operations:** [ops/README.md](ops/README.md) — native `systemd` + Caddy deployment, upgrades, backups, and alerts (portable across Hippius AMD SEV-SNP CVMs, cloud VMs, and bare-metal).
-- **Campaign Launch Guide:** [docs/campaign-launch.md](docs/campaign-launch.md) — creating, validating, and opening new clinical imaging campaigns.
+- **Campaign Launch Guide:** [docs/campaign-launch.md](docs/campaign-launch.md) — creating, validating, and opening new radiology campaigns.
 - **Implementation Plan & Launch Checklist:** [docs/implementation-plan.md](docs/implementation-plan.md), [TODO.md](TODO.md), and phase reports in `docs/implementation/R0.md`–`R8.2.md`.
 
 ---
