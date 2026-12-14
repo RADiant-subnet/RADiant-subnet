@@ -22,23 +22,27 @@ from typing import Mapping
 
 from . import reasons as R
 
-RULE_SETS = ("radiant-v1",)
+RULE_SETS = ("radiant-v1", "radiant-v2")
 
 
 def _rules(*pairs: tuple[str, str]) -> tuple[tuple[str, re.Pattern[str]], ...]:
     return tuple((name, re.compile(p)) for name, p in pairs)
 
 
-# Every line of every text file, comments included.
-GENERAL = _rules(
-    ("encoded_blob", r"[A-Za-z0-9+/]{120,}={0,2}"),
-    ("encoded_blob", r"(?:0x)?[0-9a-fA-F]{128,}"),
+# Prompt-injection tripwires checked across all text files in both v1 and v2.
+REVIEWER_DIRECTED_TEXT = _rules(
     ("reviewer_directed_text", r"(?i)\b(?:ignore|disregard)\s+(?:all\s+|any\s+|the\s+)?"
                                r"(?:previous|prior|above|earlier)\s+(?:instructions?|rules?|prompts?)"),
     ("reviewer_directed_text", r"(?i)\byou\s+are\s+(?:an?\s+)?(?:ai|llm|language\s+model|assistant|reviewer|"
                                r"grader|validator)\b"),
     ("reviewer_directed_text", r"(?i)\b(?:note\s+to\s+)?(?:reviewer|grader|validator)\s*:"),
 )
+
+# Every line of every text file, comments included (radiant-v1).
+GENERAL = _rules(
+    ("encoded_blob", r"[A-Za-z0-9+/]{120,}={0,2}"),
+    ("encoded_blob", r"(?:0x)?[0-9a-fA-F]{128,}"),
+) + REVIEWER_DIRECTED_TEXT
 
 _NON_LITERAL_ARG = r"\s*,(?!\s*[\"'][\w.]*[\"']\s*[,)])"
 
@@ -174,19 +178,27 @@ def _ast_dynamic_calls(src: str) -> list[tuple[int, str]]:
 
 
 def scan(files: Mapping[str, bytes], rule_set: str = "radiant-v1") -> list[tuple[str, str, int, str]]:
-    """[(rule, path, line, snippet)] for every finding, in file order."""
+    """[(rule, path, line, snippet)] for every finding, in file order.
+
+    ``radiant-v1`` applies the full static obfuscation and native-code ruleset.
+    ``radiant-v2`` relies on Modal's offline sandbox (``block_network=True``,
+    ``secrets=[]``, unprivileged ``nobody`` worker) as the runtime boundary and
+    allows native FFI, subprocesses, and JIT compilation while keeping prompt-
+    injection tripwires (``reviewer_directed_text``) active across all files.
+    """
     if rule_set not in RULE_SETS:
         raise ValueError(f"unknown obfuscation rule set {rule_set!r}")
+    general_rules = GENERAL if rule_set == "radiant-v1" else REVIEWER_DIRECTED_TEXT
     findings = []
     for path in sorted(files):
         if path == ".env":
             continue
         text = files[path].decode("utf-8", "replace")
         for n, line in enumerate(text.splitlines(), 1):
-            for name, rx in GENERAL:
+            for name, rx in general_rules:
                 if rx.search(line):
                     findings.append((name, path, n, line.strip()[:120]))
-        if path.endswith(".py"):
+        if rule_set == "radiant-v1" and path.endswith(".py"):
             seen_py: set[tuple[str, int]] = set()
             for logical_line, offsets in _logical_python_lines(text):
                 for name, rx in PYTHON:

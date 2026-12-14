@@ -581,3 +581,61 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
     assert res["reason_code"] == expected_code
     if phase == "load":
         assert f"{tok} {LOADED_MARKER}" not in out.stdout.splitlines()
+
+
+def test_probe_host_device_without_torch(monkeypatch):
+    import shutil
+
+    from radiant_sdk import harness
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/nvidia-smi" if cmd == "nvidia-smi" else None)
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = "NVIDIA L40S\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _FakeCompleted())
+    assert harness._probe_host_device() == ("cuda", "NVIDIA L40S")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert harness._probe_host_device() == ("cpu", None)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert harness._probe_host_device() == ("cpu", None)
+
+
+def test_worker_does_not_import_torch_for_non_pytorch_solution(tmp_path):
+    """Non-PyTorch solutions (C/Rust/ONNX/TensorRT) must not incur a forced torch import in worker."""
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        "import sys\n"
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class PureNumPy(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device):\n"
+        "        assert 'torch' not in sys.modules, 'harness worker imported torch unexpectedly'\n"
+        "    def load_model_checkpoint(self, path):\n"
+        "        pass\n"
+        "    def run_single_evaluation(self, image):\n"
+        "        return 0.25\n"
+        "    def run_batched_evaluation(self, images):\n"
+        "        return [0.25 for _ in images]\n"
+        "    def map_to_labels(self, raw):\n"
+        "        return {l: float(raw) for l in self.labels}\n"
+    )
+    tok = "no_torch_tok"
+    env = {**os.environ, "RADIANT_PROTO_TOKEN": tok, "CUDA_VISIBLE_DEVICES": ""}
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "a,b", "--batch-size", "2", "--load-timeout", "30",
+        ],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
+    )
+    from radiant_sdk.validate import parse_result
+
+    res = parse_result(out.stdout, prefix=f"{tok} ")
+    assert res["status"] == "passed", out.stderr
+    assert res["device"] == "cpu"
