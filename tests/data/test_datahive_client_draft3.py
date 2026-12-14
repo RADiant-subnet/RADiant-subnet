@@ -135,3 +135,38 @@ def test_datahive_client_max_rpm_pacer_shared_across_clones(monkeypatch):
     c2.list_dates()
     c1.list_dates()
     assert sleeps == [1.0, 1.0]
+
+
+def test_list_all_files_preserves_attempt_counts_on_mid_pagination_error(monkeypatch):
+    monkeypatch.setattr("data.datahive_client.time.sleep", lambda _s: None)
+
+    class _Page1Resp:
+        status_code = 200
+        text = '{"page":1,"page_size":1,"total":3,"files":[{"filename":"a.png"}]}'
+        headers: dict[str, str] = {}
+
+        def json(self):
+            return {"page": 1, "page_size": 1, "total": 3, "files": [{"filename": "a.png"}]}
+
+    class _ErrResp:
+        status_code = 503
+        text = '{"error":"upstream unavailable"}'
+        headers: dict[str, str] = {}
+
+    class _Session:
+        def __init__(self):
+            self.headers = {}
+            self.calls = 0
+
+        def request(self, *_a, **_kw):
+            self.calls += 1
+            return _Page1Resp() if self.calls == 1 else _ErrResp()
+
+    sess = _Session()
+    client = DataHiveClient("https://api-stg.example.invalid/api", "k", max_retries=1, session=sess)
+    with pytest.raises(DataHiveError) as exc_info:
+        client.list_all_files(page_size=1)
+    assert exc_info.value.status == 503
+    assert sess.calls == 3  # 1 successful page + 2 attempts on page 2
+    assert client.last_list_pages == 1
+    assert client.last_list_http_attempts == 3

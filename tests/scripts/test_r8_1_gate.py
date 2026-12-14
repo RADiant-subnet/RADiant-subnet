@@ -14,7 +14,7 @@ from db.connection import connect
 from scripts import r8_1_gate
 from scripts.r0.report import GateResult, GateStatus
 
-TESTNET_MANIFEST = Path("campaign/fixtures/testnet-cxr-01.json")
+TESTNET_MANIFEST = Path("campaign/fixtures/testnet-cxr-001.json")
 LABELS = ("tuberculosis", "silicosis", "pneumonia", "fibrosis")
 
 

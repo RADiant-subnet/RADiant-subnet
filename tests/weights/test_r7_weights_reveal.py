@@ -299,7 +299,7 @@ def test_validate_weight_vector_and_auditor() -> None:
     res = auditor.run_once(
         api_url="http://127.0.0.1:8000",
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="aud",
         wallet_hotkey="hk",
         dry_run=False,
@@ -332,7 +332,7 @@ def test_submit_weights_on_chain_uses_bt_set_weights_intent() -> None:
 
     ok, msg = submit_weights_on_chain(
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="w",
         wallet_hotkey="hk",
         weights={0: 0.9, 7: 0.1},
@@ -344,7 +344,7 @@ def test_submit_weights_on_chain_uses_bt_set_weights_intent() -> None:
     assert len(executed) == 1
     intent, wallet = executed[0]
     assert type(intent).__name__ == "SetWeights"
-    assert intent.netuid == 292
+    assert intent.netuid == 706
     assert intent.uids == [0, 7]
     assert intent.weights == pytest.approx([0.9, 0.1])
     assert wallet == "fake-wallet"
@@ -1037,7 +1037,7 @@ def test_run_once_bypasses_burn_uid_owner_check_on_test_network(monkeypatch: pyt
     def _make_settings(network: str) -> Any:
         return types.SimpleNamespace(
             network=network,
-            netuid=292 if network == "test" else 1,
+            netuid=706 if network == "test" else 1,
             burn_uid=0,
             burn_hotkey="",
             validator_wallet_name="val",

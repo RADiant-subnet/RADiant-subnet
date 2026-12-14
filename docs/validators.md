@@ -12,7 +12,7 @@ RADiant splits validator responsibilities into two roles:
 ### Prerequisites
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=292`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
+- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=706`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
 - The owner validator's public HTTPS API URL (`RADIANT_API_URL`)
 
 ### Install
@@ -33,7 +33,7 @@ Before starting the background daemon, run a single dry-run check to verify you 
 .venv/bin/python -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --once --dry-run
 ```
 
@@ -51,7 +51,7 @@ mkdir -p ~/.local/state/radiant
 nohup .venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
@@ -96,7 +96,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/RADiant-subnet/.venv/bin/python -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
@@ -133,7 +133,7 @@ pm2 start .venv/bin/python \
   -- -u -m scripts.auditor \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
@@ -148,7 +148,7 @@ pm2 save
 
 *(On mainnet `finney`, remove/replace the testnet `--burn-uid 16` flag and pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
 
-By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
+By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), cross-checks `GET /v1/pricing` against its local locked Modal Sandbox pricing schedules (including the 3× Sandbox CPU & RAM multiplier), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, `cost_usd` from `(gpu_requested, cpus_requested, memory_mib_requested, pricing_version, sandbox_wall_s)`, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
 
 ### End-to-End Verification (`scripts.auditor_e2e`)
 
@@ -163,7 +163,7 @@ uv run --extra validator python -m scripts.auditor_e2e
 uv run --extra chain python -m scripts.auditor_e2e \
   --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --burn-uid 16 \
   --check-metagraph \
   --require-ordinal-route
@@ -325,8 +325,8 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
      cd /opt/radiant
      .venv/bin/python -m db.migrate
      .venv/bin/python -m storage.bucket
-     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
-     .venv/bin/python -m campaign.set_status testnet-cxr-01 open
+     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
+     .venv/bin/python -m campaign.set_status testnet-cxr-001 open
    ' && sudo systemctl enable --now \
      radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights \
      radiant-usage-audit.timer radiant-db-backup.timer caddy \
@@ -455,7 +455,7 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 .venv/bin/python -m db.migrate --status
 
 # Campaign lifecycle
-.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
+.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
 .venv/bin/python -m campaign.set_status <campaign_id> open      # draft -> open <-> closed -> archived
 .venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-block <block>
 

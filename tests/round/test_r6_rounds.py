@@ -350,8 +350,18 @@ def test_leader_infra_failure_voids_round_and_all_challenger_infra_voids_round()
 
 def test_locked_gpu_pricing():
     from campaign.models import KNOWN_GPUS
-    from radiant_sdk.validate import APPROX_USD_PER_S
-    from sandbox.pricing import LOCKED_GPU_USD_PER_S
+    from radiant_sdk.validate import (
+        APPROX_CPU_USD_PER_S,
+        APPROX_MEMORY_USD_PER_GIB_S,
+        APPROX_USD_PER_S,
+        approx_sandbox_cost_usd,
+    )
+    from sandbox.pricing import (
+        LOCKED_CPU_USD_PER_S,
+        LOCKED_GPU_USD_PER_S,
+        LOCKED_MEMORY_USD_PER_GIB_S,
+        SANDBOX_CPU_MEM_MULTIPLIER,
+    )
 
     assert normalize_observed_gpu("Tesla T4", "L40S") == "T4"
     assert normalize_observed_gpu("NVIDIA L40S", "T4") == "L40S"
@@ -361,9 +371,31 @@ def test_locked_gpu_pricing():
     assert normalize_observed_gpu(None, "T4") == "T4"
     assert set(LOCKED_GPU_USD_PER_S) == set(KNOWN_GPUS)
     assert APPROX_USD_PER_S == LOCKED_GPU_USD_PER_S
+    assert APPROX_CPU_USD_PER_S == LOCKED_CPU_USD_PER_S == 0.00003942
+    assert APPROX_MEMORY_USD_PER_GIB_S == LOCKED_MEMORY_USD_PER_GIB_S == 0.00000667
+    assert SANDBOX_CPU_MEM_MULTIPLIER == 3.0
     assert compute_cost_usd("T4", 100.0) == pytest.approx(0.0150)
     assert compute_cost_usd("L40S", 100.0) == pytest.approx(0.0553)
     assert compute_cost_usd("L40S", 100.0) > compute_cost_usd("T4", 100.0)
+    # 3x Sandbox CPU and RAM materially affect cost and match SDK helper bit-for-bit.
+    t4_4c_4g = compute_cost_usd("T4", 100.0, cpus=4, memory_mib=4096)
+    t4_4c_32g = compute_cost_usd("T4", 100.0, cpus=4, memory_mib=32768)
+    t4_8c_4g = compute_cost_usd("T4", 100.0, cpus=8, memory_mib=4096)
+    assert t4_4c_4g == approx_sandbox_cost_usd("T4", 100.0, cpus=4, memory_mib=4096)
+    assert t4_4c_4g == pytest.approx(100.0 * (0.000150 + 4 * 0.00003942 + 4 * 0.00000667))
+    assert t4_4c_32g > t4_4c_4g
+    assert t4_8c_4g > t4_4c_4g
+    # Lower RAM yields a strictly higher relative cost_score for identical wall time and GPU/CPU.
+    scored_ram = score_round_entries(
+        [
+            EntryMetrics(1, "leader", "scored", 0.8, 100.0, t4_4c_32g),
+            EntryMetrics(2, "challenger", "scored", 0.8, 100.0, t4_4c_4g),
+        ],
+        DEFAULT_SCORING,
+    )
+    assert scored_ram[2].cost == pytest.approx(1.0)
+    assert scored_ram[1].cost < 0.70
+    assert scored_ram[2].final_score > scored_ram[1].final_score
 
 
 # ── 7. 5-challenger round reproduces scores bit-for-bit from stored evidence ─

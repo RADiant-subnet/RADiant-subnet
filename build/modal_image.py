@@ -116,7 +116,7 @@ def _tail(text: str) -> str:
 
 
 def build_image(
-    code_dir: Path,
+    code_dir: Path | None,
     weights_dir: Path | None,
     timeout_s: float,
     *,
@@ -124,20 +124,41 @@ def build_image(
     environment: str | None = None,
     weights_spec: dict | None = None,
     hf_token: str = "",
+    code_zip: Path | None = None,
+    code_zip_bytes: bytes | None = None,
+    lock_text: str | None = None,
+    expected_code_sha256: str = "",
+    max_zip_mb: int = 64,
+    max_unzipped_mb: int = 256,
 ) -> Built:
+    if code_dir is None and code_zip is None and code_zip_bytes is None:
+        raise ValueError("build_image requires code_dir, code_zip, or code_zip_bytes")
     hf_infra_marker = f"RADIANT_HF_INFRA_{secrets.token_hex(12)}" if weights_spec is not None else ""
-    spec = {
-        "code_dir": str(code_dir),
-        "weights_dir": str(weights_dir) if weights_dir is not None else None,
-        "weights_spec": weights_spec,
-        "hf_token": hf_token or "",
-        "hf_infra_marker": hf_infra_marker,
-        "app_name": app_name,
-        "environment": environment or None,
-    }
     spec_path: str | None = None
     cred_path: str | None = None
+    temp_code_zip: str | None = None
     try:
+        resolved_code_zip = str(code_zip) if code_zip is not None else None
+        if code_zip_bytes is not None:
+            with tempfile.NamedTemporaryFile("wb", prefix="radiant-code-", suffix=".zip", delete=False) as zf:
+                temp_code_zip = zf.name
+                os.chmod(zf.name, 0o600)
+                zf.write(code_zip_bytes)
+                resolved_code_zip = zf.name
+        spec = {
+            "code_dir": str(code_dir) if code_dir is not None else None,
+            "code_zip": resolved_code_zip,
+            "lock_text": lock_text,
+            "expected_code_sha256": expected_code_sha256,
+            "max_zip_mb": int(max_zip_mb),
+            "max_unzipped_mb": int(max_unzipped_mb),
+            "weights_dir": str(weights_dir) if weights_dir is not None else None,
+            "weights_spec": weights_spec,
+            "hf_token": hf_token or "",
+            "hf_infra_marker": hf_infra_marker,
+            "app_name": app_name,
+            "environment": environment or None,
+        }
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             os.chmod(f.name, 0o600)
             json.dump(spec, f)
@@ -228,7 +249,7 @@ def build_image(
             reader.join(timeout=5.0)
             raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded {timeout_s:.0f}s") from None
     finally:
-        for path in (spec_path, cred_path):
+        for path in (spec_path, cred_path, temp_code_zip):
             if path is not None:
                 try:
                     os.unlink(path)
@@ -253,12 +274,18 @@ def _child(spec_path: str) -> int:
     from radiant_sdk.validate import solution_image
 
     spec = json.loads(Path(spec_path).read_text())
-    code_dir = Path(spec["code_dir"])
+    code_dir = Path(spec["code_dir"]) if spec.get("code_dir") else None
+    code_zip = Path(spec["code_zip"]) if spec.get("code_zip") else None
     weights_dir = Path(spec["weights_dir"]) if spec.get("weights_dir") else None
     weights_spec = spec.get("weights_spec")
     hf_token = spec.get("hf_token") or ""
     hf_infra_marker = spec.get("hf_infra_marker") or ""
-    lock = (code_dir / "requirements.lock").read_text()
+    if spec.get("lock_text") is not None:
+        lock = str(spec["lock_text"])
+    elif code_dir is not None:
+        lock = (code_dir / "requirements.lock").read_text()
+    else:
+        lock = ""
     config_path = os.environ.get("MODAL_CONFIG_PATH")
     try:
         creds = _read_modal_credentials(config_path, os.environ.get("MODAL_PROFILE")) if config_path else None
@@ -270,6 +297,15 @@ def _child(spec_path: str) -> int:
                 create_if_missing=True,
                 environment_name=spec["environment"],
             )
+            extra: dict[str, object] = {}
+            if code_zip is not None:
+                extra.update({
+                    "code_zip": code_zip,
+                    "expected_code_sha256": str(spec.get("expected_code_sha256") or ""),
+                    "max_zip_mb": int(spec.get("max_zip_mb") or 64),
+                    "max_unzipped_mb": int(spec.get("max_unzipped_mb") or 256),
+                    "spec_dir": Path(wspec_dir),
+                })
             if weights_spec is not None:
                 image = solution_image(
                     modal,
@@ -280,7 +316,10 @@ def _child(spec_path: str) -> int:
                     hf_token=hf_token,
                     hf_infra_marker=hf_infra_marker,
                     spec_dir=Path(wspec_dir),
+                    **{k: v for k, v in extra.items() if k != "spec_dir"},
                 )
+            elif extra:
+                image = solution_image(modal, code_dir, weights_dir, lock, **extra)
             else:
                 image = solution_image(modal, code_dir, weights_dir, lock)
             with modal.enable_output():

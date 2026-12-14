@@ -378,7 +378,7 @@ def test_warmup_set_is_deterministic_uint16():
 def _validated(miner_dir, tmp_path, campaign_file):
     p = prepare(miner_dir, tmp_path / "build")
     zp = Path(p.zip_path)
-    campaign = fetch_campaign("testnet-cxr-01", manifest_file=campaign_file)
+    campaign = fetch_campaign("testnet-cxr-001", manifest_file=campaign_file)
     report = run_static_checks(zp.read_bytes(), campaign["manifest"])
     write_receipt(zp, report, campaign, {"repo": "r", "revision": "x"}, {"status": "passed"})
     return zp, campaign
@@ -386,27 +386,27 @@ def _validated(miner_dir, tmp_path, campaign_file):
 
 def test_receipt_matches_only_the_same_zip_campaign_and_age(miner_dir, tmp_path, campaign_file):
     zp, campaign = _validated(miner_dir, tmp_path, campaign_file)
-    assert check_receipt(zp, "testnet-cxr-01", campaign["manifest_hash"])["sha256"].startswith("sha256:")
+    assert check_receipt(zp, "testnet-cxr-001", campaign["manifest_hash"])["sha256"].startswith("sha256:")
     with pytest.raises(ValueError, match="campaign"):
         check_receipt(zp, "other-campaign", campaign["manifest_hash"])
     with pytest.raises(ValueError, match="manifest changed"):
-        check_receipt(zp, "testnet-cxr-01", "sha256:" + "0" * 64)
+        check_receipt(zp, "testnet-cxr-001", "sha256:" + "0" * 64)
     with pytest.raises(ValueError, match="24 hours"):
-        check_receipt(zp, "testnet-cxr-01", None, now=datetime.now(timezone.utc) + timedelta(hours=25))
+        check_receipt(zp, "testnet-cxr-001", None, now=datetime.now(timezone.utc) + timedelta(hours=25))
     zp.write_bytes(zp.read_bytes() + b"\0")
     with pytest.raises(ValueError, match="zip changed"):
-        check_receipt(zp, "testnet-cxr-01", None)
+        check_receipt(zp, "testnet-cxr-001", None)
 
 
 def test_submit_refuses_without_a_receipt(miner_dir, tmp_path, campaign_file, capsys):
     p = prepare(miner_dir, tmp_path / "build")
-    assert cli.main(["submit", p.zip_path, "--campaign", "testnet-cxr-01", "--manifest", str(campaign_file)]) == 2
+    assert cli.main(["submit", p.zip_path, "--campaign", "testnet-cxr-001", "--manifest", str(campaign_file)]) == 2
     assert "refused" in capsys.readouterr().err
 
 
 def test_submit_with_a_fresh_receipt_stops_before_sending_anything(miner_dir, tmp_path, campaign_file, capsys):
     zp, _ = _validated(miner_dir, tmp_path, campaign_file)
-    assert cli.main(["submit", str(zp), "--campaign", "testnet-cxr-01", "--manifest", str(campaign_file)]) == 3
+    assert cli.main(["submit", str(zp), "--campaign", "testnet-cxr-001", "--manifest", str(campaign_file)]) == 3
     assert "Nothing was sent" in capsys.readouterr().err
 
 
@@ -415,7 +415,7 @@ def test_fetch_campaign_rejects_a_tampered_manifest(campaign_file):
     body["manifest"]["limits"]["model_load_timeout_s"] = 9999
     campaign_file.write_text(json.dumps(body))
     with pytest.raises(ValueError, match="does not hash"):
-        fetch_campaign("testnet-cxr-01", manifest_file=campaign_file)
+        fetch_campaign("testnet-cxr-001", manifest_file=campaign_file)
 
 
 def test_sdk_hash_matches_validator_hash(manifest):
@@ -426,7 +426,7 @@ def test_sdk_hash_matches_validator_hash(manifest):
 
 def test_validate_static_only_cli(miner_dir, tmp_path, campaign_file, capsys):
     p = prepare(miner_dir, tmp_path / "build")
-    code = cli.main(["validate", p.zip_path, "--campaign", "testnet-cxr-01", "--manifest", str(campaign_file),
+    code = cli.main(["validate", p.zip_path, "--campaign", "testnet-cxr-001", "--manifest", str(campaign_file),
                      "--static-only"])
     assert code == 0 and '"static_passed"' in capsys.readouterr().out
 
@@ -445,9 +445,12 @@ def test_fee_recipient_trust_is_per_network_plus_miner_allowlist():
     from radiant_sdk.submit import trusted_recipients
 
     owner = "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
+    legacy_owner = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     assert owner in trusted_recipients("test", env={})
-    assert "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a" not in trusted_recipients("test", env={})
+    assert legacy_owner in trusted_recipients("test", env={})
+    assert "5UntrustedTestnetRecipient" not in trusted_recipients("test", env={})
     assert owner not in trusted_recipients("finney", env={})
+    assert legacy_owner not in trusted_recipients("finney", env={})
     assert "5Other" in trusted_recipients("finney", env={"RADIANT_TRUSTED_FEE_RECIPIENTS": "5Other, 5More"})
 
 

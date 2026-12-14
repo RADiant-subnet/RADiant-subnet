@@ -31,7 +31,7 @@ MINIO_ROOT_PASSWORD=$(rand)
 RADIANT_HTTP_BIND=127.0.0.1:${HTTP_PORT}
 RADIANT_HTTPS_BIND=127.0.0.1:$(port)
 RADIANT_MINIO_BIND=127.0.0.1
-RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-01.json
+RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-001.json
 RADIANT_FEE_RECIPIENT=5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a
 EOF
 
@@ -59,7 +59,7 @@ fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; exit 1; }
 seed_line() { dc logs --no-log-prefix init | grep -E '^(seeded|unchanged|replaced) ' | tail -1; }
 
 EXPECTED=$(RADIANT_FEE_RECIPIENT=5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a \
-           uv run --extra validator python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json --check \
+           uv run --extra validator python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json --check \
            | awk '{print $3}')
 echo "fixture hash (computed on the host): $EXPECTED"
 
@@ -67,32 +67,32 @@ echo "1. fresh up"
 dc down -v --remove-orphans >/dev/null 2>&1 || true
 dc up -d --build --wait >/dev/null
 FIRST=$(seed_line)
-[[ "$FIRST" == "seeded testnet-cxr-01 $EXPECTED" ]] || fail "first up: got '$FIRST'"
-pass "init seeded testnet-cxr-01 with $EXPECTED"
+[[ "$FIRST" == "seeded testnet-cxr-001 $EXPECTED" ]] || fail "first up: got '$FIRST'"
+pass "init seeded testnet-cxr-001 with $EXPECTED"
 dc logs --no-log-prefix init | grep -q '^bucket radiant-solutions created' || fail "bucket not created"
 pass "MinIO bucket radiant-solutions created"
 
 echo "2. rerun the seed job"
 RERUN=$(dc run --rm --no-deps init 2>/dev/null | grep -E '^(seeded|unchanged) ' | tail -1)
-[[ "$RERUN" == "unchanged testnet-cxr-01 $EXPECTED" ]] || fail "rerun: got '$RERUN'"
+[[ "$RERUN" == "unchanged testnet-cxr-001 $EXPECTED" ]] || fail "rerun: got '$RERUN'"
 pass "rerun is a no-op with the same hash"
 
 echo "3. down and up again (volumes kept)"
 dc down >/dev/null
 dc up -d --wait >/dev/null
 AGAIN=$(seed_line)
-[[ "$AGAIN" == "unchanged testnet-cxr-01 $EXPECTED" ]] || fail "second up: got '$AGAIN'"
+[[ "$AGAIN" == "unchanged testnet-cxr-001 $EXPECTED" ]] || fail "second up: got '$AGAIN'"
 pass "second up leaves the campaign unchanged"
 
 echo "4. API through Caddy"
-BODY=$(curl -fsS "http://127.0.0.1:${HTTP_PORT}/v1/campaigns/testnet-cxr-01")
+BODY=$(curl -fsS "http://127.0.0.1:${HTTP_PORT}/v1/campaigns/testnet-cxr-001")
 API_HASH=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["manifest_hash"])' <<<"$BODY")
 [[ "$API_HASH" == "$EXPECTED" ]] || fail "API hash $API_HASH"
 curl -fsS "http://127.0.0.1:${HTTP_PORT}/health" >/dev/null || fail "/health"
-pass "GET /v1/campaigns/testnet-cxr-01 returns $API_HASH"
+pass "GET /v1/campaigns/testnet-cxr-001 returns $API_HASH"
 
 echo "5. stored manifest recomputes to its hash"
-STORED=$(dc exec -T postgres psql -U radiant -d radiant -Atc "SELECT manifest::text FROM campaigns WHERE id='testnet-cxr-01'")
+STORED=$(dc exec -T postgres psql -U radiant -d radiant -Atc "SELECT manifest::text FROM campaigns WHERE id='testnet-cxr-001'")
 RECOMPUTED=$(uv run --extra validator python -c 'import json,sys; from campaign.manifest import compute_manifest_hash; print(compute_manifest_hash(json.loads(sys.stdin.read())))' <<<"$STORED")
 [[ "$RECOMPUTED" == "$EXPECTED" ]] || fail "recomputed $RECOMPUTED"
 pass "hash recomputed from the stored JSONB matches"

@@ -238,7 +238,7 @@ def trigger_round(
 
     queued = conn.execute(
         """
-        SELECT id, hotkey, gpu, commit_block, updated_at, created_at
+        SELECT id, hotkey, gpu, cpus, memory_mib, qualification, commit_block, updated_at, created_at
         FROM submissions
         WHERE campaign_id = %s
           AND state = 'queued'
@@ -279,29 +279,48 @@ def trigger_round(
     ).fetchone()
     round_id = int(r_row["id"])
 
-    allowed_gpus = ((camp["manifest"] or {}).get("hardware") or {}).get("allowed_gpus") or ["T4"]
+    hw = (camp["manifest"] or {}).get("hardware") or {}
+    allowed_gpus = hw.get("allowed_gpus") or ["T4"]
     default_gpu = str(allowed_gpus[0])
+    max_cpus = int(hw.get("max_cpus") or 8)
+    max_mem = int(hw.get("max_memory_mib") or 32768)
+
+    def _hw_tuple(row: dict[str, Any] | None) -> tuple[str, int, int]:
+        if not row:
+            return default_gpu, min(4, max_cpus), max_mem
+        qual = row.get("qualification") or {}
+        gpu_val = str(row.get("gpu") or default_gpu)
+        raw_cpus = row.get("cpus") if row.get("cpus") is not None else qual.get("cpus")
+        cpus_val = min(int(raw_cpus), max_cpus) if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and raw_cpus >= 1 else min(4, max_cpus)
+        raw_mem = row.get("memory_mib") if row.get("memory_mib") is not None else qual.get("memory_mib")
+        mem_val = min(int(raw_mem), max_mem) if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem >= 128 else max_mem
+        return gpu_val, cpus_val, mem_val
 
     if leader_sub_id is not None:
-        l_sub = conn.execute("SELECT id, gpu FROM submissions WHERE id = %s", (leader_sub_id,)).fetchone()
+        l_sub = conn.execute(
+            "SELECT id, gpu, cpus, memory_mib, qualification FROM submissions WHERE id = %s",
+            (leader_sub_id,),
+        ).fetchone()
+        l_gpu, l_cpus, l_mem = _hw_tuple(l_sub)
         conn.execute(
             """
-            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested)
-            VALUES (%s, %s, 'leader', 'pending', %s)
+            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested, cpus_requested, memory_mib_requested)
+            VALUES (%s, %s, 'leader', 'pending', %s, %s, %s)
             """,
-            (round_id, leader_sub_id, (l_sub["gpu"] if l_sub and l_sub["gpu"] else default_gpu)),
+            (round_id, leader_sub_id, l_gpu, l_cpus, l_mem),
         )
 
     challenger_ids: list[int] = []
     for sub in queued:
         sid = int(sub["id"])
         challenger_ids.append(sid)
+        c_gpu, c_cpus, c_mem = _hw_tuple(sub)
         conn.execute(
             """
-            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested)
-            VALUES (%s, %s, 'challenger', 'pending', %s)
+            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested, cpus_requested, memory_mib_requested)
+            VALUES (%s, %s, 'challenger', 'pending', %s, %s, %s)
             """,
-            (round_id, sid, sub["gpu"] or default_gpu),
+            (round_id, sid, c_gpu, c_cpus, c_mem),
         )
         claimed_sub = conn.execute(
             "UPDATE submissions SET state = 'in_round', updated_at = now() WHERE id = %s AND state = 'queued'",

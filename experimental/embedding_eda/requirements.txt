@@ -1,0 +1,8 @@
+# Local analysis & plotting dependencies for experimental/embedding_eda.
+# Validator/SDK base packages (numpy, pillow, requests, modal) are already in pyproject.toml.
+# Quickest one-liner without modifying the repo venv:
+#   uv run --with scikit-learn --with seaborn python -m experimental.embedding_eda --env-file .env
+scikit-learn>=1.5.0
+seaborn>=0.13.2
+# Optional for UMAP alongside t-SNE:
+# umap-learn>=0.5.7

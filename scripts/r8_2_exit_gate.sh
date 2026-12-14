@@ -158,7 +158,7 @@ echo "==> [4/4] Recomputing auditor dry-run against ${API_URL}"
   "$PYTHON" -m scripts.auditor \
     --api-url "$API_URL" \
     --network "${RADIANT_NETWORK:-test}" \
-    --netuid "${RADIANT_NETUID:-292}" \
+    --netuid "${RADIANT_NETUID:-706}" \
     --once --dry-run
 )
 

@@ -49,7 +49,7 @@ def main() -> int:
     demo_limit = int(os.environ.get("R5_DEMO_LIMIT", "10"))
     modal_env = os.environ.get("RADIANT_MODAL_ENVIRONMENT", "").strip()
     hmac_secret = os.environ.get("RADIANT_AUDIT_HMAC_SECRET", "") or secrets.token_hex(32)
-    campaign_id = os.environ.get("R5_CAMPAIGN_ID", "testnet-cxr-01")
+    campaign_id = os.environ.get("R5_CAMPAIGN_ID", "testnet-cxr-001")
     seed_block = 8544000
     seed_block_hash = "0x52414469616e7452354578697447617465"
 
@@ -65,7 +65,7 @@ def main() -> int:
         "recipient": os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"),
     }
     raw_manifest = load_manifest_file(
-        Path("campaign/fixtures/testnet-cxr-01.json"),
+        Path("campaign/fixtures/testnet-cxr-001.json"),
         submission_fee=submission_fee,
     )
     if campaign_id != raw_manifest.campaign_id:

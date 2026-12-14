@@ -17,7 +17,7 @@ Before opening any new campaign, verify these four layers in order:
 
 ## 2. Manifest Design & Pinning
 
-Create or review the campaign manifest (see [`campaign/fixtures/testnet-cxr-01.json`](../campaign/fixtures/testnet-cxr-01.json)):
+Create or review the campaign manifest (see [`campaign/fixtures/testnet-cxr-001.json`](../campaign/fixtures/testnet-cxr-001.json)):
 
 - **`labels`**: Exact lowercase condition names matching DataHive's agreed taxonomy (e.g. `["tuberculosis", "silicosis", "pneumonia", "fibrosis"]`). Matching is exact after `.strip().lower()`.
 - **`data_pool`**:
@@ -75,10 +75,10 @@ RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) str
 export DATAHIVE_API_BASE="https://<datahive-host>/api"
 # Prompts securely for DATAHIVE_API_KEY if unset on a TTY
 uv run python -m scripts.campaign_draw_uac \
-  --manifest campaign/fixtures/testnet-cxr-01.json \
+  --manifest campaign/fixtures/testnet-cxr-001.json \
   --simulate-rounds 3 \
-  --out /tmp/testnet-cxr-01-draw-uac.md \
-  --json-out /tmp/testnet-cxr-01-draw-uac.json
+  --out /tmp/testnet-cxr-001-draw-uac.md \
+  --json-out /tmp/testnet-cxr-001-draw-uac.json
 ```
 
 Useful flags:
@@ -132,7 +132,7 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 
    ```bash
    uv run --extra validator python -m campaign.seed \
-     campaign/fixtures/testnet-cxr-01.json \
+     campaign/fixtures/testnet-cxr-001.json \
      --status open
    ```
 

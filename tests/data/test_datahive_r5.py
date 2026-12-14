@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 from PIL import Image, PngImagePlugin
+from psycopg.types.json import Json
 
 from data import adapter, draw, round_volume, standin, usage_audit
 from data.datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
@@ -202,9 +203,19 @@ class _FakeDB:
         self._next_draw_id = 1
 
     def execute(self, sql: str, params=()):
+        # All schema JSON columns are JSONB; passing psycopg's Json (type `json`) fails in
+        # Postgres CASE/WHEN expressions with CannotCoerce ("could not convert type json to jsonb").
+        for p in params:
+            assert not isinstance(p, Json), f"use Jsonb instead of Json for JSONB columns in: {sql}"
         q = " ".join(sql.split())
         if q.startswith("INSERT INTO datahive_fetch_log"):
-            self.fetch_log.append({"event_type": params[0], "filename": params[1], "draw_id": params[2]})
+            raw_detail = params[3] if len(params) > 3 else {}
+            self.fetch_log.append({
+                "event_type": params[0],
+                "filename": params[1],
+                "draw_id": params[2],
+                "detail": raw_detail.obj if hasattr(raw_detail, "obj") else raw_detail,
+            })
             return _FakeCur([])
         if q.startswith("SELECT image_sha256 FROM seen_eval_images"):
             return _FakeCur([{"image_sha256": h} for h in self.seen])
@@ -1528,3 +1539,56 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
         assert db3.draws[1]["feedback_status"] == "unused"
         assert len(db3.draws[1]["feedback_invalid_json"]) == 4
         assert all(item["status"] == "unused" for item in db3.draws[1]["feedback_invalid_json"])
+
+
+def test_prepare_round_logs_partial_listing_attempts_for_usage_audit(tmp_path: Path):
+    recs = _sample_records(6)
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {"round_sample_size": 4, "min_positives_per_label": 1, "min_negatives_per_label": 1},
+    }
+
+    with standin.running_standin(store) as base_url:
+        t_start = datetime.now(timezone.utc) - timedelta(seconds=5)
+
+        class _AbortOnPage2Client(DataHiveClient):
+            def list_all_files(self, *, date=None, condition=None, country=None, page_size=500):
+                return super().list_all_files(date=date, condition=condition, country=country, page_size=2)
+
+            def list_files(self, *, date=None, condition=None, country=None, page=1, page_size=500):
+                if page == 2:
+                    raise DataHiveError(503, "transient error on page 2")
+                return super().list_files(date=date, condition=condition, country=country, page=page, page_size=page_size)
+
+        db = _FakeDB()
+        client = _AbortOnPage2Client(base_url, "k", mode="spec", max_retries=0)
+        with pytest.raises(DataHiveError, match="transient error on page 2"):
+            round_volume.prepare_and_upload_round_volume(
+                db,
+                client,
+                campaign_id="testnet-cxr-01",
+                manifest=manifest,
+                round_ordinal=1,
+                seed_block=1,
+                seed_block_hash="0xdddd",
+                scratch_root=tmp_path / "scratch-partial",
+                hmac_secret="sec",
+                volume_backend=round_volume.LocalDirVolumeBackend(tmp_path / "vols-partial"),
+            )
+
+        listed_rows = [r for r in db.fetch_log if r["event_type"] == "listed"]
+        assert len(listed_rows) == 1
+        assert listed_rows[0]["detail"]["aborted"] is True
+
+        t_end = datetime.now(timezone.utc) + timedelta(seconds=5)
+        findings = usage_audit.run_usage_audit(
+            db,
+            DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+            window_from=t_start,
+            window_to=t_end,
+            expected_ip="127.0.0.1",
+        )
+        assert findings == []
+        assert db.alerts == []

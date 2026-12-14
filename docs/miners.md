@@ -18,12 +18,12 @@ Project MONAI / 16-bit preprocessing notes, and public CXR datasets, see
 | [uv](https://docs.astral.sh/uv/) | `radiant-sdk lock` uses it to build the hash-locked lockfile | see uv's install page |
 | A Modal account | `validate` builds your image and runs a short offline qualification there, on your account (usually a few cents) | `modal setup`, or set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` |
 | A Hugging Face account | Your weights live in a repo there, pinned by commit | huggingface.co |
-| A Bittensor wallet on testnet (R3) | Signing, the fee (testTAO on testnet, netuid 292) and the commitment | `btcli wallet create`, then register a hotkey with `btcli subnet register --netuid 292 --network test` |
+| A Bittensor wallet on testnet (R3) | Signing, the fee (testTAO on testnet, netuid 706) and the commitment | `btcli wallet create`, then register a hotkey with `btcli subnet register --netuid 706 --network test` |
 
 ## Install
 
 ```bash
-pip install "radiant-subnet[sdk] @ git+https://github.com/tripathiarpan20/RADiant-subnet"
+pip install "radiant-subnet[sdk] @ git+https://github.com/RADiant-subnet/RADiant-subnet"
 # or, from a clone:  uv sync --extra sdk
 modal setup
 ```
@@ -36,7 +36,7 @@ cd my-miner
 cp .env.template .env
 cp miner.env.template miner.env      # API URL, network, wallet; never goes in the zip
 radiant-sdk prepare . --out build
-radiant-sdk validate build/solution.zip --campaign testnet-cxr-01
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-001
 ```
 
 `validate` prints every gate as it runs and ends with a receipt next to the
@@ -46,15 +46,15 @@ old, for that exact zip and campaign.
 ## Submit (testnet)
 
 `miner.env` holds `RADIANT_API_URL`, `RADIANT_NETWORK=test`,
-`RADIANT_NETUID=292`, `WALLET_NAME` and `WALLET_HOTKEY`.
+`RADIANT_NETUID=706`, `WALLET_NAME` and `WALLET_HOTKEY`.
 
 ```bash
-radiant-sdk submit build/solution.zip --campaign testnet-cxr-01 --dry-run   # checks only
-radiant-sdk submit build/solution.zip --campaign testnet-cxr-01 --wait 300  # upload, pay, commit, follow intake
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --dry-run   # checks only
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --wait 300  # upload, pay, commit, follow intake
 radiant-sdk status sha256:<zip hash>
 ```
 
-Your hotkey must be registered on netuid 292: the validator only issues
+Your hotkey must be registered on netuid 706: the validator only issues
 upload URLs to registered hotkeys, at most 10 per hour. `submit` refuses to
 pay if the validator reports a different network or netuid. It also refuses if the campaign's fee recipient is neither one of the
 owner addresses pinned in the SDK nor listed in your
@@ -83,23 +83,23 @@ radiant-sdk prepare my-miner --out my-miner/build
 
 # 3. Validate against the live campaign manifest (downloads HF weights + builds & qualifies on Modal)
 radiant-sdk validate my-miner/build/solution.zip \
-  --campaign testnet-cxr-01 \
+  --campaign testnet-cxr-001 \
   --api-url https://api.joinradiant.app
 
 # 4. Dry-run submission checks (receipt, chain/netuid, trusted fee recipient, hotkey registration)
 radiant-sdk submit my-miner/build/solution.zip \
-  --campaign testnet-cxr-01 \
+  --campaign testnet-cxr-001 \
   --api-url https://api.joinradiant.app \
-  --network test --netuid 292 \
+  --network test --netuid 706 \
   --wallet-name <your-coldkey> \
   --wallet-hotkey <your-hotkey> \
   --dry-run
 
 # 5. Upload, pay the campaign fee (testTAO), commit on-chain, and wait for watcher intake
 radiant-sdk submit my-miner/build/solution.zip \
-  --campaign testnet-cxr-01 \
+  --campaign testnet-cxr-001 \
   --api-url https://api.joinradiant.app \
-  --network test --netuid 292 \
+  --network test --netuid 706 \
   --wallet-name <your-coldkey> \
   --wallet-hotkey <your-hotkey> \
   --wait 300
@@ -115,7 +115,7 @@ example, `BT_WALLET_PASSWORD_FILE=/path/to/pw radiant-sdk submit ... --yes --wai
 ## What a solution is
 
 ```text
-radiant_solution.json   base_class, sdk_version, gpu, cpus, batch_size
+radiant_solution.json   base_class, sdk_version, gpu, cpus, memory_mib, batch_size
 .env                    HF_REPO_ID, HF_REVISION (full 40-char commit), HF_TOKEN (optional)
 requirements.lock       hash-locked extras beyond the base image (radiant-sdk lock)
 model.py                exactly one subclass of radiant_sdk.models.v1:ChestXRayClassifier
@@ -145,6 +145,11 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
   the campaign's labels; they are rounded to 3 decimals.
 - **The load clock** runs from importing your `model.py` until `load_model`
   returns (default limit 60 s). GPU queueing and container start never count.
+- **Hardware (`gpu`, `cpus`, `memory_mib` in `radiant_solution.json`):**
+  - `gpu` must be in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`).
+  - `cpus` (physical cores; 1 core = 2 vCPUs on Modal) must be an integer from `1` to `hardware.max_cpus` (`CPUS_OVER_LIMIT`).
+  - `memory_mib` (RAM in MiB, e.g. `4096` for 4 GiB) must be an integer from `128` to `hardware.max_memory_mib` (`MEMORY_INVALID`), pinned as both reservation and hard limit on Modal.
+  - Round cost (`cost_usd`) uses locked Modal Sandbox rates (disclosed live at `GET /v1/pricing`), including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).
 - **Batch size** (`batch_size` in `radiant_solution.json`) must be between 1 and
   the campaign's `harness.max_batch_size` (default 5).
 
@@ -184,25 +189,25 @@ Inspect rounds, check your submission's scores, or fork any revealed solution:
 
 ```bash
 # Monitor recent rounds + queued challenger count
-radiant-sdk rounds --campaign testnet-cxr-01
+radiant-sdk rounds --campaign testnet-cxr-001
 
 # Full per-round scorecard (Quality / Speed / Cost / Final / per-label AUROC & F-beta)
-radiant-sdk rounds --campaign testnet-cxr-01 --round latest
-radiant-sdk rounds --campaign testnet-cxr-01 --round <round_id>
+radiant-sdk rounds --campaign testnet-cxr-001 --round latest
+radiant-sdk rounds --campaign testnet-cxr-001 --round <round_id>
 
 # Submission status, gating events, and round scores
 radiant-sdk status sha256:<hash>
 
 # Raw JSON endpoints (also usable with curl)
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/rounds"
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/rounds/latest"
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/leader"
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/leader-history"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/rounds"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/rounds/latest"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/leader"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/leader-history"
 curl -s "$RADIANT_API_URL/v1/weights"
 
 # Check reveal status & presigned download URL for a submission
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-01/submissions/sha256:<hash>/solution"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/submissions/sha256:<hash>/solution"
 
 # Fork a revealed solution into a clean directory with a pre-filled .env.template
-radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --api-url "$RADIANT_API_URL" --out my-fork
+radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-001 --api-url "$RADIANT_API_URL" --out my-fork
 ```

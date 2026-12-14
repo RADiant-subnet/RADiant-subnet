@@ -41,6 +41,7 @@ from chain.weights import submit_weights_on_chain, validate_weight_vector
 from round.quality import compute_entry_quality
 from round.rank import rank_round
 from round.score import EntryMetrics, score_round_entries
+from sandbox.pricing import CURRENT_PRICING_VERSION, PRICING_SCHEDULES, compute_cost_usd
 from weights.build import _allocate_weights, linear_decay_share
 
 logger = logging.getLogger("radiant.auditor")
@@ -193,11 +194,63 @@ def _close(a: Any, b: Any, *, tol: float = _FLOAT_TOL) -> bool:
     return abs(fa - fb) <= tol
 
 
+def verify_pricing_disclosure(disclosed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Cross-check ``GET /v1/pricing`` against the auditor's local locked schedules.
+
+    Raises ``AuditMismatchError`` if the owner API advertises unknown or tampered
+    GPU/CPU/RAM rates or omits required schedule fields.
+    """
+    if not isinstance(disclosed, Mapping):
+        raise AuditMismatchError("owner /v1/pricing returned a non-object payload")
+    pv = disclosed.get("pricing_version")
+    if not isinstance(pv, str) or pv not in PRICING_SCHEDULES:
+        raise AuditMismatchError(
+            f"owner /v1/pricing advertises unknown pricing_version={pv!r} (known: {sorted(PRICING_SCHEDULES)})"
+        )
+
+    def _check_one(version: str, reported: Mapping[str, Any]) -> dict[str, Any]:
+        expected = PRICING_SCHEDULES.get(version)
+        if expected is None:
+            raise AuditMismatchError(f"owner /v1/pricing schedule {version!r} is not in auditor locked schedules")
+        if not isinstance(reported, Mapping):
+            raise AuditMismatchError(f"owner /v1/pricing schedule {version!r} is malformed")
+        for field in ("sandbox_cpu_mem_multiplier", "cpu_usd_per_core_s", "memory_usd_per_gib_s"):
+            if not _close(expected[field], reported.get(field), tol=1e-9):
+                raise AuditMismatchError(
+                    f"owner /v1/pricing schedule {version!r} {field} mismatch "
+                    f"(api={reported.get(field)!r}, expected={expected[field]!r})"
+                )
+        rep_gpus = reported.get("gpu_usd_per_s")
+        exp_gpus = expected["gpu_usd_per_s"]
+        if not isinstance(rep_gpus, Mapping) or set(rep_gpus) != set(exp_gpus):
+            raise AuditMismatchError(
+                f"owner /v1/pricing schedule {version!r} GPU tier set mismatch "
+                f"(api={sorted(rep_gpus) if isinstance(rep_gpus, Mapping) else rep_gpus!r}, expected={sorted(exp_gpus)})"
+            )
+        for tier, exp_rate in exp_gpus.items():
+            if not _close(exp_rate, rep_gpus.get(tier), tol=1e-9):
+                raise AuditMismatchError(
+                    f"owner /v1/pricing schedule {version!r} GPU {tier!r} rate mismatch "
+                    f"(api={rep_gpus.get(tier)!r}, expected={exp_rate!r})"
+                )
+        return dict(expected)
+
+    verified: dict[str, dict[str, Any]] = {pv: _check_one(pv, disclosed)}
+    schedules = disclosed.get("schedules")
+    if schedules is not None:
+        if not isinstance(schedules, Mapping) or pv not in schedules:
+            raise AuditMismatchError(f"owner /v1/pricing schedules map missing active version {pv!r}")
+        for k, sched in schedules.items():
+            verified[str(k)] = _check_one(str(k), sched)
+    return verified
+
+
 def verify_round_evidence(
     evidence: Mapping[str, Any],
     campaign_manifest: Mapping[str, Any],
     *,
     expected_manifest_hash: str | None = None,
+    verified_pricing: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Recompute every entry's quality (AUROC + chance-adjusted F-beta), speed, cost,
     final_score, and crown decision from settled round evidence
@@ -289,14 +342,67 @@ def verify_round_evidence(
                         f"round {round_id} sub {sub_id} label {lbl!r}: exclusion reason mismatch "
                         f"(recomputed={rec.get('reason')!r}, reported={rep.get('reason')!r})"
                     )
+            wall_s = float(entry.get("sandbox_wall_s") or 0.0)
+            cpus_req = entry.get("cpus_requested")
+            mem_req = entry.get("memory_mib_requested")
+            manifest_pv = scoring_rule.get("pricing_version") if isinstance(scoring_rule, Mapping) else None
+            entry_pv_raw = entry.get("pricing_version")
+            if manifest_pv is not None and entry_pv_raw is not None and str(entry_pv_raw) != str(manifest_pv):
+                raise AuditMismatchError(
+                    f"round {round_id} sub {sub_id}: pricing_version mismatch "
+                    f"(entry={entry_pv_raw!r}, manifest={manifest_pv!r})"
+                )
+            requires_cost_check = (
+                entry_pv_raw is not None
+                or manifest_pv is not None
+                or cpus_req is not None
+                or mem_req is not None
+            )
+            if requires_cost_check:
+                if (
+                    cpus_req is None
+                    or mem_req is None
+                    or isinstance(cpus_req, bool)
+                    or isinstance(mem_req, bool)
+                ):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: missing or invalid cpus_requested/memory_mib_requested "
+                        f"for independent cost verification"
+                    )
+                gpu_req = str(entry.get("gpu_requested") or "")
+                entry_pv_str = str(entry_pv_raw or manifest_pv or CURRENT_PRICING_VERSION)
+                if verified_pricing is not None and entry_pv_str not in verified_pricing:
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: pricing_version {entry_pv_str!r} not in verified /v1/pricing schedules"
+                    )
+                try:
+                    recomputed_cost = compute_cost_usd(
+                        gpu_req,
+                        wall_s,
+                        cpus=int(cpus_req),
+                        memory_mib=int(mem_req),
+                        pricing_version=entry_pv_str,
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: invalid hardware for cost verification ({exc})"
+                    ) from None
+                if not _close(recomputed_cost, entry.get("cost_usd")):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: cost_usd mismatch "
+                        f"(recomputed={recomputed_cost}, reported={entry.get('cost_usd')})"
+                    )
+                verified_cost = recomputed_cost
+            else:
+                verified_cost = float(entry.get("cost_usd") or 0.0)
             metrics_list.append(
                 EntryMetrics(
                     submission_id=sub_id,
                     role=role,
                     status="scored",
                     quality=q_rep.quality,
-                    eval_s=float(entry.get("sandbox_wall_s") or 0.0),
-                    cost_usd=float(entry.get("cost_usd") or 0.0),
+                    eval_s=wall_s,
+                    cost_usd=verified_cost,
                     commit_block=commit_block,
                 )
             )
@@ -435,6 +541,8 @@ def verify_campaign_leader_history(
     campaign: Mapping[str, Any],
     history: Sequence[Mapping[str, Any]],
     fetch_round_evidence: Callable[[int], dict[str, Any]],
+    *,
+    verified_pricing: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Replay a campaign's ``leader_history`` chronologically against per-round evidence.
 
@@ -488,7 +596,12 @@ def verify_campaign_leader_history(
                 raise AuditMismatchError(
                     f"campaign {cid} history #{row['id']}: round {rid} belongs to {ev.get('campaign_id')!r}"
                 )
-            round_cache[rid] = verify_round_evidence(ev, manifest, expected_manifest_hash=expected_hash)
+            round_cache[rid] = verify_round_evidence(
+                ev,
+                manifest,
+                expected_manifest_hash=expected_hash,
+                verified_pricing=verified_pricing,
+            )
         rs = round_cache[rid]
 
         sub_id = int(row["submission_id"])
@@ -744,6 +857,22 @@ def audit_owner_weights(
 
         return _fetch
 
+    # Fetch and verify disclosed Modal Sandbox pricing schedule when the API exposes /v1/pricing
+    # (falls back gracefully to local locked schedules only when /v1/pricing returns 404).
+    verified_pricing: dict[str, dict[str, Any]] | None = None
+    pricing_url = f"{base}/v1/pricing"
+    try:
+        disclosed_pricing = getter(pricing_url)
+    except (_HttpStatusError, urllib.error.HTTPError) as exc:
+        if not _is_http_not_found(exc):
+            raise
+        logger.debug("owner API %s returned 404; using local locked pricing schedules", pricing_url)
+    except KeyError:
+        # In-memory test stubs that do not register /v1/pricing fall back to local locked schedules.
+        logger.debug("test getter omitted %s; using local locked pricing schedules", pricing_url)
+    else:
+        verified_pricing = verify_pricing_disclosure(disclosed_pricing)
+
     raw_weights: dict[int, float] = {}
     uid_holders: dict[int, str] = {}
     verified_rounds: set[int] = set()
@@ -776,7 +905,12 @@ def audit_owner_weights(
                         )
                     ordinal_by_round[rid] = ordinal
 
-        leader = verify_campaign_leader_history(camp, history, _make_evidence_fetcher(cid, ordinal_by_round))
+        leader = verify_campaign_leader_history(
+            camp,
+            history,
+            _make_evidence_fetcher(cid, ordinal_by_round),
+            verified_pricing=verified_pricing,
+        )
         b_status = str(b.get("status", ""))
         rule = camp["manifest"]["emission_rule"]
 
@@ -871,6 +1005,7 @@ def audit_owner_weights(
         "uid_holders": uid_holders,
         "breakdown": breakdown,
         "verified": True,
+        "pricing_version": next(iter(verified_pricing), CURRENT_PRICING_VERSION) if verified_pricing else CURRENT_PRICING_VERSION,
         "verified_campaigns": sorted(audit_campaigns),
         "verified_rounds": sorted(verified_rounds),
     }

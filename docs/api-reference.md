@@ -72,6 +72,7 @@ FastAPI validation errors (e.g. invalid query/body schema) return HTTP `422 Unpr
 | **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}` | Public | `max-age=10..300` | Full scorecard for a campaign round by 1-based ordinal |
 | **Rounds** | `GET /v1/rounds/{round_id}` | Public | `max-age=10..300` | Full scorecard for any round by ID |
 | **Rounds** | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Public | `max-age=10..300` | Detailed single-entry report + two-factor quality breakdown |
+| **Audit** | `GET /v1/pricing` | Public | `max-age=60` | Discloses active and historical locked Modal Sandbox GPU/CPU/RAM pricing schedules (incl. 3× Sandbox CPU/RAM multiplier) |
 | **Audit** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence` | Public | `max-age=30` (300s server) | 1-hop campaign-scoped settled per-item audit evidence (opaque IDs, true labels, 3-decimal predictions & scoring rule) |
 | **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` (300s server) | Settled per-item audit evidence by global `round_id` (same schema as above) |
 | **Emissions** | `GET /v1/weights` | Public | `max-age=30` | Latest owner weight vector & per-campaign emission breakdown |
@@ -98,19 +99,54 @@ Database reachability probe. Exempt from rate limiting.
 ---
 
 #### `GET /v1/info`
-Identifies the Bittensor network, subnet UID, supported `radiant-sdk` versions, and fee currency. Use this in the site header/banner (e.g. Testnet 292 vs Mainnet badge) and in SDK copy-paste snippets.
+Identifies the Bittensor network, subnet UID, supported `radiant-sdk` versions, and fee currency. Use this in the site header/banner (e.g. Testnet 706 vs Mainnet badge) and in SDK copy-paste snippets.
 
 - **200 OK**
 ```json
 {
   "network": "test",
-  "netuid": 292,
+  "netuid": 706,
   "sdk_versions": ["1.0.0"],
-  "fee_currency": "testTAO"
+  "fee_currency": "testTAO",
+  "pricing_version": "modal-sandbox-v2"
 }
 ```
 - `network`: `"local" | "test" | "finney"`
 - `fee_currency`: `"testTAO"` when `network == "test"`, otherwise `"TAO"`.
+- `pricing_version`: Active locked Modal Sandbox pricing schedule version (full rates at `GET /v1/pricing`).
+
+---
+
+#### `GET /v1/pricing`
+Discloses the active and historical locked Modal Sandbox GPU, CPU, and RAM pricing schedules used for deterministic round cost accounting (`cost_usd` and `cost_score`). Independent auditors cross-check this disclosure against their local locked schedule table before recomputing every scored entry's `cost_usd`.
+
+- **200 OK**
+```json
+{
+  "pricing_version": "modal-sandbox-v2",
+  "currency": "USD",
+  "verified_at": "2026-12-13",
+  "source": "modal billing rates --json",
+  "sandbox_cpu_mem_multiplier": 3.0,
+  "cpu_usd_per_core_s": 0.00003942,
+  "memory_usd_per_gib_s": 0.00000667,
+  "gpu_usd_per_s": {
+    "T4": 0.00015,
+    "L4": 0.000206,
+    "A10G": 0.000275,
+    "L40S": 0.000553,
+    "A100-40GB": 0.000608,
+    "A100-80GB": 0.000747,
+    "H100": 0.001192,
+    "H200": 0.001386,
+    "B200": 0.002081
+  },
+  "formula": "sandbox_wall_s * (gpu_usd_per_s[gpu] + cpus * cpu_usd_per_core_s + (memory_mib / 1024) * memory_usd_per_gib_s)",
+  "schedules": {
+    "modal-sandbox-v2": { "...": "same schema as above" }
+  }
+}
+```
 
 ---
 
@@ -403,6 +439,8 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
       "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
       "code_sha256": "sha256:cccc...",
       "gpu": "T4",
+      "cpus": 4,
+      "memory_mib": 4096,
       "size_bytes": 451230,
       "state": "scored",
       "commit_block": 8549050,
@@ -442,6 +480,8 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
           "reason_code": null,
           "gpu_requested": "T4",
           "gpu_observed": "T4",
+          "cpus_requested": 4,
+          "memory_mib_requested": 4096,
           "host_load_s": 11.2,
           "host_eval_s": 8.34,
           "sandbox_wall_s": 19.54,
@@ -639,6 +679,8 @@ Full scorecard for the campaign's latest round, a campaign round addressed by 1-
       "reason_code": null,
       "gpu_requested": "T4",
       "gpu_observed": "T4",
+      "cpus_requested": 4,
+      "memory_mib_requested": 4096,
       "host_load_s": 11.2,
       "host_eval_s": 8.34,
       "sandbox_wall_s": 19.54,
@@ -804,7 +846,7 @@ Hotkey-authenticated endpoint used by `radiant-sdk submit` (or a future browser 
 - **Signing scheme** ([`radiant_sdk/upload.py`](../radiant_sdk/upload.py)):
   Construct canonical JSON over the 9 unsigned fields (`sort_keys=True`, compact separators `","` and `":"`, ASCII), prefixed with `radiant.solution-upload.v1\n`, and sign with the miner's sr25519 hotkey (64-byte signature, 128 hex chars):
   ```text
-  radiant.solution-upload.v1\n{"campaign_id":"...","code_sha256":"sha256:...","expires_at":1796745600,"hotkey":"5...","netuid":292,"network":"test","sha256":"sha256:...","size_bytes":123456,"upload_id":"..."}
+  radiant.solution-upload.v1\n{"campaign_id":"...","code_sha256":"sha256:...","expires_at":1796745600,"hotkey":"5...","netuid":706,"network":"test","sha256":"sha256:...","size_bytes":123456,"upload_id":"..."}
   ```
 - **Request Body:**
 ```json
@@ -817,7 +859,7 @@ Hotkey-authenticated endpoint used by `radiant-sdk submit` (or a future browser 
   "upload_id": "550e8400-e29b-41d4-a716-446655440000",
   "expires_at": 1796745600,
   "network": "test",
-  "netuid": 292,
+  "netuid": 706,
   "signature": "<128 lowercase hex chars>"
 }
 ```
@@ -967,6 +1009,8 @@ export interface SubmissionsPage {
     code_sha256: string;
     state: string;
     gpu: string | null;
+    cpus: number | null;
+    memory_mib: number | null;
     commit_block: number;
     reason_code: string | null;
     revealed: boolean;
@@ -1035,6 +1079,9 @@ export interface RoundEntry {
   reason_code: string | null;
   gpu_requested: string;
   gpu_observed: string | null;
+  cpus_requested: number | null;
+  memory_mib_requested: number | null;
+  pricing_version: string | null;
   host_load_s: number | null;
   host_eval_s: number | null;
   sandbox_wall_s: number | null;
@@ -1167,7 +1214,7 @@ export interface WeightSet {
 
 | Website Page | Endpoints Called | Key UI Elements |
 | :--- | :--- | :--- |
-| **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 292 vs `finney`), required SDK version, validator health indicator |
+| **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 706 vs `finney`), required SDK version, validator health indicator |
 | **Campaigns Directory (`/`)** | `GET /v1/campaigns`, `GET /v1/weights` | Open/closed campaign cards, current emission share per campaign, fee in TAO/testTAO, labels & allowed GPUs |
 | **Campaign Overview (`/campaigns/:id`)** | `GET /v1/campaigns/:id`, `GET /v1/campaigns/:id/leader`, `GET /v1/campaigns/:id/rounds`, `GET /v1/campaigns/:id/leader-history`, `GET /v1/campaigns/:id/score-progress` | Current crown holder + emission decay countdown, queue progress (`queued_challengers / round_size`, `round_max_size`, `round_max_wait_s`), score progress & crown history chart, manifest terms & scoring curve explainer |
 | **Miner Dashboard (`/miners/:hotkey`)** | `GET /v1/campaigns/:id/submissions?hotkey=...` | All submissions for a hotkey across states, latest round score/quality, quick links to logs & reveal status |

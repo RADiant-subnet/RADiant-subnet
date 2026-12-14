@@ -62,12 +62,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while not stopper.is_set():
             try:
-                batch_limit = None if args.once else DRAIN_BATCH_LIMIT
+                batch_limit = None if args.once else max(DRAIN_BATCH_LIMIT, s.max_modal_builds_parallel)
                 with claim_guard(should_abort=stopper.is_set, once=args.once):
-                    with connect(s.require_database(), autocommit=True) as conn:
+                    db_url = s.require_database()
+                    with connect(db_url, autocommit=True) as conn:
                         drain_kwargs: dict[str, object] = {"limit": batch_limit}
-                        if "should_stop" in inspect.signature(drain).parameters:
+                        drain_params = inspect.signature(drain).parameters
+                        if "should_stop" in drain_params:
                             drain_kwargs["should_stop"] = lambda: stopper.is_set() or should_defer_new_work()
+                        if "connect_fn" in drain_params:
+                            drain_kwargs["connect_fn"] = lambda: connect(db_url, autocommit=True)
                         done = drain(conn, deps, s, **drain_kwargs)
                         revealed = sweep_reveals(conn, s)
                         if last_reap is None or time.monotonic() - last_reap > 3600 or args.once:
@@ -90,7 +94,12 @@ def main(argv: list[str] | None = None) -> int:
                                       "pin_public": r.pin_public} for r in revealed],
                     }, indent=2))
                     return 0
-                if batch_limit is not None and len(done) >= batch_limit and not should_defer_new_work():
+                if (
+                    batch_limit is not None
+                    and len(done) >= batch_limit
+                    and not should_defer_new_work()
+                    and any(st not in ("pending", "worker_error") for _, st in done)
+                ):
                     continue
             except ClaimAborted as exc:
                 if args.once:

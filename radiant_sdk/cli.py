@@ -2,11 +2,11 @@
 
     radiant-sdk lock requirements.in --out requirements.lock
     radiant-sdk prepare ./my-miner --out build
-    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-01 --out my-fork
-    radiant-sdk validate build/solution.zip --campaign testnet-cxr-01 [--api-url URL | --manifest FILE]
-    radiant-sdk submit build/solution.zip --campaign testnet-cxr-01
+    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-001 --out my-fork
+    radiant-sdk validate build/solution.zip --campaign testnet-cxr-001 [--api-url URL | --manifest FILE]
+    radiant-sdk submit build/solution.zip --campaign testnet-cxr-001
     radiant-sdk status <sha256>
-    radiant-sdk rounds --campaign testnet-cxr-01 [--round latest|<id>]
+    radiant-sdk rounds --campaign testnet-cxr-001 [--round latest|<id>]
 
 ``submit`` checks the validation receipt before it does anything else: it
 refuses to presign, upload or pay unless a passing receipt for this exact
@@ -105,7 +105,7 @@ def cmd_submit(args) -> int:
 
     try:
         network = args.network or os.environ.get("RADIANT_NETWORK", "test")
-        raw_netuid = args.netuid or os.environ.get("RADIANT_NETUID", "292" if network == "test" else "")
+        raw_netuid = args.netuid or os.environ.get("RADIANT_NETUID", "706" if network == "test" else "")
         if not raw_netuid:
             raise ValueError(f"--netuid or RADIANT_NETUID must be set for network {network!r}")
         netuid = int(raw_netuid)
@@ -175,7 +175,7 @@ def format_round_detail(payload: dict) -> str:
     winner_id = payload.get("winner_submission_id")
     lines.append(
         f"{'RANK':<5} {'ROLE':<11} {'SUB':<6} {'HOTKEY':<14} {'STATUS':<13} "
-        f"{'FINAL':<8} {'QUALITY':<8} {'SPEED':<8} {'COST':<8} {'GPU':<6} {'EVAL_S':<8} COST_USD"
+        f"{'FINAL':<8} {'QUALITY':<8} {'SPEED':<8} {'COST':<8} {'GPU':<6} {'CPU':<4} {'RAM':<7} {'EVAL_S':<8} COST_USD"
     )
     for idx, e in enumerate(entries, start=1):
         tags = []
@@ -185,11 +185,20 @@ def format_round_detail(payload: dict) -> str:
             tags.append(f"({e['reason_code']})")
         tag_str = ("  " + " ".join(tags)) if tags else ""
         cost_str = f"${float(e['cost_usd']):.5f}" if e.get("cost_usd") is not None else "-"
+        cpu_str = str(e["cpus_requested"]) if e.get("cpus_requested") is not None else "-"
+        mem_raw = e.get("memory_mib_requested")
+        if mem_raw is None:
+            ram_str = "-"
+        elif int(mem_raw) % 1024 == 0:
+            ram_str = f"{int(mem_raw) // 1024}GiB"
+        else:
+            ram_str = f"{int(mem_raw)}MiB"
         lines.append(
             f"{idx:<5} {e['role']:<11} #{e['submission_id']:<5} {_short_hk(e.get('hotkey')):<14} {e['status']:<13} "
             f"{_fmt_num(e.get('final_score')):<8} {_fmt_num(e.get('quality_score')):<8} "
             f"{_fmt_num(e.get('speed_score')):<8} {_fmt_num(e.get('cost_score')):<8} "
             f"{(e.get('gpu_observed') or e.get('gpu_requested') or '-'):<6} "
+            f"{cpu_str:<4} {ram_str:<7} "
             f"{_fmt_num(e.get('host_eval_s'), '.2f', 's'):<8} {cost_str}{tag_str}"
         )
         plm = e.get("per_label_metrics") or {}
@@ -284,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--manifest", help="a saved GET /v1/campaigns/{id} response, instead of the API")
         if name == "submit":
             sp.add_argument("--network", help="default: RADIANT_NETWORK from miner.env (test)")
-            sp.add_argument("--netuid", help="default: RADIANT_NETUID from miner.env (292)")
+            sp.add_argument("--netuid", help="default: RADIANT_NETUID from miner.env (706)")
             sp.add_argument("--wallet-name", help="default: WALLET_NAME from miner.env")
             sp.add_argument("--wallet-hotkey", help="default: WALLET_HOTKEY from miner.env")
             sp.add_argument("--yes", action="store_true", help="pay without the confirmation prompt")

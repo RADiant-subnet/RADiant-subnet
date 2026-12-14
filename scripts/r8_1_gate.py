@@ -57,7 +57,7 @@ from scripts import campaign_draw_uac
 from scripts.r0 import datahive as r0_datahive
 from scripts.r0.report import GateStatus
 
-DEFAULT_MANIFEST = "campaign/fixtures/testnet-cxr-01.json"
+DEFAULT_MANIFEST = "campaign/fixtures/testnet-cxr-001.json"
 DEFAULT_FEE_RECIPIENT = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
 
 
@@ -172,8 +172,8 @@ def _insert_queued_submission(
         """
         INSERT INTO submissions
           (campaign_id, hotkey, coldkey, sha256, code_sha256, object_key, size_bytes,
-           commit_block, fee_exempt, state, gpu, image_id, qualification)
-        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', %s, %s, '{"cpus":4,"batch_size":5}'::jsonb)
+           commit_block, fee_exempt, state, gpu, cpus, memory_mib, image_id, qualification)
+        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', %s, 4, 4096, %s, '{"cpus":4,"memory_mib":4096,"batch_size":5}'::jsonb)
         RETURNING id
         """,
         (campaign_id, hotkey, sha, csha, "r81/ref.code.zip", commit_block, gpu, image_id),
