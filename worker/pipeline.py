@@ -21,11 +21,14 @@ treatment; a zip that can't be read at all is deleted.
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager
 import hashlib
 import inspect
 import logging
 import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -57,6 +60,10 @@ class Duplicate(Exception):
 
 class LeaseLost(Exception):
     """Raised when another worker reclaimed this submission's lease."""
+
+
+class _WorkerConnectError(Exception):
+    """Raised when a worker thread fails to open its DB connection before process() starts."""
 
 
 @dataclass(frozen=True)
@@ -169,16 +176,48 @@ def _cached_weights_dir(scratch: Path, weights_repo: str | None, weights_revisio
 # ── claiming ────────────────────────────────────────────────────────────────
 
 def claim(conn) -> dict | None:
-    """Take the oldest pending submission (or one whose lease expired)."""
+    """Take the earliest claimable submission without racing an earlier same-code commit."""
     with conn.transaction():
         row = conn.execute(f"""
             UPDATE submissions SET state = 'gating', lease_until = now() + interval '{LEASE}', updated_at = now()
-            WHERE id = (SELECT id FROM submissions
-                        WHERE (state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
-                           OR (state = 'gating' AND lease_until < now())
-                        ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+            WHERE id = (
+                SELECT s.id FROM submissions s
+                WHERE (
+                    (s.state = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= now()))
+                    OR (s.state = 'gating' AND s.lease_until < now())
+                )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM submissions earlier
+                      WHERE earlier.campaign_id = s.campaign_id
+                        AND earlier.code_sha256 = s.code_sha256
+                        AND (earlier.commit_block, earlier.id) < (s.commit_block, s.id)
+                        AND earlier.state IN ('pending', 'gating')
+                  )
+                ORDER BY s.commit_block, s.id
+                FOR UPDATE OF s SKIP LOCKED
+                LIMIT 1
+            )
             RETURNING *""").fetchone()
     return row
+
+
+def _release_unstarted_claim(conn, sub: dict) -> bool:
+    """Return a claimed submission to 'pending' when a worker never started process().
+
+    Guards on the exact ``lease_until`` from ``claim()`` so a row already
+    reclaimed by another worker is never modified.
+    """
+    lease_until = sub.get("lease_until")
+    if lease_until is None:
+        return False
+    with conn.transaction():
+        cur = conn.execute(
+            """UPDATE submissions
+               SET state = 'pending', lease_until = NULL, updated_at = now()
+               WHERE id = %s AND state = 'gating' AND lease_until = %s""",
+            (sub["id"], lease_until),
+        )
+    return cur.rowcount == 1
 
 
 # ── the gates ───────────────────────────────────────────────────────────────
@@ -898,15 +937,101 @@ def drain(
     limit: int | None = None,
     *,
     should_stop: Callable[[], bool] | None = None,
+    connect_fn: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> list[tuple[int, str]]:
-    """Process pending submissions until none are left (or ``limit``); [(id, final state)]."""
+    """Process pending submissions until none are left (or ``limit``); [(id, final state)].
+
+    When ``connect_fn`` is provided and ``s.max_modal_builds_parallel > 1``,
+    submissions are claimed sequentially on ``conn`` and processed concurrently
+    in a thread pool (one DB connection per worker thread) up to
+    ``s.max_modal_builds_parallel``.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    max_workers = max(1, int(getattr(s, "max_modal_builds_parallel", 5)))
+    if limit is not None:
+        max_workers = min(max_workers, limit)
+    if max_workers <= 1 or connect_fn is None:
+        done: list[tuple[int, str]] = []
+        while limit is None or len(done) < limit:
+            if should_stop is not None and should_stop():
+                break
+            sub = claim(conn)
+            if sub is None:
+                break
+            done.append((sub["id"], process(conn, sub, deps, s)))
+        return done
+
+    def _run_one(sub: dict) -> tuple[int, str]:
+        try:
+            cm = connect_fn()
+            thread_conn = cm.__enter__()
+        except Exception as exc:
+            raise _WorkerConnectError(f"worker connect failed: {type(exc).__name__}: {exc}") from exc
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            return sub["id"], process(thread_conn, sub, deps, s)
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            try:
+                cm.__exit__(*exc_info)
+            except Exception:
+                if exc_info[0] is None:
+                    logger.warning(
+                        "submission %s: worker connection close failed after process()",
+                        sub["id"],
+                        exc_info=True,
+                    )
+
     done = []
-    while limit is None or len(done) < limit:
-        if should_stop is not None and should_stop():
-            break
-        sub = claim(conn)
-        if sub is None:
-            break
-        done.append((sub["id"], process(conn, sub, deps, s)))
+    in_flight: dict[Future[tuple[int, str]], dict] = {}
+    claimed = 0
+    connect_failed = False
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="radiant-gate") as pool:
+        while True:
+            while (
+                not connect_failed
+                and len(in_flight) < max_workers
+                and (limit is None or claimed < limit)
+                and not (should_stop is not None and should_stop())
+            ):
+                sub = claim(conn)
+                if sub is None:
+                    break
+                claimed += 1
+                try:
+                    fut = pool.submit(_run_one, sub)
+                except Exception:
+                    try:
+                        _release_unstarted_claim(conn, sub)
+                    except Exception:
+                        logger.exception("submission %s: failed to release claim after submit error", sub["id"])
+                    raise
+                in_flight[fut] = sub
+            if not in_flight:
+                break
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                sub = in_flight.pop(fut)
+                sub_id = sub["id"]
+                try:
+                    done.append(fut.result())
+                except _WorkerConnectError:
+                    connect_failed = True
+                    logger.exception(
+                        "submission %s: worker DB connection failed before process(); releasing claim",
+                        sub_id,
+                    )
+                    try:
+                        released = _release_unstarted_claim(conn, sub)
+                    except Exception:
+                        logger.exception("submission %s: failed to release unstarted claim", sub_id)
+                        released = False
+                    done.append((sub_id, "pending" if released else "worker_error"))
+                except Exception:
+                    logger.exception("submission %s: worker thread failed unexpectedly", sub_id)
+                    done.append((sub_id, "worker_error"))
     return done
 

@@ -378,6 +378,65 @@ def test_duplicate_prefers_earlier_commit_block_even_with_higher_id(env, tmp_pat
         assert process(conn, sub_later, fakes.deps(), s) == "rejected_duplicate"
 
 
+def test_parallel_drain_arbitrates_same_code_duplicates_while_building_unrelated_in_parallel(env, tmp_path):
+    import threading
+    from dataclasses import replace
+
+    s, fakes = env
+    s = replace(s, max_modal_builds_parallel=3)
+    files = reference_files(tmp_path)
+    # Later commit ingested first with same code+weights (different .env comment); earlier commit ingested second;
+    # unrelated third submission has different code_sha256 and should run concurrently with the earlier commit.
+    later = submit(s, fakes, {**files, ".env": files[".env"] + b"# copy\n"}, hotkey=OTHER, block=200)
+    earlier = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    unrelated = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nunrelated\n"}, hotkey=HOTKEY, block=205)
+
+    parallel_gate = threading.Barrier(2, timeout=5)
+    base_deps = fakes.deps()
+    real_fetch_weights = base_deps.fetch_weights
+
+    def synchronized_fetch_weights(env_vars, max_mb, cache, formats):
+        # Earlier and unrelated both enter g5 concurrently; later must wait until earlier finishes gating.
+        if cache.parent.name in (f"sub-{earlier}", f"sub-{unrelated}"):
+            parallel_gate.wait()
+        return real_fetch_weights(env_vars, max_mb, cache, formats)
+
+    deps = type(base_deps)(**{**base_deps.__dict__, "fetch_weights": synchronized_fetch_weights})
+    with connect(s.database_url, autocommit=True) as conn:
+        done = dict(drain(conn, deps, s, connect_fn=lambda: connect(s.database_url, autocommit=True)))
+
+    assert done == {earlier: "queued", later: "rejected_duplicate", unrelated: "queued"}
+    assert row(s, later)["reason_code"] == R.DUPLICATE
+
+
+def test_parallel_drain_releases_unstarted_claim_on_connect_error_for_immediate_reclaim(env, tmp_path):
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    s, fakes = env
+    s = replace(s, max_modal_builds_parallel=2)
+    sid = submit(s, fakes, reference_files(tmp_path))
+
+    failed_once = False
+
+    @contextmanager
+    def flaky_connect():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("transient pooler failure")
+        with connect(s.database_url, autocommit=True) as c:
+            yield c
+
+    with connect(s.database_url, autocommit=True) as conn:
+        done1 = drain(conn, fakes.deps(), s, connect_fn=flaky_connect)
+        assert done1 == [(sid, "pending")]
+        r = row(s, sid)
+        assert r["state"] == "pending" and r["lease_until"] is None
+        done2 = drain(conn, fakes.deps(), s, connect_fn=flaky_connect)
+        assert done2 == [(sid, "queued")]
+
+
 # ── reaper ──────────────────────────────────────────────────────────────────
 
 def test_reaper_deletes_orphans_but_never_referenced_or_other_miners_uploads(env, tmp_path):
