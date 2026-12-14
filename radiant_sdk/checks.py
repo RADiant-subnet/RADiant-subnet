@@ -29,6 +29,7 @@ from . import reasons as R
 from .models.v1 import REQUIRED_METHODS
 
 MAX_FILES = 200
+ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 REQUIRED_FILES = ("radiant_solution.json", ".env", "requirements.lock", "model.py")
 TOP_LEVEL_OPTIONAL = ("README.md", "LICENSE")
 SRC_SUFFIXES = (".py", ".json", ".yaml", ".yml", ".txt", ".md")
@@ -101,6 +102,11 @@ def read_zip(data: bytes, *, max_zip_mb: int, max_unzipped_mb: int) -> dict[str,
             raise R.SolutionRejected(R.ZIP_INVALID, f"duplicate entry {name}")
         if info.flag_bits & 0x1:
             raise R.SolutionRejected(R.ZIP_INVALID, f"encrypted entry {name}")
+        if info.compress_type not in ALLOWED_COMPRESS_TYPES:
+            raise R.SolutionRejected(
+                R.ZIP_INVALID,
+                f"unsupported compression method {info.compress_type} for {name} (only stored/deflate allowed)",
+            )
         try:
             with zf.open(info) as f:
                 content = f.read(limit - total + 1)  # never trust the declared size
@@ -361,10 +367,12 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
 # ── everything static, in gate order ────────────────────────────────────────
 
 
-def run_static_checks(zip_bytes: bytes, manifest: Mapping[str, Any]) -> StaticReport:
-    limits = manifest["limits"]
-    files = read_zip(zip_bytes, max_zip_mb=limits["max_solution_zip_mb"],
-                     max_unzipped_mb=limits["max_solution_unzipped_mb"])
+def run_static_checks_on_files(
+    files: Mapping[str, bytes],
+    manifest: Mapping[str, Any],
+    *,
+    sha256: str = "",
+) -> StaticReport:
     check_layout(files)
     descriptor = check_descriptor(files["radiant_solution.json"].decode(), manifest)
     env = parse_env(files[".env"].decode())
@@ -374,9 +382,20 @@ def run_static_checks(zip_bytes: bytes, manifest: Mapping[str, Any]) -> StaticRe
 
     check_obfuscation(files, manifest["gates"]["obfuscation_rules"])  # g4
     return StaticReport(
-        sha256="sha256:" + hashlib.sha256(zip_bytes).hexdigest(),
+        sha256=sha256,
         code_sha256=code_sha256(files),
         files={p: len(c) for p, c in sorted(files.items())},
         descriptor=descriptor,
         env=env,
+    )
+
+
+def run_static_checks(zip_bytes: bytes, manifest: Mapping[str, Any]) -> StaticReport:
+    limits = manifest["limits"]
+    files = read_zip(zip_bytes, max_zip_mb=limits["max_solution_zip_mb"],
+                     max_unzipped_mb=limits["max_solution_unzipped_mb"])
+    return run_static_checks_on_files(
+        files,
+        manifest,
+        sha256="sha256:" + hashlib.sha256(zip_bytes).hexdigest(),
     )
