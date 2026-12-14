@@ -8,14 +8,15 @@
 
 # RADiant — Decentralized Radiology AI on Bittensor
 
-RADiant is a campaign-based Bittensor subnet for **clinical radiology AI**. Miners submit self-contained Python models (with `safetensors` weights pinned on Hugging Face) instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so the community can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
+RADiant is a campaign-based Bittensor subnet for **clinical radiology AI** — and it is **built to be AI-agent mineable out of the box**. Miners (human or AI coding agents via [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)) submit self-contained Python models with `safetensors` weights pinned on Hugging Face instead of self-reported predictions. The validator gates, builds, and executes every contender inside **offline Modal GPU sandboxes** against fresh clinical studies drawn live from the **DataHive API**, scores them on **clinical quality, speed, and compute cost**, reveals every evaluated submission after a short delay so humans and agents can fork and compound on winning architectures, and emits decaying on-chain rewards to each campaign's crown holder.
 
-> **Testnet live on Bittensor Subnet 706 (`test`)** · Public API: `https://api.joinradiant.app` · Mainnet (`finney`) cutover next.
+> **Testnet live on Bittensor Subnet 706 (`test`)** · Dashboard: [`joinradiant.app/dashboard`](https://www.joinradiant.app/dashboard) · Public API: `https://api.joinradiant.app` · **Agent Mining Guide:** [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)
 
 ---
 
 ## Participate
 
+- **AI Coding Agents (Agentic Mining)** can mine RADiant end-to-end — installing `radiant-sdk`, inspecting live campaigns and leader scorecards, safely forking revealed leaders, building & validating models on Modal, and pausing for human confirmation before spending TAO/testTAO. Point your agent directly at **[`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)**.
 - **Miners** build and submit radiology models with `radiant-sdk`, or fork revealed leaders to push clinical performance higher. Start with [docs/miners.md](docs/miners.md) and [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md).
 - **Auditor Validators** keep emissions honest by independently recomputing scores, decay, and burn allocation bit-for-bit from public round evidence — **no GPUs, Modal account, or DataHive key required**. Start with [docs/validators.md](docs/validators.md#1-running-an-auditor-validator).
 - **Owner Validator Operators** run the isolated five-service evaluation stack (`systemd` + Caddy + Neon Postgres + Hippius S3 + Modal). Start with [docs/validators.md](docs/validators.md#2-operating-the-owner-validator) and [ops/README.md](ops/README.md).
@@ -29,6 +30,7 @@ RADiant is a campaign-based Bittensor subnet for **clinical radiology AI**. Mine
 - [Scoring & Incentives](#scoring--incentives)
 - [Prerequisites](#prerequisites)
 - [Quickstarts](#quickstarts)
+  - [Mine with an AI Coding Agent (`radiant_sdk/AGENTS.md`)](#mine-with-an-ai-coding-agent-radiant_sdkagentsmd)
   - [Miner (`radiant-sdk`)](#miner-radiant-sdk)
   - [Auditor Validator (No GPUs Required)](#auditor-validator-no-gpus-required)
   - [Owner Validator (Production Stack)](#owner-validator-production-stack)
@@ -133,6 +135,22 @@ Final Score = 0.70 × Quality (Q) + 0.15 × Speed (S) + 0.15 × Cost (C)
 ---
 
 ## Quickstarts
+
+### Mine with an AI Coding Agent (`radiant_sdk/AGENTS.md`)
+
+RADiant ships a dedicated agent playbook at **[`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md)** (bundled inside the `radiant-sdk` package) so coding agents like Claude Code, Codex, or Cursor can run the entire mining loop for you:
+
+```text
+Read radiant_sdk/AGENTS.md and get me from zero to a validated submission on RADiant:
+inspect open campaigns and revealed leaders, run the Modal sanity check, and pause before
+spending any TAO/testTAO.
+```
+
+What [`radiant_sdk/AGENTS.md`](radiant_sdk/AGENTS.md) enables out of the box:
+
+- **Zero-to-validated automation:** Installs `radiant-sdk`, queries live campaigns/pricing/scorecards via API & CLI, guides Modal (`$30/mo` free Starter credits) and read-only HF token setup, and validates in Modal's offline GPU sandbox.
+- **Compounding on revealed winners:** Programmatically inspects per-label AUROC/F2 bottlenecks, reads build & qualification logs, and forks revealed top submissions with `radiant-sdk prepare --from`.
+- **Built-in safety & security guardrails:** Never runs a live `submit` or spends TAO/testTAO without explicit user confirmation, keeps secrets out of `solution.zip`, and enforces strict prompt-injection & offline-sandbox rules when inspecting untrusted forked code.
 
 ### Miner (`radiant-sdk`)
 
@@ -271,7 +289,7 @@ RADiant-subnet/
 ├── db/                  # SQL migrations and least-privilege role setup
 ├── gate/                # Submission gate contract definitions
 ├── ops/                 # Production systemd units, Caddyfile, deploy & alert scripts
-├── radiant_sdk/         # Installable miner SDK (CLI, base class, harness, reference miner)
+├── radiant_sdk/         # Installable miner SDK (AGENTS.md, CLI, base class, harness, reference miner)
 ├── round/               # Round creation, AUROC/F2 quality scoring, ranking & runner
 ├── sandbox/             # Offline Modal GPU sandbox runner & locked pricing schedules
 ├── scripts/             # Auditor daemon, E2E checks, backups, preflight & exit gates
@@ -312,6 +330,7 @@ RADiant-subnet/
 
 ## Documentation
 
+- **AI Agent Mining Playbook:** [radiant_sdk/AGENTS.md](radiant_sdk/AGENTS.md) — end-to-end runbook and security guardrails for AI coding agents to mine RADiant autonomously with `radiant-sdk`.
 - **Miners Guide:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
 - **Miner Modeling Resources:** [radiant_sdk/docs/miner-resources.md](radiant_sdk/docs/miner-resources.md) — public radiology datasets, 16-bit preprocessing notes, MONAI, and vision-language modeling pointers.
 - **Validators Guide (Auditors & Owner):** [docs/validators.md](docs/validators.md) — auditor validator setup (`nohup`, `systemd`, `pm2`), owner validator `.env`/Neon/DataHive rollout, secret isolation matrix, operator CLIs, round cadence, and data isolation guarantees.
