@@ -369,7 +369,8 @@ def verify_round_evidence(
                         f"round {round_id} sub {sub_id}: missing or invalid cpus_requested/memory_mib_requested "
                         f"for independent cost verification"
                     )
-                gpu_req = str(entry.get("gpu_requested") or "")
+                raw_gpu_req = entry.get("gpu_requested")
+                gpu_req = None if raw_gpu_req is None else str(raw_gpu_req)
                 entry_pv_str = str(entry_pv_raw or manifest_pv or CURRENT_PRICING_VERSION)
                 if verified_pricing is not None and entry_pv_str not in verified_pricing:
                     raise AuditMismatchError(

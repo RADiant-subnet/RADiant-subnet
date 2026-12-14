@@ -146,10 +146,12 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
 - **The load clock** runs from importing your `model.py` until `load_model`
   returns (default limit 60 s). GPU queueing and container start never count.
 - **Hardware (`gpu`, `cpus`, `memory_mib` in `radiant_solution.json`):**
-  - `gpu` must be in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`).
+  - **GPU-less / CPU-only solutions (`"gpu": null`):** You do not have to use a GPU. Setting `"gpu": null` in `radiant_solution.json` is **always allowed** on every campaign (including campaigns whose `hardware.allowed_gpus` lists GPUs like `["L40S", "T4"]`, and CPU-only campaigns where `allowed_gpus` is `null`). CPU-only sandboxes pay `$0` GPU cost, avoid GPU queue waits and CUDA init time, and receive `device="cpu"` in `load_model`.
+  - **Torchless fast-start optimization:** When `"gpu": null`, the harness runs with `--device cpu` and **never imports `torch`** before loading your `model.py`. Solutions that avoid importing PyTorch (for example using `safetensors.numpy.load_file` with `onnxruntime`, `openvino`, or pure `numpy`) skip PyTorch's cold-start import cost entirely, directly improving `model_load_timeout_s` headroom and `sandbox_wall_s` speed/cost scores.
+  - Otherwise `gpu` must be a tier listed in the campaign's `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`; when `allowed_gpus` is `null`, only `gpu: null` is accepted).
   - `cpus` (physical cores; 1 core = 2 vCPUs on Modal) must be an integer from `1` to `hardware.max_cpus` (`CPUS_OVER_LIMIT`).
   - `memory_mib` (RAM in MiB, e.g. `4096` for 4 GiB) must be an integer from `128` to `hardware.max_memory_mib` (`MEMORY_INVALID`), pinned as both reservation and hard limit on Modal.
-  - Round cost (`cost_usd`) uses locked Modal Sandbox rates (disclosed live at `GET /v1/pricing`), including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).
+  - Round cost (`cost_usd`) uses locked Modal Sandbox rates (disclosed live at `GET /v1/pricing`), including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`null`: `$0/s`, `T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`0.15 C`).
 - **Batch size** (`batch_size` in `radiant_solution.json`) must be between 1 and
   the campaign's `harness.max_batch_size` (default 5).
 
@@ -158,7 +160,8 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
 Every rejection has a stable code, and the validator gives the same one
 (`radiant_sdk/reasons.py`). `GPU_UNAVAILABLE` (exit status 4) is not your
 solution: Modal had no free GPU of the type you chose. Retry, wait longer
-with `--gpu-wait`, or pick another GPU the campaign allows.
+with `--gpu-wait`, pick another GPU the campaign allows, or submit a CPU-only
+solution with `"gpu": null`.
 
 ## When Rounds Run
 

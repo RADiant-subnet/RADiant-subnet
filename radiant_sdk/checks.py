@@ -160,8 +160,11 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise R.SolutionRejected(R.BASE_CLASS_MISMATCH, f"{d['base_class']!r}, campaign pins {sol['base_class']!r}")
     if d["sdk_version"] != sol["sdk_version"]:
         raise R.SolutionRejected(R.SDK_VERSION_MISMATCH, f"{d['sdk_version']!r}, campaign pins {sol['sdk_version']!r}")
-    if d["gpu"] not in hw["allowed_gpus"]:
-        raise R.SolutionRejected(R.GPU_NOT_ALLOWED, f"{d['gpu']!r}, campaign allows {hw['allowed_gpus']}")
+    gpu = d["gpu"]
+    allowed_gpus = hw["allowed_gpus"]
+    if gpu is not None and (not isinstance(gpu, str) or not allowed_gpus or gpu not in allowed_gpus):
+        allowed_desc = f"{allowed_gpus} or null" if allowed_gpus else "null (CPU-only)"
+        raise R.SolutionRejected(R.GPU_NOT_ALLOWED, f"{gpu!r}, campaign allows {allowed_desc}")
     cpus = d["cpus"]
     if isinstance(cpus, bool) or not isinstance(cpus, int) or not 1 <= cpus <= hw["max_cpus"]:
         raise R.SolutionRejected(R.CPUS_OVER_LIMIT, f"cpus must be an integer from 1 to {hw['max_cpus']}")

@@ -77,6 +77,7 @@ def test_operational_fields_stay_outside_the_hash():
     (("limits", "model_load_timeout_s"), 120),
     (("harness", "max_batch_size"), 16),
     (("hardware", "allowed_gpus"), ["L4"]),
+    (("hardware", "allowed_gpus"), None),
     (("scoring_rule", "weights"), {"quality": 0.8, "speed": 0.1, "cost": 0.1}),
     (("rounds", "round_size"), 12),
     (("rounds", "round_max_size"), 20),
@@ -104,6 +105,8 @@ def test_every_pinned_term_moves_the_hash(path, value):
     (lambda r: r.update(labels=["tb", "TB"]), "unique"),
     (lambda r: r.update(stake=1), "unknown keys"),
     (lambda r: r["hardware"].update(allowed_gpus=["RTX4090"]), "allowed_gpus"),
+    (lambda r: r["hardware"].update(allowed_gpus=[]), "allowed_gpus"),
+    (lambda r: r["hardware"].update(allowed_gpus=["T4", None]), "allowed_gpus"),
     (lambda r: r["scoring_rule"].update(weights={"quality": 0.5, "speed": 0.2, "cost": 0.2}), "sum to 1"),
     (lambda r: r["scoring_rule"]["auroc"].update(curve={"knee": 0.8, "knee_value": 0.5, "curvature": 4.0}), "steeper"),
     (lambda r: r["scoring_rule"].update(curve={"knee": 0.8}), "auroc.curve and fbeta.curve"),
@@ -203,6 +206,16 @@ def test_fee_recipient_comes_from_env_when_the_file_has_none(monkeypatch):
     monkeypatch.delenv("RADIANT_FEE_RECIPIENT")
     with pytest.raises(ManifestError, match="RADIANT_FEE_RECIPIENT"):
         load_manifest_file(FIXTURE)
+
+
+def test_allowed_gpus_nullable_for_cpu_only_campaigns():
+    r = minimal()
+    r["hardware"] = {"allowed_gpus": None}
+    built = build_manifest(r)
+    assert built.pinned["hardware"]["allowed_gpus"] is None
+    assert built.pinned["hardware"]["max_cpus"] == 8
+    assert built.pinned["hardware"]["max_memory_mib"] == 32768
+    assert build_manifest(minimal()).pinned["hardware"]["allowed_gpus"] == ["L40S", "T4"]
 
 
 def test_quality_curve_clamps_floating_point_overshoot_and_rejects_dup_label_weights():

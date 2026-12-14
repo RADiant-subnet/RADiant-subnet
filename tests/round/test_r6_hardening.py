@@ -72,6 +72,7 @@ class _FakeModalFactory:
         self.stdout_factory = stdout_factory
         self.wait_fn = wait_fn or (lambda raise_on_termination=False: None)
         self.terminated = 0
+        self.last_cmd: tuple[Any, ...] | None = None
         self.last_kwargs: dict[str, Any] | None = None
 
     def build_module(self) -> types.ModuleType:
@@ -95,6 +96,7 @@ class _FakeModalFactory:
             @staticmethod
             def create(*cmd, **kwargs):
                 assert "--token" not in cmd, "protocol token must not be passed in argv"
+                factory.last_cmd = cmd
                 factory.last_kwargs = kwargs
                 tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
                 return _FakeSb(tok)
@@ -1196,30 +1198,91 @@ def test_descriptor_for_submission_respects_cpus_and_bounds_invalid_values() -> 
     assert _descriptor_for_submission({"gpu": "H100", "cpus": 2, "memory_mib": 8192, "qualification": {"cpus": 1, "memory_mib": 4096, "batch_size": 2}}, m) == ("H100", 2, 8192, 2)
     assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "memory_mib": 2048, "batch_size": 2}}, m) == ("H100", 1, 2048, 2)
     assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "memory_mib": 32768, "batch_size": 5}}, m) == ("L40S", 8, 32768, 5)
-    # Clamps over-limit values and rejects bools/non-positive/below-128 values with safe defaults
-    # (missing/invalid memory_mib falls back to campaign max_memory_mib to preserve legacy burst cap).
-    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072, "batch_size": 100}}, m) == ("L40S", 8, 32768, 5)
+    # Clamps over-limit values, preserves gpu=None (CPU-only), and rejects bools/non-positive/below-128 values
+    # with safe defaults (missing/invalid memory_mib falls back to campaign max_memory_mib to preserve legacy burst cap).
+    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072, "batch_size": 100}}, m) == (None, 8, 32768, 5)
     assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True, "batch_size": False}}, m) == ("L40S", 4, 32768, 5)
     assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64, "batch_size": -3}}, m) == ("L40S", 4, 32768, 5)
 
+    m_cpu = copy.deepcopy(m)
+    m_cpu["hardware"]["allowed_gpus"] = None
+    assert _descriptor_for_submission({"gpu": None, "cpus": 2, "memory_mib": 2048, "qualification": {"batch_size": 3}}, m_cpu) == (None, 2, 2048, 3)
 
-def test_trigger_round_fallback_gpu_uses_campaign_allowed_gpus() -> None:
+
+def test_trigger_round_preserves_null_gpu_for_cpu_only_submissions() -> None:
     db = _FakeRoundDB()
     db.campaigns["cxr-01"]["manifest"] = copy.deepcopy(TEST_MANIFEST)
     db.campaigns["cxr-01"]["manifest"]["hardware"]["allowed_gpus"] = ["L40S"]
     db.submissions[1] = {
         "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK1", "state": "queued",
-        "gpu": None, "commit_block": 101, "updated_at": db.t0, "created_at": db.t0,
+        "gpu": None, "cpus": 2, "memory_mib": 2048, "commit_block": 101, "updated_at": db.t0, "created_at": db.t0,
     }
     db.submissions[2] = {
         "id": 2, "campaign_id": "cxr-01", "hotkey": "5HK2", "state": "queued",
-        "gpu": None, "commit_block": 102, "updated_at": db.t0, "created_at": db.t0,
+        "gpu": "L40S", "cpus": 4, "memory_mib": 8192, "commit_block": 102, "updated_at": db.t0, "created_at": db.t0,
     }
     created = trigger_round(
         db, "cxr-01", max_rounds_per_24h=1, seed_block=300, seed_block_hash="0x" + "a" * 64, now=db.t0 + timedelta(minutes=1)
     )
     assert created is not None
-    assert all(entry["gpu_requested"] == "L40S" for entry in db.round_entries.values())
+    by_sub = {entry["submission_id"]: entry for entry in db.round_entries.values()}
+    assert by_sub[1]["gpu_requested"] is None
+    assert by_sub[2]["gpu_requested"] == "L40S"
+
+    # Also works cleanly when the campaign manifest sets hardware.allowed_gpus = None (CPU-only campaign).
+    db2 = _FakeRoundDB()
+    db2.campaigns["cxr-01"]["manifest"] = copy.deepcopy(TEST_MANIFEST)
+    db2.campaigns["cxr-01"]["manifest"]["hardware"]["allowed_gpus"] = None
+    db2.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK1", "state": "queued",
+        "gpu": None, "cpus": 2, "memory_mib": 2048, "commit_block": 101, "updated_at": db2.t0, "created_at": db2.t0,
+    }
+    db2.submissions[2] = {
+        "id": 2, "campaign_id": "cxr-01", "hotkey": "5HK2", "state": "queued",
+        "gpu": None, "cpus": 4, "memory_mib": 4096, "commit_block": 102, "updated_at": db2.t0, "created_at": db2.t0,
+    }
+    created2 = trigger_round(
+        db2, "cxr-01", max_rounds_per_24h=1, seed_block=301, seed_block_hash="0x" + "b" * 64, now=db2.t0 + timedelta(minutes=1)
+    )
+    assert created2 is not None
+    assert all(entry["gpu_requested"] is None for entry in db2.round_entries.values())
+
+
+def test_modal_runner_supports_cpu_only_null_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    preds = {"tok001": {"tuberculosis": 0.75}}
+
+    def _stdout_cpu(tok: str):
+        payload = json.dumps({
+            "status": "completed",
+            "device": "cpu",
+            "predictions": preds,
+            "failed_items": 0,
+        })
+        yield f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n{tok} {RESULT_PREFIX}{payload}\n"
+
+    fac = _FakeModalFactory(_stdout_cpu)
+    monkeypatch.setitem(sys.modules, "modal", fac.build_module())
+
+    outcome = run_round_entry(
+        image_id="im-cpu",
+        volume_name="vol-test",
+        gpu=None,
+        cpus=2,
+        memory_mib=2048,
+        batch_size=4,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        expected_item_count=1,
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "scored"
+    assert outcome.gpu_requested is None
+    assert outcome.gpu_observed is None
+    assert fac.last_kwargs is not None
+    assert fac.last_kwargs["gpu"] is None
+    assert fac.last_cmd is not None and list(fac.last_cmd)[-2:] == ["--device", "cpu"]
+    assert outcome.cost_usd == compute_cost_usd(None, outcome.sandbox_wall_s, cpus=2, memory_mib=2048)
 
 
 def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1254,6 +1317,7 @@ def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypat
     )
     assert outcome.status == "scored"
     assert outcome.predictions == preds
+    assert fac.last_cmd is not None and "--device" not in fac.last_cmd
     assert outcome.memory_mib_requested == int(TEST_MANIFEST["hardware"]["max_memory_mib"])
     assert outcome.cost_usd == compute_cost_usd(
         "T4",

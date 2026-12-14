@@ -923,7 +923,7 @@ export interface Campaign {
   manifest_hash: string;
   manifest: Record<string, unknown>;
   labels: string[];
-  allowed_gpus: string[];
+  allowed_gpus: string[] | null;
   submission_fee: { amount_tao: string; recipient: string };
   submission_fee_history: FeeEntry[];
   visibility: VisibilityPolicy;
@@ -1077,7 +1077,7 @@ export interface RoundEntry {
   role: "leader" | "challenger";
   status: "pending" | "running" | "scored" | "failed" | "infra_failed";
   reason_code: string | null;
-  gpu_requested: string;
+  gpu_requested: string | null;
   gpu_observed: string | null;
   cpus_requested: number | null;
   memory_mib_requested: number | null;

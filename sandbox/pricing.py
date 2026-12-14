@@ -91,8 +91,10 @@ _GPU_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def normalize_observed_gpu(observed_name: str | None, fallback_gpu: str) -> str:
-    """Map a CUDA device string (e.g. 'Tesla T4', 'NVIDIA L40S') to a locked Modal tier."""
+def normalize_observed_gpu(observed_name: str | None, fallback_gpu: str | None) -> str | None:
+    """Map a CUDA device string (e.g. 'Tesla T4', 'NVIDIA L40S') to a locked Modal tier, or None for CPU-only."""
+    if fallback_gpu is None:
+        return None
     if observed_name:
         stripped = observed_name.strip()
         if stripped in LOCKED_GPU_USD_PER_S:
@@ -104,7 +106,7 @@ def normalize_observed_gpu(observed_name: str | None, fallback_gpu: str) -> str:
 
 
 def compute_cost_usd(
-    gpu_tier: str,
+    gpu_tier: str | None,
     wall_s: float,
     *,
     cpus: float = 0.0,
@@ -117,9 +119,12 @@ def compute_cost_usd(
     sched = PRICING_SCHEDULES.get(pricing_version or CURRENT_PRICING_VERSION)
     if sched is None:
         raise ValueError(f"unknown pricing_version for locked pricing: {pricing_version!r}")
-    gpu_rate = sched["gpu_usd_per_s"].get(gpu_tier)
-    if gpu_rate is None:
-        raise ValueError(f"unknown GPU tier for locked pricing: {gpu_tier!r}")
+    if gpu_tier is None:
+        gpu_rate = 0.0
+    else:
+        gpu_rate = sched["gpu_usd_per_s"].get(gpu_tier)
+        if gpu_rate is None:
+            raise ValueError(f"unknown GPU tier for locked pricing: {gpu_tier!r}")
     mem_gib = max(0.0, float(memory_mib)) / 1024.0
     rate_per_s = (
         float(gpu_rate)

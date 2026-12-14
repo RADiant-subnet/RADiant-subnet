@@ -280,16 +280,15 @@ def trigger_round(
     round_id = int(r_row["id"])
 
     hw = (camp["manifest"] or {}).get("hardware") or {}
-    allowed_gpus = hw.get("allowed_gpus") or ["T4"]
-    default_gpu = str(allowed_gpus[0])
     max_cpus = int(hw.get("max_cpus") or 8)
     max_mem = int(hw.get("max_memory_mib") or 32768)
 
-    def _hw_tuple(row: dict[str, Any] | None) -> tuple[str, int, int]:
+    def _hw_tuple(row: dict[str, Any] | None) -> tuple[str | None, int, int]:
         if not row:
-            return default_gpu, min(4, max_cpus), max_mem
+            return None, min(4, max_cpus), max_mem
         qual = row.get("qualification") or {}
-        gpu_val = str(row.get("gpu") or default_gpu)
+        raw_gpu = row.get("gpu")
+        gpu_val = str(raw_gpu) if raw_gpu is not None else None
         raw_cpus = row.get("cpus") if row.get("cpus") is not None else qual.get("cpus")
         cpus_val = min(int(raw_cpus), max_cpus) if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and raw_cpus >= 1 else min(4, max_cpus)
         raw_mem = row.get("memory_mib") if row.get("memory_mib") is not None else qual.get("memory_mib")

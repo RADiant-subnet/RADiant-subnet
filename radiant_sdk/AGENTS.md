@@ -88,7 +88,7 @@ curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/leader"
 curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/submissions/<sha256>/solution"
 ```
 
-Look closely at the leader's **per-label AUROC and F2 scores**, **GPU choice**, and **evaluation time/cost** — weak labels or slow inference are your highest-leverage opportunities.
+Look closely at the leader's **per-label AUROC and F2 scores**, **hardware choice (`gpu`, `cpus`, `memory_mib`, including whether a GPU-less `"gpu": null` solution could beat it on speed/cost)**, and **evaluation time/cost** — weak labels or slow/expensive inference are your highest-leverage opportunities.
 
 > **Rule of thumb — inspect revealed leaders & high scorers first:** Before designing a solution from scratch, check the **`Solution & Reveal`** section (or `/solution` API endpoint) for previous round leaders and high-scoring submissions to see whether their code and Hugging Face weights are already public. Building upon, fine-tuning, or integrating proven components/weights from revealed top scorers is often the fastest way to produce a competitive submission.
 
@@ -116,7 +116,7 @@ Revealed submissions are authored by untrusted third-party miners. Validator sta
 
 ### 4.1 Modal Serverless Account & Tokens (Including $30/Month Free Credits)
 
-`radiant-sdk validate` builds your container image and runs an offline GPU qualification test on **your own Modal account** (typically a few cents per run on a `T4`).
+`radiant-sdk validate` builds your container image and runs an offline qualification test (GPU or CPU-only when `"gpu": null`) on **your own Modal account** (typically a few cents per run on a `T4`, or even less CPU-only).
 
 Guide the user to set up Modal and **claim the $30/month free compute credits**:
 
@@ -199,7 +199,7 @@ Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/R
   - Inputs are raw 2-D `uint16` `MONOCHROME2` arrays (often 12-bit `[0, 4095]` or 16-bit `[0, 65535]`). Use **per-image percentile clipping** (e.g., `[p0.5, p99.5]` in `float32`) rather than blindly dividing by `65535.0`.
   - Project MONAI is great for offline 16-bit training/augmentations, while keeping `model.py` inference lean (`timm` + PyTorch/NumPy) keeps load time and wall-clock speed fast.
 - **Public offline training datasets:** NIH ChestX-ray14, CheXpert, MIMIC-CXR v2, PadChest, Shenzhen & Montgomery (TB), TBX11K, RSNA Pneumonia, VinDr-CXR.
-- **Choose your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`, `memory_mib`, `batch_size`):**
+- **Choose your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`, `memory_mib`, `batch_size`) — GPU or GPU-less (`"gpu": null`):**
   ```json
   {
     "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
@@ -210,8 +210,10 @@ Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/R
     "batch_size": 5
   }
   ```
-  - Every field is required and validated by `radiant-sdk validate`: `gpu` in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`), `cpus` integer in `1..hardware.max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer in `128..hardware.max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both reservation and hard cap), and `batch_size` integer in `1..harness.max_batch_size` (`BATCH_SIZE_INVALID`).
-  - **Pricing matters for `0.15 * cost`:** Modal Sandboxes bill **3×** regular Function rates on CPU and RAM (`$0.1419/core-hr` = `$0.00003942/core-s` per physical core, `$0.024/GiB-hr` = `$0.00000667/GiB-s` for RAM) on top of the GPU rate (`T4`: `$0.54/hr` = `$0.000150/s`, `L40S`: `$1.99/hr` = `$0.000553/s`). Round cost is `sandbox_wall_s * (gpu_rate + cpus * 0.00003942 + (memory_mib / 1024) * 0.00000667)`. Don't over-allocate `cpus` or `memory_mib`—on a `T4`, 4 physical cores cost more per second than the GPU itself, and 32 GiB RAM costs `1.42×` the GPU.
+  - **GPU-less / CPU-only option (`"gpu": null`):** You do **not** have to request a GPU. Setting `"gpu": null` in `radiant_solution.json` is **always allowed** on every campaign (even campaigns whose `hardware.allowed_gpus` lists GPUs like `["L40S", "T4"]`, as well as CPU-only campaigns where `allowed_gpus` is `null`). A GPU-less sandbox pays `$0` GPU cost, avoids GPU queue waits and CUDA initialization overhead, and passes `device="cpu"` to `load_model`.
+  - **Torchless fast-start optimization:** When `"gpu": null`, the validator harness passes `--device cpu` and **skips importing `torch` before your `model.py`**. If your solution uses a lightweight CPU stack without PyTorch (e.g., `safetensors.numpy.load_file` with `onnxruntime`, `openvino`, `numpy`, or tree/linear heads on compact backbones), you avoid PyTorch cold-start overhead inside both `model_load_timeout_s` and total `sandbox_wall_s` (`0.15 S + 0.15 C`). Note that gate `g5` still requires weights on HF to be `.safetensors` (plus `.json`/`.yaml`/`.txt`/`.md`), not `.onnx` files.
+  - Every field is required and validated by `radiant-sdk validate`: `gpu` is `null` (CPU-only, always allowed) or a tier in `hardware.allowed_gpus` (`GPU_NOT_ALLOWED`; if `allowed_gpus` is `null`, only `null` is allowed), `cpus` integer in `1..hardware.max_cpus` (`CPUS_OVER_LIMIT`), `memory_mib` integer in `128..hardware.max_memory_mib` MiB (`MEMORY_INVALID`, pinned as both reservation and hard cap), and `batch_size` integer in `1..harness.max_batch_size` (`BATCH_SIZE_INVALID`).
+  - **Pricing matters for `0.15 * cost`:** Modal Sandboxes bill **3×** regular Function rates on CPU and RAM (`$0.1419/core-hr` = `$0.00003942/core-s` per physical core, `$0.024/GiB-hr` = `$0.00000667/GiB-s` for RAM) on top of the GPU rate (`null`: `$0/s`, `T4`: `$0.54/hr` = `$0.000150/s`, `L40S`: `$1.99/hr` = `$0.000553/s`). Round cost is `sandbox_wall_s * (gpu_rate + cpus * 0.00003942 + (memory_mib / 1024) * 0.00000667)`. Don't over-allocate `cpus` or `memory_mib`—4 physical cores alone cost slightly more per second than a `T4` GPU, so CPU-only shines most with lean, quantized/distilled models on 1–4 cores and tight RAM.
 - **Sandbox & gate rules to never violate:**
   - Weights in `.safetensors` only (`<= 2048 MB`); pin extra packages with `radiant-sdk lock requirements.in --out requirements.lock` (binary wheels only, `--only-binary=:all:`).
   - Strictly offline sandbox (`block_network=True`, no `socket`/`requests`/`subprocess`/`huggingface_hub`, never `pretrained=True` in `model.py`).
