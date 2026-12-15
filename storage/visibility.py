@@ -119,9 +119,12 @@ def reveal_eligibility(
 
     first_round = conn.execute(
         """
-        SELECT r.id AS round_id, r.settled_at, r.leader_quality, r.winner_submission_id
+        SELECT r.id AS round_id, r.settled_at, r.leader_quality, r.winner_submission_id,
+               we.status AS winner_status
         FROM round_entries re
         JOIN rounds r ON r.id = re.round_id
+        LEFT JOIN round_entries we
+          ON we.round_id = r.id AND we.submission_id = r.winner_submission_id
         WHERE re.submission_id = %s
           AND r.status = 'completed'
           AND r.settled_at IS NOT NULL
@@ -135,18 +138,24 @@ def reveal_eligibility(
     policy = validate_visibility(sub["visibility"])
     first_round_id = int(first_round["round_id"]) if first_round else None
     settled_at = _as_utc(first_round["settled_at"]) if first_round else None
-    # A completed round that stayed vacant (winner_submission_id IS NULL) has no
-    # measured leader, so it must never trigger fast_reveal on a placeholder 0.0.
-    has_winner = (
+    # Only a measured, scored winner can trigger fast_reveal: a round that stayed
+    # vacant (winner_submission_id IS NULL) or retained a crashed incumbent
+    # (winner_status != 'scored', with crash-assigned 0.0) has no measured leader
+    # quality and must keep the standard reveal_delay_s.
+    has_scored_winner = (
         first_round is not None
         and (
             "winner_submission_id" not in first_round
             or first_round["winner_submission_id"] is not None
         )
+        and (
+            "winner_status" not in first_round
+            or first_round["winner_status"] == "scored"
+        )
     )
     leader_quality = (
         float(first_round["leader_quality"])
-        if has_winner and first_round["leader_quality"] is not None
+        if has_scored_winner and first_round["leader_quality"] is not None
         else None
     )
 

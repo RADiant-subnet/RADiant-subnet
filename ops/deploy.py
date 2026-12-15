@@ -1132,18 +1132,33 @@ def _complete_pending_recovery(
             _save_persistent(cfg, persistent)
 
         if pending:
-            if "radiant-round-worker" in pending and expected_commit:
+            if "radiant-round-worker" in pending and effective_commit:
                 rec_probe = ops.probe_db(cfg)
-                bad_rec_rules = (
-                    _incompatible_open_scoring_rules(cfg, ops, expected_commit, rec_probe.open_scoring_rules)
-                    if rec_probe.ok
-                    else []
+                if not rec_probe.ok:
+                    # Fail closed: never treat a failed recovery DB probe as
+                    # compatibility approval for radiant-round-worker. Defer cleanly
+                    # and preserve recovery markers until a successful probe runs.
+                    return (
+                        False,
+                        True,
+                        f"DB probe failed before restoring radiant-round-worker ({rec_probe.error})",
+                    )
+                bad_rec_rules = _incompatible_open_scoring_rules(
+                    cfg, ops, effective_commit, rec_probe.open_scoring_rules
                 )
                 if bad_rec_rules:
                     pending = [u for u in pending if u != "radiant-round-worker"]
+                    deferred = [
+                        u for u in (persistent.get("deferred_services") or [])
+                        if u in MANAGED_SERVICES
+                    ]
+                    if "radiant-round-worker" not in deferred:
+                        deferred.append("radiant-round-worker")
+                    persistent["deferred_services"] = deferred
+                    _save_persistent(cfg, persistent)
                     print(
                         f"radiant-deploy: leaving radiant-round-worker stopped during recovery to "
-                        f"{expected_commit[:12]} (unsupported open scoring rule(s): {bad_rec_rules})",
+                        f"{effective_commit[:12]} (unsupported open scoring rule(s): {bad_rec_rules})",
                         file=sys.stderr,
                     )
             missing = [u for u in pending if ops.service_active_state(u) != "active"]
@@ -1515,7 +1530,11 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         rollback_commit = str(persistent.get("verified_commit") or head)
         currently_active = [u for u in MANAGED_SERVICES if ops.service_active_state(u) == "active"]
         saved_restore = [u for u in (persistent.get("restore_services") or []) if u in MANAGED_SERVICES]
-        active_services = [u for u in MANAGED_SERVICES if u in saved_restore or u in currently_active]
+        deferred_restore = [u for u in (persistent.get("deferred_services") or []) if u in MANAGED_SERVICES]
+        active_services = [
+            u for u in MANAGED_SERVICES
+            if u in saved_restore or u in deferred_restore or u in currently_active
+        ]
         caddy_active = bool(persistent.get("restore_caddy")) or (ops.service_active_state("caddy") == "active")
 
         # Persist the restoration set BEFORE stopping any service so a failed rollback,
@@ -1584,6 +1603,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             persistent["failed_commit"] = ""
             persistent["pending_migrations"] = []
             persistent["restore_services"] = []
+            persistent["deferred_services"] = []
             persistent["restore_caddy"] = False
             persistent["install_recovery_needed"] = False
             persistent["caddy_reload_needed"] = False
@@ -1617,7 +1637,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         except Exception as exc:
             rb_stop_ok, rb_stop_err = False, f"{exc.__class__.__name__}: {exc}"
 
-        rb_blocked_rules: list[str] = []
+        rb_blocked_reason = ""
         if not rb_stop_ok:
             rb_ok, rb_err = False, f"rollback stop failed: {rb_stop_err}"
         else:
@@ -1626,14 +1646,28 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
                 rb_ok, rb_err = False, f"git reset --hard {rollback_commit[:12]} failed: {reset_proc.stderr.strip()[:300]}"
             else:
                 # Never restart a v1-only radiant-round-worker when open campaigns use a newer scoring rule
-                # (e.g. weighted_quality_speed_cost_v2), or the rolled-back worker would settle rounds with v1.
+                # (e.g. weighted_quality_speed_cost_v2), or when a fresh DB probe cannot verify compatibility.
                 rb_services = list(active_services)
                 if "radiant-round-worker" in rb_services:
-                    rb_blocked_rules = _incompatible_open_scoring_rules(
-                        cfg, ops, rollback_commit, probe.open_scoring_rules
-                    )
-                    if rb_blocked_rules:
+                    rb_probe = ops.probe_db(cfg)
+                    if not rb_probe.ok:
+                        rb_blocked_reason = f"fresh DB probe failed before rollback restore ({rb_probe.error})"
+                    else:
+                        rb_blocked_rules = _incompatible_open_scoring_rules(
+                            cfg, ops, rollback_commit, rb_probe.open_scoring_rules
+                        )
+                        if rb_blocked_rules:
+                            rb_blocked_reason = f"unsupported open scoring rule(s) {rb_blocked_rules}"
+                    if rb_blocked_reason:
                         rb_services = [u for u in rb_services if u != "radiant-round-worker"]
+                        deferred = [
+                            u for u in (persistent.get("deferred_services") or [])
+                            if u in MANAGED_SERVICES
+                        ]
+                        if "radiant-round-worker" not in deferred:
+                            deferred.append("radiant-round-worker")
+                        persistent["deferred_services"] = deferred
+                        _save_persistent(cfg, persistent)
                 rb_ok, rb_err = _apply_and_verify(
                     cfg,
                     ops,
@@ -1657,10 +1691,10 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         _save_persistent(cfg, persistent)
 
         rb_summary = f"rolled back cleanly to {rollback_commit[:12]}" if rb_ok else f"ROLLBACK FAILED: {rb_err}"
-        if rb_blocked_rules:
+        if rb_blocked_reason:
             rb_summary += (
-                f" (radiant-round-worker LEFT STOPPED because {rollback_commit[:12]} does not support "
-                f"open campaign scoring rule(s) {rb_blocked_rules})"
+                f" (radiant-round-worker LEFT STOPPED on {rollback_commit[:12]}: {rb_blocked_reason}; "
+                "deferred for automatic restoration on the next compatible deploy)"
             )
         detail = f"Deploy of {target[:12]} failed ({apply_err}). {rb_summary}. Auto-deploy will skip {target[:12]} until a newer commit lands or 'sudo radiant-deploy retry' is run."
         _maybe_alert(

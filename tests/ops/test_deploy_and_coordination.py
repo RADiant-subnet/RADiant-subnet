@@ -1157,7 +1157,7 @@ def test_retry_atomic_claim_preserves_newer_retry_published_during_consumption(t
 
 
 def test_rollback_leaves_round_worker_stopped_when_rollback_commit_lacks_open_scoring_rule(tmp_path):
-    """Rolling back to a v1-only commit with an open v2 campaign must never restart radiant-round-worker."""
+    """Rollback uses a fresh probe, withholds incompatible round-worker, and restores it on next compatible deploy."""
     _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
     cfg = _make_cfg(tmp_path, host_repo)
 
@@ -1185,21 +1185,89 @@ def test_rollback_leaves_round_worker_stopped_when_rollback_commit_lacks_open_sc
 
     ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
     orig_probe = ops.probe_db
+    open_rules: list[str] = []
+    probe_calls = 0
 
-    def _probe_with_v2(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+    def _dynamic_probe(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        nonlocal probe_calls
+        probe_calls += 1
         res = orig_probe(c)
-        res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+        # Pre-drain probes (calls 1-2) see no v2 campaign yet; a v2 campaign opens
+        # before rollback restoration (call 3+) so rollback MUST use a fresh probe!
+        if probe_calls >= 3 or open_rules:
+            res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
         return res
 
-    ops.probe_db = _probe_with_v2
+    ops.probe_db = _dynamic_probe
     assert deploy._incompatible_open_scoring_rules(cfg, ops, v1_commit, ("weighted_quality_speed_cost_v2",)) == [
         "weighted_quality_speed_cost_v2"
     ]
 
     # Rollback happens when v2_commit fails health check: other services restart, but
-    # radiant-round-worker MUST stay stopped on the v1-only commit!
+    # radiant-round-worker MUST stay stopped on the v1-only commit and be recorded in deferred_services!
     assert deploy.tick(cfg, ops=ops) == 1
     assert deploy._incompatible_open_scoring_rules(cfg, ops, v2_commit, ("weighted_quality_speed_cost_v2",)) == []
     assert _git(host_repo, "rev-parse", "HEAD") == v1_commit
     assert log["states"]["radiant-round-worker"] == "inactive"
     assert any("radiant-round-worker LEFT STOPPED" in a["detail"] for a in log["alerts"])
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["deferred_services"] == ["radiant-round-worker"]
+    assert pers["restore_services"] == []
+
+    # Commit 3 (fixed v2-capable target) succeeds -> automatically restores deferred radiant-round-worker!
+    open_rules.append("weighted_quality_speed_cost_v2")
+    (pusher / "app.py").write_text("FIXED_V2 = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "v2 scorer healthy")
+    _git(pusher, "push", "origin", "main")
+    v2_fixed = _git(pusher, "rev-parse", "HEAD")
+
+    log["health_ok"] = True
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert _git(host_repo, "rev-parse", "HEAD") == v2_fixed
+    assert log["states"]["radiant-round-worker"] == "active"
+    assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == []
+
+
+def test_recovery_defers_round_worker_when_probe_fails(tmp_path):
+    """A failed DB probe during pending recovery must NOT approve starting radiant-round-worker."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        '"""v1 scorer only."""\ndef score_round_entries(e, r):\n    return {}\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v1 baseline")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    v1_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha})
+    log["states"]["radiant-round-worker"] = "inactive"
+    log["db_ok"] = False
+
+    # Simulate interrupted recovery where install already finished but radiant-round-worker
+    # still sits in restore_services on the v1 baseline.
+    deploy.write_json_atomic(
+        cfg.persistent_state_path,
+        {
+            "schema_version": deploy.SCHEMA_VERSION,
+            "verified_commit": v1_commit,
+            "recovery_commit": v1_commit,
+            "install_recovery_needed": False,
+            "caddy_reload_needed": False,
+            "api_restart_needed": False,
+            "restore_services": ["radiant-round-worker"],
+            "restore_caddy": False,
+        },
+    )
+
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    pers = deploy.read_json(cfg.persistent_state_path)
+    assert pers["last_step"] == "recovery-draining"
+    assert pers["restore_services"] == ["radiant-round-worker"]
+    assert pers["recovery_commit"] == v1_commit

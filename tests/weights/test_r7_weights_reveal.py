@@ -1357,15 +1357,39 @@ def test_vacant_completed_round_never_triggers_fast_reveal() -> None:
         e_48h = reveal_eligibility(conn, 77, now=t0 + timedelta(hours=48))
         assert e_48h is not None and e_48h.is_due is True
 
-    # Contrast: an actual low-quality winner (winner_submission_id != None) still triggers fast reveal.
-    conn_low_winner = _FakeRevealConn(
+    # A crashed incumbent that retained the crown (winner_status='failed', crash-assigned
+    # leader_quality=0.0) also has no measured leader quality and must NOT fast-reveal.
+    conn_crashed_incumbent = _FakeRevealConn(
         sub=dict(base_sub),
         campaign={"visibility": policy},
         first_round={
             "round_id": 2,
             "settled_at": t0,
+            "leader_quality": 0.0,
+            "winner_submission_id": 10,
+            "winner_status": "failed",
+            "status": "completed",
+            "entry_status": "scored",
+        },
+    )
+    e_crashed_6h = reveal_eligibility(conn_crashed_incumbent, 77, now=t0 + timedelta(hours=6))
+    assert e_crashed_6h is not None
+    assert e_crashed_6h.fast_reveal is False
+    assert e_crashed_6h.leader_quality is None
+    assert e_crashed_6h.delay_s == 48 * 3600
+    assert e_crashed_6h.is_due is False
+
+    # Contrast: an actual scored low-quality winner (winner_submission_id != None,
+    # winner_status == 'scored') still triggers fast reveal.
+    conn_low_winner = _FakeRevealConn(
+        sub=dict(base_sub),
+        campaign={"visibility": policy},
+        first_round={
+            "round_id": 3,
+            "settled_at": t0,
             "leader_quality": 0.30,
             "winner_submission_id": 77,
+            "winner_status": "scored",
             "status": "completed",
             "entry_status": "scored",
         },
