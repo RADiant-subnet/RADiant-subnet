@@ -101,65 +101,73 @@ def test_harness_device_cpu_skips_importing_torch(tmp_path):
     assert set(run_res["predictions"]["item001"]) == {"tuberculosis", "pneumonia"}
 
 
-def test_harness_gpu_probe_auto_and_cuda_skip_importing_torch(tmp_path):
-    """GPU sandboxes (--device auto or cuda) detect GPU in parent via NVML/nvidia-smi without importing torch."""
+def test_harness_auto_and_cuda_skip_importing_torch_and_ignore_path_nvidia_smi(tmp_path):
+    """Subprocess check: neither --device auto nor --device cuda imports torch, and untrusted PATH nvidia-smi is ignored."""
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
-    probe_marker = tmp_path / "probe_ran.txt"
-    fake_smi = fakebin / "nvidia-smi"
-    fake_smi.write_text(
+    rogue_marker = tmp_path / "rogue_smi_ran.txt"
+    rogue_smi = fakebin / "nvidia-smi"
+    rogue_smi.write_text(
         "#!/bin/sh\n"
-        f"printf 'probed\\n' > '{probe_marker}'\n"
-        "printf 'NVIDIA L40S\\n'\n"
+        f"printf 'pwned\\n' > '{rogue_marker}'\n"
+        "printf 'ROGUE GPU\\n'\n"
     )
-    fake_smi.chmod(0o755)
+    rogue_smi.chmod(0o755)
 
-    sol = tmp_path / "solution"
-    sol.mkdir()
-    check_load = (
+    sol_auto = tmp_path / "solution_auto"
+    sol_auto.mkdir()
+    check_auto = (
         'import sys\n'
-        '        assert device == "cuda", f"expected cuda, got {device}"\n'
-        '        assert "torch" not in sys.modules, "harness imported torch on GPU sandbox!"'
+        '        assert device in ("cpu", "cuda"), f"unexpected device {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch on --device auto!"'
     )
-    (sol / "model.py").write_text(
-        NUMPY_MODEL.format(load=check_load, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    (sol_auto / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_auto, mapping="return {l: min(1.0, raw) for l in self.labels}")
     )
 
+    # 1. Default (--device auto): never imports torch and NEVER runs an untrusted nvidia-smi from PATH.
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}{os.pathsep}{env.get('PATH', '')}"
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("NVIDIA_VISIBLE_DEVICES", None)
-
-    # 1. Default (--device auto, omitted just like modal_runner.py / validate.py for GPU sandboxes):
-    #    parent probes GPU via nvidia-smi before STARTED_MARKER, passes device="cuda" to worker, never imports torch.
     out = subprocess.run(
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
-            "--solution", str(sol), "--weights", str(tmp_path),
+            "--solution", str(sol_auto), "--weights", str(tmp_path),
             "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
             "--load-timeout", "30",
         ],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
     )
-    assert probe_marker.exists(), "expected parent harness to probe nvidia-smi when NVML is absent"
+    assert not rogue_marker.exists(), "parent harness executed an untrusted nvidia-smi from PATH!"
     line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
     res = json.loads(line[len(RESULT_PREFIX):])
     assert res["status"] == "passed"
-    assert res["device"] == "cuda"
-    assert res["observed_gpu"] == "NVIDIA L40S"
+    assert res.get("observed_gpu") != "ROGUE GPU"
 
-    # 2. Explicit --device cuda also never imports torch (even without nvidia-smi on PATH).
-    env_no_gpu = dict(os.environ)
+    # 2. Explicit --device cuda: passes device="cuda" to load_model without importing torch.
+    sol_cuda = tmp_path / "solution_cuda"
+    sol_cuda.mkdir()
+    check_cuda = (
+        'import sys\n'
+        '        assert device == "cuda", f"expected cuda, got {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch on --device cuda!"'
+    )
+    (sol_cuda / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_cuda, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+    env_no_gpu = dict(env)
     env_no_gpu["CUDA_VISIBLE_DEVICES"] = ""
     out_cuda = subprocess.run(
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
-            "--solution", str(sol), "--weights", str(tmp_path),
+            "--solution", str(sol_cuda), "--weights", str(tmp_path),
             "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
             "--load-timeout", "30", "--device", "cuda",
         ],
         cwd=REPO, env=env_no_gpu, capture_output=True, text=True, timeout=120,
     )
+    assert not rogue_marker.exists(), "parent harness executed an untrusted nvidia-smi from PATH!"
     line_cuda = [ln for ln in out_cuda.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
     res_cuda = json.loads(line_cuda[len(RESULT_PREFIX):])
     assert res_cuda["status"] == "passed"
@@ -167,43 +175,52 @@ def test_harness_gpu_probe_auto_and_cuda_skip_importing_torch(tmp_path):
     assert "observed_gpu" not in res_cuda
 
 
-def test_device_info_probe_env_and_nvml_fallback(monkeypatch):
-    """Unit-test _device_info NVML, nvidia-smi fallback, and CUDA_VISIBLE_DEVICES disabling without torch."""
-    import ctypes
+def test_device_info_probe_env_selectors_and_smi_fallback(tmp_path, monkeypatch):
+    """Unit-test _device_info NVML preference, isolated nvidia-smi fallback, and invalid selector rejection."""
     import radiant_sdk.harness as h
 
-    # CUDA_VISIBLE_DEVICES="" / "-1" disables GPU detection even if NVML/smi would succeed.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    monkeypatch.setattr(h, "_probe_gpu_name_nvml", lambda sel=None: "Tesla T4")
-    monkeypatch.setattr(h, "_probe_gpu_name_smi", lambda sel=None: "Tesla T4")
-    assert h._device_info("auto") == ("cpu", None)
+    orig_probe_smi = h._probe_gpu_smi
 
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
-    assert h._device_info("auto") == ("cpu", None)
+    # Disabled / invalid CUDA_VISIBLE_DEVICES selectors (including "-1,0" and non-index tokens)
+    # must resolve to ("cpu", None) and never fall back to GPU 0.
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (True, "Tesla T4"))
+    monkeypatch.setattr(h, "_probe_gpu_smi", lambda sel=None: (True, "Tesla T4"))
+    for bad_cvd in ("", "-1", "-1,0", " -2,0 ", "NoDevFiles", "bogus", "bad,0"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", bad_cvd)
+        assert h._device_info("auto") == ("cpu", None), f"expected cpu for CUDA_VISIBLE_DEVICES={bad_cvd!r}"
 
     # Active GPU via NVML preferred over nvidia-smi.
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
     smi_called = []
-    monkeypatch.setattr(h, "_probe_gpu_name_nvml", lambda sel=None: "Tesla T4")
-    monkeypatch.setattr(h, "_probe_gpu_name_smi", lambda sel=None: smi_called.append(True) or "Fallback GPU")
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (True, "Tesla T4"))
+    monkeypatch.setattr(h, "_probe_gpu_smi", lambda sel=None: smi_called.append(sel) or (True, "Fallback GPU"))
     assert h._device_info("auto") == ("cuda", "Tesla T4")
     assert smi_called == []
 
-    # Fallback to nvidia-smi when NVML is unavailable.
-    monkeypatch.setattr(h, "_probe_gpu_name_nvml", lambda sel=None: None)
-    assert h._device_info("auto") == ("cuda", "Fallback GPU")
-    assert smi_called == [True]
+    # When NVML confirms a handle exists even without a name, device stays "cuda" (best-effort smi name).
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (True, None))
+    monkeypatch.setattr(h, "_probe_gpu_smi", lambda sel=None: (False, None))
+    assert h._device_info("auto") == ("cuda", None)
+
+    # Isolated fallback to trusted nvidia-smi when NVML is unavailable (works on both GPU and CPU dev hosts).
+    fake_smi = tmp_path / "nvidia-smi"
+    fake_smi.write_text("#!/bin/sh\nprintf 'NVIDIA L40S\\n'\n")
+    fake_smi.chmod(0o755)
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (False, None))
+    monkeypatch.setattr(h, "_probe_gpu_smi", orig_probe_smi)
+    monkeypatch.setattr(h, "_resolve_trusted_path", lambda cands, executable=False: str(fake_smi) if executable else None)
+    assert h._device_info("auto") == ("cuda", "NVIDIA L40S")
 
     # --device cpu skips both probes completely.
     called = []
-    monkeypatch.setattr(h, "_probe_gpu_name", lambda: called.append(True) or "Tesla T4")
+    monkeypatch.setattr(h, "_probe_gpu", lambda: called.append(True) or (True, "Tesla T4"))
     assert h._device_info("cpu") == ("cpu", None)
     assert called == []
 
 
-def test_probe_gpu_name_nvml_with_fake_cdll(monkeypatch):
-    """Exercise _probe_gpu_name_nvml directly with a fake ctypes NVML library."""
+def test_probe_gpu_nvml_selectors_and_no_gpu0_fallback(monkeypatch):
+    """Exercise _probe_gpu_nvml directly: valid index/UUID, no fallback to GPU 0 on bad UUID or invalid selector."""
     import ctypes
     import radiant_sdk.harness as h
 
@@ -217,16 +234,20 @@ def test_probe_gpu_name_nvml_with_fake_cdll(monkeypatch):
             return self._impl(*args)
 
     class FakeNvml:
-        def __init__(self):
-            self.shutdown_called = False
+        def __init__(self, *, uuid_ok: bool = True, name_ok: bool = True):
+            self.shutdown_count = 0
+            self.idx_calls: list[int] = []
+            self.uuid_ok = uuid_ok
+            self.name_ok = name_ok
             self.nvmlInit_v2 = FakeFn(lambda: 0)
             self.nvmlShutdown = FakeFn(self._shutdown)
             self.nvmlDeviceGetCount_v2 = FakeFn(self._get_count)
             self.nvmlDeviceGetHandleByIndex_v2 = FakeFn(self._get_handle)
+            self.nvmlDeviceGetHandleByUUID = FakeFn(self._get_uuid)
             self.nvmlDeviceGetName = FakeFn(self._get_name)
 
         def _shutdown(self):
-            self.shutdown_called = True
+            self.shutdown_count += 1
             return 0
 
         def _get_count(self, count_ptr):
@@ -234,19 +255,59 @@ def test_probe_gpu_name_nvml_with_fake_cdll(monkeypatch):
             return 0
 
         def _get_handle(self, idx, handle_ptr):
-            assert idx.value == 0
+            self.idx_calls.append(idx.value)
             handle_ptr._obj.value = 0x1234
             return 0
 
-        def _get_name(self, handle, buf, size):
-            assert handle.value == 0x1234
-            buf.value = b"NVIDIA L4"
+        def _get_uuid(self, uuid_bytes, handle_ptr):
+            if not self.uuid_ok:
+                return 6  # NVML_ERROR_NOT_FOUND
+            handle_ptr._obj.value = 0x5678
             return 0
 
-    fake_nvml = FakeNvml()
+        def _get_name(self, handle, buf, size):
+            if not self.name_ok:
+                return 999
+            buf.value = b"NVIDIA L4" if handle.value == 0x1234 else b"Tesla T4"
+            return 0
+
+    fake_nvml = FakeNvml(uuid_ok=True)
+    monkeypatch.setattr(h, "_resolve_trusted_path", lambda cands, executable=False: "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1")
     monkeypatch.setattr(ctypes, "CDLL", lambda name: fake_nvml)
-    assert h._probe_gpu_name_nvml(None) == "NVIDIA L4"
-    assert fake_nvml.shutdown_called is True
+
+    # No selector -> defaults to index 0.
+    assert h._probe_gpu_nvml(None) == (True, "NVIDIA L4")
+    assert fake_nvml.idx_calls == [0]
+    assert fake_nvml.shutdown_count == 1
+
+    # Explicit valid UUID -> returns that GPU without touching index lookup.
+    assert h._probe_gpu_nvml("GPU-1234") == (True, "Tesla T4")
+    assert fake_nvml.idx_calls == [0]
+
+    # Unresolved explicit UUID -> returns (False, None), MUST NOT fall back to GPU 0.
+    fake_nvml.uuid_ok = False
+    assert h._probe_gpu_nvml("GPU-missing") == (False, None)
+    assert fake_nvml.idx_calls == [0]
+
+    # Invalid / negative / out-of-range selectors -> rejected without falling back to GPU 0.
+    assert h._probe_gpu_nvml("-1") == (False, None)
+    assert h._probe_gpu_nvml("bogus") == (False, None)
+    assert h._probe_gpu_nvml("5") == (False, None)
+    assert fake_nvml.idx_calls == [0]
+
+    # Handle acquired but name lookup fails -> still reports GPU present (True, None).
+    fake_nvml.name_ok = False
+    assert h._probe_gpu_nvml(None) == (True, None)
+
+
+def test_resolve_trusted_path_rejects_untrusted_locations(tmp_path):
+    """Trusted path resolver rejects symlinks or binaries outside OS-owned prefixes (e.g. /usr/local/bin)."""
+    import radiant_sdk.harness as h
+
+    untrusted = tmp_path / "nvidia-smi"
+    untrusted.write_text("#!/bin/sh\necho pwned\n")
+    untrusted.chmod(0o755)
+    assert h._resolve_trusted_path((str(untrusted),), executable=True) is None
 
 
 def test_harness_parent_probes_gpu_before_started_marker(tmp_path, monkeypatch):

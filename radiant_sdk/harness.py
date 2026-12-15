@@ -203,11 +203,63 @@ class _Watchdog:
         self._timer.cancel()
 
 
+# Trusted OS-owned locations for NVIDIA driver libraries/utilities inside Linux/Modal containers.
+# Never resolve via PATH (shutil.which) or /usr/local/bin / /usr/local/lib/python*: miner pip
+# wheels install console scripts into /usr/local/bin and libraries into /usr/local/lib, so
+# PATH lookup from the privileged parent harness would let a malicious wheel shadow nvidia-smi
+# and execute with parent authority before the worker privilege drop.
+_TRUSTED_NVML_PATHS: tuple[str, ...] = (
+    "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+    "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
+    "/usr/lib64/libnvidia-ml.so.1",
+    "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+    "/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
+    "/usr/local/nvidia/lib64/libnvidia-ml.so.1",
+    "/usr/local/nvidia/lib/libnvidia-ml.so.1",
+)
+_TRUSTED_NVIDIA_SMI_PATHS: tuple[str, ...] = (
+    "/usr/bin/nvidia-smi",
+    "/usr/local/nvidia/bin/nvidia-smi",
+    "/bin/nvidia-smi",
+)
+_TRUSTED_SYSTEM_PREFIXES: tuple[str, ...] = (
+    "/usr/bin/",
+    "/bin/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/lib/",
+    "/lib64/",
+    "/usr/local/nvidia/",
+)
+
+
+def _resolve_trusted_path(candidates: tuple[str, ...], *, executable: bool = False) -> str | None:
+    """Return the first existing candidate whose realpath stays inside trusted OS directories."""
+    for cand in candidates:
+        if not os.path.isfile(cand):
+            continue
+        if executable and not os.access(cand, os.X_OK):
+            continue
+        real = os.path.realpath(cand)
+        if any(real.startswith(prefix) for prefix in _TRUSTED_SYSTEM_PREFIXES):
+            return real
+    return None
+
+
+def _is_valid_gpu_selector(selector: str) -> bool:
+    """Accept only non-negative decimal GPU indices or explicit GPU-/MIG- UUIDs."""
+    return selector.isdigit() or selector.startswith(("GPU-", "MIG-"))
+
+
 def _cuda_disabled_by_env() -> bool:
     """Return True when standard NVIDIA/CUDA env vars explicitly hide GPUs."""
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None and cvd.strip().lower() in ("", "-1", "nodevfiles", "none", "void"):
-        return True
+    if cvd is not None:
+        # CUDA parses CUDA_VISIBLE_DEVICES left-to-right and stops at the first invalid/negative
+        # token, so "", "-1", "-1,0", or "NoDevFiles" all expose zero CUDA devices.
+        first = cvd.split(",", 1)[0].strip()
+        if first == "" or first.startswith("-") or first.lower() in ("nodevfiles", "none", "void"):
+            return True
     nvd = os.environ.get("NVIDIA_VISIBLE_DEVICES")
     if nvd is not None and nvd.strip().lower() in ("", "none", "void"):
         return True
@@ -216,73 +268,76 @@ def _cuda_disabled_by_env() -> bool:
 
 def _selected_gpu_token() -> str | None:
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not cvd:
+    if cvd is None:
         return None
     first = cvd.split(",", 1)[0].strip()
     return first or None
 
 
-def _probe_gpu_name_nvml(selector: str | None = None) -> str | None:
-    """Query GPU 0's name via libnvidia-ml without importing torch or creating a CUDA context."""
+def _probe_gpu_nvml(selector: str | None = None) -> tuple[bool, str | None]:
+    """Probe GPU presence and name via trusted system libnvidia-ml without importing torch or init'ing CUDA."""
+    if selector is not None and not _is_valid_gpu_selector(selector):
+        return False, None
+    nvml_path = _resolve_trusted_path(_TRUSTED_NVML_PATHS)
+    if not nvml_path:
+        return False, None
     try:
-        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        nvml = ctypes.CDLL(nvml_path)
     except OSError:
-        return None
+        return False, None
     init_fn = getattr(nvml, "nvmlInit_v2", None) or getattr(nvml, "nvmlInit", None)
     shutdown_fn = getattr(nvml, "nvmlShutdown", None)
     if init_fn is None:
-        return None
+        return False, None
     init_fn.argtypes = []
     init_fn.restype = ctypes.c_int
     try:
         if init_fn() != 0:
-            return None
+            return False, None
     except Exception:
-        return None
+        return False, None
     try:
         handle = ctypes.c_void_p()
-        rc = -1
-        if selector and selector.startswith(("GPU-", "MIG-")):
+        if selector is not None and selector.startswith(("GPU-", "MIG-")):
             get_uuid = getattr(nvml, "nvmlDeviceGetHandleByUUID", None)
-            if get_uuid is not None:
-                get_uuid.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
-                get_uuid.restype = ctypes.c_int
-                rc = get_uuid(selector.encode("utf-8"), ctypes.byref(handle))
-        if rc != 0:
+            if get_uuid is None:
+                return False, None
+            get_uuid.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+            get_uuid.restype = ctypes.c_int
+            if get_uuid(selector.encode("utf-8"), ctypes.byref(handle)) != 0:
+                return False, None
+        else:
             get_count = getattr(nvml, "nvmlDeviceGetCount_v2", None) or getattr(nvml, "nvmlDeviceGetCount", None)
             get_idx = (
                 getattr(nvml, "nvmlDeviceGetHandleByIndex_v2", None)
                 or getattr(nvml, "nvmlDeviceGetHandleByIndex", None)
             )
             if get_count is None or get_idx is None:
-                return None
+                return False, None
             get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
             get_count.restype = ctypes.c_int
             count = ctypes.c_uint(0)
             if get_count(ctypes.byref(count)) != 0 or count.value == 0:
-                return None
-            idx = 0
-            if selector and selector.isdigit():
-                idx = int(selector)
-                if idx >= count.value:
-                    return None
+                return False, None
+            idx = int(selector) if selector is not None else 0
+            if idx >= count.value:
+                return False, None
             get_idx.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
             get_idx.restype = ctypes.c_int
-            rc = get_idx(ctypes.c_uint(idx), ctypes.byref(handle))
-            if rc != 0:
-                return None
+            if get_idx(ctypes.c_uint(idx), ctypes.byref(handle)) != 0:
+                return False, None
         get_name = getattr(nvml, "nvmlDeviceGetName", None)
         if get_name is None:
-            return None
+            return True, None
         get_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
         get_name.restype = ctypes.c_int
         buf = ctypes.create_string_buffer(256)
         if get_name(handle, buf, len(buf)) != 0:
-            return None
+            return True, None
         name = buf.value.decode("utf-8", errors="replace").strip()
-        return name or None
+        return True, (name or None)
     except Exception:
-        return None
+        return False, None
     finally:
         if shutdown_fn is not None:
             try:
@@ -293,43 +348,56 @@ def _probe_gpu_name_nvml(selector: str | None = None) -> str | None:
                 pass
 
 
-def _probe_gpu_name_smi(selector: str | None = None) -> str | None:
-    """Fallback GPU name probe via nvidia-smi without importing torch or creating a CUDA context."""
-    smi = shutil.which("nvidia-smi")
+def _probe_gpu_smi(selector: str | None = None) -> tuple[bool, str | None]:
+    """Fallback GPU probe via trusted OS nvidia-smi binary without PATH lookup, torch, or CUDA context."""
+    if selector is not None and not _is_valid_gpu_selector(selector):
+        return False, None
+    smi = _resolve_trusted_path(_TRUSTED_NVIDIA_SMI_PATHS, executable=True)
     if not smi:
-        return None
+        return False, None
     cmd = [smi, "--query-gpu=name", "--format=csv,noheader"]
-    if selector:
+    if selector is not None:
         cmd += ["-i", selector]
+    probe_env = {"PATH": "/usr/bin:/bin"}
+    if "NVIDIA_VISIBLE_DEVICES" in os.environ:
+        probe_env["NVIDIA_VISIBLE_DEVICES"] = os.environ["NVIDIA_VISIBLE_DEVICES"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False, env=probe_env)
     except (OSError, subprocess.SubprocessError):
-        return None
+        return False, None
     if proc.returncode != 0:
-        return None
+        return False, None
     for line in proc.stdout.splitlines():
         name = line.strip()
         if name:
-            return name
-    return None
+            return True, name
+    return False, None
 
 
-def _probe_gpu_name() -> str | None:
-    """Return the visible NVIDIA GPU name via NVML / nvidia-smi, or None if unavailable."""
+def _probe_gpu() -> tuple[bool, str | None]:
+    """Return (gpu_available, observed_gpu_name) via trusted NVML / nvidia-smi."""
     if _cuda_disabled_by_env():
-        return None
+        return False, None
     selector = _selected_gpu_token()
-    return _probe_gpu_name_nvml(selector) or _probe_gpu_name_smi(selector)
+    if selector is not None and not _is_valid_gpu_selector(selector):
+        return False, None
+    found, name = _probe_gpu_nvml(selector)
+    if found:
+        if name:
+            return True, name
+        _, smi_name = _probe_gpu_smi(selector)
+        return True, smi_name
+    return _probe_gpu_smi(selector)
 
 
 def _device_info(device: str = "auto") -> tuple[str, str | None]:
     """Resolve ('cuda'|'cpu', observed_gpu) without importing torch."""
     if device == "cpu":
         return "cpu", None
-    name = _probe_gpu_name()
+    found, name = _probe_gpu()
     if device == "cuda":
         return "cuda", name
-    if name:
+    if found:
         return "cuda", name
     return "cpu", None
 

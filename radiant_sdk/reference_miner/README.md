@@ -25,8 +25,9 @@ read-only token, and change `map_to_labels`.
 Tune your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`,
 `memory_mib`, `batch_size`) within the campaign manifest's `hardware` and
 `harness` caps. You may also set `"gpu": null` for a GPU-less CPU-only
-submission (always allowed, with `$0` GPU cost). The validator harness never
-pre-imports `torch` on either GPU or CPU sandboxes, so you only pay for the
-frameworks your `model.py` actually imports. Round cost accounts for GPU + 3×
-Modal Sandbox CPU and RAM rates, so keep `cpus` and `memory_mib` right-sized
-for your model.
+submission (always allowed, with `$0` GPU cost). On newly built/rebuilt images,
+the validator harness never pre-imports `torch` on either GPU or CPU sandboxes
+(existing GPU images built before this change still use their baked-in harness),
+so you only pay for the frameworks your `model.py` actually imports. Round cost
+accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so keep `cpus` and
+`memory_mib` right-sized for your model.
