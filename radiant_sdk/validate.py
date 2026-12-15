@@ -788,6 +788,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
     if check_isolation:
         cmd += ["--check-isolation"]
+    # Omit --device on GPU sandboxes (defaults to 'auto', which probes NVML/nvidia-smi
+    # in the parent harness before STARTED_MARKER without importing torch).
     if descriptor.get("gpu") is None:
         cmd += ["--device", "cpu"]
     max_mem_mib = int(manifest["hardware"]["max_memory_mib"])

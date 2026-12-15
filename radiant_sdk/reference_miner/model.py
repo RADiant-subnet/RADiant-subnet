@@ -54,6 +54,10 @@ class DenseNetReference(ChestXRayClassifier):
     # ── loading ─────────────────────────────────────────────────────────────
 
     def load_model(self, weights_dir: Path, device: str) -> None:
+        # The validator harness never pre-imports torch (on GPU or CPU sandboxes).
+        # Miners control what frameworks/libraries they import here (e.g. torch,
+        # onnxruntime, openvino, tensorrt, jax, or pure numpy) to optimize cold-start
+        # load latency and sandbox wall time.
         import torch
 
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"

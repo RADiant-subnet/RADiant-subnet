@@ -203,21 +203,135 @@ class _Watchdog:
         self._timer.cancel()
 
 
+def _cuda_disabled_by_env() -> bool:
+    """Return True when standard NVIDIA/CUDA env vars explicitly hide GPUs."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip().lower() in ("", "-1", "nodevfiles", "none", "void"):
+        return True
+    nvd = os.environ.get("NVIDIA_VISIBLE_DEVICES")
+    if nvd is not None and nvd.strip().lower() in ("", "none", "void"):
+        return True
+    return False
+
+
+def _selected_gpu_token() -> str | None:
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not cvd:
+        return None
+    first = cvd.split(",", 1)[0].strip()
+    return first or None
+
+
+def _probe_gpu_name_nvml(selector: str | None = None) -> str | None:
+    """Query GPU 0's name via libnvidia-ml without importing torch or creating a CUDA context."""
+    try:
+        nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError:
+        return None
+    init_fn = getattr(nvml, "nvmlInit_v2", None) or getattr(nvml, "nvmlInit", None)
+    shutdown_fn = getattr(nvml, "nvmlShutdown", None)
+    if init_fn is None:
+        return None
+    init_fn.argtypes = []
+    init_fn.restype = ctypes.c_int
+    try:
+        if init_fn() != 0:
+            return None
+    except Exception:
+        return None
+    try:
+        handle = ctypes.c_void_p()
+        rc = -1
+        if selector and selector.startswith(("GPU-", "MIG-")):
+            get_uuid = getattr(nvml, "nvmlDeviceGetHandleByUUID", None)
+            if get_uuid is not None:
+                get_uuid.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+                get_uuid.restype = ctypes.c_int
+                rc = get_uuid(selector.encode("utf-8"), ctypes.byref(handle))
+        if rc != 0:
+            get_count = getattr(nvml, "nvmlDeviceGetCount_v2", None) or getattr(nvml, "nvmlDeviceGetCount", None)
+            get_idx = (
+                getattr(nvml, "nvmlDeviceGetHandleByIndex_v2", None)
+                or getattr(nvml, "nvmlDeviceGetHandleByIndex", None)
+            )
+            if get_count is None or get_idx is None:
+                return None
+            get_count.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+            get_count.restype = ctypes.c_int
+            count = ctypes.c_uint(0)
+            if get_count(ctypes.byref(count)) != 0 or count.value == 0:
+                return None
+            idx = 0
+            if selector and selector.isdigit():
+                idx = int(selector)
+                if idx >= count.value:
+                    return None
+            get_idx.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            get_idx.restype = ctypes.c_int
+            rc = get_idx(ctypes.c_uint(idx), ctypes.byref(handle))
+            if rc != 0:
+                return None
+        get_name = getattr(nvml, "nvmlDeviceGetName", None)
+        if get_name is None:
+            return None
+        get_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+        get_name.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(256)
+        if get_name(handle, buf, len(buf)) != 0:
+            return None
+        name = buf.value.decode("utf-8", errors="replace").strip()
+        return name or None
+    except Exception:
+        return None
+    finally:
+        if shutdown_fn is not None:
+            try:
+                shutdown_fn.argtypes = []
+                shutdown_fn.restype = ctypes.c_int
+                shutdown_fn()
+            except Exception:
+                pass
+
+
+def _probe_gpu_name_smi(selector: str | None = None) -> str | None:
+    """Fallback GPU name probe via nvidia-smi without importing torch or creating a CUDA context."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    cmd = [smi, "--query-gpu=name", "--format=csv,noheader"]
+    if selector:
+        cmd += ["-i", selector]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        name = line.strip()
+        if name:
+            return name
+    return None
+
+
+def _probe_gpu_name() -> str | None:
+    """Return the visible NVIDIA GPU name via NVML / nvidia-smi, or None if unavailable."""
+    if _cuda_disabled_by_env():
+        return None
+    selector = _selected_gpu_token()
+    return _probe_gpu_name_nvml(selector) or _probe_gpu_name_smi(selector)
+
+
 def _device_info(device: str = "auto") -> tuple[str, str | None]:
+    """Resolve ('cuda'|'cpu', observed_gpu) without importing torch."""
     if device == "cpu":
         return "cpu", None
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            try:
-                name = str(torch.cuda.get_device_name(0))
-            except Exception:
-                name = None
-            return "cuda", name
-        return "cpu", None
-    except ImportError:
-        return "cpu", None
+    name = _probe_gpu_name()
+    if device == "cuda":
+        return "cuda", name
+    if name:
+        return "cuda", name
+    return "cpu", None
 
 
 def _device() -> str:
@@ -471,7 +585,7 @@ def _worker_main(argv: list[str]) -> int:
     p.add_argument("--weights", required=True)
     p.add_argument("--labels", required=True)
     p.add_argument("--batch-size", type=int, required=True)
-    p.add_argument("--device", choices=("auto", "cpu"), default="auto")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     args = p.parse_args(argv)
 
     # Clear sys.argv so model.py never sees internal IPC fd numbers either.
@@ -487,8 +601,13 @@ def _worker_main(argv: list[str]) -> int:
             return 1
         load_nonce = cmd["nonce"]
 
-        # Probe CUDA device info before importing untrusted solution code (skipped for CPU-only sandboxes).
-        device, observed_gpu = _device_info(args.device)
+        # Parent already probed GPU info before STARTED_MARKER and passes an explicit
+        # device ('cuda' or 'cpu'), so the worker never imports torch or touches CUDA
+        # before the miner's own model.py runs.
+        if args.device in ("cuda", "cpu"):
+            device, observed_gpu = args.device, None
+        else:
+            device, observed_gpu = _device_info(args.device)
         t0 = time.monotonic()
         try:
             cls = import_solution(Path(args.solution))
@@ -630,7 +749,13 @@ def _ensure_world_readable(root: Path) -> None:
 
 
 def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[str, Any]]:
-    """Emit STARTED_MARKER, spawn the isolated miner worker, and supervise import + load_model."""
+    """Probe device before STARTED_MARKER, spawn the isolated miner worker, and supervise import + load_model."""
+    # Probe GPU device info in the trusted parent BEFORE STARTED_MARKER so:
+    #  1. it adds 0s to miner host_load_s / sandbox_wall_s / cost_usd,
+    #  2. neither parent nor worker ever imports torch before model.py, and
+    #  3. untrusted worker code cannot spoof observed_gpu.
+    device, observed_gpu = _device_info(getattr(args, "device", "auto"))
+
     req_r, req_w = os.pipe()
     res_r, res_w = os.pipe()
     worker_python = str(getattr(args, "worker_python", "") or sys.executable)
@@ -641,9 +766,8 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "--weights", str(args.weights),
         "--labels", str(args.labels),
         "--batch-size", str(args.batch_size),
+        "--device", device,
     ]
-    if getattr(args, "device", "auto") == "cpu":
-        cmd += ["--device", "cpu"]
     child_env = {
         k: v for k, v in os.environ.items()
         if k != _PROTO_TOKEN_ENV and k not in _FORBIDDEN_ENV
@@ -745,8 +869,6 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         import_s = round(min(max(float(raw_import), 0.0), load_total_s), 3)
     else:
         import_s = load_total_s
-    device = msg.get("device") if msg.get("device") in ("cuda", "cpu") else "cpu"
-    observed_gpu = msg.get("observed_gpu")
     timing: dict[str, Any] = {
         "import_s": import_s,
         "load_total_s": load_total_s,
@@ -971,8 +1093,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--eval-timeout", type=float, default=600.0)
     p.add_argument("--order-seed", default="", help="per-sandbox hex seed for shuffling --inputs order")
     p.add_argument("--worker-python", default="", help="Python interpreter for the isolated miner worker")
-    p.add_argument("--device", choices=("auto", "cpu"), default="auto",
-                   help="set to 'cpu' on GPU-less sandboxes to skip importing torch before model.py")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
+                   help="device passed to load_model ('auto' probes GPU via NVML/nvidia-smi before STARTED_MARKER without importing torch)")
     p.add_argument("--token", default="")
     p.add_argument("--check-isolation", action="store_true")
     args = p.parse_args(argv)

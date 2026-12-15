@@ -101,6 +101,200 @@ def test_harness_device_cpu_skips_importing_torch(tmp_path):
     assert set(run_res["predictions"]["item001"]) == {"tuberculosis", "pneumonia"}
 
 
+def test_harness_gpu_probe_auto_and_cuda_skip_importing_torch(tmp_path):
+    """GPU sandboxes (--device auto or cuda) detect GPU in parent via NVML/nvidia-smi without importing torch."""
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    probe_marker = tmp_path / "probe_ran.txt"
+    fake_smi = fakebin / "nvidia-smi"
+    fake_smi.write_text(
+        "#!/bin/sh\n"
+        f"printf 'probed\\n' > '{probe_marker}'\n"
+        "printf 'NVIDIA L40S\\n'\n"
+    )
+    fake_smi.chmod(0o755)
+
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    check_load = (
+        'import sys\n'
+        '        assert device == "cuda", f"expected cuda, got {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch on GPU sandbox!"'
+    )
+    (sol / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_load, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}{os.pathsep}{env.get('PATH', '')}"
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.pop("NVIDIA_VISIBLE_DEVICES", None)
+
+    # 1. Default (--device auto, omitted just like modal_runner.py / validate.py for GPU sandboxes):
+    #    parent probes GPU via nvidia-smi before STARTED_MARKER, passes device="cuda" to worker, never imports torch.
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30",
+        ],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert probe_marker.exists(), "expected parent harness to probe nvidia-smi when NVML is absent"
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    res = json.loads(line[len(RESULT_PREFIX):])
+    assert res["status"] == "passed"
+    assert res["device"] == "cuda"
+    assert res["observed_gpu"] == "NVIDIA L40S"
+
+    # 2. Explicit --device cuda also never imports torch (even without nvidia-smi on PATH).
+    env_no_gpu = dict(os.environ)
+    env_no_gpu["CUDA_VISIBLE_DEVICES"] = ""
+    out_cuda = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30", "--device", "cuda",
+        ],
+        cwd=REPO, env=env_no_gpu, capture_output=True, text=True, timeout=120,
+    )
+    line_cuda = [ln for ln in out_cuda.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    res_cuda = json.loads(line_cuda[len(RESULT_PREFIX):])
+    assert res_cuda["status"] == "passed"
+    assert res_cuda["device"] == "cuda"
+    assert "observed_gpu" not in res_cuda
+
+
+def test_device_info_probe_env_and_nvml_fallback(monkeypatch):
+    """Unit-test _device_info NVML, nvidia-smi fallback, and CUDA_VISIBLE_DEVICES disabling without torch."""
+    import ctypes
+    import radiant_sdk.harness as h
+
+    # CUDA_VISIBLE_DEVICES="" / "-1" disables GPU detection even if NVML/smi would succeed.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(h, "_probe_gpu_name_nvml", lambda sel=None: "Tesla T4")
+    monkeypatch.setattr(h, "_probe_gpu_name_smi", lambda sel=None: "Tesla T4")
+    assert h._device_info("auto") == ("cpu", None)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert h._device_info("auto") == ("cpu", None)
+
+    # Active GPU via NVML preferred over nvidia-smi.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    smi_called = []
+    monkeypatch.setattr(h, "_probe_gpu_name_nvml", lambda sel=None: "Tesla T4")
+    monkeypatch.setattr(h, "_probe_gpu_name_smi", lambda sel=None: smi_called.append(True) or "Fallback GPU")
+    assert h._device_info("auto") == ("cuda", "Tesla T4")
+    assert smi_called == []
+
+    # Fallback to nvidia-smi when NVML is unavailable.
+    monkeypatch.setattr(h, "_probe_gpu_name_nvml", lambda sel=None: None)
+    assert h._device_info("auto") == ("cuda", "Fallback GPU")
+    assert smi_called == [True]
+
+    # --device cpu skips both probes completely.
+    called = []
+    monkeypatch.setattr(h, "_probe_gpu_name", lambda: called.append(True) or "Tesla T4")
+    assert h._device_info("cpu") == ("cpu", None)
+    assert called == []
+
+
+def test_probe_gpu_name_nvml_with_fake_cdll(monkeypatch):
+    """Exercise _probe_gpu_name_nvml directly with a fake ctypes NVML library."""
+    import ctypes
+    import radiant_sdk.harness as h
+
+    class FakeFn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class FakeNvml:
+        def __init__(self):
+            self.shutdown_called = False
+            self.nvmlInit_v2 = FakeFn(lambda: 0)
+            self.nvmlShutdown = FakeFn(self._shutdown)
+            self.nvmlDeviceGetCount_v2 = FakeFn(self._get_count)
+            self.nvmlDeviceGetHandleByIndex_v2 = FakeFn(self._get_handle)
+            self.nvmlDeviceGetName = FakeFn(self._get_name)
+
+        def _shutdown(self):
+            self.shutdown_called = True
+            return 0
+
+        def _get_count(self, count_ptr):
+            count_ptr._obj.value = 1
+            return 0
+
+        def _get_handle(self, idx, handle_ptr):
+            assert idx.value == 0
+            handle_ptr._obj.value = 0x1234
+            return 0
+
+        def _get_name(self, handle, buf, size):
+            assert handle.value == 0x1234
+            buf.value = b"NVIDIA L4"
+            return 0
+
+    fake_nvml = FakeNvml()
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: fake_nvml)
+    assert h._probe_gpu_name_nvml(None) == "NVIDIA L4"
+    assert fake_nvml.shutdown_called is True
+
+
+def test_harness_parent_probes_gpu_before_started_marker(tmp_path, monkeypatch):
+    """Parent harness probes GPU info strictly BEFORE emitting STARTED_MARKER (0s miner timing overhead)."""
+    import radiant_sdk.harness as h
+
+    events: list[str] = []
+    orig_proto_write = h._proto_write
+
+    def tracking_proto_write(line: str) -> None:
+        if line == h.STARTED_MARKER:
+            events.append("started")
+        elif line == h.LOADED_MARKER:
+            events.append("loaded")
+        orig_proto_write(line)
+
+    def tracking_device_info(dev: str = "auto") -> tuple[str, str | None]:
+        events.append(f"probe:{dev}")
+        return "cpu", None
+
+    monkeypatch.setattr(h, "_proto_write", tracking_proto_write)
+    monkeypatch.setattr(h, "_device_info", tracking_device_info)
+
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        NUMPY_MODEL.format(load="pass", mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+
+    class Args:
+        solution = str(sol)
+        weights = str(tmp_path)
+        labels = "tuberculosis,pneumonia"
+        batch_size = 3
+        load_timeout = 30.0
+        worker_python = sys.executable
+        device = "auto"
+        mode = "qualify"
+
+    proc, req_w, res_r, reader, timing = h._spawn_and_load(Args())
+    try:
+        assert events == ["probe:auto", "started", "loaded"]
+        assert timing["device"] == "cpu"
+        h._finish_worker(proc, req_w, res_r, reader)
+    finally:
+        h._close_worker(proc, req_w, res_r)
+
+
 @pytest.mark.parametrize("kw,code", [
     ({"mapping": "return {'tuberculosis': 0.5}"}, "BAD_OUTPUT"),
     ({"mapping": "return {l: 1.5 for l in self.labels}"}, "BAD_OUTPUT"),
