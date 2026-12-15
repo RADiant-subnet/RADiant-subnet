@@ -450,7 +450,7 @@ EMISSION_KEYS = {"name", "start_weight", "floor_weight", "decay_blocks"}
 
 
 def validate_emission_rule(value: Any) -> dict[str, Any]:
-    """Validate linear_decay emission rule (defaults: start 0.10, floor 0.02, 201,600 blocks)."""
+    """Validate linear_decay emission rule (defaults: start 0.10, floor 0.02, 28,800 blocks / 4 days)."""
     v = _section(value, "emission_rule", EMISSION_KEYS)
     name = v.get("name", "linear_decay")
     if name not in EMISSION_RULE_NAMES:
@@ -463,5 +463,5 @@ def validate_emission_rule(value: Any) -> dict[str, Any]:
         "name": name,
         "start_weight": start,
         "floor_weight": floor,
-        "decay_blocks": _int(v.get("decay_blocks", 201_600), "emission_rule.decay_blocks", lo=1, hi=2**31 - 1),
+        "decay_blocks": _int(v.get("decay_blocks", 28_800), "emission_rule.decay_blocks", lo=1, hi=2**31 - 1),
     }

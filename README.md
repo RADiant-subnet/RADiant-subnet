@@ -118,7 +118,7 @@ Final Score = 0.70 × Quality (Q) + 0.15 × Speed (S) + 0.15 × Cost (C)
 ### Crown Takeover, Decaying Emissions & Open Reveals
 
 - **Overtake margin:** A challenger takes the crown only by beating the incumbent leader's `Final Score` by at least `overtake_epsilon` (default **`+0.01`**).
-- **Linear emission decay:** Each open campaign's crown holder earns a weight share that decays linearly from **`10%`** (`start_weight = 0.10`) down to **`2%`** (`floor_weight = 0.02`) over **`201,600` blocks** (~28 days). Defending the crown does not reset the decay clock, keeping pressure on continual clinical improvement.
+- **Linear emission decay:** Each open campaign's crown holder earns a weight share that decays linearly from **`10%`** (`start_weight = 0.10`) down to **`2%`** (`floor_weight = 0.02`) over **`28,800` blocks** (~4 days). Defending the crown does not reset the decay clock, keeping pressure on continual clinical improvement.
 - **Burn residual:** Any unallocated weight (`1.0 - sum(leader_weights)`) — including vacant, seed, or deregistered crowns — is burned to `RADIANT_BURN_UID`.
 - **Delayed open-source reveal:** Every evaluated submission is revealed after its first settled round (default **`48 hours`**, or faster if the round leader sits below the campaign's `fast_reveal_quality_threshold`). Once revealed, its `.env`-stripped zip and validator-pinned HF weights stay public permanently.
 

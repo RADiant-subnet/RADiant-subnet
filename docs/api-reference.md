@@ -245,7 +245,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "name": "linear_decay",
       "start_weight": 0.1,
       "floor_weight": 0.02,
-      "decay_blocks": 201600
+      "decay_blocks": 28800
     }
   },
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
