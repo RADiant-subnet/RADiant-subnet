@@ -300,14 +300,26 @@ def test_probe_gpu_nvml_selectors_and_no_gpu0_fallback(monkeypatch):
     assert h._probe_gpu_nvml(None) == (True, None)
 
 
-def test_resolve_trusted_path_rejects_untrusted_locations(tmp_path):
-    """Trusted path resolver rejects symlinks or binaries outside OS-owned prefixes (e.g. /usr/local/bin)."""
+def test_resolve_trusted_path_rejects_untrusted_locations(tmp_path, monkeypatch):
+    """Trusted path resolver rejects symlinks, /usr/local/* (pip wheel data prefix), and non-OS locations."""
     import radiant_sdk.harness as h
+
+    # Static invariant: no allowlisted path or prefix may live under /usr/local/ (Python's sys.prefix on Modal).
+    for path in h._TRUSTED_NVML_PATHS + h._TRUSTED_NVIDIA_SMI_PATHS + h._TRUSTED_SYSTEM_PREFIXES:
+        assert not path.startswith("/usr/local/"), f"untrusted /usr/local prefix in allowlist: {path}"
 
     untrusted = tmp_path / "nvidia-smi"
     untrusted.write_text("#!/bin/sh\necho pwned\n")
     untrusted.chmod(0o755)
     assert h._resolve_trusted_path((str(untrusted),), executable=True) is None
+
+    # Even if a wheel-installed file exists under /usr/local/nvidia/*, _resolve_trusted_path rejects it.
+    monkeypatch.setattr(os.path, "isfile", lambda p: True)
+    monkeypatch.setattr(os, "access", lambda p, m: True)
+    monkeypatch.setattr(os.path, "realpath", lambda p: p)
+    assert h._resolve_trusted_path(("/usr/local/nvidia/lib64/libnvidia-ml.so.1",)) is None
+    assert h._resolve_trusted_path(("/usr/local/nvidia/bin/nvidia-smi",), executable=True) is None
+    assert h._resolve_trusted_path(("/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",)) == "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"
 
 
 def test_harness_parent_probes_gpu_before_started_marker(tmp_path, monkeypatch):

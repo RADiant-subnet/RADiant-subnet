@@ -204,22 +204,20 @@ class _Watchdog:
 
 
 # Trusted OS-owned locations for NVIDIA driver libraries/utilities inside Linux/Modal containers.
-# Never resolve via PATH (shutil.which) or /usr/local/bin / /usr/local/lib/python*: miner pip
-# wheels install console scripts into /usr/local/bin and libraries into /usr/local/lib, so
-# PATH lookup from the privileged parent harness would let a malicious wheel shadow nvidia-smi
-# and execute with parent authority before the worker privilege drop.
+# Never resolve via PATH (shutil.which) or anything under /usr/local/ (including /usr/local/nvidia):
+# in Modal's debian_slim Python 3.12 image, default Python's sys.prefix is /usr/local, so miner
+# pip wheels unpack .data/scripts/ into /usr/local/bin and .data/data/ into /usr/local/<relpath>.
+# Keeping parent probes strictly under OS-owned /usr/lib, /lib, /usr/lib64, /usr/bin, and /bin
+# guarantees zero overlap with miner wheel install destinations.
 _TRUSTED_NVML_PATHS: tuple[str, ...] = (
     "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
     "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
     "/usr/lib64/libnvidia-ml.so.1",
     "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
     "/lib/aarch64-linux-gnu/libnvidia-ml.so.1",
-    "/usr/local/nvidia/lib64/libnvidia-ml.so.1",
-    "/usr/local/nvidia/lib/libnvidia-ml.so.1",
 )
 _TRUSTED_NVIDIA_SMI_PATHS: tuple[str, ...] = (
     "/usr/bin/nvidia-smi",
-    "/usr/local/nvidia/bin/nvidia-smi",
     "/bin/nvidia-smi",
 )
 _TRUSTED_SYSTEM_PREFIXES: tuple[str, ...] = (
@@ -229,18 +227,19 @@ _TRUSTED_SYSTEM_PREFIXES: tuple[str, ...] = (
     "/usr/lib64/",
     "/lib/",
     "/lib64/",
-    "/usr/local/nvidia/",
 )
 
 
 def _resolve_trusted_path(candidates: tuple[str, ...], *, executable: bool = False) -> str | None:
-    """Return the first existing candidate whose realpath stays inside trusted OS directories."""
+    """Return the first existing candidate whose realpath stays inside trusted OS directories (never /usr/local/)."""
     for cand in candidates:
         if not os.path.isfile(cand):
             continue
         if executable and not os.access(cand, os.X_OK):
             continue
         real = os.path.realpath(cand)
+        if real.startswith("/usr/local/"):
+            continue
         if any(real.startswith(prefix) for prefix in _TRUSTED_SYSTEM_PREFIXES):
             return real
     return None
@@ -361,8 +360,22 @@ def _probe_gpu_smi(selector: str | None = None) -> tuple[bool, str | None]:
     probe_env = {"PATH": "/usr/bin:/bin"}
     if "NVIDIA_VISIBLE_DEVICES" in os.environ:
         probe_env["NVIDIA_VISIBLE_DEVICES"] = os.environ["NVIDIA_VISIBLE_DEVICES"]
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 5.0,
+        "check": False,
+        "close_fds": True,
+        "env": probe_env,
+    }
+    unpriv = _unprivileged_worker_ids()
+    if unpriv is not None:
+        uid, gid = unpriv
+        run_kwargs["user"] = uid
+        run_kwargs["group"] = gid
+        run_kwargs["extra_groups"] = []
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0, check=False, env=probe_env)
+        proc = subprocess.run(cmd, **run_kwargs)
     except (OSError, subprocess.SubprocessError):
         return False, None
     if proc.returncode != 0:
