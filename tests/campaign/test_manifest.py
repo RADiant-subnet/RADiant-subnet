@@ -11,10 +11,11 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
-# Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule.pricing_version='modal-sandbox-v2', decay_blocks=28800).
+# Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25, pricing_version='modal-sandbox-v2', decay_blocks=28800).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
+FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
+V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
 
 def raw():
@@ -43,14 +44,12 @@ def test_hash_is_stable_across_processes():
 
 
 def test_defaults_make_the_fixture_and_a_minimal_file_agree():
-    # The testnet-cxr-001 fixture stays explicitly pinned on scoring_rule v1
-    # so the live testnet campaign manifest_hash never drifts; with v1 named,
-    # every other default agrees with the fixture.
+    # The fixture states every default explicitly, so with the same id, labels
+    # and fee the two must hash the same.
     full = raw()
     small = {
         "campaign_id": full["campaign_id"],
         "labels": full["labels"],
-        "scoring_rule": {"name": "weighted_quality_speed_cost_v1"},
         "submission_fee": full["submission_fee"],
         "visibility": full["visibility"],
     }
@@ -59,6 +58,21 @@ def test_defaults_make_the_fixture_and_a_minimal_file_agree():
     assert built.pinned["limits"]["model_load_timeout_s"] == 60
     assert built.pinned["harness"]["max_batch_size"] == 5
     assert built.pinned["emission_rule"]["decay_blocks"] == 28_800
+    assert built.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
+    assert built.pinned["scoring_rule"]["min_crown_quality"] == 0.25
+
+
+def test_v1_scoring_rule_keeps_historical_manifest_hash():
+    full = raw()
+    v1_small = {
+        "campaign_id": full["campaign_id"],
+        "labels": full["labels"],
+        "scoring_rule": {"name": "weighted_quality_speed_cost_v1"},
+        "submission_fee": full["submission_fee"],
+        "visibility": full["visibility"],
+    }
+    built = build_manifest(v1_small)
+    assert built.manifest_hash == V1_FIXTURE_HASH
     assert "min_crown_quality" not in built.pinned["scoring_rule"]
 
 
