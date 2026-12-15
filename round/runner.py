@@ -22,7 +22,7 @@ from sandbox.modal_runner import SandboxEvalOutcome, run_round_entry
 from .create import CreatedRound, current_leader
 from .quality import compute_entry_quality
 from .rank import RankDecision, rank_round
-from .score import EntryMetrics, ScoredEntry, score_round_entries
+from .score import EntryMetrics, ScoredEntry, min_crown_quality_for, score_round_entries
 
 logger = logging.getLogger("radiant.round")
 
@@ -572,6 +572,7 @@ def execute_round(
             metrics_list,
             scored,
             overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+            min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
         )
 
         # 6. Atomically commit terminal round status, entry scores, submission transitions,

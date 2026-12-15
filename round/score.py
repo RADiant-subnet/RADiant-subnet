@@ -1,12 +1,20 @@
 """Relative speed, relative cost, and weighted composite round scoring (R6).
 
-    S_i = min_j t_j / t_i
-    C_i = min_j c_j / c_i
-    score_i = w_q * Q_i + w_s * S_i + w_c * C_i
+    v1 (``weighted_quality_speed_cost_v1``):
+        S_i = min_j t_j / t_i
+        C_i = min_j c_j / c_i
+        score_i = w_q * Q_i + w_s * S_i + w_c * C_i
 
-Surviving entries (status == 'scored') set the round's fastest time and lowest cost.
-Failed entries (sandbox crash / timeout / bad output) score 0.0 across Q, S, C, and
-final_score, and never distort min(t) or min(c) for surviving entries.
+    v2 (``weighted_quality_speed_cost_v2``):
+        Anchor pool for ``min_t`` / ``min_c``: survivors with ``Q_j >= min_crown_quality``
+        (falling back to all survivors if none qualify). Individual ``S_i`` and ``C_i``
+        are clamped to ``[0, 1]``.
+        score_i = w_q * Q_i + Q_i * (w_s * S_i + w_c * C_i)
+
+Surviving entries (status == 'scored') set the round's fastest time and lowest cost
+(subject to the ``v2`` quality anchor gate). Failed entries (sandbox crash / timeout /
+bad output) score 0.0 across Q, S, C, and final_score, and never distort min(t) or min(c)
+for surviving entries.
 """
 
 from __future__ import annotations
@@ -37,19 +45,43 @@ class ScoredEntry:
     final_score: float
 
 
+def min_crown_quality_for(scoring_rule: Mapping[str, object]) -> float:
+    """Return the manifest-pinned crown/anchor quality floor (``0.0`` for ``v1``)."""
+    rule_name = str(scoring_rule.get("name") or "weighted_quality_speed_cost_v1")
+    if rule_name != "weighted_quality_speed_cost_v2":
+        return 0.0
+    raw = scoring_rule.get("min_crown_quality", 0.0)
+    return max(0.0, float(raw))  # type: ignore[arg-type]
+
+
 def score_round_entries(
     entries: Sequence[EntryMetrics],
     scoring_rule: Mapping[str, object],
 ) -> dict[int, ScoredEntry]:
     """Compute relative speed, relative cost, and composite final_score for every entry."""
+    rule_name = str(scoring_rule.get("name") or "weighted_quality_speed_cost_v1")
+    if rule_name not in ("weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"):
+        raise ValueError(f"unsupported scoring rule: {rule_name!r}")
+    is_v2 = rule_name == "weighted_quality_speed_cost_v2"
+    min_crown_q = min_crown_quality_for(scoring_rule)
+
     weights = scoring_rule["weights"]  # type: ignore[index]
     wq = float(weights["quality"])  # type: ignore[index]
     ws = float(weights["speed"])  # type: ignore[index]
     wc = float(weights["cost"])  # type: ignore[index]
 
     survivors = [e for e in entries if e.status == "scored"]
-    pos_times = [e.eval_s for e in survivors if e.eval_s > 0]
-    pos_costs = [e.cost_usd for e in survivors if e.cost_usd > 0]
+    if is_v2 and min_crown_q > 0.0:
+        qualified = [e for e in survivors if max(0.0, min(1.0, float(e.quality))) >= min_crown_q]
+        anchor_pool = qualified if qualified else survivors
+    else:
+        anchor_pool = survivors
+    pos_times = [e.eval_s for e in anchor_pool if e.eval_s > 0]
+    if not pos_times and anchor_pool is not survivors:
+        pos_times = [e.eval_s for e in survivors if e.eval_s > 0]
+    pos_costs = [e.cost_usd for e in anchor_pool if e.cost_usd > 0]
+    if not pos_costs and anchor_pool is not survivors:
+        pos_costs = [e.cost_usd for e in survivors if e.cost_usd > 0]
     min_t = min(pos_times) if pos_times else None
     min_c = min(pos_costs) if pos_costs else None
 
@@ -72,7 +104,10 @@ def score_round_entries(
         q_val = max(0.0, min(1.0, float(e.quality)))
         s_val = max(0.0, min(1.0, float(s_val)))
         c_val = max(0.0, min(1.0, float(c_val)))
-        final = wq * q_val + ws * s_val + wc * c_val
+        if is_v2:
+            final = wq * q_val + q_val * (ws * s_val + wc * c_val)
+        else:
+            final = wq * q_val + ws * s_val + wc * c_val
         out[e.submission_id] = ScoredEntry(
             submission_id=e.submission_id,
             role=e.role,
