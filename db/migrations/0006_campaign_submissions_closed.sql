@@ -13,7 +13,11 @@
 --   draft -> open | archived
 --   open -> submissions_closed | closed
 --   submissions_closed -> open | closed
---   closed -> open | submissions_closed | archived
+--   closed -> open | archived
+--
+-- Rollout order: deploy updated API, watcher, gate worker, round worker, and
+-- weights loop (and coordinate independent auditors) BEFORE running this
+-- migration and setting any campaign to 'submissions_closed'.
 --
 -- Operators can switch an open campaign directly in the SQL editor:
 --   UPDATE campaigns SET status = 'submissions_closed' WHERE id = '<campaign-id>';
@@ -35,7 +39,7 @@ BEGIN
        (OLD.status = 'draft' AND NEW.status IN ('open', 'archived'))
     OR (OLD.status = 'open' AND NEW.status IN ('submissions_closed', 'closed'))
     OR (OLD.status = 'submissions_closed' AND NEW.status IN ('open', 'closed'))
-    OR (OLD.status = 'closed' AND NEW.status IN ('open', 'submissions_closed', 'archived'))) THEN
+    OR (OLD.status = 'closed' AND NEW.status IN ('open', 'archived'))) THEN
     RAISE EXCEPTION 'campaign % cannot move from % to %', OLD.id, OLD.status, NEW.status;
   END IF;
   IF jsonb_array_length(NEW.submission_fee_history) < jsonb_array_length(OLD.submission_fee_history)

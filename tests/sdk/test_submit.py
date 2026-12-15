@@ -455,7 +455,7 @@ def test_submit_checks_accepting_submissions_before_commit_on_reused_payment(tmp
     assert fetches == [True, True]
 
 
-def test_check_fee_at_block_stops_before_commit_if_submissions_closed_mid_transfer(monkeypatch):
+def test_check_fee_at_block_warns_but_allows_commit_if_submissions_closed_mid_transfer(monkeypatch, capsys):
     from radiant_sdk import submit as sub_mod
 
     monkeypatch.setattr(
@@ -464,5 +464,16 @@ def test_check_fee_at_block_stops_before_commit_if_submissions_closed_mid_transf
         lambda cid, api_url=None, fresh=False: _campaign_payload(cid, status="submissions_closed", amount_tao="0.05"),
     )
     paid = {"amount_tao": "0.05", "recipient": "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"}
-    with pytest.raises(ValueError, match=r"status=submissions_closed.*--payment-block 1234 --payment-tx 5"):
-        sub_mod._check_fee_at_block("http://localhost:8080", "testnet-cxr-01", 1234, paid, payment_tx=5)
+    # Already-settled transfer must still proceed to commitment so commit_block stays within proof-age window.
+    sub_mod._check_fee_at_block("http://localhost:8080", "testnet-cxr-01", 1234, paid)
+    err = capsys.readouterr().err
+    assert "WARNING:" in err and "submissions_closed" in err and "proof-age window" in err
+
+    # Underpayment still aborts before commitment.
+    with pytest.raises(ValueError, match="does not meet the fee"):
+        sub_mod._check_fee_at_block(
+            "http://localhost:8080",
+            "testnet-cxr-01",
+            1234,
+            {"amount_tao": "0.01", "recipient": paid["recipient"]},
+        )

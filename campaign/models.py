@@ -30,7 +30,7 @@ EMISSION_RULE_NAMES = frozenset({"linear_decay"})
 
 # Campaign lifecycle statuses:
 #   draft -> open <-> submissions_closed -> closed -> archived
-#   (open <-> closed, closed -> submissions_closed, and draft -> archived are also permitted)
+#   (open <-> closed and draft -> archived are also permitted)
 CAMPAIGN_STATUSES = ("draft", "open", "submissions_closed", "closed", "archived")
 # Only 'open' campaigns accept new uploads, submission fee payments, and on-chain commitments.
 SUBMISSION_ACCEPTING_STATUSES = frozenset({"open"})

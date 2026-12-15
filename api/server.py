@@ -182,8 +182,17 @@ async def _rate_limit_middleware(request: Request, call_next):
 
     s = config.settings()
     is_write = request.method.upper() not in ("GET", "HEAD", "OPTIONS")
-    bucket = "write" if is_write else "read"
-    limit = s.api_rate_limit_write_per_min if is_write else s.api_rate_limit_read_per_min
+    fresh_param = (request.query_params.get("fresh") or "").strip().lower()
+    is_fresh_read = (not is_write) and fresh_param in ("1", "true", "yes", "on")
+    if is_write:
+        bucket = "write"
+        limit = s.api_rate_limit_write_per_min
+    elif is_fresh_read:
+        bucket = "fresh_read"
+        limit = s.api_rate_limit_write_per_min
+    else:
+        bucket = "read"
+        limit = s.api_rate_limit_read_per_min
     allowed, retry_after = _rate_limiter.check(bucket, _client_ip(request), limit)
     if not allowed:
         return JSONResponse(

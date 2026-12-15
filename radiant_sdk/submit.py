@@ -156,14 +156,14 @@ def _check_fee_at_block(
     campaign_id: str,
     block: int,
     paid: dict[str, str],
-    *,
-    payment_tx: int | None = None,
 ) -> None:
     """The fee in force at the payment's block must be no more than what was paid, to the same recipient.
 
-    A fee change or submission close can take effect between quoting and inclusion.
-    Committing an underpaid proof or committing to a non-open campaign would only be
-    rejected, so stop before committing.
+    A fee change can take effect between quoting and inclusion. Committing an
+    underpaid proof would only be rejected, so stop before committing. If the
+    campaign instead moved out of ``open`` while the already-settled transfer was
+    confirming, warn loudly but still post the commitment so the original
+    ``commit_block`` is recorded (avoiding payment-age expiry if reopened).
     """
     fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
     history = fresh_campaign["submission_fee_history"]
@@ -171,13 +171,13 @@ def _check_fee_at_block(
     if entry["recipient"] != paid["recipient"] or Decimal(entry["amount_tao"]) > Decimal(paid["amount_tao"]):
         raise ValueError(f"payment at block {block} does not meet the fee in force then ({entry['amount_tao']} to "
                          f"{entry['recipient']}). Nothing was committed; don't reuse this payment for this campaign.")
-    reuse = (
-        f"nothing was committed; if the campaign reopens, reuse the payment with "
-        f"--payment-block {block} --payment-tx {payment_tx}"
-        if payment_tx is not None
-        else "nothing was committed"
-    )
-    _require_accepting_submissions(fresh_campaign, campaign_id, detail=reuse)
+    if not is_accepting_submissions(fresh_campaign):
+        status = fresh_campaign.get("status") or "unknown"
+        say(
+            f"WARNING: campaign {campaign_id} moved to status={status!r} while your fee transfer was confirming; "
+            "posting the on-chain commitment anyway so your payment block stays within the proof-age window if "
+            "the campaign reopens (intake will remain rejected while submissions are closed)."
+        )
 
 
 def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, network: str, netuid: int, wallet_name: str,
@@ -304,7 +304,7 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
                              "rerun with --payment-block/--payment-tx")
         block, index = ref
         say(f"paid {fee['amount_tao']} {currency} (payment {block}-{index})")
-        _check_fee_at_block(base, campaign_id, block, fee, payment_tx=index)
+        _check_fee_at_block(base, campaign_id, block, fee)
     else:
         fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
         _require_accepting_submissions(fresh_campaign, campaign_id, detail="nothing was committed")

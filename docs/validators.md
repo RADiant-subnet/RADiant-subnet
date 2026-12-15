@@ -380,7 +380,7 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 .venv/bin/python -m db.migrate
 .venv/bin/python -m db.migrate --status
 
-# Campaign lifecycle
+# Campaign lifecycle (ensure all validator services & auditors are upgraded past migration 0006 before using submissions_closed)
 .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
 .venv/bin/python -m campaign.set_status <campaign_id> open                # draft -> open <-> submissions_closed -> closed -> archived
 .venv/bin/python -m campaign.set_status <campaign_id> submissions_closed  # bar new submissions; drain in-flight queue & decay crown to floor until closed

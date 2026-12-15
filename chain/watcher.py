@@ -144,6 +144,14 @@ def ingest(conn, com: SolutionCommitment, *, fetch_block: BlockFetcher | None, f
     if "sha256:" + hashlib.sha256(data).hexdigest() != com.sha256:
         return reject("sha256_mismatch")
 
+    # Re-verify campaign is still accepting submissions right before inserting so a
+    # concurrent transition to submissions_closed/closed during S3 fetch is respected.
+    live_campaign = store.get_campaign(conn, com.campaign_id)
+    if live_campaign is None:
+        return reject("unknown_campaign")
+    if live_campaign["status"] not in SUBMISSION_ACCEPTING_STATUSES:
+        return reject("campaign_not_open")
+
     # Do not inflate untrusted zips inside the watcher: archive safety, code_sha256
     # and .env stripping belong to the worker's g1/g2 gates, and ingesting here
     # ensures malicious zips consume their payment proof instead of retrying for free.

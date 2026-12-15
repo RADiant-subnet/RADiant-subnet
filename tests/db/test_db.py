@@ -185,8 +185,10 @@ def test_status_transitions(migrated, capsys):
         conn.execute("UPDATE campaigns SET manifest = manifest || '{\"labels\":[\"x\"]}' WHERE id = 'testnet-cxr-001'")
     with connect() as conn:
         store.set_status(conn, "testnet-cxr-001", "closed")
+    # closed cannot move directly into submissions_closed without explicitly reopening first
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
         store.set_status(conn, "testnet-cxr-001", "submissions_closed")
-        store.set_status(conn, "testnet-cxr-001", "closed")
+    with connect() as conn:
         store.set_status(conn, "testnet-cxr-001", "open")
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
         store.set_status(conn, "testnet-cxr-001", "draft")

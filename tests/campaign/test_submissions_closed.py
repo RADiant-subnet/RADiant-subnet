@@ -391,3 +391,121 @@ def test_cli_set_status_and_set_emission_rule_support_submissions_closed(monkeyp
     assert set_emission_rule.main(["testnet-cxr-02", "--decay-blocks", "28800"]) == 0
     err = capsys.readouterr().err
     assert "immediately restart radiant-weights and radiant-api" in err
+
+
+def test_trigger_round_refreshes_queued_rows_after_inflight_check_during_drain():
+    """If submission B finishes gating between initial queued read and inflight check, B joins the final round."""
+
+    class _RacingDrainDB(_DrainableRoundDB):
+        def __init__(self) -> None:
+            super().__init__()
+            self._raced = False
+
+        def execute(self, query: str, params: tuple[Any, ...] = ()) -> _FakeCur:
+            q = " ".join(query.split())
+            if not self._raced and "state IN ('pending', 'gating')" in q and "FROM submissions" in q:
+                # Simulate gate worker committing submission 2 from gating -> queued right before inflight check.
+                self._raced = True
+                self.submissions[2]["state"] = "queued"
+            return super().execute(query, params)
+
+    db = _RacingDrainDB()
+    db.campaigns["cxr-01"]["status"] = "submissions_closed"
+    db.campaigns["cxr-01"]["manifest"]["rounds"]["round_size"] = 5
+    db.campaigns["cxr-01"]["manifest"]["rounds"]["round_max_wait_s"] = 3600
+
+    t0 = db.t0
+    db.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK1", "gpu": "T4",
+        "cpus": 4, "memory_mib": 16384, "qualification": {}, "state": "queued",
+        "commit_block": 100, "next_attempt_at": None, "updated_at": t0, "created_at": t0, "infra_failures": 0,
+    }
+    db.submissions[2] = {
+        "id": 2, "campaign_id": "cxr-01", "hotkey": "5HK2", "gpu": "T4",
+        "cpus": 4, "memory_mib": 16384, "qualification": {}, "state": "gating",
+        "commit_block": 101, "next_attempt_at": None, "updated_at": t0, "created_at": t0, "infra_failures": 0,
+    }
+
+    r_drain = trigger_round(
+        db, "cxr-01", max_rounds_per_24h=1, seed_block=600, seed_block_hash="0x06",
+        now=t0 + timedelta(seconds=30),
+    )
+    assert r_drain is not None
+    assert r_drain.challenger_submission_ids == (1, 2)
+
+
+def test_watcher_ingest_rechecks_campaign_status_after_fetch_before_insert(monkeypatch):
+    import hashlib
+
+    recorded: list[str] = []
+    camp = {
+        "id": "testnet-cxr-02",
+        "status": "open",
+        "opened_at_block": 100,
+        "submission_fee_history": [{"amount_tao": "0", "recipient": "5Owner", "effective_from_block": 0}],
+        "manifest": {"limits": {"max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}},
+    }
+    monkeypatch.setattr(store, "rejection_reason", lambda _c, _com: None)
+    monkeypatch.setattr(store, "get_campaign", lambda _c, cid: dict(camp))
+    monkeypatch.setattr(store, "get_submission", lambda _c, cid, sha: None)
+    monkeypatch.setattr(store, "record_rejection", lambda _c, _com, reason: recorded.append(reason))
+    monkeypatch.setattr(store, "insert_submission", lambda *a, **kw: pytest.fail("must not insert after close"))
+
+    payload = b"zip-bytes"
+    com = SolutionCommitment(
+        uid=1,
+        hotkey="5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
+        coldkey="5Cold",
+        commit_block=200,
+        campaign_id="testnet-cxr-02",
+        sha256="sha256:" + hashlib.sha256(payload).hexdigest(),
+        code_sha256="sha256:" + "b" * 64,
+        object_key=(
+            "radiant/private/campaigns/testnet-cxr-02/solutions/"
+            "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi/"
+            "00000000-0000-0000-0000-000000000001.zip"
+        ),
+        raw="r1|...",
+    )
+
+    fetched = []
+
+    def fetch_during_close(_key, _cap):
+        # Owner switches campaign to submissions_closed while S3 fetch is running.
+        fetched.append(True)
+        camp["status"] = "submissions_closed"
+        return payload
+
+    s = config.Settings.from_env({"RADIANT_S3_PREFIX": "radiant"})
+    res = ingest(None, com, fetch_block=None, fetch_object=fetch_during_close, s=s)
+    assert fetched == [True]
+    assert res.submission_id is None
+    assert res.reason == "campaign_not_open"
+    assert recorded == ["campaign_not_open"]
+
+
+def test_api_fresh_read_uses_tighter_rate_limit_bucket(monkeypatch):
+    t0 = datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc)
+    camp = {
+        **_sample_campaign_row("testnet-cxr-02", status="open", decay_blocks=28_800),
+        "created_at": t0,
+        "updated_at": t0,
+    }
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield object()
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    monkeypatch.setattr(server.store, "get_campaign", lambda _conn, cid: camp if cid == camp["id"] else None)
+    monkeypatch.setenv("RADIANT_API_RATE_LIMIT_WRITE_PER_MIN", "2")
+    monkeypatch.setenv("RADIANT_API_RATE_LIMIT_READ_PER_MIN", "100")
+
+    client = TestClient(server.app)
+    assert client.get(f"/v1/campaigns/{camp['id']}", params={"fresh": "1"}).status_code == 200
+    assert client.get(f"/v1/campaigns/{camp['id']}", params={"fresh": "1"}).status_code == 200
+    r3 = client.get(f"/v1/campaigns/{camp['id']}", params={"fresh": "1"})
+    assert r3.status_code == 429
+    assert "fresh_read" in r3.json()["detail"]
+    # Normal cached read remains unaffected in the separate read bucket.
+    assert client.get(f"/v1/campaigns/{camp['id']}").status_code == 200
