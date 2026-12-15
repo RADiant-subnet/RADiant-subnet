@@ -72,6 +72,8 @@ class _FakeModalFactory:
         self.stdout_factory = stdout_factory
         self.wait_fn = wait_fn or (lambda raise_on_termination=False: None)
         self.terminated = 0
+        self.last_cmd: tuple[Any, ...] | None = None
+        self.last_kwargs: dict[str, Any] | None = None
 
     def build_module(self) -> types.ModuleType:
         factory = self
@@ -94,6 +96,8 @@ class _FakeModalFactory:
             @staticmethod
             def create(*cmd, **kwargs):
                 assert "--token" not in cmd, "protocol token must not be passed in argv"
+                factory.last_cmd = cmd
+                factory.last_kwargs = kwargs
                 tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
                 return _FakeSb(tok)
 
@@ -131,6 +135,7 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
         volume_name="vol-test",
         gpu="L40S",
         cpus=4,
+        memory_mib=8192,
         batch_size=16,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
@@ -140,10 +145,15 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
     assert outcome.status == "scored"
     assert outcome.gpu_requested == "L40S"
     assert outcome.gpu_observed == "T4"
-    # Cost MUST match requested L40S tier, NOT forged T4 tier!
-    expected_l40s = compute_cost_usd("L40S", outcome.sandbox_wall_s, cpus=4)
-    expected_t4 = compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=4)
-    assert outcome.cost_usd == pytest.approx(expected_l40s, rel=1e-2)
+    assert outcome.cpus_requested == 4
+    assert outcome.memory_mib_requested == 8192
+    assert fac.last_kwargs is not None
+    assert fac.last_kwargs["cpu"] == (4.0, 4.0)
+    assert fac.last_kwargs["memory"] == (8192, 8192)
+    # Cost MUST match requested L40S + 4 CPUs + 8192 MiB RAM bit-for-bit, NOT forged T4 tier!
+    expected_l40s = compute_cost_usd("L40S", outcome.sandbox_wall_s, cpus=4, memory_mib=8192)
+    expected_t4 = compute_cost_usd("T4", outcome.sandbox_wall_s, cpus=4, memory_mib=8192)
+    assert outcome.cost_usd == expected_l40s
     assert outcome.cost_usd > expected_t4
 
 
@@ -326,7 +336,7 @@ class _FakeRoundDB:
     def __init__(self) -> None:
         self.t0 = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
         self.campaigns: dict[str, dict[str, Any]] = {
-            "cxr-01": {"id": "cxr-01", "status": "open", "manifest": TEST_MANIFEST},
+            "cxr-01": {"id": "cxr-01", "status": "open", "manifest": copy.deepcopy(TEST_MANIFEST)},
         }
         self.submissions: dict[int, dict[str, Any]] = {}
         self.submission_events: list[tuple[int, str, Any]] = []
@@ -577,21 +587,43 @@ class _FakeRoundDB:
             for re_row in sorted(self.round_entries.values(), key=lambda x: (0 if x["role"] == "leader" else 1, x["id"])):
                 if re_row["round_id"] == params[0]:
                     s = self.submissions[re_row["submission_id"]]
-                    rows.append({**re_row, "hotkey": s["hotkey"], "commit_block": s["commit_block"],
-                                 "image_id": s["image_id"], "gpu": s["gpu"], "qualification": s.get("qualification")})
+                    rows.append({
+                        **re_row,
+                        "hotkey": s["hotkey"],
+                        "commit_block": s["commit_block"],
+                        "image_id": s["image_id"],
+                        "gpu": s["gpu"],
+                        "cpus": s.get("cpus"),
+                        "memory_mib": s.get("memory_mib"),
+                        "qualification": s.get("qualification"),
+                    })
             return _FakeCur(rows)
         if q.startswith("UPDATE round_entries SET status = 'running'"):
             self.round_entries[int(params[0])]["status"] = "running"
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'infra_failed'"):
-            re_row = self.round_entries[int(params[2])]
+            re_row = self.round_entries[int(params[-1])]
             re_row["status"] = "infra_failed"
             re_row["reason_code"] = params[0]
+            re_row["cpus_requested"] = params[2]
+            re_row["memory_mib_requested"] = params[3]
+            re_row["pricing_version"] = params[4]
+            return _FakeCur([], rowcount=1)
+        if q.startswith("UPDATE round_entries SET status = 'failed'"):
+            re_row = self.round_entries[int(params[-1])]
+            re_row["status"] = "failed"
+            re_row["reason_code"] = params[0]
+            re_row["cpus_requested"] = params[2]
+            re_row["memory_mib_requested"] = params[3]
+            re_row["pricing_version"] = params[4]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'scored'"):
-            re_row = self.round_entries[int(params[9])]
+            re_row = self.round_entries[int(params[-1])]
             re_row["status"] = "scored"
-            re_row["quality_score"] = params[5]
+            re_row["cpus_requested"] = params[1]
+            re_row["memory_mib_requested"] = params[2]
+            re_row["pricing_version"] = params[3]
+            re_row["quality_score"] = params[8]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET quality_score = %s"):
             for re_row in self.round_entries.values():
@@ -610,7 +642,7 @@ class _FakeRoundDB:
             cutoff = params[0]
             n = sum(1 for r in self.rounds.values() if r.get("started_at") is not None and r["started_at"] >= cutoff)
             return _FakeCur([{"n": n}])
-        if "SELECT id, hotkey, gpu, commit_block, updated_at, created_at FROM submissions" in q:
+        if "FROM submissions WHERE campaign_id = %s AND state = 'queued'" in q:
             rows = [s for s in self.submissions.values() if s["campaign_id"] == params[0] and s["state"] == "queued"]
             return _FakeCur(sorted(rows, key=lambda s: (s["commit_block"], s["id"]))[: int(params[4])])
         if "SELECT COALESCE(MAX(round_ordinal), 0) + 1 AS next_ord" in q:
@@ -626,9 +658,15 @@ class _FakeRoundDB:
         if q.startswith("INSERT INTO round_entries"):
             eid = len(self.round_entries) + 1
             self.round_entries[eid] = {
-                "id": eid, "round_id": params[0], "submission_id": params[1],
+                "id": eid,
+                "round_id": params[0],
+                "submission_id": params[1],
                 "role": "leader" if "'leader'" in q else "challenger",
-                "status": "pending", "gpu_requested": params[2], "reason_code": None,
+                "status": "pending",
+                "gpu_requested": params[2],
+                "cpus_requested": params[3] if len(params) > 3 else None,
+                "memory_mib_requested": params[4] if len(params) > 4 else None,
+                "reason_code": None,
             }
             return _FakeCur([{"id": eid}])
         raise AssertionError(f"Unhandled SQL in _FakeRoundDB: {q}")
@@ -1148,3 +1186,174 @@ def test_trigger_round_min_trigger_max_cap_36h_wait_and_daily_cap() -> None:
     r_leg = trigger_round(db_legacy, "cxr-01", max_rounds_per_24h=1, seed_block=208, seed_block_hash="0x" + "3" * 64, now=db_legacy.t0 + timedelta(minutes=10))
     assert r_leg is not None
     assert r_leg.challenger_submission_ids == (1, 2, 3)
+
+
+def test_descriptor_for_submission_respects_cpus_and_bounds_invalid_values() -> None:
+    from round.runner import _descriptor_for_submission
+
+    m = copy.deepcopy(TEST_MANIFEST)
+    m["hardware"] = {"allowed_gpus": ["L40S", "H100"], "max_cpus": 8, "max_memory_mib": 32768}
+    m["harness"] = {"prediction_decimals": 3, "max_batch_size": 5}
+
+    assert _descriptor_for_submission({"gpu": "H100", "cpus": 2, "memory_mib": 8192, "qualification": {"cpus": 1, "memory_mib": 4096, "batch_size": 2}}, m) == ("H100", 2, 8192, 2)
+    assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "memory_mib": 2048, "batch_size": 2}}, m) == ("H100", 1, 2048, 2)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "memory_mib": 32768, "batch_size": 5}}, m) == ("L40S", 8, 32768, 5)
+    # Clamps over-limit values, preserves gpu=None (CPU-only), and rejects bools/non-positive/below-128 values
+    # with safe defaults (missing/invalid memory_mib falls back to campaign max_memory_mib to preserve legacy burst cap).
+    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072, "batch_size": 100}}, m) == (None, 8, 32768, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True, "batch_size": False}}, m) == ("L40S", 4, 32768, 5)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64, "batch_size": -3}}, m) == ("L40S", 4, 32768, 5)
+
+    m_cpu = copy.deepcopy(m)
+    m_cpu["hardware"]["allowed_gpus"] = None
+    assert _descriptor_for_submission({"gpu": None, "cpus": 2, "memory_mib": 2048, "qualification": {"batch_size": 3}}, m_cpu) == (None, 2, 2048, 3)
+
+
+def test_trigger_round_preserves_null_gpu_for_cpu_only_submissions() -> None:
+    db = _FakeRoundDB()
+    db.campaigns["cxr-01"]["manifest"] = copy.deepcopy(TEST_MANIFEST)
+    db.campaigns["cxr-01"]["manifest"]["hardware"]["allowed_gpus"] = ["L40S"]
+    db.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK1", "state": "queued",
+        "gpu": None, "cpus": 2, "memory_mib": 2048, "commit_block": 101, "updated_at": db.t0, "created_at": db.t0,
+    }
+    db.submissions[2] = {
+        "id": 2, "campaign_id": "cxr-01", "hotkey": "5HK2", "state": "queued",
+        "gpu": "L40S", "cpus": 4, "memory_mib": 8192, "commit_block": 102, "updated_at": db.t0, "created_at": db.t0,
+    }
+    created = trigger_round(
+        db, "cxr-01", max_rounds_per_24h=1, seed_block=300, seed_block_hash="0x" + "a" * 64, now=db.t0 + timedelta(minutes=1)
+    )
+    assert created is not None
+    by_sub = {entry["submission_id"]: entry for entry in db.round_entries.values()}
+    assert by_sub[1]["gpu_requested"] is None
+    assert by_sub[2]["gpu_requested"] == "L40S"
+
+    # Also works cleanly when the campaign manifest sets hardware.allowed_gpus = None (CPU-only campaign).
+    db2 = _FakeRoundDB()
+    db2.campaigns["cxr-01"]["manifest"] = copy.deepcopy(TEST_MANIFEST)
+    db2.campaigns["cxr-01"]["manifest"]["hardware"]["allowed_gpus"] = None
+    db2.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK1", "state": "queued",
+        "gpu": None, "cpus": 2, "memory_mib": 2048, "commit_block": 101, "updated_at": db2.t0, "created_at": db2.t0,
+    }
+    db2.submissions[2] = {
+        "id": 2, "campaign_id": "cxr-01", "hotkey": "5HK2", "state": "queued",
+        "gpu": None, "cpus": 4, "memory_mib": 4096, "commit_block": 102, "updated_at": db2.t0, "created_at": db2.t0,
+    }
+    created2 = trigger_round(
+        db2, "cxr-01", max_rounds_per_24h=1, seed_block=301, seed_block_hash="0x" + "b" * 64, now=db2.t0 + timedelta(minutes=1)
+    )
+    assert created2 is not None
+    assert all(entry["gpu_requested"] is None for entry in db2.round_entries.values())
+
+
+def test_modal_runner_supports_cpu_only_null_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    preds = {"tok001": {"tuberculosis": 0.75}}
+
+    def _stdout_cpu(tok: str):
+        payload = json.dumps({
+            "status": "completed",
+            "device": "cpu",
+            "predictions": preds,
+            "failed_items": 0,
+        })
+        yield f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n{tok} {RESULT_PREFIX}{payload}\n"
+
+    fac = _FakeModalFactory(_stdout_cpu)
+    monkeypatch.setitem(sys.modules, "modal", fac.build_module())
+
+    outcome = run_round_entry(
+        image_id="im-cpu",
+        volume_name="vol-test",
+        gpu=None,
+        cpus=2,
+        memory_mib=2048,
+        batch_size=4,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        expected_item_count=1,
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "scored"
+    assert outcome.gpu_requested is None
+    assert outcome.gpu_observed is None
+    assert fac.last_kwargs is not None
+    assert fac.last_kwargs["gpu"] is None
+    assert fac.last_cmd is not None and list(fac.last_cmd)[-2:] == ["--device", "cpu"]
+    assert outcome.cost_usd == compute_cost_usd(None, outcome.sandbox_wall_s, cpus=2, memory_mib=2048)
+
+
+def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    preds = {f"tok{i:03d}": {"tuberculosis": round((i % 10) / 10.0, 3)} for i in range(60)}
+
+    def _stdout_chunked(tok: str):
+        payload = json.dumps({
+            "status": "completed",
+            "observed_gpu": "T4",
+            "predictions": preds,
+            "failed_items": 0,
+        })
+        full = f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n{tok} {RESULT_PREFIX}{payload}\n"
+        # Split across small chunks so STARTED_MARKER, LOADED_MARKER, and the large JSON line all span chunks.
+        for i in range(0, len(full), 13):
+            yield full[i : i + 13]
+
+    fac = _FakeModalFactory(_stdout_chunked)
+    monkeypatch.setitem(sys.modules, "modal", fac.build_module())
+
+    outcome = run_round_entry(
+        image_id="im-test",
+        volume_name="vol-test",
+        gpu="T4",
+        cpus=1,
+        batch_size=4,
+        manifest=TEST_MANIFEST,
+        total_megapixels=4.0,
+        order_seed="seed",
+        expected_item_count=60,
+        gpu_wait_s=5.0,
+    )
+    assert outcome.status == "scored"
+    assert outcome.predictions == preds
+    assert fac.last_cmd is not None and "--device" not in fac.last_cmd
+    assert outcome.memory_mib_requested == int(TEST_MANIFEST["hardware"]["max_memory_mib"])
+    assert outcome.cost_usd == compute_cost_usd(
+        "T4",
+        outcome.sandbox_wall_s,
+        cpus=1,
+        memory_mib=int(TEST_MANIFEST["hardware"]["max_memory_mib"]),
+    )
+
+
+def test_execute_round_passes_distinct_per_submission_modal_app_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, created, prepared = _setup_round_db_and_prep(tmp_path)
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    seen_entries: list[tuple[int | None, str | None]] = []
+
+    class _OkClient:
+        def post_feedback(self, payload):
+            return {"accepted": len(payload)}
+
+    def _eval_capture(**kw: Any) -> SandboxEvalOutcome:
+        seen_entries.append((kw.get("submission_id"), kw.get("app_name")))
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=1.0, host_eval_s=1.0, sandbox_wall_s=2.0, cost_usd=0.001,
+            predictions={
+                "00000000000000000000000000000001": {"tuberculosis": 0.9},
+                "00000000000000000000000000000002": {"tuberculosis": 0.1},
+            },
+            failed_items=0,
+        )
+
+    res = execute_round(
+        db, created, client=_OkClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend, eval_entry_fn=_eval_capture,
+    )
+    assert res.status == "completed"
+    assert seen_entries == [(10, "radiant-cxr-01-s10-eval")]

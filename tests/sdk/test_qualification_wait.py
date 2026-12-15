@@ -42,13 +42,17 @@ class FakeModal:
     def __init__(self, sb):
         self.sb = sb
         self.Sandbox = self
+        self.last_cmd = None
+        self.last_kwargs = None
 
     def create(self, *a, **kw):
         assert kw["block_network"] is True and kw["secrets"] == []
+        self.last_cmd = a
+        self.last_kwargs = kw
         return self.sb
 
 
-DESCRIPTOR = {"gpu": "L4", "cpus": 4, "batch_size": 8}
+DESCRIPTOR = {"gpu": "L4", "cpus": 4, "memory_mib": 4096, "batch_size": 8}
 PASSED = {"status": "passed", "load_total_s": 3.0, "single_s": 0.01, "batch_s": 0.1, "images": 8}
 
 
@@ -351,3 +355,108 @@ def test_load_timeout_allows_small_marker_skew_but_rejects_overruns_and_lies(man
     with pytest.raises(R.SolutionRejected) as e:
         run_with_span(reported_load_s=0.01, host_span_s=121.0)
     assert e.value.code == R.LOAD_TIMEOUT
+
+
+def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(manifest):
+    from sandbox.pricing import compute_cost_usd
+
+    desc = {"gpu": "L40S", "cpus": 7, "memory_mib": 8192, "batch_size": 3}
+    # Even if sandbox omits cpus/memory_mib and tries to report a bogus batch_size, host descriptor wins.
+    payload = {**PASSED, "batch_size": 999}
+    out = f"tok1 {STARTED_MARKER}\ntok1 {LOADED_MARKER}\ntok1 {RESULT_PREFIX}{json.dumps(payload)}\n"
+    fm = FakeModal(FakeSandbox([out]))
+    res = run_qualification(fm, None, None, desc, manifest,
+                            gpu_wait_s=5, echo=False, token="tok1")
+    assert res["status"] == "passed"
+    assert res["cpus"] == 7
+    assert res["memory_mib"] == 8192
+    assert res["batch_size"] == 3
+    assert fm.last_kwargs is not None
+    assert fm.last_kwargs["cpu"] == (7.0, 7.0)
+    assert fm.last_kwargs["memory"] == (8192, 8192)
+    assert fm.last_cmd is not None and "--device" not in fm.last_cmd
+    # approx_cost_usd must match sandbox.pricing (GPU + 3x Sandbox CPU + 3x Sandbox RAM)
+    assert res["approx_cost_usd"] == pytest.approx(
+        compute_cost_usd("L40S", res["sandbox_wall_s"], cpus=7, memory_mib=8192),
+        abs=1e-4,
+    )
+
+
+def test_run_qualification_supports_null_gpu_cpu_only(manifest):
+    from sandbox.pricing import compute_cost_usd
+
+    desc = {"gpu": None, "cpus": 2, "memory_mib": 2048, "batch_size": 4}
+    payload = {**PASSED, "device": "cpu"}
+    out = f"tokcpu {STARTED_MARKER}\ntokcpu {LOADED_MARKER}\ntokcpu {RESULT_PREFIX}{json.dumps(payload)}\n"
+    fm = FakeModal(FakeSandbox([out]))
+    res = run_qualification(fm, None, None, desc, manifest, gpu_wait_s=5, echo=False, token="tokcpu")
+    assert res["status"] == "passed"
+    assert fm.last_kwargs is not None
+    assert fm.last_kwargs["gpu"] is None
+    assert fm.last_kwargs["cpu"] == (2.0, 2.0)
+    assert fm.last_kwargs["memory"] == (2048, 2048)
+    assert fm.last_cmd is not None and list(fm.last_cmd)[-2:] == ["--device", "cpu"]
+    assert res["approx_cost_usd"] == pytest.approx(
+        compute_cost_usd(None, res["sandbox_wall_s"], cpus=2, memory_mib=2048),
+        abs=1e-4,
+    )
+
+    # Start timeout for CPU-only uses SANDBOX_START_FAILED rather than GPU_UNAVAILABLE.
+    stuck = FakeModal(FakeSandbox([]))
+    with pytest.raises(R.InfraUnavailable) as exc:
+        run_qualification(stuck, None, None, desc, manifest, gpu_wait_s=0.05, restart_after_s=0.02, echo=False, token="tokcpu")
+    assert exc.value.code == R.SANDBOX_START_FAILED
+
+
+def test_run_qualification_reassembles_chunk_split_markers_and_result(manifest):
+    tok = "toksplit"
+    payload = json.dumps(PASSED)
+    full = f"noise before start\n{tok} {STARTED_MARKER}\nlog line 1\n{tok} {LOADED_MARKER}\n{tok} {RESULT_PREFIX}{payload}\n"
+    # Slice into tiny 7-char chunks so every marker and the JSON result line are split mid-token.
+    chunks = [full[i : i + 7] for i in range(0, len(full), 7)]
+    sink: list[str] = []
+    res = run_qualification(FakeModal(FakeSandbox(chunks)), None, None, DESCRIPTOR, manifest,
+                            gpu_wait_s=5, sink=sink, echo=False, token=tok)
+    assert res["status"] == "passed"
+    assert res["cpus"] == DESCRIPTOR["cpus"]
+    assert res["batch_size"] == DESCRIPTOR["batch_size"]
+    assert "log line 1" in sink
+    assert all(tok not in line for line in sink)
+
+
+def test_run_qualification_stdout_stream_error_is_infra_not_rejection(manifest):
+    tok = "tokerr"
+
+    class MidRunDropStream(FakeStream):
+        def __iter__(self):
+            yield f"{tok} {STARTED_MARKER}\n"
+            yield f"{tok} {LOADED_MARKER}\n"
+            raise ConnectionError("modal grpc stream reset")
+
+    sb = FakeSandbox([])
+    sb.stdout = MidRunDropStream([])
+    with pytest.raises(R.InfraUnavailable) as exc:
+        run_qualification(FakeModal(sb), None, None, DESCRIPTOR, manifest, gpu_wait_s=5, echo=False, token=tok)
+    assert exc.value.code == R.SANDBOX_START_FAILED
+    assert sb.terminated
+
+    class PreStartDropStream(FakeStream):
+        def __iter__(self):
+            raise ConnectionError("modal grpc stream dropped before start")
+            yield ""  # pragma: no cover
+
+    sb2 = FakeSandbox([])
+    sb2.stdout = PreStartDropStream([])
+    with pytest.raises(R.InfraUnavailable) as exc2:
+        run_qualification(FakeModal(sb2), None, None, DESCRIPTOR, manifest, gpu_wait_s=5, echo=False, token=tok)
+    assert exc2.value.code == R.SANDBOX_START_FAILED
+    assert sb2.terminated
+
+
+def test_run_qualification_untokened_result_spam_does_not_exhaust_result_cap(manifest):
+    tok = "tokcap"
+    spam = "".join(f"{RESULT_PREFIX}{{\"fake\": {i}}}\n" for i in range(30))
+    out = f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n{spam}{tok} {RESULT_PREFIX}{json.dumps(PASSED)}\n"
+    res = run_qualification(FakeModal(FakeSandbox([out])), None, None, DESCRIPTOR, manifest,
+                            gpu_wait_s=5, echo=False, token=tok)
+    assert res["status"] == "passed"

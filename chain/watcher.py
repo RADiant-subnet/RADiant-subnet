@@ -26,6 +26,7 @@ from typing import Any
 
 import config
 from campaign.fees import fee_at_block, submission_fee_rao
+from campaign.models import SUBMISSION_ACCEPTING_STATUSES
 from chain.commitment import SolutionCommitment, build, parse_object_key
 from chain.payment import BlockPaymentView, PaymentCheck, verify_payment
 
@@ -99,7 +100,7 @@ def ingest(conn, com: SolutionCommitment, *, fetch_block: BlockFetcher | None, f
     campaign = store.get_campaign(conn, com.campaign_id)
     if campaign is None:
         return reject("unknown_campaign")
-    if campaign["status"] != "open":
+    if campaign["status"] not in SUBMISSION_ACCEPTING_STATUSES:
         return reject("campaign_not_open")
     if store.get_submission(conn, com.campaign_id, com.sha256) is not None:
         return IngestResult(None, "duplicate")
@@ -142,6 +143,14 @@ def ingest(conn, com: SolutionCommitment, *, fetch_block: BlockFetcher | None, f
         return reject("object_too_large")
     if "sha256:" + hashlib.sha256(data).hexdigest() != com.sha256:
         return reject("sha256_mismatch")
+
+    # Re-verify campaign is still accepting submissions right before inserting so a
+    # concurrent transition to submissions_closed/closed during S3 fetch is respected.
+    live_campaign = store.get_campaign(conn, com.campaign_id)
+    if live_campaign is None:
+        return reject("unknown_campaign")
+    if live_campaign["status"] not in SUBMISSION_ACCEPTING_STATUSES:
+        return reject("campaign_not_open")
 
     # Do not inflate untrusted zips inside the watcher: archive safety, code_sha256
     # and .env stripping belong to the worker's g1/g2 gates, and ingesting here

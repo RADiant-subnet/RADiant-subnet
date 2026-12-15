@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
 from .fees import append_fee as _append_fee
 from .fees import genesis_history
-from .manifest import CampaignManifest, compute_manifest_hash
+from .manifest import CampaignManifest, compute_manifest_hash, normalise_pins
+from .models import ACTIVE_CAMPAIGN_STATUSES, CAMPAIGN_STATUSES, SUBMISSION_ACCEPTING_STATUSES
 
 COLUMNS = "id, title, status, manifest_version, manifest, manifest_hash, submission_fee_history, visibility, " \
           "opened_at_block, created_at, updated_at"
@@ -72,6 +74,72 @@ def append_fee(conn, campaign_id: str, fee: dict[str, Any], effective_from_block
 def stored_hash_matches(row: dict[str, Any]) -> bool:
     """Recompute the hash from the stored pin set: the audit check for a row."""
     return compute_manifest_hash(row["manifest"]) == row["manifest_hash"]
+
+
+def update_emission_rule(
+    conn,
+    campaign_id: str,
+    *,
+    decay_blocks: int | None = None,
+    start_weight: float | None = None,
+    floor_weight: float | None = None,
+    allow_archived: bool = False,
+) -> dict[str, Any]:
+    """Update ``manifest.emission_rule`` and recompute canonical ``manifest_hash`` atomically.
+
+    For non-draft campaigns, temporarily disables only ``campaigns_guard_trg``
+    inside the transaction (keeping ``campaigns_emission_sum_trg`` active so
+    active ``open``/``submissions_closed`` campaigns can never sum past 1.0)
+    and re-enables it before commit.
+    Callers must run as table owner (``admin.env`` / ``neondb_owner``) and
+    immediately refresh ``radiant-weights`` and ``radiant-api`` so auditors see
+    a consistent manifest and weight vector.
+    """
+    if decay_blocks is None and start_weight is None and floor_weight is None:
+        raise ValueError("specify at least one of decay_blocks, start_weight, or floor_weight")
+
+    tx_ctx = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
+    with tx_ctx:
+        row = conn.execute(
+            f"SELECT {COLUMNS} FROM campaigns WHERE id = %s FOR UPDATE",
+            (campaign_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"no campaign {campaign_id}")
+        if row["status"] == "archived" and not allow_archived:
+            raise ValueError(
+                f"campaign {campaign_id} is archived and pays no emissions "
+                "(pass allow_archived=True / --allow-archived to override)"
+            )
+
+        manifest = dict(row["manifest"])
+        rule = dict(manifest.get("emission_rule") or {})
+        if decay_blocks is not None:
+            rule["decay_blocks"] = decay_blocks
+        if start_weight is not None:
+            rule["start_weight"] = start_weight
+        if floor_weight is not None:
+            rule["floor_weight"] = floor_weight
+        manifest["emission_rule"] = rule
+
+        pinned = normalise_pins(manifest)
+        new_hash = compute_manifest_hash(pinned)
+        if new_hash == row["manifest_hash"] and pinned == row["manifest"]:
+            return row
+
+        frozen = row["status"] != "draft"
+        if frozen:
+            conn.execute("ALTER TABLE campaigns DISABLE TRIGGER campaigns_guard_trg")
+        updated = conn.execute(
+            f"""UPDATE campaigns
+                SET manifest = %s, manifest_hash = %s, updated_at = now()
+                WHERE id = %s
+                RETURNING {COLUMNS}""",
+            (Jsonb(pinned), new_hash, campaign_id),
+        ).fetchone()
+        if frozen:
+            conn.execute("ALTER TABLE campaigns ENABLE TRIGGER campaigns_guard_trg")
+        return updated
 
 
 # ── submissions (R3) ────────────────────────────────────────────────────────

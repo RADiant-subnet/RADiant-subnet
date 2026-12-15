@@ -1,12 +1,15 @@
 """Compute per-campaign decaying leader emissions and burn residual.
 
 Rules:
-  - Only ``open`` campaigns pay emissions; draft, closed, and archived pay nobody.
-  - Each open campaign's leader receives ``linear_decay(blocks_held)`` where
+  - ``open`` and ``submissions_closed`` campaigns pay emissions; ``draft``,
+    ``closed``, and ``archived`` pay nobody.
+  - Each active campaign's leader receives ``linear_decay(blocks_held)`` where
     ``blocks_held = max(0, current_block - won_at_block)`` and ``won_at_block``
     is the seed block of the round where the crown was won (defending does not
-    reset the clock).
-  - Defaults: ``start_weight = 0.10``, ``floor_weight = 0.02``, ``decay_blocks = 201600``.
+    reset the clock). While ``submissions_closed``, no new submissions can
+    arrive, so once any already-ingested queue drains the crown holder's share
+    decays down to ``floor_weight`` until the campaign moves to ``closed``.
+  - Defaults: ``start_weight = 0.10``, ``floor_weight = 0.02``, ``decay_blocks = 28800`` (4 days at 12 s/block).
   - A vacant crown, an owner seed leader (``is_seed_leader = true``), a
     deregistered hotkey (not in ``registered_hotkeys``), or a disqualified
     hotkey pays nobody — its share goes to ``burn_uid``.
@@ -19,11 +22,6 @@ import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Mapping
-
-from psycopg.types.json import Jsonb
-
-from campaign import store as campaign_store
-from round.create import current_leader
 
 WEIGHT_SCALE = 1_000_000
 
@@ -111,7 +109,13 @@ def build_weight_vector(
     burn_uid: int = 0,
     persist: bool = False,
 ) -> WeightVector:
-    """Compute the subnet weight vector at ``current_block`` across all open campaigns."""
+    """Compute the subnet weight vector at ``current_block`` across all active campaigns."""
+    from psycopg.types.json import Jsonb
+
+    from campaign import store as campaign_store
+    from campaign.models import ACTIVE_CAMPAIGN_STATUSES
+    from round.create import current_leader
+
     if current_block < 0:
         raise ValueError("current_block must be >= 0")
     if burn_uid < 0:
@@ -124,20 +128,22 @@ def build_weight_vector(
         if is_idle_pg:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
-        open_campaigns = [c for c in campaign_store.list_campaigns(conn) if c["status"] == "open"]
+        active_campaigns = [
+            c for c in campaign_store.list_campaigns(conn) if c["status"] in ACTIVE_CAMPAIGN_STATUSES
+        ]
         reg_rows = conn.execute("SELECT hotkey, uid FROM registered_hotkeys").fetchall()
         uid_by_hotkey = {str(r["hotkey"]): int(r["uid"]) for r in reg_rows}
 
         raw_weights: dict[int, float] = {}
         breakdown: list[dict[str, Any]] = []
 
-        for camp in open_campaigns:
+        for camp in active_campaigns:
             cid = str(camp["id"])
             rule = camp["manifest"]["emission_rule"]
             leader = current_leader(conn, cid)
-            # Re-verify campaign is still open at payment time (defends non-snapshot connections too).
+            # Re-verify campaign is still active at payment time (defends non-snapshot connections too).
             live_camp = campaign_store.get_campaign(conn, cid)
-            if live_camp is None or live_camp["status"] != "open":
+            if live_camp is None or live_camp["status"] not in ACTIVE_CAMPAIGN_STATUSES:
                 continue
 
             if leader is None:

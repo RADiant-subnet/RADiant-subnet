@@ -89,9 +89,24 @@ def test_banned_import_in_src_module(miner_dir, manifest):
 @pytest.mark.parametrize("change,code", [
     ({"gpu": "H100"}, R.GPU_NOT_ALLOWED),
     ({"gpu": "L4"}, R.GPU_NOT_ALLOWED),
+    ({"gpu": ""}, R.GPU_NOT_ALLOWED),
+    ({"gpu": 0}, R.GPU_NOT_ALLOWED),
     ({"sdk_version": "2.0.0"}, R.SDK_VERSION_MISMATCH),
     ({"base_class": "radiant_sdk.models.v2:ChestXRayClassifier"}, R.BASE_CLASS_MISMATCH),
+    ({"cpus": 0}, R.CPUS_OVER_LIMIT),
+    ({"cpus": -1}, R.CPUS_OVER_LIMIT),
     ({"cpus": 64}, R.CPUS_OVER_LIMIT),
+    ({"cpus": True}, R.CPUS_OVER_LIMIT),
+    ({"cpus": 2.5}, R.CPUS_OVER_LIMIT),
+    ({"cpus": "4"}, R.CPUS_OVER_LIMIT),
+    ({"memory_mib": 0}, R.MEMORY_INVALID),
+    ({"memory_mib": -512}, R.MEMORY_INVALID),
+    ({"memory_mib": 64}, R.MEMORY_INVALID),
+    ({"memory_mib": 127}, R.MEMORY_INVALID),
+    ({"memory_mib": 32769}, R.MEMORY_INVALID),
+    ({"memory_mib": True}, R.MEMORY_INVALID),
+    ({"memory_mib": 4096.5}, R.MEMORY_INVALID),
+    ({"memory_mib": "4096"}, R.MEMORY_INVALID),
     ({"batch_size": 0}, R.BATCH_SIZE_INVALID),
     ({"batch_size": 6}, R.BATCH_SIZE_INVALID),
     ({"extra": 1}, R.DESCRIPTOR_INVALID),
@@ -100,7 +115,51 @@ def test_descriptor_rejections(miner_dir, manifest, change, code):
     files = reference_files(miner_dir)
     d = {**json.loads(files["radiant_solution.json"]), **change}
     files["radiant_solution.json"] = json.dumps(d).encode()
-    assert code_of(run_static_checks, zip_of(files), manifest) == code
+    data = zip_of(files)
+    assert code_of(run_static_checks, data, manifest) == code
+    validator_code, _ = static_gates(data, manifest)
+    assert validator_code == code
+
+
+def test_descriptor_null_gpu_allowed_on_gpu_and_cpu_only_campaigns(miner_dir, manifest):
+    files = reference_files(miner_dir)
+    base = json.loads(files["radiant_solution.json"])
+
+    # gpu: null is accepted on standard GPU-allowing campaigns (e.g. ["L40S", "T4"]).
+    cpu_desc = {**base, "gpu": None}
+    cpu_zip = zip_of({**files, "radiant_solution.json": json.dumps(cpu_desc).encode()})
+    report = run_static_checks(cpu_zip, manifest)
+    assert report.descriptor["gpu"] is None
+    err, gate_report = static_gates(cpu_zip, manifest)
+    assert err is None and gate_report.descriptor["gpu"] is None
+
+    # On a CPU-only campaign (hardware.allowed_gpus = null), gpu: null passes and any GPU string is rejected.
+    cpu_only_manifest = {**manifest, "hardware": {**manifest["hardware"], "allowed_gpus": None}}
+    report2 = run_static_checks(cpu_zip, cpu_only_manifest)
+    assert report2.descriptor["gpu"] is None
+    err2, gate_report2 = static_gates(cpu_zip, cpu_only_manifest)
+    assert err2 is None and gate_report2.descriptor["gpu"] is None
+
+    gpu_zip = zip_of(files)  # reference_miner requests "T4"
+    assert code_of(run_static_checks, gpu_zip, cpu_only_manifest) == R.GPU_NOT_ALLOWED
+    validator_code, _ = static_gates(gpu_zip, cpu_only_manifest)
+    assert validator_code == R.GPU_NOT_ALLOWED
+
+
+def test_descriptor_missing_memory_mib_rejected_and_bounds_accepted(miner_dir, manifest):
+    files = reference_files(miner_dir)
+    base = json.loads(files["radiant_solution.json"])
+    assert base["memory_mib"] == 4096
+
+    missing = {k: v for k, v in base.items() if k != "memory_mib"}
+    assert code_of(run_static_checks, zip_of({**files, "radiant_solution.json": json.dumps(missing).encode()}), manifest) == R.DESCRIPTOR_INVALID
+
+    for mem in (128, 4096, manifest["hardware"]["max_memory_mib"]):
+        for cpus in (1, manifest["hardware"]["max_cpus"]):
+            ok = {**base, "cpus": cpus, "memory_mib": mem}
+            rep = run_static_checks(zip_of({**files, "radiant_solution.json": json.dumps(ok).encode()}), manifest)
+            assert rep.descriptor["cpus"] == cpus
+            assert rep.descriptor["memory_mib"] == mem
 
 
 @pytest.mark.parametrize("env,code", [
@@ -310,6 +369,135 @@ def test_read_zip_maps_encrypted_corrupt_and_unsupported_entries_to_zip_invalid(
     with pytest.raises(R.SolutionRejected) as e:
         read_zip(bytes(raw3), max_zip_mb=10, max_unzipped_mb=50)
     assert e.value.code == R.ZIP_INVALID
+
+    # 4. LZMA / BZIP2 compression methods are rejected (prevents LZMA dictionary RAM bombs)
+    for comp in (zipfile.ZIP_LZMA, zipfile.ZIP_BZIP2):
+        buf4 = io.BytesIO()
+        with zipfile.ZipFile(buf4, "w", compression=comp) as zf:
+            zf.writestr("model.py", b"x = 1\n")
+        with pytest.raises(R.SolutionRejected) as e:
+            read_zip(buf4.getvalue(), max_zip_mb=10, max_unzipped_mb=50)
+        assert e.value.code == R.ZIP_INVALID and "compression method" in e.value.detail
+
+
+def test_solution_image_code_zip_mode_and_remote_unpack_script(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    from radiant_sdk.packaging import deterministic_zip
+    from radiant_sdk.validate import _CODE_UNPACK_PY, solution_image
+
+    files = {
+        "model.py": b"class M:\n    pass\n",
+        "radiant_solution.json": b"{}\n",
+        "requirements.lock": b"",
+        "src/helper.py": b"VAL = 42\n",
+    }
+    raw_zip = deterministic_zip(files)
+    csha = code_sha256(files)
+    code_zip = tmp_path / "code.zip"
+    code_zip.write_bytes(raw_zip)
+    spec_dir = tmp_path / "spec"
+
+    class _FakeImage:
+        def __init__(self):
+            self.local_files = []
+            self.local_dirs = []
+            self.commands = []
+
+        def pip_install_from_requirements(self, *_a, **_k):
+            return self
+
+        def add_local_file(self, src, dst, **_k):
+            self.local_files.append((src, dst))
+            return self
+
+        def add_local_dir(self, src, dst, **_k):
+            self.local_dirs.append((src, dst))
+            return self
+
+        def run_commands(self, cmd, **k):
+            self.commands.append((cmd, k))
+            return self
+
+        def env(self, _e):
+            return self
+
+    class _FakeModal:
+        class Image:
+            @staticmethod
+            def debian_slim(**_k):
+                return _FakeImage()
+
+        class Secret:
+            @staticmethod
+            def from_dict(d):
+                return ("secret", dict(d))
+
+    img = solution_image(
+        _FakeModal,
+        None,
+        None,
+        "numpy==2.2.6 --hash=sha256:" + "a" * 64 + "\n",
+        weights_spec={
+            "repo": "org/model",
+            "revision": "a" * 40,
+            "max_weights_mb": 100,
+            "expected_files": ["model.safetensors"],
+            "lfs_hashes": {},
+        },
+        spec_dir=spec_dir,
+        code_zip=code_zip,
+        expected_code_sha256=csha,
+        max_zip_mb=10,
+        max_unzipped_mb=50,
+    )
+    assert any(dst == "/tmp/radiant_code.zip" for _, dst in img.local_files)
+    assert any(dst == "/tmp/requirements.lock" for _, dst in img.local_files)
+    assert not any(dst == "/solution" for _, dst in img.local_dirs)
+    assert any(csha in cmd and "chmod -R a+rX /solution" in cmd for cmd, _ in img.commands)
+
+    # Execute the actual unpack script against temp paths (valid, .env present, hash mismatch).
+    repo_root = str(Path(__file__).resolve().parents[2])
+    out_dir = tmp_path / "solution_out"
+    zip_in = tmp_path / "in.zip"
+    patched_script = (
+        _CODE_UNPACK_PY
+        .replace('"/opt/radiant"', repr(repo_root))
+        .replace('"/tmp/radiant_code.zip"', repr(str(zip_in)))
+        .replace('"/solution"', repr(str(out_dir)))
+    )
+    zip_in.write_bytes(raw_zip)
+    ok = subprocess.run(
+        [sys.executable, "-P", "-c", patched_script, csha, "10", "50"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert not zip_in.exists()
+    assert (out_dir / "model.py").read_bytes() == files["model.py"]
+    assert (out_dir / "src/helper.py").read_bytes() == files["src/helper.py"]
+
+    # Wrong code_sha256 is refused.
+    zip_in.write_bytes(raw_zip)
+    bad_hash = subprocess.run(
+        [sys.executable, "-P", "-c", patched_script, "sha256:" + "0" * 64, "10", "50"],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_hash.returncode != 0 and "code_sha256 mismatch" in bad_hash.stderr
+
+    # Archive containing .env is refused.
+    zip_in.write_bytes(deterministic_zip({**files, ".env": b"HF_TOKEN=hf_secret\n"}))
+    bad_env = subprocess.run(
+        [sys.executable, "-P", "-c", patched_script, csha, "10", "50"],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_env.returncode != 0 and ".env" in bad_env.stderr
 
 
 def test_check_contract_maps_ast_recursion_and_memory_errors_to_syntax_error(miner_dir, manifest, monkeypatch):

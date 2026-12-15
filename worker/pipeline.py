@@ -21,9 +21,14 @@ treatment; a zip that can't be read at all is deleted.
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager
 import hashlib
+import inspect
 import logging
+import re
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -33,8 +38,9 @@ from psycopg.types.json import Jsonb
 import config
 from campaign import store
 from radiant_sdk import reasons as R
-from radiant_sdk.checks import code_sha256, read_zip, run_static_checks
+from radiant_sdk.checks import StaticReport, code_sha256, read_zip, run_static_checks_on_files
 from radiant_sdk.redact import redact_text
+from sandbox import submission_app_name
 
 logger = logging.getLogger("radiant.pipeline")
 
@@ -56,6 +62,21 @@ class LeaseLost(Exception):
     """Raised when another worker reclaimed this submission's lease."""
 
 
+class _WorkerConnectError(Exception):
+    """Raised when a worker thread fails to open its DB connection before process() starts."""
+
+
+@dataclass(frozen=True)
+class CodeArchive:
+    """Opaque, sandbox-verified stripped code archive passed directly to Modal g7 build."""
+
+    zip_bytes: bytes
+    lock_text: str
+    code_sha256: str
+    max_zip_mb: int
+    max_unzipped_mb: int
+
+
 @dataclass
 class Deps:
     """External effects. The worker wires the real ones (see ``real_deps``)."""
@@ -65,9 +86,10 @@ class Deps:
     put: Callable[[str, bytes], None]
     delete: Callable[[str], None]
     fetch_weights: Callable[[dict, int, Path, list], tuple[Path | None, dict]]
-    build: Callable[[Path, Any, float], Any]              # -> object with image_id, log
+    build: Callable[[Any, Any, float], Any]               # (Path | CodeArchive, weights, timeout) -> image_id, log
     qualify: Callable[[str, dict, dict, list], dict]      # (image_id, descriptor, manifest, sink) -> result
     pin: Callable[[Any, str, str, int], Any]              # (weights_dir_or_image_id, campaign, hotkey, id) -> repo, revision, files
+    inspect_zip: Callable[..., Any] | None = None         # Modal static gate sandbox; None falls back to local (unit tests)
 
 
 @dataclass
@@ -78,6 +100,8 @@ class Run:
     lease_until: Any = None
     data: bytes | None = None
     files: dict[str, bytes] | None = None
+    stripped_bytes: bytes | None = None
+    gate_result: Any = None
     events: list[str] = field(default_factory=list)
 
 
@@ -152,16 +176,48 @@ def _cached_weights_dir(scratch: Path, weights_repo: str | None, weights_revisio
 # ── claiming ────────────────────────────────────────────────────────────────
 
 def claim(conn) -> dict | None:
-    """Take the oldest pending submission (or one whose lease expired)."""
+    """Take the earliest claimable submission without racing an earlier same-code commit."""
     with conn.transaction():
         row = conn.execute(f"""
             UPDATE submissions SET state = 'gating', lease_until = now() + interval '{LEASE}', updated_at = now()
-            WHERE id = (SELECT id FROM submissions
-                        WHERE (state = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
-                           OR (state = 'gating' AND lease_until < now())
-                        ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+            WHERE id = (
+                SELECT s.id FROM submissions s
+                WHERE (
+                    (s.state = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= now()))
+                    OR (s.state = 'gating' AND s.lease_until < now())
+                )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM submissions earlier
+                      WHERE earlier.campaign_id = s.campaign_id
+                        AND earlier.code_sha256 = s.code_sha256
+                        AND (earlier.commit_block, earlier.id) < (s.commit_block, s.id)
+                        AND earlier.state IN ('pending', 'gating')
+                  )
+                ORDER BY s.commit_block, s.id
+                FOR UPDATE OF s SKIP LOCKED
+                LIMIT 1
+            )
             RETURNING *""").fetchone()
     return row
+
+
+def _release_unstarted_claim(conn, sub: dict) -> bool:
+    """Return a claimed submission to 'pending' when a worker never started process().
+
+    Guards on the exact ``lease_until`` from ``claim()`` so a row already
+    reclaimed by another worker is never modified.
+    """
+    lease_until = sub.get("lease_until")
+    if lease_until is None:
+        return False
+    with conn.transaction():
+        cur = conn.execute(
+            """UPDATE submissions
+               SET state = 'pending', lease_until = NULL, updated_at = now()
+               WHERE id = %s AND state = 'gating' AND lease_until = %s""",
+            (sub["id"], lease_until),
+        )
+    return cur.rowcount == 1
 
 
 # ── the gates ───────────────────────────────────────────────────────────────
@@ -173,7 +229,7 @@ def g0_identity(conn, run: Run) -> None:
         raise Infra("METAGRAPH_UNSYNCED", "the watcher has not synced the metagraph yet")
     if not registered:
         raise R.SolutionRejected(R.NOT_REGISTERED, "hotkey is no longer registered on the subnet")
-    if campaign["status"] != "open":
+    if campaign["status"] not in store.ACTIVE_CAMPAIGN_STATUSES:
         raise R.SolutionRejected(R.CAMPAIGN_NOT_OPEN, f"campaign is {campaign['status']}")
     dq = conn.execute("SELECT reason FROM campaign_disqualifications WHERE campaign_id = %s AND hotkey = %s",
                       (sub["campaign_id"], sub["hotkey"])).fetchone()
@@ -190,7 +246,7 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
     kept = run.scratch / "solution.zip"
     stripped_key = run.sub.get("stripped_object_key")
     if stripped_key:
-        # Retry/requeue after g5 already stripped .env: reload the verified code zip from S3.
+        # Retry/requeue after g7 already stripped .env: reload the verified code zip from S3.
         size = deps.head_size(stripped_key)
         if size is None:
             raise Infra(R.STORAGE_UNAVAILABLE, "stripped code zip missing from bucket during retry")
@@ -198,13 +254,70 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
             raise R.SolutionRejected(R.ZIP_TOO_LARGE, f"{size} bytes, over {cap}")
         data = deps.fetch(stripped_key, cap)
         run.data = data
-        run.files = read_zip(data, max_zip_mb=limits["max_solution_zip_mb"],
-                             max_unzipped_mb=limits["max_solution_unzipped_mb"])
-        if code_sha256(run.files) != run.sub["code_sha256"]:
-            raise R.SolutionRejected(R.CODE_SHA256_MISMATCH, "stripped code_sha256 does not match the commitment")
+        if deps.inspect_zip is not None:
+            inspect_kw: dict[str, Any] = {
+                "manifest": run.campaign["manifest"],
+                "expected_sha256": run.sub["sha256"],
+                "expected_code_sha256": run.sub["code_sha256"],
+                "resumed": True,
+            }
+            unzip_app = _submission_modal_app(run, "unzip")
+            if unzip_app and _accepts_named_kwarg(deps.inspect_zip, "app_name"):
+                inspect_kw["app_name"] = unzip_app
+            sub_id = run.sub.get("id")
+            if isinstance(sub_id, int) and not isinstance(sub_id, bool) and _accepts_named_kwarg(deps.inspect_zip, "submission_id"):
+                inspect_kw["submission_id"] = sub_id
+            try:
+                res = deps.inspect_zip(data, **inspect_kw)
+            except R.InfraUnavailable as exc:
+                raise Infra(exc.code, exc.detail) from None
+            if not res.ok:
+                raise R.SolutionRejected(res.error_code or R.ZIP_INVALID, res.error_detail or "stripped archive invalid")
+            run.stripped_bytes = data
+            run.gate_result = res
+        else:
+            run.files = read_zip(data, max_zip_mb=limits["max_solution_zip_mb"],
+                                 max_unzipped_mb=limits["max_solution_unzipped_mb"])
+            if code_sha256(run.files) != run.sub["code_sha256"]:
+                raise R.SolutionRejected(R.CODE_SHA256_MISMATCH, "stripped code_sha256 does not match the commitment")
         with conn.transaction():
             _assert_lease(conn, run.sub["id"], run.lease_until)
             event(conn, run, "fetched", bytes=len(data), resumed=True)
+        return
+    if deps.inspect_zip is not None:
+        # Remote Modal static-gate path: never write or decompress untrusted miner zips on the validator host.
+        size = deps.head_size(run.sub["object_key"])
+        if size is None:
+            raise R.SolutionRejected(R.ZIP_MISSING, "the committed object is not in the bucket")
+        if size > cap:
+            raise R.SolutionRejected(R.ZIP_TOO_LARGE, f"{size} bytes, over {cap}")
+        data = deps.fetch(run.sub["object_key"], cap)
+        if "sha256:" + hashlib.sha256(data).hexdigest() != run.sub["sha256"]:
+            raise R.SolutionRejected(R.SHA256_MISMATCH, "the stored zip does not hash to the commitment")
+        run.data = data
+        inspect_kw = {
+            "manifest": run.campaign["manifest"],
+            "expected_sha256": run.sub["sha256"],
+            "expected_code_sha256": run.sub["code_sha256"],
+            "resumed": False,
+        }
+        unzip_app = _submission_modal_app(run, "unzip")
+        if unzip_app and _accepts_named_kwarg(deps.inspect_zip, "app_name"):
+            inspect_kw["app_name"] = unzip_app
+        sub_id = run.sub.get("id")
+        if isinstance(sub_id, int) and not isinstance(sub_id, bool) and _accepts_named_kwarg(deps.inspect_zip, "submission_id"):
+            inspect_kw["submission_id"] = sub_id
+        try:
+            res = deps.inspect_zip(data, **inspect_kw)
+        except R.InfraUnavailable as exc:
+            raise Infra(exc.code, exc.detail) from None
+        if not res.ok and res.stage == "g1":
+            raise R.SolutionRejected(res.error_code or R.ZIP_INVALID, res.error_detail or "archive invalid")
+        run.stripped_bytes = res.stripped_bytes
+        run.gate_result = res
+        with conn.transaction():
+            _assert_lease(conn, run.sub["id"], run.lease_until)
+            event(conn, run, "fetched", bytes=len(data))
         return
     if kept.is_file():
         data = kept.read_bytes()
@@ -230,9 +343,39 @@ def g1_integrity(conn, run: Run, deps: Deps) -> None:
 
 def g2_to_g4(conn, run: Run):
     """Archive safety, descriptor, .env and lockfile, contract, obfuscation: the SDK's own checks."""
+    if run.gate_result is not None:
+        res = run.gate_result
+        if run.sub.get("stripped_object_key"):
+            return StaticReport(
+                sha256=run.sub["sha256"],
+                code_sha256=run.sub["code_sha256"],
+                files=dict(res.files),
+                descriptor=dict(res.descriptor),
+                env={},
+            )
+        if not res.ok:
+            raise R.SolutionRejected(res.error_code or R.ZIP_INVALID, res.error_detail or "static gate check failed")
+        report = StaticReport(
+            sha256=run.sub["sha256"],
+            code_sha256=run.sub["code_sha256"],
+            files=dict(res.files),
+            descriptor=dict(res.descriptor),
+            env=dict(res.env),
+        )
+        with conn.transaction():
+            update(
+                conn,
+                run.sub["id"],
+                expected_lease=run.lease_until,
+                gpu=report.descriptor["gpu"],
+                cpus=int(report.descriptor["cpus"]),
+                memory_mib=int(report.descriptor["memory_mib"]),
+            )
+            event(conn, run, "static_ok", files=len(report.files))
+        return report
     if run.sub.get("stripped_object_key"):
         # Resuming after g7: .env is already stripped; validate descriptor only.
-        from radiant_sdk.checks import StaticReport, check_descriptor
+        from radiant_sdk.checks import check_descriptor
 
         descriptor = check_descriptor(run.files["radiant_solution.json"].decode(), run.campaign["manifest"])
         return StaticReport(
@@ -242,9 +385,16 @@ def g2_to_g4(conn, run: Run):
             descriptor=descriptor,
             env={},
         )
-    report = run_static_checks(run.data, run.campaign["manifest"])
+    report = run_static_checks_on_files(run.files, run.campaign["manifest"], sha256=run.sub["sha256"])
     with conn.transaction():
-        update(conn, run.sub["id"], expected_lease=run.lease_until, gpu=report.descriptor["gpu"])
+        update(
+            conn,
+            run.sub["id"],
+            expected_lease=run.lease_until,
+            gpu=report.descriptor["gpu"],
+            cpus=int(report.descriptor["cpus"]),
+            memory_mib=int(report.descriptor["memory_mib"]),
+        )
         event(conn, run, "static_ok", files=len(report.files))
     return report
 
@@ -308,12 +458,16 @@ def strip_stored_zip(conn, run: Run, deps: Deps, *, terminal_state: str | None =
             _assert_lease(conn, run.sub["id"], run.lease_until)
         _delete_original_zip(run, deps)
         return
-    if run.files is None:
+    if run.stripped_bytes is not None:
+        # Already stripped and code_sha256-verified inside the isolated Modal static-gate sandbox.
+        data = run.stripped_bytes
+    elif run.files is not None:
+        data = stripped_zip(run.files)
+        files = read_zip(data, max_zip_mb=1024, max_unzipped_mb=4096)
+        if code_sha256(files) != run.sub["code_sha256"]:
+            raise Infra(R.WORKER_ERROR, "stripped zip does not match code_sha256")
+    else:
         return
-    data = stripped_zip(run.files)
-    files = read_zip(data, max_zip_mb=1024, max_unzipped_mb=4096)
-    if code_sha256(files) != run.sub["code_sha256"]:
-        raise Infra(R.WORKER_ERROR, "stripped zip does not match code_sha256")
     key = run.sub["object_key"][:-len(".zip")] + ".code.zip"
     if terminal_state is None:
         _assert_lease(conn, run.sub["id"], run.lease_until)
@@ -360,21 +514,52 @@ def g6_duplicate(conn, run: Run) -> None:
         event(conn, run, "unique")
 
 
+def _accepts_named_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _submission_modal_app(run: Run, phase: str) -> str | None:
+    campaign_id = run.sub.get("campaign_id") or (run.campaign.get("manifest") or {}).get("campaign_id")
+    sub_id = run.sub.get("id")
+    if campaign_id and isinstance(sub_id, int) and not isinstance(sub_id, bool):
+        return submission_app_name(str(campaign_id), sub_id, phase)
+    return None
+
+
 def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | None) -> str:
     if run.sub.get("image_id"):
         return run.sub["image_id"]
     _assert_lease(conn, run.sub["id"], run.lease_until)
-    code_dir = run.scratch / "code"
-    shutil.rmtree(code_dir, ignore_errors=True)
-    for name, content in run.files.items():
-        if name == ".env":
-            continue  # no token reaches the build
-        p = code_dir / name
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(content)
-    timeout = run.campaign["manifest"]["limits"]["modal_build_timeout_s"]
+    limits = run.campaign["manifest"]["limits"]
+    if run.stripped_bytes is not None and run.gate_result is not None:
+        # Remote Modal path: pass opaque stripped .code.zip directly so Modal unpacks it remotely.
+        code_target: Path | CodeArchive = CodeArchive(
+            zip_bytes=run.stripped_bytes,
+            lock_text=str(run.gate_result.lock_text),
+            code_sha256=run.sub["code_sha256"],
+            max_zip_mb=int(limits["max_solution_zip_mb"]),
+            max_unzipped_mb=int(limits["max_solution_unzipped_mb"]),
+        )
+    else:
+        code_dir = run.scratch / "code"
+        shutil.rmtree(code_dir, ignore_errors=True)
+        for name, content in run.files.items():
+            if name == ".env":
+                continue  # no token reaches the build
+            p = code_dir / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(content)
+        code_target = code_dir
+    timeout = limits["modal_build_timeout_s"]
+    app_name = _submission_modal_app(run, "build")
     try:
-        built = deps.build(code_dir, weights_ref, timeout)
+        if app_name and _accepts_named_kwarg(deps.build, "app_name"):
+            built = deps.build(code_target, weights_ref, timeout, app_name=app_name)
+        else:
+            built = deps.build(code_target, weights_ref, timeout)
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     except R.SolutionRejected as exc:
@@ -389,18 +574,48 @@ def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | No
 
 
 def g8_qualify(conn, run: Run, deps: Deps, image_id: str, descriptor: dict) -> None:
-    if run.sub.get("qualification"):
+    host_meta: dict[str, int] = {}
+    if "cpus" in descriptor:
+        host_meta["cpus"] = int(descriptor["cpus"])
+    if "memory_mib" in descriptor:
+        host_meta["memory_mib"] = int(descriptor["memory_mib"])
+    if "batch_size" in descriptor:
+        host_meta["batch_size"] = int(descriptor["batch_size"])
+    existing = run.sub.get("qualification")
+    if isinstance(existing, dict) and existing:
+        if host_meta and any(existing.get(k) != v for k, v in host_meta.items()):
+            patched = {**existing, **host_meta}
+            with conn.transaction():
+                update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=patched)
+            run.sub["qualification"] = patched
         return
     sink: list[str] = []
+    app_name = _submission_modal_app(run, "eval")
+    qual_kw: dict[str, Any] = {}
+    if app_name and _accepts_named_kwarg(deps.qualify, "app_name"):
+        qual_kw["app_name"] = app_name
+    sub_id = run.sub.get("id")
+    if isinstance(sub_id, int) and not isinstance(sub_id, bool) and _accepts_named_kwarg(deps.qualify, "submission_id"):
+        qual_kw["submission_id"] = sub_id
     try:
-        result = deps.qualify(image_id, descriptor, run.campaign["manifest"], sink)
+        result = deps.qualify(image_id, descriptor, run.campaign["manifest"], sink, **qual_kw)
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     finally:
         save_log(conn, run.sub["id"], "qualification", "\n".join(sink), expected_lease=run.lease_until)
+    qual_record = {**result, **host_meta}
     with conn.transaction():
-        update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=result)
-        event(conn, run, "qualified", load_s=result.get("load_total_s"), gpu=descriptor["gpu"])
+        update(conn, run.sub["id"], expected_lease=run.lease_until, qualification=qual_record)
+        event(
+            conn,
+            run,
+            "qualified",
+            load_s=qual_record.get("load_total_s"),
+            gpu=descriptor["gpu"],
+            cpus=descriptor.get("cpus"),
+            memory_mib=descriptor.get("memory_mib"),
+        )
+    run.sub["qualification"] = qual_record
 
 
 def g9_pin(conn, run: Run, deps: Deps, weights_or_image: Path | str) -> None:
@@ -519,7 +734,7 @@ def _settle_rejection(conn, run: Run, deps: Deps, state: str, code: str, detail:
     try:  # the miner's HF token must not stay in the bucket
         # A zip whose code does not hash to its commitment cannot be stripped and
         # verified (intake no longer inflates zips, so this lands here): delete it.
-        if run.files is not None and code != R.CODE_SHA256_MISMATCH:
+        if (run.stripped_bytes is not None or run.files is not None) and code != R.CODE_SHA256_MISMATCH:
             strip_stored_zip(conn, run, deps, terminal_state=state)
         elif deps.head_size(run.sub["object_key"]) is not None:
             deps.delete(run.sub["object_key"])
@@ -583,34 +798,97 @@ def _scratch_root(s: config.Settings) -> str:
 
 def real_deps(s: config.Settings) -> Deps:
     from build.hf_pin import pin, pin_from_image
+    from build.modal_gate import inspect_zip_in_modal
     from build.modal_image import build_image
     from radiant_sdk.validate import check_weights_metadata
     from storage import s3
 
-    def qualify(image_id: str, descriptor: dict, manifest: dict, sink: list) -> dict:
+    def _inspect_zip(
+        zip_bytes: bytes,
+        *,
+        manifest: dict,
+        expected_sha256: str,
+        expected_code_sha256: str,
+        resumed: bool = False,
+        app_name: str | None = None,
+        submission_id: int | None = None,
+    ):
+        return inspect_zip_in_modal(
+            zip_bytes,
+            manifest=manifest,
+            expected_sha256=expected_sha256,
+            expected_code_sha256=expected_code_sha256,
+            resumed=resumed,
+            app_name=app_name,
+            submission_id=submission_id,
+            environment=s.modal_environment or None,
+        )
+
+    def qualify(
+        image_id: str,
+        descriptor: dict,
+        manifest: dict,
+        sink: list,
+        *,
+        app_name: str | None = None,
+        submission_id: int | None = None,
+    ) -> dict:
         import modal
 
         from radiant_sdk.validate import run_qualification
 
         import secrets
 
-        app = modal.App.lookup("radiant-validator", create_if_missing=True,
+        app = modal.App.lookup(app_name or "radiant-validator", create_if_missing=True,
                                environment_name=s.modal_environment or None)
+        extra_tags: dict[str, str] = {}
+        if isinstance(submission_id, int) and not isinstance(submission_id, bool):
+            campaign_id = manifest.get("campaign_id")
+            if campaign_id and re.fullmatch(r"[a-zA-Z0-9._-]{1,63}", str(campaign_id)):
+                extra_tags["campaign_id"] = str(campaign_id)
+            extra_tags["submission_id"] = str(submission_id)
         return run_qualification(modal, app, modal.Image.from_id(image_id), descriptor, manifest,
                                  gpu_wait_s=s.sandbox_gpu_wait_s, sink=sink, echo=False,
-                                 token=secrets.token_hex(16), check_isolation=True)
+                                 token=secrets.token_hex(16), check_isolation=True,
+                                 tags=extra_tags or None)
 
-    def _build(code: Path, weights_ref: Path | dict[str, Any] | None, timeout: float):
+    def _build(
+        code: Path | CodeArchive,
+        weights_ref: Path | dict[str, Any] | None,
+        timeout: float,
+        *,
+        app_name: str | None = None,
+    ):
+        resolved_app = app_name or "radiant-validator"
+        code_dir: Path | None = None
+        code_kwargs: dict[str, Any] = {}
+        if isinstance(code, CodeArchive):
+            code_kwargs = {
+                "code_zip_bytes": code.zip_bytes,
+                "lock_text": code.lock_text,
+                "expected_code_sha256": code.code_sha256,
+                "max_zip_mb": code.max_zip_mb,
+                "max_unzipped_mb": code.max_unzipped_mb,
+            }
+        else:
+            code_dir = code
         if isinstance(weights_ref, dict):
             hf_token = str(weights_ref.get("_hf_token") or "")
             spec = {k: v for k, v in weights_ref.items() if k != "_hf_token"}
             return build_image(
-                code, None, timeout,
+                code_dir, None, timeout,
+                app_name=resolved_app,
                 environment=s.modal_environment or None,
                 weights_spec=spec,
                 hf_token=hf_token,
+                **code_kwargs,
             )
-        return build_image(code, weights_ref, timeout, environment=s.modal_environment or None)
+        return build_image(
+            code_dir, weights_ref, timeout,
+            app_name=resolved_app,
+            environment=s.modal_environment or None,
+            **code_kwargs,
+        )
 
     def _pin(weights_or_image: Path | str, campaign: str, hotkey: str, sid: int):
         import secrets
@@ -626,6 +904,7 @@ def real_deps(s: config.Settings) -> Deps:
                 submission_id=sid,
                 environment=s.modal_environment or None,
                 attempt=attempt,
+                app_name=submission_app_name(campaign, sid, "build"),
             )
         return pin(
             weights_or_image,
@@ -647,16 +926,112 @@ def real_deps(s: config.Settings) -> Deps:
         build=_build,
         qualify=qualify,
         pin=_pin,
+        inspect_zip=_inspect_zip,
     )
 
 
-def drain(conn, deps: Deps, s: config.Settings, limit: int | None = None) -> list[tuple[int, str]]:
-    """Process pending submissions until none are left (or ``limit``); [(id, final state)]."""
+def drain(
+    conn,
+    deps: Deps,
+    s: config.Settings,
+    limit: int | None = None,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+    connect_fn: Callable[[], AbstractContextManager[Any]] | None = None,
+) -> list[tuple[int, str]]:
+    """Process pending submissions until none are left (or ``limit``); [(id, final state)].
+
+    When ``connect_fn`` is provided and ``s.max_modal_builds_parallel > 1``,
+    submissions are claimed sequentially on ``conn`` and processed concurrently
+    in a thread pool (one DB connection per worker thread) up to
+    ``s.max_modal_builds_parallel``.
+    """
+    if limit is not None and limit <= 0:
+        return []
+    max_workers = max(1, int(getattr(s, "max_modal_builds_parallel", 5)))
+    if limit is not None:
+        max_workers = min(max_workers, limit)
+    if max_workers <= 1 or connect_fn is None:
+        done: list[tuple[int, str]] = []
+        while limit is None or len(done) < limit:
+            if should_stop is not None and should_stop():
+                break
+            sub = claim(conn)
+            if sub is None:
+                break
+            done.append((sub["id"], process(conn, sub, deps, s)))
+        return done
+
+    def _run_one(sub: dict) -> tuple[int, str]:
+        try:
+            cm = connect_fn()
+            thread_conn = cm.__enter__()
+        except Exception as exc:
+            raise _WorkerConnectError(f"worker connect failed: {type(exc).__name__}: {exc}") from exc
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            return sub["id"], process(thread_conn, sub, deps, s)
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+        finally:
+            try:
+                cm.__exit__(*exc_info)
+            except Exception:
+                if exc_info[0] is None:
+                    logger.warning(
+                        "submission %s: worker connection close failed after process()",
+                        sub["id"],
+                        exc_info=True,
+                    )
+
     done = []
-    while limit is None or len(done) < limit:
-        sub = claim(conn)
-        if sub is None:
-            break
-        done.append((sub["id"], process(conn, sub, deps, s)))
+    in_flight: dict[Future[tuple[int, str]], dict] = {}
+    claimed = 0
+    connect_failed = False
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="radiant-gate") as pool:
+        while True:
+            while (
+                not connect_failed
+                and len(in_flight) < max_workers
+                and (limit is None or claimed < limit)
+                and not (should_stop is not None and should_stop())
+            ):
+                sub = claim(conn)
+                if sub is None:
+                    break
+                claimed += 1
+                try:
+                    fut = pool.submit(_run_one, sub)
+                except Exception:
+                    try:
+                        _release_unstarted_claim(conn, sub)
+                    except Exception:
+                        logger.exception("submission %s: failed to release claim after submit error", sub["id"])
+                    raise
+                in_flight[fut] = sub
+            if not in_flight:
+                break
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                sub = in_flight.pop(fut)
+                sub_id = sub["id"]
+                try:
+                    done.append(fut.result())
+                except _WorkerConnectError:
+                    connect_failed = True
+                    logger.exception(
+                        "submission %s: worker DB connection failed before process(); releasing claim",
+                        sub_id,
+                    )
+                    try:
+                        released = _release_unstarted_claim(conn, sub)
+                    except Exception:
+                        logger.exception("submission %s: failed to release unstarted claim", sub_id)
+                        released = False
+                    done.append((sub_id, "pending" if released else "worker_error"))
+                except Exception:
+                    logger.exception("submission %s: worker thread failed unexpectedly", sub_id)
+                    done.append((sub_id, "worker_error"))
     return done
 

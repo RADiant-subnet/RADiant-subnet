@@ -88,8 +88,9 @@ echo "==> Installing Python dependencies with uv"
 chown -R root:root "$INSTALL_DIR"
 chmod -R a+rX "$INSTALL_DIR"
 
-echo "==> Preparing ${SCRATCH_DIR}, ${ROUND_SCRATCH_DIR}, /var/lib/radiant/weights, and ${ETC_DIR}"
+echo "==> Preparing ${SCRATCH_DIR}, ${ROUND_SCRATCH_DIR}, /var/lib/radiant/weights, /var/lib/radiant/deploy, and ${ETC_DIR}"
 install -d -m 0755 /var/lib/radiant
+install -d -o root -g root -m 0755 /var/lib/radiant/deploy
 install -d -o radiant-worker -g radiant-worker -m 0750 "$SCRATCH_DIR"
 install -d -o radiant-round-worker -g radiant-round-worker -m 0750 "$ROUND_SCRATCH_DIR"
 install -d -o radiant-weights -g radiant-weights -m 0700 /var/lib/radiant/weights
@@ -100,11 +101,52 @@ for tmpl in "${INSTALL_DIR}"/ops/systemd/env/*.env.example; do
     dest="${ETC_DIR}/${base}"
     if [[ ! -f "$dest" ]]; then
         install -o root -g root -m 0600 "$tmpl" "$dest"
+        if [[ "$base" == "deploy.env" ]]; then
+            # Point RADIANT_DEPLOY_REPO at the checkout that ran install_systemd.sh.
+            python3 - "$dest" "$REPO_ROOT" <<'PY'
+import sys
+from pathlib import Path
+p, repo = Path(sys.argv[1]), sys.argv[2]
+lines = []
+for line in p.read_text(encoding="utf-8").splitlines():
+    if line.startswith("RADIANT_DEPLOY_REPO="):
+        lines.append(f"RADIANT_DEPLOY_REPO={repo}")
+    else:
+        lines.append(line)
+p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+        fi
         echo "    created ${dest} (fill in secrets before starting services)"
     else
         echo "    kept existing ${dest}"
     fi
 done
+
+echo "==> Installing out-of-repo radiant-deploy runner and tmpfiles.d config"
+install -d -o root -g root -m 0755 /usr/local/lib/radiant-deploy /usr/local/bin /etc/tmpfiles.d
+tmp_deploy="$(mktemp /usr/local/lib/radiant-deploy/.deploy.py.XXXXXX)"
+install -o root -g root -m 0755 "${INSTALL_DIR}/ops/deploy.py" "$tmp_deploy"
+mv -f "$tmp_deploy" /usr/local/lib/radiant-deploy/deploy.py
+
+tmp_bin="$(mktemp /usr/local/bin/.radiant-deploy.XXXXXX)"
+cat >"$tmp_bin" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exec /usr/bin/python3 /usr/local/lib/radiant-deploy/deploy.py "$@"
+EOF
+chown root:root "$tmp_bin"
+chmod 0755 "$tmp_bin"
+mv -f "$tmp_bin" /usr/local/bin/radiant-deploy
+
+install -o root -g root -m 0644 "${INSTALL_DIR}/ops/systemd/radiant-deploy.tmpfiles.conf" /etc/tmpfiles.d/radiant-deploy.conf
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /etc/tmpfiles.d/radiant-deploy.conf
+else
+    install -d -o root -g root -m 0755 /run/radiant-deploy
+    touch /run/radiant-deploy/activity.lock
+    chown root:root /run/radiant-deploy/activity.lock
+    chmod 0644 /run/radiant-deploy/activity.lock
+fi
 
 echo "==> Installing systemd unit files"
 for unit in \
@@ -117,6 +159,8 @@ for unit in \
     radiant-usage-audit.timer \
     radiant-db-backup.service \
     radiant-db-backup.timer \
+    radiant-deploy.service \
+    radiant-deploy.timer \
     radiant-alert@.service; do
     install -o root -g root -m 0644 "${INSTALL_DIR}/ops/systemd/${unit}" "${SYSTEMD_DIR}/${unit}"
 done
@@ -145,4 +189,7 @@ Done. Next steps:
   3. Seed and open a campaign (see ${INSTALL_DIR}/ops/README.md).
   4. Enable and start the services and timers:
        sudo systemctl enable --now radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights radiant-usage-audit.timer radiant-db-backup.timer caddy
+  5. Optional — enable automatic 60-second deploys from origin/main (keeps DB migrations manual):
+       sudo systemctl enable --now radiant-deploy.timer
+       sudo radiant-deploy status
 EOF

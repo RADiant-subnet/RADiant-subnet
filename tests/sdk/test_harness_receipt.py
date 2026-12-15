@@ -51,6 +51,323 @@ def test_harness_qualifies_a_well_behaved_model(tmp_path):
     assert r["status"] == "passed" and r["images"] == 8 and set(r["example_output"]) == {"tuberculosis", "pneumonia"}
 
 
+def test_harness_device_cpu_skips_importing_torch(tmp_path):
+    """When --device cpu is passed (GPU-less sandboxes), the harness never imports torch before model.py."""
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    check_load = (
+        'import sys\n'
+        '        assert device == "cpu", f"expected cpu, got {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch despite --device cpu"'
+    )
+    (sol / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_load, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30", "--device", "cpu",
+        ],
+        cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    res = json.loads(line[len(RESULT_PREFIX):])
+    assert res["status"] == "passed"
+    assert res["device"] == "cpu"
+    assert "observed_gpu" not in res
+
+    # Also verify round `run` mode with --device cpu skips importing torch.
+    import numpy as np
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    np.save(inputs / "item001.npy", np.zeros((64, 64), dtype=np.uint16))
+    run_out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "run",
+            "--solution", str(sol), "--weights", str(tmp_path), "--inputs", str(inputs),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30", "--device", "cpu",
+        ],
+        cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    run_line = [ln for ln in run_out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    run_res = json.loads(run_line[len(RESULT_PREFIX):])
+    assert run_res["status"] == "completed"
+    assert run_res["device"] == "cpu"
+    assert "observed_gpu" not in run_res
+    assert set(run_res["predictions"]["item001"]) == {"tuberculosis", "pneumonia"}
+
+
+def test_harness_auto_and_cuda_skip_importing_torch_and_ignore_path_nvidia_smi(tmp_path):
+    """Subprocess check: neither --device auto nor --device cuda imports torch, and untrusted PATH nvidia-smi is ignored."""
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    rogue_marker = tmp_path / "rogue_smi_ran.txt"
+    rogue_smi = fakebin / "nvidia-smi"
+    rogue_smi.write_text(
+        "#!/bin/sh\n"
+        f"printf 'pwned\\n' > '{rogue_marker}'\n"
+        "printf 'ROGUE GPU\\n'\n"
+    )
+    rogue_smi.chmod(0o755)
+
+    sol_auto = tmp_path / "solution_auto"
+    sol_auto.mkdir()
+    check_auto = (
+        'import sys\n'
+        '        assert device in ("cpu", "cuda"), f"unexpected device {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch on --device auto!"'
+    )
+    (sol_auto / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_auto, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+
+    # 1. Default (--device auto): never imports torch and NEVER runs an untrusted nvidia-smi from PATH.
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}{os.pathsep}{env.get('PATH', '')}"
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.pop("NVIDIA_VISIBLE_DEVICES", None)
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol_auto), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30",
+        ],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert not rogue_marker.exists(), "parent harness executed an untrusted nvidia-smi from PATH!"
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    res = json.loads(line[len(RESULT_PREFIX):])
+    assert res["status"] == "passed"
+    assert res.get("observed_gpu") != "ROGUE GPU"
+
+    # 2. Explicit --device cuda: passes device="cuda" to load_model without importing torch.
+    sol_cuda = tmp_path / "solution_cuda"
+    sol_cuda.mkdir()
+    check_cuda = (
+        'import sys\n'
+        '        assert device == "cuda", f"expected cuda, got {device}"\n'
+        '        assert "torch" not in sys.modules, "harness imported torch on --device cuda!"'
+    )
+    (sol_cuda / "model.py").write_text(
+        NUMPY_MODEL.format(load=check_cuda, mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+    env_no_gpu = dict(env)
+    env_no_gpu["CUDA_VISIBLE_DEVICES"] = ""
+    out_cuda = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol_cuda), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--load-timeout", "30", "--device", "cuda",
+        ],
+        cwd=REPO, env=env_no_gpu, capture_output=True, text=True, timeout=120,
+    )
+    assert not rogue_marker.exists(), "parent harness executed an untrusted nvidia-smi from PATH!"
+    line_cuda = [ln for ln in out_cuda.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    res_cuda = json.loads(line_cuda[len(RESULT_PREFIX):])
+    assert res_cuda["status"] == "passed"
+    assert res_cuda["device"] == "cuda"
+    assert "observed_gpu" not in res_cuda
+
+
+def test_device_info_probe_env_selectors_and_smi_fallback(tmp_path, monkeypatch):
+    """Unit-test _device_info NVML preference, isolated nvidia-smi fallback, and invalid selector rejection."""
+    import radiant_sdk.harness as h
+
+    orig_probe_smi = h._probe_gpu_smi
+
+    # Disabled / invalid CUDA_VISIBLE_DEVICES selectors (including "-1,0" and non-index tokens)
+    # must resolve to ("cpu", None) and never fall back to GPU 0.
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (True, "Tesla T4"))
+    monkeypatch.setattr(h, "_probe_gpu_smi", lambda sel=None: (True, "Tesla T4"))
+    for bad_cvd in ("", "-1", "-1,0", " -2,0 ", "NoDevFiles", "bogus", "bad,0"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", bad_cvd)
+        assert h._device_info("auto") == ("cpu", None), f"expected cpu for CUDA_VISIBLE_DEVICES={bad_cvd!r}"
+
+    # Active GPU via NVML preferred over nvidia-smi.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("NVIDIA_VISIBLE_DEVICES", raising=False)
+    smi_called = []
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (True, "Tesla T4"))
+    monkeypatch.setattr(h, "_probe_gpu_smi", lambda sel=None: smi_called.append(sel) or (True, "Fallback GPU"))
+    assert h._device_info("auto") == ("cuda", "Tesla T4")
+    assert smi_called == []
+
+    # When NVML confirms a handle exists even without a name, device stays "cuda" (best-effort smi name).
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (True, None))
+    monkeypatch.setattr(h, "_probe_gpu_smi", lambda sel=None: (False, None))
+    assert h._device_info("auto") == ("cuda", None)
+
+    # Isolated fallback to trusted nvidia-smi when NVML is unavailable (works on both GPU and CPU dev hosts).
+    fake_smi = tmp_path / "nvidia-smi"
+    fake_smi.write_text("#!/bin/sh\nprintf 'NVIDIA L40S\\n'\n")
+    fake_smi.chmod(0o755)
+    monkeypatch.setattr(h, "_probe_gpu_nvml", lambda sel=None: (False, None))
+    monkeypatch.setattr(h, "_probe_gpu_smi", orig_probe_smi)
+    monkeypatch.setattr(h, "_resolve_trusted_path", lambda cands, executable=False: str(fake_smi) if executable else None)
+    assert h._device_info("auto") == ("cuda", "NVIDIA L40S")
+
+    # --device cpu skips both probes completely.
+    called = []
+    monkeypatch.setattr(h, "_probe_gpu", lambda: called.append(True) or (True, "Tesla T4"))
+    assert h._device_info("cpu") == ("cpu", None)
+    assert called == []
+
+
+def test_probe_gpu_nvml_selectors_and_no_gpu0_fallback(monkeypatch):
+    """Exercise _probe_gpu_nvml directly: valid index/UUID, no fallback to GPU 0 on bad UUID or invalid selector."""
+    import ctypes
+    import radiant_sdk.harness as h
+
+    class FakeFn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class FakeNvml:
+        def __init__(self, *, uuid_ok: bool = True, name_ok: bool = True):
+            self.shutdown_count = 0
+            self.idx_calls: list[int] = []
+            self.uuid_ok = uuid_ok
+            self.name_ok = name_ok
+            self.nvmlInit_v2 = FakeFn(lambda: 0)
+            self.nvmlShutdown = FakeFn(self._shutdown)
+            self.nvmlDeviceGetCount_v2 = FakeFn(self._get_count)
+            self.nvmlDeviceGetHandleByIndex_v2 = FakeFn(self._get_handle)
+            self.nvmlDeviceGetHandleByUUID = FakeFn(self._get_uuid)
+            self.nvmlDeviceGetName = FakeFn(self._get_name)
+
+        def _shutdown(self):
+            self.shutdown_count += 1
+            return 0
+
+        def _get_count(self, count_ptr):
+            count_ptr._obj.value = 1
+            return 0
+
+        def _get_handle(self, idx, handle_ptr):
+            self.idx_calls.append(idx.value)
+            handle_ptr._obj.value = 0x1234
+            return 0
+
+        def _get_uuid(self, uuid_bytes, handle_ptr):
+            if not self.uuid_ok:
+                return 6  # NVML_ERROR_NOT_FOUND
+            handle_ptr._obj.value = 0x5678
+            return 0
+
+        def _get_name(self, handle, buf, size):
+            if not self.name_ok:
+                return 999
+            buf.value = b"NVIDIA L4" if handle.value == 0x1234 else b"Tesla T4"
+            return 0
+
+    fake_nvml = FakeNvml(uuid_ok=True)
+    monkeypatch.setattr(h, "_resolve_trusted_path", lambda cands, executable=False: "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1")
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: fake_nvml)
+
+    # No selector -> defaults to index 0.
+    assert h._probe_gpu_nvml(None) == (True, "NVIDIA L4")
+    assert fake_nvml.idx_calls == [0]
+    assert fake_nvml.shutdown_count == 1
+
+    # Explicit valid UUID -> returns that GPU without touching index lookup.
+    assert h._probe_gpu_nvml("GPU-1234") == (True, "Tesla T4")
+    assert fake_nvml.idx_calls == [0]
+
+    # Unresolved explicit UUID -> returns (False, None), MUST NOT fall back to GPU 0.
+    fake_nvml.uuid_ok = False
+    assert h._probe_gpu_nvml("GPU-missing") == (False, None)
+    assert fake_nvml.idx_calls == [0]
+
+    # Invalid / negative / out-of-range selectors -> rejected without falling back to GPU 0.
+    assert h._probe_gpu_nvml("-1") == (False, None)
+    assert h._probe_gpu_nvml("bogus") == (False, None)
+    assert h._probe_gpu_nvml("5") == (False, None)
+    assert fake_nvml.idx_calls == [0]
+
+    # Handle acquired but name lookup fails -> still reports GPU present (True, None).
+    fake_nvml.name_ok = False
+    assert h._probe_gpu_nvml(None) == (True, None)
+
+
+def test_resolve_trusted_path_rejects_untrusted_locations(tmp_path, monkeypatch):
+    """Trusted path resolver rejects symlinks, /usr/local/* (pip wheel data prefix), and non-OS locations."""
+    import radiant_sdk.harness as h
+
+    # Static invariant: no allowlisted path or prefix may live under /usr/local/ (Python's sys.prefix on Modal).
+    for path in h._TRUSTED_NVML_PATHS + h._TRUSTED_NVIDIA_SMI_PATHS + h._TRUSTED_SYSTEM_PREFIXES:
+        assert not path.startswith("/usr/local/"), f"untrusted /usr/local prefix in allowlist: {path}"
+
+    untrusted = tmp_path / "nvidia-smi"
+    untrusted.write_text("#!/bin/sh\necho pwned\n")
+    untrusted.chmod(0o755)
+    assert h._resolve_trusted_path((str(untrusted),), executable=True) is None
+
+    # Even if a wheel-installed file exists under /usr/local/nvidia/*, _resolve_trusted_path rejects it.
+    monkeypatch.setattr(os.path, "isfile", lambda p: True)
+    monkeypatch.setattr(os, "access", lambda p, m: True)
+    monkeypatch.setattr(os.path, "realpath", lambda p: p)
+    assert h._resolve_trusted_path(("/usr/local/nvidia/lib64/libnvidia-ml.so.1",)) is None
+    assert h._resolve_trusted_path(("/usr/local/nvidia/bin/nvidia-smi",), executable=True) is None
+    assert h._resolve_trusted_path(("/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",)) == "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"
+
+
+def test_harness_parent_probes_gpu_before_started_marker(tmp_path, monkeypatch):
+    """Parent harness probes GPU info strictly BEFORE emitting STARTED_MARKER (0s miner timing overhead)."""
+    import radiant_sdk.harness as h
+
+    events: list[str] = []
+    orig_proto_write = h._proto_write
+
+    def tracking_proto_write(line: str) -> None:
+        if line == h.STARTED_MARKER:
+            events.append("started")
+        elif line == h.LOADED_MARKER:
+            events.append("loaded")
+        orig_proto_write(line)
+
+    def tracking_device_info(dev: str = "auto") -> tuple[str, str | None]:
+        events.append(f"probe:{dev}")
+        return "cpu", None
+
+    monkeypatch.setattr(h, "_proto_write", tracking_proto_write)
+    monkeypatch.setattr(h, "_device_info", tracking_device_info)
+
+    sol = tmp_path / "solution"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        NUMPY_MODEL.format(load="pass", mapping="return {l: min(1.0, raw) for l in self.labels}")
+    )
+
+    class Args:
+        solution = str(sol)
+        weights = str(tmp_path)
+        labels = "tuberculosis,pneumonia"
+        batch_size = 3
+        load_timeout = 30.0
+        worker_python = sys.executable
+        device = "auto"
+        mode = "qualify"
+
+    proc, req_w, res_r, reader, timing = h._spawn_and_load(Args())
+    try:
+        assert events == ["probe:auto", "started", "loaded"]
+        assert timing["device"] == "cpu"
+        h._finish_worker(proc, req_w, res_r, reader)
+    finally:
+        h._close_worker(proc, req_w, res_r)
+
+
 @pytest.mark.parametrize("kw,code", [
     ({"mapping": "return {'tuberculosis': 0.5}"}, "BAD_OUTPUT"),
     ({"mapping": "return {l: 1.5 for l in self.labels}"}, "BAD_OUTPUT"),
@@ -378,7 +695,7 @@ def test_warmup_set_is_deterministic_uint16():
 def _validated(miner_dir, tmp_path, campaign_file):
     p = prepare(miner_dir, tmp_path / "build")
     zp = Path(p.zip_path)
-    campaign = fetch_campaign("testnet-cxr-01", manifest_file=campaign_file)
+    campaign = fetch_campaign("testnet-cxr-001", manifest_file=campaign_file)
     report = run_static_checks(zp.read_bytes(), campaign["manifest"])
     write_receipt(zp, report, campaign, {"repo": "r", "revision": "x"}, {"status": "passed"})
     return zp, campaign
@@ -386,27 +703,27 @@ def _validated(miner_dir, tmp_path, campaign_file):
 
 def test_receipt_matches_only_the_same_zip_campaign_and_age(miner_dir, tmp_path, campaign_file):
     zp, campaign = _validated(miner_dir, tmp_path, campaign_file)
-    assert check_receipt(zp, "testnet-cxr-01", campaign["manifest_hash"])["sha256"].startswith("sha256:")
+    assert check_receipt(zp, "testnet-cxr-001", campaign["manifest_hash"])["sha256"].startswith("sha256:")
     with pytest.raises(ValueError, match="campaign"):
         check_receipt(zp, "other-campaign", campaign["manifest_hash"])
     with pytest.raises(ValueError, match="manifest changed"):
-        check_receipt(zp, "testnet-cxr-01", "sha256:" + "0" * 64)
+        check_receipt(zp, "testnet-cxr-001", "sha256:" + "0" * 64)
     with pytest.raises(ValueError, match="24 hours"):
-        check_receipt(zp, "testnet-cxr-01", None, now=datetime.now(timezone.utc) + timedelta(hours=25))
+        check_receipt(zp, "testnet-cxr-001", None, now=datetime.now(timezone.utc) + timedelta(hours=25))
     zp.write_bytes(zp.read_bytes() + b"\0")
     with pytest.raises(ValueError, match="zip changed"):
-        check_receipt(zp, "testnet-cxr-01", None)
+        check_receipt(zp, "testnet-cxr-001", None)
 
 
 def test_submit_refuses_without_a_receipt(miner_dir, tmp_path, campaign_file, capsys):
     p = prepare(miner_dir, tmp_path / "build")
-    assert cli.main(["submit", p.zip_path, "--campaign", "testnet-cxr-01", "--manifest", str(campaign_file)]) == 2
+    assert cli.main(["submit", p.zip_path, "--campaign", "testnet-cxr-001", "--manifest", str(campaign_file)]) == 2
     assert "refused" in capsys.readouterr().err
 
 
 def test_submit_with_a_fresh_receipt_stops_before_sending_anything(miner_dir, tmp_path, campaign_file, capsys):
     zp, _ = _validated(miner_dir, tmp_path, campaign_file)
-    assert cli.main(["submit", str(zp), "--campaign", "testnet-cxr-01", "--manifest", str(campaign_file)]) == 3
+    assert cli.main(["submit", str(zp), "--campaign", "testnet-cxr-001", "--manifest", str(campaign_file)]) == 3
     assert "Nothing was sent" in capsys.readouterr().err
 
 
@@ -415,7 +732,7 @@ def test_fetch_campaign_rejects_a_tampered_manifest(campaign_file):
     body["manifest"]["limits"]["model_load_timeout_s"] = 9999
     campaign_file.write_text(json.dumps(body))
     with pytest.raises(ValueError, match="does not hash"):
-        fetch_campaign("testnet-cxr-01", manifest_file=campaign_file)
+        fetch_campaign("testnet-cxr-001", manifest_file=campaign_file)
 
 
 def test_sdk_hash_matches_validator_hash(manifest):
@@ -426,7 +743,7 @@ def test_sdk_hash_matches_validator_hash(manifest):
 
 def test_validate_static_only_cli(miner_dir, tmp_path, campaign_file, capsys):
     p = prepare(miner_dir, tmp_path / "build")
-    code = cli.main(["validate", p.zip_path, "--campaign", "testnet-cxr-01", "--manifest", str(campaign_file),
+    code = cli.main(["validate", p.zip_path, "--campaign", "testnet-cxr-001", "--manifest", str(campaign_file),
                      "--static-only"])
     assert code == 0 and '"static_passed"' in capsys.readouterr().out
 
@@ -444,9 +761,13 @@ def test_validate_explains_missing_modal_credentials(monkeypatch):
 def test_fee_recipient_trust_is_per_network_plus_miner_allowlist():
     from radiant_sdk.submit import trusted_recipients
 
-    owner = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    owner = "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
+    legacy_owner = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     assert owner in trusted_recipients("test", env={})
+    assert legacy_owner in trusted_recipients("test", env={})
+    assert "5UntrustedTestnetRecipient" not in trusted_recipients("test", env={})
     assert owner not in trusted_recipients("finney", env={})
+    assert legacy_owner not in trusted_recipients("finney", env={})
     assert "5Other" in trusted_recipients("finney", env={"RADIANT_TRUSTED_FEE_RECIPIENTS": "5Other, 5More"})
 
 

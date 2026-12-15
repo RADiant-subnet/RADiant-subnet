@@ -10,11 +10,12 @@ from campaign.manifest import build_manifest, canonical_json, compute_manifest_h
 from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
-# Pinned on 09 Dec 2026 (model_load_timeout_s=60, max_batch_size=5).
+FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
+# Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25, pricing_version='modal-sandbox-v2', decay_blocks=28800).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:0bbe45007ede9c373d8c4630ed24aea4c5aaa8ed933e56fa443b28e584baa31c"
+FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
+V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
 
 def raw():
@@ -46,12 +47,57 @@ def test_defaults_make_the_fixture_and_a_minimal_file_agree():
     # The fixture states every default explicitly, so with the same id, labels
     # and fee the two must hash the same.
     full = raw()
-    small = {"campaign_id": full["campaign_id"], "labels": full["labels"],
-             "submission_fee": full["submission_fee"], "visibility": full["visibility"]}
+    small = {
+        "campaign_id": full["campaign_id"],
+        "labels": full["labels"],
+        "submission_fee": full["submission_fee"],
+        "visibility": full["visibility"],
+    }
     built = build_manifest(small)
     assert built.manifest_hash == FIXTURE_HASH
     assert built.pinned["limits"]["model_load_timeout_s"] == 60
     assert built.pinned["harness"]["max_batch_size"] == 5
+    assert built.pinned["emission_rule"]["decay_blocks"] == 28_800
+    assert built.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
+    assert built.pinned["scoring_rule"]["min_crown_quality"] == 0.25
+
+
+def test_v1_scoring_rule_keeps_historical_manifest_hash():
+    full = raw()
+    v1_small = {
+        "campaign_id": full["campaign_id"],
+        "labels": full["labels"],
+        "scoring_rule": {"name": "weighted_quality_speed_cost_v1"},
+        "submission_fee": full["submission_fee"],
+        "visibility": full["visibility"],
+    }
+    built = build_manifest(v1_small)
+    assert built.manifest_hash == V1_FIXTURE_HASH
+    assert "min_crown_quality" not in built.pinned["scoring_rule"]
+
+
+def test_minimal_defaults_to_scoring_v2_and_validates_min_crown_quality():
+    built = build_manifest(minimal())
+    sr = built.pinned["scoring_rule"]
+    assert sr["name"] == "weighted_quality_speed_cost_v2"
+    assert sr["min_crown_quality"] == 0.25
+
+    custom = minimal()
+    custom["scoring_rule"] = {"min_crown_quality": 0.35}
+    built_custom = build_manifest(custom)
+    assert built_custom.pinned["scoring_rule"]["min_crown_quality"] == 0.35
+    assert built_custom.manifest_hash != built.manifest_hash
+
+    for bad in (-0.01, 1.0, 1.5, True, "0.25"):
+        r = minimal()
+        r["scoring_rule"] = {"min_crown_quality": bad}
+        with pytest.raises(ManifestError, match="min_crown_quality"):
+            build_manifest(r)
+
+    r_v1 = minimal()
+    r_v1["scoring_rule"] = {"name": "weighted_quality_speed_cost_v1", "min_crown_quality": 0.25}
+    with pytest.raises(ManifestError, match="min_crown_quality"):
+        build_manifest(r_v1)
 
 
 def test_meaning_preserving_changes_keep_the_hash():
@@ -77,6 +123,7 @@ def test_operational_fields_stay_outside_the_hash():
     (("limits", "model_load_timeout_s"), 120),
     (("harness", "max_batch_size"), 16),
     (("hardware", "allowed_gpus"), ["L4"]),
+    (("hardware", "allowed_gpus"), None),
     (("scoring_rule", "weights"), {"quality": 0.8, "speed": 0.1, "cost": 0.1}),
     (("rounds", "round_size"), 12),
     (("rounds", "round_max_size"), 20),
@@ -104,12 +151,15 @@ def test_every_pinned_term_moves_the_hash(path, value):
     (lambda r: r.update(labels=["tb", "TB"]), "unique"),
     (lambda r: r.update(stake=1), "unknown keys"),
     (lambda r: r["hardware"].update(allowed_gpus=["RTX4090"]), "allowed_gpus"),
+    (lambda r: r["hardware"].update(allowed_gpus=[]), "allowed_gpus"),
+    (lambda r: r["hardware"].update(allowed_gpus=["T4", None]), "allowed_gpus"),
     (lambda r: r["scoring_rule"].update(weights={"quality": 0.5, "speed": 0.2, "cost": 0.2}), "sum to 1"),
     (lambda r: r["scoring_rule"]["auroc"].update(curve={"knee": 0.8, "knee_value": 0.5, "curvature": 4.0}), "steeper"),
     (lambda r: r["scoring_rule"].update(curve={"knee": 0.8}), "auroc.curve and fbeta.curve"),
     (lambda r: r["scoring_rule"]["auroc"].update(weight=0.7), "sum to 1"),
     (lambda r: (r["scoring_rule"].pop("auroc", None), r["scoring_rule"].update(metric="auroc", fbeta={"beta": 1})), "only when metric"),
     (lambda r: r["scoring_rule"].update(label_weights={"tuberculosis": 2}), "every label"),
+    (lambda r: r["scoring_rule"].update(pricing_version="unknown-v99"), "pricing_version"),
     (lambda r: r["limits"].update(model_load_timeout_s=0), "model_load_timeout_s"),
     (lambda r: r["limits"].update(model_load_timeout_s=True), "integer"),
     (lambda r: r["rounds"].update(round_sample_size=30), "exceeds"),
@@ -156,9 +206,17 @@ def test_label_weights_default_to_one_per_label():
 
 
 def test_speed_cost_heavy_weights_warn():
-    r = minimal()
-    r["scoring_rule"] = {"weights": {"quality": 0.4, "speed": 0.3, "cost": 0.3}}
-    assert build_manifest(r).warnings
+    # v1 warns when speed + cost alone would tie a knee-quality model.
+    r_v1 = minimal()
+    r_v1["scoring_rule"] = {
+        "name": "weighted_quality_speed_cost_v1",
+        "weights": {"quality": 0.4, "speed": 0.3, "cost": 0.3},
+    }
+    assert build_manifest(r_v1).warnings
+    # v2 quality-gates speed and cost, so a Q=0 constant model always scores 0.0.
+    r_v2 = minimal()
+    r_v2["scoring_rule"] = {"weights": {"quality": 0.4, "speed": 0.3, "cost": 0.3}}
+    assert not build_manifest(r_v2).warnings
     assert not build_manifest(minimal()).warnings
 
 
@@ -202,6 +260,16 @@ def test_fee_recipient_comes_from_env_when_the_file_has_none(monkeypatch):
     monkeypatch.delenv("RADIANT_FEE_RECIPIENT")
     with pytest.raises(ManifestError, match="RADIANT_FEE_RECIPIENT"):
         load_manifest_file(FIXTURE)
+
+
+def test_allowed_gpus_nullable_for_cpu_only_campaigns():
+    r = minimal()
+    r["hardware"] = {"allowed_gpus": None}
+    built = build_manifest(r)
+    assert built.pinned["hardware"]["allowed_gpus"] is None
+    assert built.pinned["hardware"]["max_cpus"] == 8
+    assert built.pinned["hardware"]["max_memory_mib"] == 32768
+    assert build_manifest(minimal()).pinned["hardware"]["allowed_gpus"] == ["L40S", "T4"]
 
 
 def test_quality_curve_clamps_floating_point_overshoot_and_rejects_dup_label_weights():

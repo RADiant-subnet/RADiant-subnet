@@ -119,9 +119,9 @@ def submit(s, fakes: Fakes, files: dict[str, bytes], *, hotkey: str = HOTKEY, bl
         code = code_sha256(read_zip(data, max_zip_mb=10, max_unzipped_mb=50))
     except R.SolutionRejected:
         code = "sha256:" + "0" * 64
-    key = f"radiant/private/campaigns/testnet-cxr-01/solutions/{hotkey}/{uuid.uuid4()}.zip"
+    key = f"radiant/private/campaigns/testnet-cxr-001/solutions/{hotkey}/{uuid.uuid4()}.zip"
     fakes.bucket[key] = data
-    com = SolutionCommitment(uid=44, hotkey=hotkey, coldkey="5Cold", commit_block=block, campaign_id="testnet-cxr-01",
+    com = SolutionCommitment(uid=44, hotkey=hotkey, coldkey="5Cold", commit_block=block, campaign_id="testnet-cxr-001",
                              sha256=sha, code_sha256=code, object_key=key, raw=f"test-{uuid.uuid4()}",
                              payment_block=block - 1, payment_tx=uuid.uuid4().int % 1000)
     with connect(s.database_url) as conn:
@@ -153,7 +153,7 @@ def test_reference_miner_reaches_queued_with_a_private_pin_and_no_env_left(env, 
     r = row(s, sid)
     assert events(s, sid) == ["pending", "identity_ok", "fetched", "static_ok", "weights_ok", "unique",
                               "built", "stripped", "qualified", "pinned", "queued"]
-    assert r["pin_repo"] == f"pins/rad-testnet-cxr-01-{HOTKEY}-s{sid}" and r["gpu"] == "T4"
+    assert r["pin_repo"] == f"pins/rad-testnet-cxr-001-{HOTKEY}-s{sid}" and r["gpu"] == "T4"
     assert original_key not in fakes.bucket  # the zip with .env is gone
     stripped = fakes.bucket[r["stripped_object_key"]]
     files = read_zip(stripped, max_zip_mb=10, max_unzipped_mb=50)
@@ -223,9 +223,9 @@ def test_code_sha256_mismatch_deletes_the_zip_with_env(env, tmp_path):
     # Such a zip cannot be stripped and verified, so it must not stay in the bucket.
     s, fakes = env
     data = deterministic_zip(reference_files(tmp_path))
-    key = f"radiant/private/campaigns/testnet-cxr-01/solutions/{HOTKEY}/{uuid.uuid4()}.zip"
+    key = f"radiant/private/campaigns/testnet-cxr-001/solutions/{HOTKEY}/{uuid.uuid4()}.zip"
     fakes.bucket[key] = data
-    com = SolutionCommitment(uid=44, hotkey=HOTKEY, coldkey="5Cold", commit_block=105, campaign_id="testnet-cxr-01",
+    com = SolutionCommitment(uid=44, hotkey=HOTKEY, coldkey="5Cold", commit_block=105, campaign_id="testnet-cxr-001",
                              sha256="sha256:" + hashlib.sha256(data).hexdigest(), code_sha256="sha256:" + "1" * 64,
                              object_key=key, raw=f"test-{uuid.uuid4()}", payment_block=104, payment_tx=7)
     with connect(s.database_url) as conn:
@@ -245,7 +245,7 @@ def test_unregistered_and_disqualified_hotkeys_are_rejected_at_g0(env, tmp_path)
     b = submit(s, fakes, files2, hotkey=OTHER)
     with connect(s.database_url) as conn:
         conn.execute("INSERT INTO campaign_disqualifications (campaign_id, hotkey, reason) VALUES "
-                     "('testnet-cxr-01', %s, 'copied another miner')", (OTHER,))
+                     "('testnet-cxr-001', %s, 'copied another miner')", (OTHER,))
     assert run_all(s, fakes) == {a: "rejected", b: "rejected"}
     assert row(s, a)["reason_code"] == R.NOT_REGISTERED and row(s, b)["reason_code"] == R.DISQUALIFIED
 
@@ -378,23 +378,82 @@ def test_duplicate_prefers_earlier_commit_block_even_with_higher_id(env, tmp_pat
         assert process(conn, sub_later, fakes.deps(), s) == "rejected_duplicate"
 
 
+def test_parallel_drain_arbitrates_same_code_duplicates_while_building_unrelated_in_parallel(env, tmp_path):
+    import threading
+    from dataclasses import replace
+
+    s, fakes = env
+    s = replace(s, max_modal_builds_parallel=3)
+    files = reference_files(tmp_path)
+    # Later commit ingested first with same code+weights (different .env comment); earlier commit ingested second;
+    # unrelated third submission has different code_sha256 and should run concurrently with the earlier commit.
+    later = submit(s, fakes, {**files, ".env": files[".env"] + b"# copy\n"}, hotkey=OTHER, block=200)
+    earlier = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    unrelated = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nunrelated\n"}, hotkey=HOTKEY, block=205)
+
+    parallel_gate = threading.Barrier(2, timeout=5)
+    base_deps = fakes.deps()
+    real_fetch_weights = base_deps.fetch_weights
+
+    def synchronized_fetch_weights(env_vars, max_mb, cache, formats):
+        # Earlier and unrelated both enter g5 concurrently; later must wait until earlier finishes gating.
+        if cache.parent.name in (f"sub-{earlier}", f"sub-{unrelated}"):
+            parallel_gate.wait()
+        return real_fetch_weights(env_vars, max_mb, cache, formats)
+
+    deps = type(base_deps)(**{**base_deps.__dict__, "fetch_weights": synchronized_fetch_weights})
+    with connect(s.database_url, autocommit=True) as conn:
+        done = dict(drain(conn, deps, s, connect_fn=lambda: connect(s.database_url, autocommit=True)))
+
+    assert done == {earlier: "queued", later: "rejected_duplicate", unrelated: "queued"}
+    assert row(s, later)["reason_code"] == R.DUPLICATE
+
+
+def test_parallel_drain_releases_unstarted_claim_on_connect_error_for_immediate_reclaim(env, tmp_path):
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    s, fakes = env
+    s = replace(s, max_modal_builds_parallel=2)
+    sid = submit(s, fakes, reference_files(tmp_path))
+
+    failed_once = False
+
+    @contextmanager
+    def flaky_connect():
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("transient pooler failure")
+        with connect(s.database_url, autocommit=True) as c:
+            yield c
+
+    with connect(s.database_url, autocommit=True) as conn:
+        done1 = drain(conn, fakes.deps(), s, connect_fn=flaky_connect)
+        assert done1 == [(sid, "pending")]
+        r = row(s, sid)
+        assert r["state"] == "pending" and r["lease_until"] is None
+        done2 = drain(conn, fakes.deps(), s, connect_fn=flaky_connect)
+        assert done2 == [(sid, "queued")]
+
+
 # ── reaper ──────────────────────────────────────────────────────────────────
 
 def test_reaper_deletes_orphans_but_never_referenced_or_other_miners_uploads(env, tmp_path):
     s, fakes = env
     sid = submit(s, fakes, reference_files(tmp_path))
     referenced = row(s, sid)["object_key"]
-    orphan = f"radiant/private/campaigns/testnet-cxr-01/solutions/{HOTKEY}/{uuid.uuid4()}.zip"
+    orphan = f"radiant/private/campaigns/testnet-cxr-001/solutions/{HOTKEY}/{uuid.uuid4()}.zip"
     fakes.bucket[orphan] = b"never committed"
     with connect(s.database_url) as conn:
         for key in (orphan, referenced):
             conn.execute("INSERT INTO upload_authorizations (hotkey, campaign_id, sha256, object_key, size_bytes, "
-                         "created_at) VALUES (%s, 'testnet-cxr-01', 'sha256:x', %s, 1, now() - interval '3 days')",
+                         "created_at) VALUES (%s, 'testnet-cxr-001', 'sha256:x', %s, 1, now() - interval '3 days')",
                          (HOTKEY, key))
         # Another hotkey's refused commitment pointing at the miner's upload must not delete it.
         from chain.commitment import encode
 
-        raw = encode(campaign_id="testnet-cxr-01", sha256="sha256:" + "1" * 64, code_sha256="sha256:" + "2" * 64,
+        raw = encode(campaign_id="testnet-cxr-001", sha256="sha256:" + "1" * 64, code_sha256="sha256:" + "2" * 64,
                      object_key=referenced, payment_block=1, payment_tx=1)
         conn.execute("INSERT INTO intake_rejections (hotkey, commit_block, raw, reason) VALUES "
                      "(%s, 200, %s, 'locator_hotkey_mismatch')", (OTHER, raw))

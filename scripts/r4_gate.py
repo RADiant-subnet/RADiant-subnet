@@ -4,7 +4,7 @@
 
 Needs RADIANT_DATABASE_URL (a throwaway database), the RADIANT_S3_* bucket,
 HF_PIN_ORG + HF_PIN_TOKEN, and Modal credentials (a `modal setup` login or
-MODAL_TOKEN_ID/SECRET). Seeds testnet-cxr-01, then submits eight solutions
+MODAL_TOKEN_ID/SECRET). Seeds testnet-cxr-001, then submits eight solutions
 straight into the gate queue (intake was R3's gate) and drains it with the
 real worker dependencies:
 
@@ -46,7 +46,7 @@ from storage import s3
 from worker.pipeline import drain, real_deps
 
 REPO = Path(__file__).resolve().parents[1]
-HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"  # bruh_dev_hotkey_3, registered on 292
+HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"  # bruh_dev_hotkey_3, registered on 706
 
 
 def ok(msg: str) -> None:
@@ -112,20 +112,20 @@ def main() -> int:
     if not dry_pin and not (s.hf_pin_org and s.hf_pin_token):
         fail("HF_PIN_ORG and HF_PIN_TOKEN must be set")
     assert mig.main([]) == 0
-    assert seed.main(["--manifest", str(REPO / "campaign/fixtures/testnet-cxr-01.json"), "--status", "open"]) == 0
+    assert seed.main(["--manifest", str(REPO / "campaign/fixtures/testnet-cxr-001.json"), "--status", "open"]) == 0
     tmp = Path(tempfile.mkdtemp(prefix="radiant-r4gate-"))
     ids: dict[str, tuple[int, str, str]] = {}
     with connect(s.database_url) as conn:
         store.replace_registered_hotkeys(conn, [(HOTKEY, 44, "")], 1)
         for i, (name, (data, expect)) in enumerate(fixtures(tmp).items()):
-            key = f"{s.s3_prefix}/private/campaigns/testnet-cxr-01/solutions/{HOTKEY}/{uuid.uuid4()}.zip"
+            key = f"{s.s3_prefix}/private/campaigns/testnet-cxr-001/solutions/{HOTKEY}/{uuid.uuid4()}.zip"
             s3.put_object(s, key, data)
             try:
                 code = code_sha256(read_zip(data, max_zip_mb=10, max_unzipped_mb=50))
             except R.SolutionRejected:
                 code = "sha256:" + "0" * 64
             com = SolutionCommitment(uid=44, hotkey=HOTKEY, coldkey="", commit_block=1000 + i,
-                                     campaign_id="testnet-cxr-01", sha256="sha256:" + hashlib.sha256(data).hexdigest(),
+                                     campaign_id="testnet-cxr-001", sha256="sha256:" + hashlib.sha256(data).hexdigest(),
                                      code_sha256=code, object_key=key, raw=f"r4-gate-{name}", payment_block=999 + i,
                                      payment_tx=i)
             ids[name] = (store.insert_submission(conn, com, size_bytes=len(data), fee_exempt=False), expect, key)
@@ -169,7 +169,7 @@ def main() -> int:
         print(f"  ..    worker results: {done}")
         return 0
     pin_repo = ref["pin_repo"] or ""
-    want_prefix = f"{s.hf_pin_org}/rad-testnet-cxr-01-{HOTKEY}-s{ref_id}"
+    want_prefix = f"{s.hf_pin_org}/rad-testnet-cxr-001-{HOTKEY}-s{ref_id}"
     if not re.fullmatch(re.escape(want_prefix) + r"-[0-9a-f]{6}", pin_repo):
         fail(f"pin is {pin_repo!r}, expected {want_prefix}-<6hex>")
     info = api.model_info(pin_repo, revision=ref["pin_revision"], files_metadata=True)

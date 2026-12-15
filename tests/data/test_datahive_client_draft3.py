@@ -235,11 +235,12 @@ def test_datahive_client_allowed_blob_hosts_enforced_across_redirects_and_clones
         c_redir.download_image("a.png")
     assert blob_redir.urls == ["https://radiantdata.blob.core.windows.net/scans/a.png?sig=1"]
 
-    # Parser-mismatch SSRF attempts (backslash / whitespace / control chars) are rejected before any request.
+    # Parser-mismatch SSRF attempts (backslash / whitespace / control chars) are rejected before any request,
+    # and signed query parameters are never echoed in the exception message.
     for tricky_url in (
-        "https://evil.example\\@radiantdata.blob.core.windows.net/a.png?sig=1",
-        "https://radiantdata.blob.core.windows.net/a.png\r\nX-Injected: 1",
-        "https://radiantdata.blob.core.windows.net/a b.png",
+        "https://evil.example\\@radiantdata.blob.core.windows.net/a.png?sig=secretSAS123",
+        "https://radiantdata.blob.core.windows.net/a.png?sig=secretSAS123\r\nX-Injected: 1",
+        "https://radiantdata.blob.core.windows.net/a b.png?sig=secretSAS123",
     ):
         blob_tricky = _BlobSession([_FakeResp(200, content=png_bytes)])
         c_tricky = DataHiveClient(
@@ -249,13 +250,14 @@ def test_datahive_client_allowed_blob_hosts_enforced_across_redirects_and_clones
             session=_ApiSession(tricky_url),
             blob_session=blob_tricky,
         )
-        with pytest.raises(ValueError, match="forbidden characters"):
+        with pytest.raises(ValueError, match="forbidden characters") as exc_info:
             c_tricky.download_image("a.png")
+        assert "secretSAS123" not in str(exc_info.value)
         assert blob_tricky.urls == []
 
     # Same parser-mismatch payload via redirect Location is blocked before contacting the next hop.
     blob_tricky_redir = _BlobSession([
-        _FakeResp(302, headers={"Location": "https://evil.example\\@radiantdata.blob.core.windows.net/a.png"}),
+        _FakeResp(302, headers={"Location": "https://evil.example\\@radiantdata.blob.core.windows.net/a.png?sig=secretSAS123"}),
     ])
     c_tricky_redir = DataHiveClient(
         "https://api.example.invalid/api",
@@ -264,8 +266,9 @@ def test_datahive_client_allowed_blob_hosts_enforced_across_redirects_and_clones
         session=_ApiSession("https://radiantdata.blob.core.windows.net/scans/a.png?sig=1"),
         blob_session=blob_tricky_redir,
     )
-    with pytest.raises(ValueError, match="forbidden characters"):
+    with pytest.raises(ValueError, match="forbidden characters") as exc_info:
         c_tricky_redir.download_image("a.png")
+    assert "secretSAS123" not in str(exc_info.value)
     assert blob_tricky_redir.urls == ["https://radiantdata.blob.core.windows.net/scans/a.png?sig=1"]
 
     # Wildcard entries are rejected in both DataHiveClient and Settings.
@@ -277,3 +280,38 @@ def test_datahive_client_allowed_blob_hosts_enforced_across_redirects_and_clones
 
     s = config.Settings.from_env({"DATAHIVE_ALLOWED_BLOB_HOSTS": " .Blob.Core.Windows.Net. , storage.example "})
     assert s.datahive_allowed_blob_hosts == (".blob.core.windows.net", "storage.example")
+
+
+def test_list_all_files_preserves_attempt_counts_on_mid_pagination_error(monkeypatch):
+    monkeypatch.setattr("data.datahive_client.time.sleep", lambda _s: None)
+
+    class _Page1Resp:
+        status_code = 200
+        text = '{"page":1,"page_size":1,"total":3,"files":[{"filename":"a.png"}]}'
+        headers: dict[str, str] = {}
+
+        def json(self):
+            return {"page": 1, "page_size": 1, "total": 3, "files": [{"filename": "a.png"}]}
+
+    class _ErrResp:
+        status_code = 503
+        text = '{"error":"upstream unavailable"}'
+        headers: dict[str, str] = {}
+
+    class _Session:
+        def __init__(self):
+            self.headers = {}
+            self.calls = 0
+
+        def request(self, *_a, **_kw):
+            self.calls += 1
+            return _Page1Resp() if self.calls == 1 else _ErrResp()
+
+    sess = _Session()
+    client = DataHiveClient("https://api-stg.example.invalid/api", "k", max_retries=1, session=sess)
+    with pytest.raises(DataHiveError) as exc_info:
+        client.list_all_files(page_size=1)
+    assert exc_info.value.status == 503
+    assert sess.calls == 3  # 1 successful page + 2 attempts on page 2
+    assert client.last_list_pages == 1
+    assert client.last_list_http_attempts == 3

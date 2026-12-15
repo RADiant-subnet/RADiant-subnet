@@ -25,8 +25,22 @@ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 KNOWN_GPUS = frozenset({"T4", "L4", "A10G", "L40S", "A100-40GB", "A100-80GB", "H100", "H200", "B200"})
 CERTAINTIES = ("definite", "probable", "possible")
 METRICS = frozenset({"auroc", "fbeta", "auroc_fbeta"})
-SCORING_RULE_NAMES = frozenset({"weighted_quality_speed_cost_v1"})
+SCORING_RULE_V1 = "weighted_quality_speed_cost_v1"
+SCORING_RULE_V2 = "weighted_quality_speed_cost_v2"
+DEFAULT_SCORING_RULE_NAME = SCORING_RULE_V2
+DEFAULT_MIN_CROWN_QUALITY = 0.25
+SCORING_RULE_NAMES = frozenset({SCORING_RULE_V1, SCORING_RULE_V2})
 EMISSION_RULE_NAMES = frozenset({"linear_decay"})
+
+# Campaign lifecycle statuses:
+#   draft -> open <-> submissions_closed -> closed -> archived
+#   (open <-> closed and draft -> archived are also permitted)
+CAMPAIGN_STATUSES = ("draft", "open", "submissions_closed", "closed", "archived")
+# Only 'open' campaigns accept new uploads, submission fee payments, and on-chain commitments.
+SUBMISSION_ACCEPTING_STATUSES = frozenset({"open"})
+# 'open' and 'submissions_closed' campaigns continue draining already-ingested work and paying
+# linearly decaying leader emissions until moved to 'closed'.
+ACTIVE_CAMPAIGN_STATUSES = frozenset({"open", "submissions_closed"})
 
 
 class ManifestError(ValueError):
@@ -151,9 +165,14 @@ HARDWARE_KEYS = {"allowed_gpus", "max_cpus", "max_memory_mib"}
 def validate_hardware(value: Any) -> dict[str, Any]:
     v = _section(value, "hardware", HARDWARE_KEYS)
     # L4 is left out of the default: on 27 Nov Modal queued L4 sandboxes for 15+ minutes.
-    gpus = sorted(set(_str_list(v.get("allowed_gpus", ["L40S", "T4"]), "hardware.allowed_gpus")))
-    if not gpus or set(gpus) - KNOWN_GPUS:
-        raise ManifestError(f"hardware.allowed_gpus must be a non-empty subset of {sorted(KNOWN_GPUS)}")
+    if "allowed_gpus" in v and v["allowed_gpus"] is None:
+        gpus: list[str] | None = None
+    else:
+        gpus = sorted(set(_str_list(v.get("allowed_gpus", ["L40S", "T4"]), "hardware.allowed_gpus")))
+        if not gpus or set(gpus) - KNOWN_GPUS:
+            raise ManifestError(
+                f"hardware.allowed_gpus must be null or a non-empty subset of {sorted(KNOWN_GPUS)}"
+            )
     return {
         "allowed_gpus": gpus,
         "max_cpus": _int(v.get("max_cpus", 8), "hardware.max_cpus", lo=1, hi=64),
@@ -238,7 +257,10 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 
 # ── scoring ─────────────────────────────────────────────────────────────────
 
-SCORING_KEYS = {"name", "metric", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon"}
+SCORING_KEYS = {
+    "name", "metric", "auroc", "fbeta", "curve", "weights",
+    "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
+}
 CURVE_KEYS = {"chance", "knee", "knee_value", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
 
@@ -287,9 +309,11 @@ def _validate_curve(
 
 def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     v = _section(value, "scoring_rule", SCORING_KEYS)
-    name = v.get("name", "weighted_quality_speed_cost_v1")
+    name = v.get("name", DEFAULT_SCORING_RULE_NAME)
     if name not in SCORING_RULE_NAMES:
         raise ManifestError(f"scoring_rule.name must be one of {sorted(SCORING_RULE_NAMES)}")
+    if name == SCORING_RULE_V1 and "min_crown_quality" in v:
+        raise ManifestError(f"scoring_rule.min_crown_quality applies only to {SCORING_RULE_V2}")
     metric = v.get("metric", "auroc_fbeta")
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
@@ -361,13 +385,30 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         label_weights = {k: _num(lw[k], f"scoring_rule.label_weights.{k}", lo=0.0, hi=100.0, lo_open=True)
                          for k in labels}
 
+    from sandbox.pricing import CURRENT_PRICING_VERSION, PRICING_SCHEDULES
+
+    pricing_version = v.get("pricing_version", CURRENT_PRICING_VERSION)
+    if not isinstance(pricing_version, str) or pricing_version not in PRICING_SCHEDULES:
+        raise ManifestError(
+            f"scoring_rule.pricing_version must be one of {sorted(PRICING_SCHEDULES)}, got {pricing_version!r}"
+        )
+
     out: dict[str, Any] = {
         "name": name,
         "metric": metric,
+        "pricing_version": pricing_version,
         "weights": weights,
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),
     }
+    if name == SCORING_RULE_V2:
+        out["min_crown_quality"] = _num(
+            v.get("min_crown_quality", DEFAULT_MIN_CROWN_QUALITY),
+            "scoring_rule.min_crown_quality",
+            lo=0.0,
+            hi=1.0,
+            hi_open=True,
+        )
     if curve is not None:
         out["curve"] = curve
     if auroc is not None:
@@ -393,11 +434,15 @@ def round_warnings(rounds: Mapping[str, Any], labels: list[str]) -> list[str]:
 def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     """Non-fatal warnings the seed CLI prints.
 
-    A trivial constant model (all-negative or all-positive) scores Q = 0 under
-    AUROC, chance-adjusted F-beta, and their hybrid, and as the fastest,
-    cheapest entry it can take full speed and cost credit. Warn when that alone
-    would tie a model sitting at the knee with no speed or cost credit.
+    Under ``weighted_quality_speed_cost_v1``, a trivial constant model
+    (all-negative or all-positive) scores Q = 0 and can still take full speed
+    and cost credit as the fastest, cheapest entry. Warn when that alone would
+    tie a model sitting at the knee with no speed or cost credit. Under ``v2``,
+    speed and cost credit are quality-gated (``Q * (w_s * S + w_c * C)``), so a
+    constant ``Q = 0`` model always scores ``0.0``.
     """
+    if rule.get("name") == SCORING_RULE_V2:
+        return []
     w = rule["weights"]
     if rule.get("metric") == "auroc_fbeta":
         au, fb = rule["auroc"], rule["fbeta"]
@@ -436,7 +481,7 @@ EMISSION_KEYS = {"name", "start_weight", "floor_weight", "decay_blocks"}
 
 
 def validate_emission_rule(value: Any) -> dict[str, Any]:
-    """Validate linear_decay emission rule (defaults: start 0.10, floor 0.02, 201,600 blocks)."""
+    """Validate linear_decay emission rule (defaults: start 0.10, floor 0.02, 28,800 blocks / 4 days)."""
     v = _section(value, "emission_rule", EMISSION_KEYS)
     name = v.get("name", "linear_decay")
     if name not in EMISSION_RULE_NAMES:
@@ -449,5 +494,5 @@ def validate_emission_rule(value: Any) -> dict[str, Any]:
         "name": name,
         "start_weight": start,
         "floor_weight": floor,
-        "decay_blocks": _int(v.get("decay_blocks", 201_600), "emission_rule.decay_blocks", lo=1, hi=2**31 - 1),
+        "decay_blocks": _int(v.get("decay_blocks", 28_800), "emission_rule.decay_blocks", lo=1, hi=2**31 - 1),
     }

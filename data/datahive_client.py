@@ -198,16 +198,17 @@ def _transport_host(url: str, *, label: str = "URL") -> str:
 
     Rejects backslashes, whitespace, control characters, and any parser disagreement
     (e.g. ``https://evil.example\\@good.example/``) so allowlist checks always match
-    the exact host Requests/urllib3 will connect to.
+    the exact host Requests/urllib3 will connect to. Never interpolates raw signed URLs
+    into exception text so query credentials cannot leak into persisted failure logs.
     """
     if any(ch == "\\" or ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise ValueError(f"{label} contains forbidden characters: {url!r}")
+        raise ValueError(f"{label} contains forbidden characters")
     split_host = (urlsplit(url).hostname or "").lower().rstrip(".")
     prepared = requests.Request("GET", url).prepare().url or ""
     prep_split_host = (urlsplit(prepared).hostname or "").lower().rstrip(".")
     u3_host = (urllib3_parse_url(prepared).host or "").strip("[]").lower().rstrip(".")
     if not split_host or split_host != prep_split_host or split_host != u3_host:
-        raise ValueError(f"{label} host is ambiguous: {url!r}")
+        raise ValueError(f"{label} host is ambiguous")
     return u3_host
 
 
@@ -219,10 +220,11 @@ def _validate_url(url: str, *, label: str = "URL", allow_loopback_http: bool = T
         return
     if scheme == "http" and allow_loopback_http and host and _is_loopback_host(host):
         return
+    redacted_url = url.split("?", 1)[0].split("#", 1)[0]
     raise ValueError(
         f"{label} must use https://"
         + (" (http:// is allowed only for loopback)" if allow_loopback_http else "")
-        + f": {url!r}"
+        + f": {redacted_url!r}"
     )
 
 
@@ -490,18 +492,29 @@ class DataHiveClient:
         page = 1
         pages = 0
         http_attempts = 0
-        while True:
-            self.last_http_attempts = 0
-            body = self.list_files(date=date, condition=condition, country=country, page=page, page_size=page_size)
-            pages += 1
-            http_attempts += max(1, self.last_http_attempts)
-            files = body.get("files", [])
-            out.extend(files)
-            if self.mode == "demo" or not files or len(out) >= int(body.get("total", len(out))):
-                break
-            page += 1
-        self.last_list_pages = pages
-        self.last_list_http_attempts = http_attempts
+        self.last_list_pages = 0
+        self.last_list_http_attempts = 0
+        try:
+            while True:
+                self.last_http_attempts = 0
+                try:
+                    body = self.list_files(date=date, condition=condition, country=country, page=page, page_size=page_size)
+                except BaseException:
+                    http_attempts += self.last_http_attempts
+                    self.last_list_http_attempts = http_attempts
+                    raise
+                pages += 1
+                http_attempts += max(1, self.last_http_attempts)
+                self.last_list_pages = pages
+                self.last_list_http_attempts = http_attempts
+                files = body.get("files", [])
+                out.extend(files)
+                if self.mode == "demo" or not files or len(out) >= int(body.get("total", len(out))):
+                    break
+                page += 1
+        finally:
+            self.last_list_pages = pages
+            self.last_list_http_attempts = http_attempts
         out.sort(key=lambda e: str(e["filename"]))
         return out
 

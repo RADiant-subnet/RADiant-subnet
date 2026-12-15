@@ -61,7 +61,7 @@ services:
              if [ -n \"$$RADIANT_SEED_MANIFEST\" ]; then python -m campaign.seed --manifest \"$$RADIANT_SEED_MANIFEST\"; fi"
     environment: &app_env
       RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
-      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_NETUID: ${RADIANT_NETUID:-706}
       RADIANT_DATABASE_URL: postgresql://radiant:${POSTGRES_PASSWORD}@postgres:5432/radiant
       RADIANT_DB_READONLY_ROLE: ${RADIANT_DB_READONLY_ROLE:-radiant_readonly}
       RADIANT_DB_READONLY_PASSWORD: ${RADIANT_DB_READONLY_PASSWORD:?set RADIANT_DB_READONLY_PASSWORD in .env}
@@ -81,7 +81,7 @@ services:
       RADIANT_S3_PREFIX: ${RADIANT_S3_PREFIX:-radiant}
       RADIANT_S3_ACCESS_KEY: ${RADIANT_S3_ACCESS_KEY:-${MINIO_ROOT_USER}}
       RADIANT_S3_SECRET_KEY: ${RADIANT_S3_SECRET_KEY:-${MINIO_ROOT_PASSWORD}}
-      RADIANT_SEED_MANIFEST: ${RADIANT_SEED_MANIFEST-campaign/fixtures/testnet-cxr-01.json}
+      RADIANT_SEED_MANIFEST: ${RADIANT_SEED_MANIFEST-campaign/fixtures/testnet-cxr-001.json}
       RADIANT_FEE_RECIPIENT: ${RADIANT_FEE_RECIPIENT:-}
       RADIANT_FEE_TAO: ${RADIANT_FEE_TAO:-}
     depends_on:
@@ -95,7 +95,7 @@ services:
     command: ["python", "-m", "api"]
     environment:
       RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
-      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_NETUID: ${RADIANT_NETUID:-706}
       RADIANT_S3_ENDPOINT_URL: ${RADIANT_S3_ENDPOINT_URL:-http://minio:9000}
       # What miners' PUTs go to. Locally: MinIO as published on the host.
       RADIANT_S3_PRESIGN_ENDPOINT_URL: ${RADIANT_S3_PRESIGN_ENDPOINT_URL:-${RADIANT_S3_ENDPOINT_URL:-http://127.0.0.1:9000}}
@@ -132,7 +132,7 @@ services:
     command: ["python", "-m", "worker.watcher"]
     environment:
       RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
-      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_NETUID: ${RADIANT_NETUID:-706}
       RADIANT_DATABASE_URL: postgresql://${RADIANT_DB_WATCHER_ROLE:-radiant_watcher}:${RADIANT_DB_WATCHER_PASSWORD}@postgres:5432/radiant
       RADIANT_S3_ENDPOINT_URL: ${RADIANT_S3_ENDPOINT_URL:-http://minio:9000}
       RADIANT_S3_REGION: ${RADIANT_S3_REGION:-us-east-1}
@@ -152,7 +152,7 @@ services:
     command: ["python", "-m", "worker"]
     environment:
       RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
-      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_NETUID: ${RADIANT_NETUID:-706}
       RADIANT_DATABASE_URL: postgresql://${RADIANT_DB_WORKER_ROLE:-radiant_worker}:${RADIANT_DB_WORKER_PASSWORD}@postgres:5432/radiant
       RADIANT_S3_ENDPOINT_URL: ${RADIANT_S3_ENDPOINT_URL:-http://minio:9000}
       RADIANT_S3_REGION: ${RADIANT_S3_REGION:-us-east-1}
@@ -168,6 +168,7 @@ services:
       MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:-}
       MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
       RADIANT_MODAL_ENVIRONMENT: ${RADIANT_MODAL_ENVIRONMENT:-}
+      RADIANT_MAX_MODAL_BUILDS_PARALLEL: ${RADIANT_MAX_MODAL_BUILDS_PARALLEL:-5}
       HF_PIN_ORG: ${HF_PIN_ORG:-}
       HF_PIN_TOKEN: ${HF_PIN_TOKEN:-}
     volumes:
@@ -182,7 +183,7 @@ services:
     command: ["python", "-m", "worker.round_job"]
     environment:
       RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
-      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_NETUID: ${RADIANT_NETUID:-706}
       RADIANT_DATABASE_URL: postgresql://${RADIANT_DB_ROUND_WORKER_ROLE:-radiant_round_worker}:${RADIANT_DB_ROUND_WORKER_PASSWORD:?set RADIANT_DB_ROUND_WORKER_PASSWORD in .env}@postgres:5432/radiant
       DATAHIVE_API_BASE: ${DATAHIVE_API_BASE:-}
       DATAHIVE_API_KEY: ${DATAHIVE_API_KEY:-}
@@ -211,7 +212,7 @@ services:
     command: ["python", "-m", "weights.loop"]
     environment:
       RADIANT_NETWORK: ${RADIANT_NETWORK:-test}
-      RADIANT_NETUID: ${RADIANT_NETUID:-292}
+      RADIANT_NETUID: ${RADIANT_NETUID:-706}
       RADIANT_DATABASE_URL: postgresql://${RADIANT_DB_WEIGHTS_ROLE:-radiant_weights}:${RADIANT_DB_WEIGHTS_PASSWORD:?set RADIANT_DB_WEIGHTS_PASSWORD in .env}@postgres:5432/radiant
       RADIANT_BURN_UID: ${RADIANT_BURN_UID:-0}
       RADIANT_WEIGHTS_INTERVAL_BLOCKS: ${RADIANT_WEIGHTS_INTERVAL_BLOCKS:-360}

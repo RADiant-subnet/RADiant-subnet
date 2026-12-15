@@ -46,14 +46,23 @@ def default_sslrootcert() -> str:
     return certifi.where()
 
 
-def _is_local_pg_host(host: str) -> bool:
+def _is_local_pg_host(host: str, *, allow_unix_socket: bool = True) -> bool:
     h = host.strip().lower()
-    if h in _LOCAL_PG_HOSTS or h.startswith("/"):
+    if h in _LOCAL_PG_HOSTS:
+        return True
+    if allow_unix_socket and (h.startswith("/") or h.startswith("@")):
         return True
     try:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def _has_default_libpq_rootcert(env: Mapping[str, str]) -> bool:
+    """True when libpq's default ``~/.postgresql/root.crt`` exists for the effective HOME."""
+    home = str(env.get("HOME") or "").strip()
+    base = Path(home) if home else Path.home()
+    return (base / ".postgresql" / "root.crt").is_file()
 
 
 def resolve_database_tls_kwargs(
@@ -67,17 +76,22 @@ def resolve_database_tls_kwargs(
     - Rejects libpq service-file indirection (``service``/``PGSERVICE``) so host/TLS
       settings cannot be hidden in external files.
     - Resolves effective hosts from both ``url`` and ``PGHOST``/``PGHOSTADDR`` before
-      applying the local-host exemption.
+      applying the local-host exemption (including slash- and ``@``-prefixed Unix sockets
+      on ``host``, while keeping ``hostaddr`` strictly IP-based).
+    - Validates canonical lowercase libpq ``sslmode`` values so preflight and runtime
+      match libpq's exact parser behavior.
     - For remote hosts, rejects plaintext/downgrade modes (``disable``, ``allow``,
-      ``prefer``, or unset). When ``allow_upgrade=True`` (runtime ``connect()`` and
-      ``backup_db``), legacy ``require``/``verify-ca`` URLs are transparently upgraded
-      to ``verify-full`` with a verified CA bundle so existing deployments upgrade
-      without downtime while immediately gaining MITM protection. When
-      ``allow_upgrade=False`` (``preflight`` / strict validation), ``verify-full``
+      ``prefer``, noncanonical values, or unset). When ``allow_upgrade=True`` (runtime
+      ``connect()`` and ``backup_db``), legacy ``require``/``verify-ca`` URLs are
+      transparently upgraded to ``verify-full`` with a verified CA bundle so existing
+      deployments upgrade without downtime while immediately gaining MITM protection.
+      When ``allow_upgrade=False`` (``preflight`` / strict validation), ``verify-full``
       must be configured explicitly.
-    - When ``sslrootcert`` is unset or ``system``, supplies a concrete CA bundle file
-      path (``default_sslrootcert()``) so ``psycopg-binary`` and older ``pg_dump``
-      binaries work on fresh hosts and ``systemd`` units with ``HOME=/tmp``.
+    - When ``sslrootcert`` is unset and libpq's default ``~/.postgresql/root.crt`` is
+      absent, or when ``sslrootcert=system`` is requested, supplies a concrete CA bundle
+      file path (``default_sslrootcert()``) so ``psycopg-binary`` and older ``pg_dump``
+      binaries work on fresh hosts and ``systemd`` units with ``HOME=/tmp``. Preserves
+      any existing ``~/.postgresql/root.crt`` or explicit custom ``sslrootcert`` path.
     """
     try:
         params = conninfo_to_dict(url)
@@ -97,21 +111,24 @@ def resolve_database_tls_kwargs(
             "specify host and sslmode=verify-full explicitly"
         )
 
-    hosts: list[str] = []
-    for key, env_key in (("host", "PGHOST"), ("hostaddr", "PGHOSTADDR")):
+    remote_hosts: list[str] = []
+    for key, env_key, allow_unix_socket in (
+        ("host", "PGHOST", True),
+        ("hostaddr", "PGHOSTADDR", False),
+    ):
         raw = params.get(key)
         effective = str(raw) if raw is not None and str(raw).strip() else str(src_env.get(env_key, ""))
         if effective:
             for item in effective.split(","):
                 item = item.strip()
-                if item:
-                    hosts.append(item)
+                if item and not _is_local_pg_host(item, allow_unix_socket=allow_unix_socket):
+                    remote_hosts.append(item)
 
-    remote_hosts = [h for h in hosts if not _is_local_pg_host(h)]
     if not remote_hosts:
         return {}
 
-    sslmode = str(params.get("sslmode") or src_env.get("PGSSLMODE", "")).strip().lower()
+    # libpq validates sslmode case-sensitively (only canonical lowercase values work).
+    sslmode = str(params.get("sslmode") or src_env.get("PGSSLMODE", "")).strip()
     tls_kwargs: dict[str, str] = {}
     if sslmode == "verify-full":
         pass
@@ -130,7 +147,9 @@ def resolve_database_tls_kwargs(
         )
 
     sslrootcert = str(params.get("sslrootcert") or src_env.get("PGSSLROOTCERT", "")).strip()
-    if not sslrootcert or sslrootcert.lower() == "system":
+    if sslrootcert.lower() == "system":
+        tls_kwargs["sslrootcert"] = default_sslrootcert()
+    elif not sslrootcert and not _has_default_libpq_rootcert(src_env):
         tls_kwargs["sslrootcert"] = default_sslrootcert()
 
     return tls_kwargs

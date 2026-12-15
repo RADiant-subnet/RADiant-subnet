@@ -9,10 +9,10 @@ All endpoints, schemas, headers, and status codes below reflect the live FastAPI
 ## 1. Conventions, Caching, Rate Limits & CORS
 
 ### Base URL & Content Type
-- **Production:** `https://<RADIANT_API_SITE>` (TLS terminated by Caddy; e.g. `https://api.phaosai.org`)
+- **Production:** `https://<RADIANT_API_SITE>` (TLS terminated by Caddy; e.g. `https://api.joinradiant.app`)
 - **Local dev (`docker compose up`):** `http://127.0.0.1:8080` (Caddy) or `http://127.0.0.1:8000` (uvicorn direct)
 - **Format:** JSON (`application/json`) for all routes except `GET .../solution?raw=1` (`application/zip`).
-- **OpenAPI / Swagger UI:** Intentionally disabled (`docs_url=None, redoc_url=None`).
+- **OpenAPI / Swagger UI:** Enabled at `/docs` (Swagger UI), `/redoc` (ReDoc), and `/openapi.json`.
 - **Timestamps:** ISO-8601 UTC strings (e.g. `"2026-12-08T12:00:00+00:00"`).
 - **Hashes:** Prefixed lowercase hex `sha256:<64 hex chars>`.
 - **Hotkeys:** Bittensor SS58 addresses matching `^5[1-9A-HJ-NP-Za-km-z]{46,47}$`.
@@ -25,7 +25,7 @@ All endpoints, schemas, headers, and status codes below reflect the live FastAPI
 | **Detail / short live** | `5s` (`RADIANT_API_CACHE_TTL_DETAIL_S`) | `public, max-age=5` (`no-store` for `/health` and `/solution`) | `GET /health` (`200` only), active submission details, `GET .../solution` (`raw=false`, capped by presign TTL & `eligible_at`) |
 | **Live lists / running** | `10s` (`RADIANT_API_CACHE_TTL_LIVE_S`) | `public, max-age=10` | `GET /v1/campaigns/{id}/rounds`, `/rounds/latest`, running round scorecards & entry reports, `GET /v1/campaigns/{id}/submissions`, running `/score-progress`, terminal submission details, partial `/logs` |
 | **Metadata / slow** | `30s` (`RADIANT_API_CACHE_TTL_SHORT_S`) | `public, max-age=30` | `GET /v1/info` (no DB), `GET /v1/campaigns`, `/v1/campaigns/{id}`, `/leader`, `/leader-history`, idle `/score-progress`, `GET /v1/weights` |
-| **Settled immutable** | `300s` (`RADIANT_API_CACHE_TTL_SETTLED_S`) | `public, max-age=300` (`public, max-age=30` on `/evidence`) | Completed/void round scorecards & entry reports, settled `GET /v1/rounds/{id}/evidence`, complete `build`+`qualification` logs |
+| **Settled immutable** | `300s` (`RADIANT_API_CACHE_TTL_SETTLED_S`) | `public, max-age=300` (`public, max-age=30` on `/evidence`) | Completed/void round scorecards & entry reports, settled `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` and `GET /v1/rounds/{id}/evidence`, complete `build`+`qualification` logs |
 | **Uncached** | `0s` | `no-store` | `POST /v1/uploads/solution`, `GET .../solution?raw=1`, all `4xx`/`5xx` responses |
 
 ### Rate Limiting
@@ -38,9 +38,9 @@ Enforced per client IP in [`api/server.py`](../api/server.py) (rolling 60-second
 > **Frontend polling recommendation:** Pair this server-side cache with BFF caching (Next.js Data Cache / ISR) and 10–15 s client poll intervals (paused when tab is hidden) so 20+ concurrent dashboard users behind a shared Vercel/NAT egress IP stay well within the read budget while keeping Neon DB load flat.
 
 ### CORS Note for Browser Frontends
-`api/server.py` does not currently send `Access-Control-Allow-Origin` headers by default. For a browser web app hosted on a different origin (e.g. `https://app.phaosai.org` calling `https://api.phaosai.org`):
+`api/server.py` does not currently send `Access-Control-Allow-Origin` headers by default. For a browser web app hosted on a different origin (e.g. `https://joinradiant.app` calling `https://api.joinradiant.app`):
 - **Recommended:** Proxy `/v1/*` through your frontend's own server/BFF (e.g. Next.js API routes / server components), which also lets you cache campaign & settled-round responses cleanly.
-- **Alternative:** Add a Caddy `header Access-Control-Allow-Origin "https://app.phaosai.org"` block in [`Caddyfile`](../Caddyfile) for read-only browser calls.
+- **Alternative:** Add a Caddy `header Access-Control-Allow-Origin "https://joinradiant.app"` block in [`Caddyfile`](../Caddyfile) for read-only browser calls.
 
 ### Error Envelope
 All application errors return JSON:
@@ -72,7 +72,9 @@ FastAPI validation errors (e.g. invalid query/body schema) return HTTP `422 Unpr
 | **Rounds** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}` | Public | `max-age=10..300` | Full scorecard for a campaign round by 1-based ordinal |
 | **Rounds** | `GET /v1/rounds/{round_id}` | Public | `max-age=10..300` | Full scorecard for any round by ID |
 | **Rounds** | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Public | `max-age=10..300` | Detailed single-entry report + two-factor quality breakdown |
-| **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` (300s server) | Settled per-item opaque IDs, true labels, 3-decimal predictions & scoring rule |
+| **Audit** | `GET /v1/pricing` | Public | `max-age=60` | Discloses active and historical locked Modal Sandbox GPU/CPU/RAM pricing schedules (incl. 3× Sandbox CPU/RAM multiplier) |
+| **Audit** | `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence` | Public | `max-age=30` (300s server) | 1-hop campaign-scoped settled per-item audit evidence (opaque IDs, true labels, 3-decimal predictions & scoring rule) |
+| **Audit** | `GET /v1/rounds/{round_id}/evidence` | Public | `max-age=30` (300s server) | Settled per-item audit evidence by global `round_id` (same schema as above) |
 | **Emissions** | `GET /v1/weights` | Public | `max-age=30` | Latest owner weight vector & per-campaign emission breakdown |
 | **Uploads** | `POST /v1/uploads/solution` | Hotkey sig | `no-store` | Request a presigned S3 PUT URL for a solution zip (used by `radiant-sdk submit`) |
 
@@ -97,19 +99,54 @@ Database reachability probe. Exempt from rate limiting.
 ---
 
 #### `GET /v1/info`
-Identifies the Bittensor network, subnet UID, supported `radiant-sdk` versions, and fee currency. Use this in the site header/banner (e.g. Testnet 292 vs Mainnet badge) and in SDK copy-paste snippets.
+Identifies the Bittensor network, subnet UID, supported `radiant-sdk` versions, and fee currency. Use this in the site header/banner (e.g. Testnet 706 vs Mainnet badge) and in SDK copy-paste snippets.
 
 - **200 OK**
 ```json
 {
   "network": "test",
-  "netuid": 292,
+  "netuid": 706,
   "sdk_versions": ["1.0.0"],
-  "fee_currency": "testTAO"
+  "fee_currency": "testTAO",
+  "pricing_version": "modal-sandbox-v2"
 }
 ```
 - `network`: `"local" | "test" | "finney"`
 - `fee_currency`: `"testTAO"` when `network == "test"`, otherwise `"TAO"`.
+- `pricing_version`: Active locked Modal Sandbox pricing schedule version (full rates at `GET /v1/pricing`).
+
+---
+
+#### `GET /v1/pricing`
+Discloses the active and historical locked Modal Sandbox GPU, CPU, and RAM pricing schedules used for deterministic round cost accounting (`cost_usd` and `cost_score`). Independent auditors cross-check this disclosure against their local locked schedule table before recomputing every scored entry's `cost_usd`.
+
+- **200 OK**
+```json
+{
+  "pricing_version": "modal-sandbox-v2",
+  "currency": "USD",
+  "verified_at": "2026-12-13",
+  "source": "modal billing rates --json",
+  "sandbox_cpu_mem_multiplier": 3.0,
+  "cpu_usd_per_core_s": 0.00003942,
+  "memory_usd_per_gib_s": 0.00000667,
+  "gpu_usd_per_s": {
+    "T4": 0.00015,
+    "L4": 0.000206,
+    "A10G": 0.000275,
+    "L40S": 0.000553,
+    "A100-40GB": 0.000608,
+    "A100-80GB": 0.000747,
+    "H100": 0.001192,
+    "H200": 0.001386,
+    "B200": 0.002081
+  },
+  "formula": "sandbox_wall_s * (gpu_usd_per_s[gpu] + cpus * cpu_usd_per_core_s + (memory_mib / 1024) * memory_usd_per_gib_s)",
+  "schedules": {
+    "modal-sandbox-v2": { "...": "same schema as above" }
+  }
+}
+```
 
 ---
 
@@ -128,12 +165,15 @@ Lists campaigns ordered by creation. Excludes `"draft"` campaigns unless `includ
 Full campaign metadata, pinned manifest, fee history, and reveal policy.
 
 - **Path parameters:** `campaign_id` (slug, e.g. `testnet-cxr-01`)
+- **Query parameters:**
+  - `fresh` (`boolean`, default `false`): when `true`, bypasses the in-process API response cache (`X-Cache: BYPASS`, `Cache-Control: no-store`) and reads live campaign state directly from Postgres (used by `radiant-sdk submit` before uploading and right before paying the submission fee).
 - **200 OK**
 ```json
 {
   "campaign_id": "testnet-cxr-01",
   "title": "Testnet Chest X-Ray 01",
   "status": "open",
+  "accepting_submissions": true,
   "manifest_hash": "sha256:...",
   "manifest": {
     "manifest_version": 1,
@@ -208,19 +248,19 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "name": "linear_decay",
       "start_weight": 0.1,
       "floor_weight": 0.02,
-      "decay_blocks": 201600
+      "decay_blocks": 28800
     }
   },
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
   "allowed_gpus": ["L40S", "T4"],
   "submission_fee": {
     "amount_tao": "0.01",
-    "recipient": "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    "recipient": "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR"
   },
   "submission_fee_history": [
     {
       "amount_tao": "0.01",
-      "recipient": "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a",
+      "recipient": "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR",
       "effective_from_block": 0
     }
   ],
@@ -236,7 +276,9 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
 }
 ```
 - **404 Not Found:** Campaign does not exist.
-- `status`: `"draft" | "open" | "closed" | "archived"`.
+- `status`: `"draft" | "open" | "submissions_closed" | "closed" | "archived"`.
+  - `"submissions_closed"` sits between `"open"` and `"closed"`: new uploads, payments, and on-chain commitments are barred (`accepting_submissions: false`), already-ingested submissions drain through gating and final rounds, and the crown holder continues earning linearly decaying emissions (down to `floor_weight` in the worst case) until the campaign moves to `"closed"`.
+- `accepting_submissions`: `boolean` (`true` only when `status === "open"`).
 
 ---
 
@@ -402,6 +444,8 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
       "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
       "code_sha256": "sha256:cccc...",
       "gpu": "T4",
+      "cpus": 4,
+      "memory_mib": 4096,
       "size_bytes": 451230,
       "state": "scored",
       "commit_block": 8549050,
@@ -441,6 +485,8 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
           "reason_code": null,
           "gpu_requested": "T4",
           "gpu_observed": "T4",
+          "cpus_requested": 4,
+          "memory_mib_requested": 4096,
           "host_load_s": 11.2,
           "host_eval_s": 8.34,
           "sandbox_wall_s": 19.54,
@@ -638,6 +684,8 @@ Full scorecard for the campaign's latest round, a campaign round addressed by 1-
       "reason_code": null,
       "gpu_requested": "T4",
       "gpu_observed": "T4",
+      "cpus_requested": 4,
+      "memory_mib_requested": 4096,
       "host_load_s": 11.2,
       "host_eval_s": 8.34,
       "sandbox_wall_s": 19.54,
@@ -694,8 +742,11 @@ Detailed single-entry report with round context (`campaign_id`, `round_ordinal`,
 
 ### 3.5 Audit Evidence (R7.5)
 
+#### `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence`
 #### `GET /v1/rounds/{round_id}/evidence`
-Publishes the complete, deterministic audit bundle for a **completed** round so auditors and frontend tools (e.g. client-side ROC curves, PR curves, confusion matrices, or score verification widgets) can reproduce every metric bit-for-bit.
+Publishes the complete, deterministic audit bundle for a **completed** round so auditor validators (`scripts/auditor.py`) and frontend tools (e.g. client-side ROC curves, PR curves, confusion matrices, or score verification widgets) can reproduce every metric bit-for-bit from the same canonical route.
+
+- **Preferred 1-hop route:** `GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence` (addresses a round directly by campaign and 1-based ordinal without first looking up `round_id`; returns `404` if `round_ordinal < 1` or no matching campaign/round exists). `GET /v1/rounds/{round_id}/evidence` returns the exact same payload addressed by global `round_id`.
 
 - **Availability:** Only available when `status == "completed"`. Returns **`409 Conflict`** (`Cache-Control: no-store`) for `running` or `void` rounds.
 - **Caching:** `Cache-Control: public, max-age=30` on `200 OK`.
@@ -800,7 +851,7 @@ Hotkey-authenticated endpoint used by `radiant-sdk submit` (or a future browser 
 - **Signing scheme** ([`radiant_sdk/upload.py`](../radiant_sdk/upload.py)):
   Construct canonical JSON over the 9 unsigned fields (`sort_keys=True`, compact separators `","` and `":"`, ASCII), prefixed with `radiant.solution-upload.v1\n`, and sign with the miner's sr25519 hotkey (64-byte signature, 128 hex chars):
   ```text
-  radiant.solution-upload.v1\n{"campaign_id":"...","code_sha256":"sha256:...","expires_at":1796745600,"hotkey":"5...","netuid":292,"network":"test","sha256":"sha256:...","size_bytes":123456,"upload_id":"..."}
+  radiant.solution-upload.v1\n{"campaign_id":"...","code_sha256":"sha256:...","expires_at":1796745600,"hotkey":"5...","netuid":706,"network":"test","sha256":"sha256:...","size_bytes":123456,"upload_id":"..."}
   ```
 - **Request Body:**
 ```json
@@ -813,7 +864,7 @@ Hotkey-authenticated endpoint used by `radiant-sdk submit` (or a future browser 
   "upload_id": "550e8400-e29b-41d4-a716-446655440000",
   "expires_at": 1796745600,
   "network": "test",
-  "netuid": 292,
+  "netuid": 706,
   "signature": "<128 lowercase hex chars>"
 }
 ```
@@ -873,11 +924,12 @@ export interface VisibilityPolicy {
 export interface Campaign {
   campaign_id: string;
   title: string;
-  status: "draft" | "open" | "closed" | "archived";
+  status: "draft" | "open" | "submissions_closed" | "closed" | "archived";
+  accepting_submissions: boolean;
   manifest_hash: string;
   manifest: Record<string, unknown>;
   labels: string[];
-  allowed_gpus: string[];
+  allowed_gpus: string[] | null;
   submission_fee: { amount_tao: string; recipient: string };
   submission_fee_history: FeeEntry[];
   visibility: VisibilityPolicy;
@@ -963,6 +1015,8 @@ export interface SubmissionsPage {
     code_sha256: string;
     state: string;
     gpu: string | null;
+    cpus: number | null;
+    memory_mib: number | null;
     commit_block: number;
     reason_code: string | null;
     revealed: boolean;
@@ -1029,8 +1083,11 @@ export interface RoundEntry {
   role: "leader" | "challenger";
   status: "pending" | "running" | "scored" | "failed" | "infra_failed";
   reason_code: string | null;
-  gpu_requested: string;
+  gpu_requested: string | null;
   gpu_observed: string | null;
+  cpus_requested: number | null;
+  memory_mib_requested: number | null;
+  pricing_version: string | null;
   host_load_s: number | null;
   host_eval_s: number | null;
   sandbox_wall_s: number | null;
@@ -1163,13 +1220,13 @@ export interface WeightSet {
 
 | Website Page | Endpoints Called | Key UI Elements |
 | :--- | :--- | :--- |
-| **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 292 vs `finney`), required SDK version, validator health indicator |
+| **Global Header / Network Banner** | `GET /v1/info`, `GET /health` | Network badge (`test` netuid 706 vs `finney`), required SDK version, validator health indicator |
 | **Campaigns Directory (`/`)** | `GET /v1/campaigns`, `GET /v1/weights` | Open/closed campaign cards, current emission share per campaign, fee in TAO/testTAO, labels & allowed GPUs |
 | **Campaign Overview (`/campaigns/:id`)** | `GET /v1/campaigns/:id`, `GET /v1/campaigns/:id/leader`, `GET /v1/campaigns/:id/rounds`, `GET /v1/campaigns/:id/leader-history`, `GET /v1/campaigns/:id/score-progress` | Current crown holder + emission decay countdown, queue progress (`queued_challengers / round_size`, `round_max_size`, `round_max_wait_s`), score progress & crown history chart, manifest terms & scoring curve explainer |
 | **Miner Dashboard (`/miners/:hotkey`)** | `GET /v1/campaigns/:id/submissions?hotkey=...` | All submissions for a hotkey across states, latest round score/quality, quick links to logs & reveal status |
 | **Submission Inspector (`/campaigns/:id/submissions/:sha256`)** | `GET /v1/campaigns/:id/submissions/:sha256`, `GET /v1/submissions/:sha256/logs`, `GET /v1/campaigns/:id/submissions/:sha256/solution` | Gate-by-gate timeline (`events[]`), build & qualification log viewer, intake rejections, per-round scorecards, reveal countdown or one-click ZIP download + HF weights link + `radiant-sdk prepare --from` copy box |
 | **Round Scorecard (`/campaigns/:id/rounds/:ordinal`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/entries/:entryId/report` | Ranked contender table (leader vs challengers), quality breakdown (80% AUROC + 20% chance-adjusted F2-beta), per-label metric grid, observed GPU, `sandbox_wall_s`, and `cost_usd` |
-| **Round Audit Explorer (`/campaigns/:id/rounds/:ordinal/audit`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/evidence` | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
+| **Round Audit Explorer (`/campaigns/:id/rounds/:ordinal/audit`)** | `GET /v1/campaigns/:id/rounds/:ordinal/evidence` (or 2-hop `GET /v1/campaigns/:id/rounds/:ordinal` + `GET /v1/rounds/:roundId/evidence`) | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
 | **Emissions & Burn (`/emissions`)** | `GET /v1/weights` | Pie/bar breakdown of active campaign leader UIDs vs burn UID, decay progress (`blocks_held / decay_blocks`), and on-chain `tx_hash` |
 
 ---

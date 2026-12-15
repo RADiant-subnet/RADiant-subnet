@@ -29,6 +29,7 @@ from . import reasons as R
 from .models.v1 import REQUIRED_METHODS
 
 MAX_FILES = 200
+ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 REQUIRED_FILES = ("radiant_solution.json", ".env", "requirements.lock", "model.py")
 TOP_LEVEL_OPTIONAL = ("README.md", "LICENSE")
 SRC_SUFFIXES = (".py", ".json", ".yaml", ".yml", ".txt", ".md")
@@ -101,6 +102,11 @@ def read_zip(data: bytes, *, max_zip_mb: int, max_unzipped_mb: int) -> dict[str,
             raise R.SolutionRejected(R.ZIP_INVALID, f"duplicate entry {name}")
         if info.flag_bits & 0x1:
             raise R.SolutionRejected(R.ZIP_INVALID, f"encrypted entry {name}")
+        if info.compress_type not in ALLOWED_COMPRESS_TYPES:
+            raise R.SolutionRejected(
+                R.ZIP_INVALID,
+                f"unsupported compression method {info.compress_type} for {name} (only stored/deflate allowed)",
+            )
         try:
             with zf.open(info) as f:
                 content = f.read(limit - total + 1)  # never trust the declared size
@@ -138,7 +144,8 @@ def check_layout(files: Mapping[str, bytes]) -> None:
 
 # ── descriptor, .env, lockfile ──────────────────────────────────────────────
 
-DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "batch_size"}
+MIN_MEMORY_MIB = 128  # Modal Sandbox minimum memory allocation (MiB)
+DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib", "batch_size"}
 
 
 def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -153,11 +160,21 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise R.SolutionRejected(R.BASE_CLASS_MISMATCH, f"{d['base_class']!r}, campaign pins {sol['base_class']!r}")
     if d["sdk_version"] != sol["sdk_version"]:
         raise R.SolutionRejected(R.SDK_VERSION_MISMATCH, f"{d['sdk_version']!r}, campaign pins {sol['sdk_version']!r}")
-    if d["gpu"] not in hw["allowed_gpus"]:
-        raise R.SolutionRejected(R.GPU_NOT_ALLOWED, f"{d['gpu']!r}, campaign allows {hw['allowed_gpus']}")
+    gpu = d["gpu"]
+    allowed_gpus = hw["allowed_gpus"]
+    if gpu is not None and (not isinstance(gpu, str) or not allowed_gpus or gpu not in allowed_gpus):
+        allowed_desc = f"{allowed_gpus} or null" if allowed_gpus else "null (CPU-only)"
+        raise R.SolutionRejected(R.GPU_NOT_ALLOWED, f"{gpu!r}, campaign allows {allowed_desc}")
     cpus = d["cpus"]
     if isinstance(cpus, bool) or not isinstance(cpus, int) or not 1 <= cpus <= hw["max_cpus"]:
         raise R.SolutionRejected(R.CPUS_OVER_LIMIT, f"cpus must be an integer from 1 to {hw['max_cpus']}")
+    mem = d["memory_mib"]
+    max_mem = hw["max_memory_mib"]
+    if isinstance(mem, bool) or not isinstance(mem, int) or not MIN_MEMORY_MIB <= mem <= max_mem:
+        raise R.SolutionRejected(
+            R.MEMORY_INVALID,
+            f"memory_mib must be an integer from {MIN_MEMORY_MIB} to {max_mem} MiB (e.g. 4096 for 4 GiB)",
+        )
     bs = d["batch_size"]
     if isinstance(bs, bool) or not isinstance(bs, int) or not 1 <= bs <= harness["max_batch_size"]:
         raise R.SolutionRejected(R.BATCH_SIZE_INVALID, f"batch_size must be an integer from 1 to {harness['max_batch_size']}")
@@ -353,10 +370,12 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
 # ── everything static, in gate order ────────────────────────────────────────
 
 
-def run_static_checks(zip_bytes: bytes, manifest: Mapping[str, Any]) -> StaticReport:
-    limits = manifest["limits"]
-    files = read_zip(zip_bytes, max_zip_mb=limits["max_solution_zip_mb"],
-                     max_unzipped_mb=limits["max_solution_unzipped_mb"])
+def run_static_checks_on_files(
+    files: Mapping[str, bytes],
+    manifest: Mapping[str, Any],
+    *,
+    sha256: str = "",
+) -> StaticReport:
     check_layout(files)
     descriptor = check_descriptor(files["radiant_solution.json"].decode(), manifest)
     env = parse_env(files[".env"].decode())
@@ -366,9 +385,20 @@ def run_static_checks(zip_bytes: bytes, manifest: Mapping[str, Any]) -> StaticRe
 
     check_obfuscation(files, manifest["gates"]["obfuscation_rules"])  # g4
     return StaticReport(
-        sha256="sha256:" + hashlib.sha256(zip_bytes).hexdigest(),
+        sha256=sha256,
         code_sha256=code_sha256(files),
         files={p: len(c) for p, c in sorted(files.items())},
         descriptor=descriptor,
         env=env,
+    )
+
+
+def run_static_checks(zip_bytes: bytes, manifest: Mapping[str, Any]) -> StaticReport:
+    limits = manifest["limits"]
+    files = read_zip(zip_bytes, max_zip_mb=limits["max_solution_zip_mb"],
+                     max_unzipped_mb=limits["max_solution_unzipped_mb"])
+    return run_static_checks_on_files(
+        files,
+        manifest,
+        sha256="sha256:" + hashlib.sha256(zip_bytes).hexdigest(),
     )

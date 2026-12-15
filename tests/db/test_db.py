@@ -24,7 +24,14 @@ def seed_out(capsys, *args):
 
 
 def test_migrations_apply_once_and_detect_edits(db_url, tmp_path):
-    assert mig.migrate(db_url) == ["0001_initial", "0002_draw_policy", "0003_round_evidence_view"]
+    assert mig.migrate(db_url) == [
+        "0001_initial",
+        "0002_draw_policy",
+        "0003_round_evidence_view",
+        "0004_round_entry_hardware",
+        "0005_nullable_round_entry_gpu",
+        "0006_campaign_submissions_closed",
+    ]
     assert mig.migrate(db_url) == []
     edited = tmp_path / "m"
     shutil.copytree(mig.MIGRATIONS_DIR, edited)
@@ -76,7 +83,7 @@ def test_service_roles_enforce_least_privilege(db_url, monkeypatch):
             assert c.execute("SELECT count(*) FROM campaigns").fetchone()[0] == 1
             assert c.execute("SELECT count(*) FROM round_evidence_items").fetchone()[0] == 0
             c.execute("INSERT INTO upload_authorizations (hotkey, campaign_id, sha256, object_key, size_bytes) "
-                      "VALUES ('5H', 'testnet-cxr-01', 'sha256:x', 'k', 1)")
+                      "VALUES ('5H', 'testnet-cxr-001', 'sha256:x', 'k', 1)")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 c.execute("SELECT count(*) FROM round_data_items")
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -91,7 +98,7 @@ def test_service_roles_enforce_least_privilege(db_url, monkeypatch):
             c.execute("INSERT INTO registered_hotkeys (hotkey, uid, coldkey, synced_block) VALUES ('5H', 1, '5C', 10)")
             sid = c.execute(
                 "INSERT INTO submissions (campaign_id, hotkey, sha256, code_sha256, object_key, size_bytes, commit_block) "
-                "VALUES ('testnet-cxr-01', '5H', %s, %s, 'k', 10, 11) RETURNING id",
+                "VALUES ('testnet-cxr-001', '5H', %s, %s, 'k', 10, 11) RETURNING id",
                 ("sha256:" + "a" * 64, "sha256:" + "b" * 64),
             ).fetchone()[0]
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -123,8 +130,8 @@ def test_service_roles_enforce_least_privilege(db_url, monkeypatch):
 
 
 def test_seed_is_idempotent_and_hash_stable(migrated, capsys):
-    assert seed_out(capsys) == (0, f"seeded testnet-cxr-01 {FIXTURE_HASH}")
-    assert seed_out(capsys) == (0, f"unchanged testnet-cxr-01 {FIXTURE_HASH}")
+    assert seed_out(capsys) == (0, f"seeded testnet-cxr-001 {FIXTURE_HASH}")
+    assert seed_out(capsys) == (0, f"unchanged testnet-cxr-001 {FIXTURE_HASH}")
     with connect() as conn:
         rows = store.list_campaigns(conn)
     assert len(rows) == 1 and store.stored_hash_matches(rows[0])
@@ -135,9 +142,9 @@ def test_seed_is_idempotent_and_hash_stable(migrated, capsys):
 
 def test_fee_override_does_not_move_the_hash(migrated, capsys):
     code, out = seed_out(capsys, "--fee-recipient", "5OwnerColdkey", "--fee-tao", "0.5")
-    assert (code, out) == (0, f"seeded testnet-cxr-01 {FIXTURE_HASH}")
+    assert (code, out) == (0, f"seeded testnet-cxr-001 {FIXTURE_HASH}")
     with connect() as conn:
-        fee = store.get_campaign(conn, "testnet-cxr-01")["submission_fee_history"][0]
+        fee = store.get_campaign(conn, "testnet-cxr-001")["submission_fee_history"][0]
     assert fee["recipient"] == "5OwnerColdkey" and fee["amount_tao"] == "0.5"
 
 
@@ -151,33 +158,53 @@ def test_changed_manifest_needs_replace_draft_and_is_frozen_once_open(migrated, 
     assert seed.main(["--manifest", str(path), "--replace-draft"]) == 0
     capsys.readouterr()
     with connect() as conn:
-        store.set_status(conn, "testnet-cxr-01", "open")
+        store.set_status(conn, "testnet-cxr-001", "open")
     assert seed.main(["--manifest", str(FIXTURE), "--replace-draft"]) == 3
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="frozen"):
-        conn.execute("UPDATE campaigns SET manifest = manifest || '{\"labels\":[\"x\"]}' WHERE id = 'testnet-cxr-01'")
+        conn.execute("UPDATE campaigns SET manifest = manifest || '{\"labels\":[\"x\"]}' WHERE id = 'testnet-cxr-001'")
 
 
 def test_status_transitions(migrated, capsys):
     assert seed_out(capsys)[0] == 0
-    with connect() as conn:
-        store.set_status(conn, "testnet-cxr-01", "open")
-        store.set_status(conn, "testnet-cxr-01", "closed")
-        store.set_status(conn, "testnet-cxr-01", "open")
+    # draft cannot jump straight to submissions_closed
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
-        store.set_status(conn, "testnet-cxr-01", "draft")
+        store.set_status(conn, "testnet-cxr-001", "submissions_closed")
+    with connect() as conn:
+        store.set_status(conn, "testnet-cxr-001", "open")
+        # Direct SQL editor update into submissions_closed works and keeps manifest frozen.
+        conn.execute("UPDATE campaigns SET status = 'submissions_closed' WHERE id = 'testnet-cxr-001'")
+        assert store.get_campaign(conn, "testnet-cxr-001")["status"] == "submissions_closed"
+        store.set_status(conn, "testnet-cxr-001", "open")
+        store.set_status(conn, "testnet-cxr-001", "submissions_closed")
+    # submissions_closed cannot jump to draft or archived without closing first
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "draft")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "archived")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="frozen"):
+        conn.execute("UPDATE campaigns SET manifest = manifest || '{\"labels\":[\"x\"]}' WHERE id = 'testnet-cxr-001'")
+    with connect() as conn:
+        store.set_status(conn, "testnet-cxr-001", "closed")
+    # closed cannot move directly into submissions_closed without explicitly reopening first
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "submissions_closed")
+    with connect() as conn:
+        store.set_status(conn, "testnet-cxr-001", "open")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "draft")
 
 
 def test_fee_history_is_append_only_in_sql(migrated, capsys):
     assert seed_out(capsys)[0] == 0
     with connect() as conn:
-        store.append_fee(conn, "testnet-cxr-01", {"amount_tao": "0.02", "recipient": "5A"}, 500)
+        store.append_fee(conn, "testnet-cxr-001", {"amount_tao": "0.02", "recipient": "5A"}, 500)
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="append-only"):
         conn.execute("UPDATE campaigns SET submission_fee_history = jsonb_build_array(submission_fee_history->0) "
-                     "WHERE id = 'testnet-cxr-01'")
+                     "WHERE id = 'testnet-cxr-001'")
     with connect() as conn, pytest.raises(psycopg.errors.CheckViolation):
         conn.execute("UPDATE campaigns SET submission_fee_history = submission_fee_history || "
                      "'[{\"amount_tao\":\"1\",\"recipient\":\"5A\",\"effective_from_block\":10}]'::jsonb "
-                     "WHERE id = 'testnet-cxr-01'")
+                     "WHERE id = 'testnet-cxr-001'")
 
 
 def test_open_start_weights_cannot_exceed_one(migrated):
@@ -191,6 +218,15 @@ def test_open_start_weights_cannot_exceed_one(migrated):
             store.insert_campaign(conn, build_manifest(raw), status="draft")
         store.set_status(conn, "c0x", "open")
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="over 1.0"):
+        store.set_status(conn, "c1x", "open")
+    # Moving c0x to submissions_closed still counts toward the 1.0 active emission cap.
+    with connect() as conn:
+        store.set_status(conn, "c0x", "submissions_closed")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="over 1.0"):
+        store.set_status(conn, "c1x", "open")
+    # Closing c0x frees its emission allocation so c1x can open.
+    with connect() as conn:
+        store.set_status(conn, "c0x", "closed")
         store.set_status(conn, "c1x", "open")
 
 

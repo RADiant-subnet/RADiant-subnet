@@ -481,3 +481,139 @@ def test_child_forwards_remote_weights_spec_and_maps_marker_exception_to_infra_e
 
     captured["raise_marker"] = True
     assert _child(str(spec_file)) == INFRA_EXIT_CODE
+
+
+def test_build_image_and_child_support_opaque_code_zip_bytes_without_code_dir(tmp_path, monkeypatch):
+    import radiant_sdk.validate as validate_mod
+
+    real_popen = subprocess.Popen
+    seen: dict[str, object] = {}
+
+    def ok_popen(cmd, **kwargs):
+        spec = json.loads(open(cmd[-1]).read())
+        seen["spec"] = spec
+        seen["zip_exists_during_build"] = os.path.exists(spec["code_zip"])
+        seen["zip_mode"] = stat.S_IMODE(os.stat(spec["code_zip"]).st_mode)
+        seen["zip_bytes"] = open(spec["code_zip"], "rb").read()
+        return real_popen(
+            [sys.executable, "-c", f"print('{IMAGE_PREFIX}im-code-zip')"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", ok_popen)
+    csha = "sha256:" + "a" * 64
+    built = build_image(
+        None,
+        None,
+        timeout_s=10,
+        weights_spec={
+            "repo": "org/model",
+            "revision": "b" * 40,
+            "max_weights_mb": 512,
+            "expected_files": ["model.safetensors"],
+            "lfs_hashes": {},
+        },
+        code_zip_bytes=b"opaque-zip-payload",
+        lock_text="numpy==2.2.6 --hash=sha256:" + "0" * 64 + "\n",
+        expected_code_sha256=csha,
+        max_zip_mb=10,
+        max_unzipped_mb=50,
+    )
+    assert built.image_id == "im-code-zip"
+    assert seen["zip_exists_during_build"] is True
+    assert seen["zip_mode"] == 0o600
+    assert seen["zip_bytes"] == b"opaque-zip-payload"
+    assert seen["spec"]["code_dir"] is None
+    assert seen["spec"]["expected_code_sha256"] == csha
+    assert not os.path.exists(seen["spec"]["code_zip"])  # cleaned up in finally
+
+    # Verify _child forwards code_zip + lock_text without needing code_dir.
+    code_zip_path = tmp_path / "code.zip"
+    code_zip_path.write_bytes(b"opaque-zip-payload")
+    captured: dict[str, object] = {}
+
+    class _FakeBuilt:
+        object_id = "im-child-code-zip"
+
+    class _FakeImage:
+        def build(self, _app):
+            return _FakeBuilt()
+
+    def _fake_solution_image(
+        _modal, cdir, wdir, lock, *,
+        weights_spec=None, hf_token="", hf_infra_marker="", spec_dir=None,
+        code_zip=None, expected_code_sha256="", max_zip_mb=64, max_unzipped_mb=256,
+    ):
+        captured.update(
+            code_dir=cdir, weights_dir=wdir, lock=lock, weights_spec=weights_spec,
+            code_zip=code_zip, expected_code_sha256=expected_code_sha256,
+            max_zip_mb=max_zip_mb, max_unzipped_mb=max_unzipped_mb,
+        )
+        return _FakeImage()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = types.SimpleNamespace(lookup=lambda *a, **k: object())  # type: ignore[attr-defined]
+    fake_modal.enable_output = lambda: contextlib.nullcontext()  # type: ignore[attr-defined]
+    monkeypatch.delenv("MODAL_CONFIG_PATH", raising=False)
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setattr(validate_mod, "solution_image", _fake_solution_image)
+
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps({
+        "code_dir": None,
+        "code_zip": str(code_zip_path),
+        "lock_text": "numpy==2.2.6 --hash=sha256:" + "0" * 64 + "\n",
+        "expected_code_sha256": csha,
+        "max_zip_mb": 10,
+        "max_unzipped_mb": 50,
+        "weights_dir": None,
+        "weights_spec": {
+            "repo": "org/model",
+            "revision": "b" * 40,
+            "max_weights_mb": 512,
+            "expected_files": ["model.safetensors"],
+            "lfs_hashes": {},
+        },
+        "hf_token": "",
+        "hf_infra_marker": "RADIANT_HF_INFRA_test",
+        "app_name": "radiant-validator",
+        "environment": None,
+    }))
+    assert _child(str(spec_file)) == 0
+    assert captured["code_dir"] is None
+    assert captured["code_zip"] == code_zip_path
+    assert captured["expected_code_sha256"] == csha
+    assert captured["max_zip_mb"] == 10 and captured["max_unzipped_mb"] == 50
+
+    # Verify partial temp code zip is still cleaned up if writing fails mid-write.
+    import tempfile
+
+    created_paths: list[str] = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    class _FailingWriteFile:
+        def __init__(self, inner):
+            self._inner = inner
+            self.name = inner.name
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def write(self, _data):
+            raise OSError("disk full")
+
+    def _failing_ntf(*a, **k):
+        f = real_ntf(*a, **k)
+        if k.get("prefix") == "radiant-code-":
+            created_paths.append(f.name)
+            return _FailingWriteFile(f)
+        return f
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", _failing_ntf)
+    with pytest.raises(OSError, match="disk full"):
+        build_image(None, None, timeout_s=10, code_zip_bytes=b"abc")
+    assert len(created_paths) == 1 and not os.path.exists(created_paths[0])

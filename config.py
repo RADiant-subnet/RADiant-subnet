@@ -127,13 +127,14 @@ class Settings:
     api_cache_ttl_settled_s: int = 300
     datahive_max_rpm: int = 0
     datahive_allowed_blob_hosts: tuple[str, ...] = ()
+    max_modal_builds_parallel: int = 5
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         e = os.environ if env is None else env
         s = cls(
             network=e.get("RADIANT_NETWORK", "test"),
-            netuid=_int(e, "RADIANT_NETUID", 292 if e.get("RADIANT_NETWORK", "test") == "test" else 0),
+            netuid=_int(e, "RADIANT_NETUID", 706 if e.get("RADIANT_NETWORK", "test") == "test" else 0),
             database_url=e.get("RADIANT_DATABASE_URL", ""),
             readonly_role=e.get("RADIANT_DB_READONLY_ROLE", "radiant_readonly"),
             readonly_password=e.get("RADIANT_DB_READONLY_PASSWORD", ""),
@@ -178,6 +179,7 @@ class Settings:
             infra_failed_retention_s=_int(e, "RADIANT_INFRA_FAILED_RETENTION_S", 7 * 86400),
             worker_scratch=e.get("RADIANT_WORKER_SCRATCH", "/tmp/radiant-worker"),
             modal_environment=e.get("RADIANT_MODAL_ENVIRONMENT", ""),
+            max_modal_builds_parallel=_int(e, "RADIANT_MAX_MODAL_BUILDS_PARALLEL", 5),
             hf_pin_org=e.get("HF_PIN_ORG", ""),
             hf_pin_token=e.get("HF_PIN_TOKEN", ""),
             burn_uid=_int(e, "RADIANT_BURN_UID", 0),
@@ -201,7 +203,7 @@ class Settings:
         if s.network not in ("local", "test", "finney"):
             raise ValueError("RADIANT_NETWORK must be local, test or finney")
         if s.network != "local" and s.netuid <= 0:
-            raise ValueError("RADIANT_NETUID must be set for test and finney (testnet RADiant is 292)")
+            raise ValueError("RADIANT_NETUID must be set for test and finney (testnet RADiant is 706)")
         if s.max_rounds_per_24h < 1:
             raise ValueError("MAX_ROUNDS_PER_24H must be at least 1")
         if s.datahive_api_mode not in ("spec", "demo"):
@@ -214,6 +216,8 @@ class Settings:
             raise ValueError("RADIANT_MAX_PAYMENT_AGE_BLOCKS must be non-negative")
         if s.infra_failed_retention_s < 0:
             raise ValueError("RADIANT_INFRA_FAILED_RETENTION_S must be non-negative")
+        if s.max_modal_builds_parallel < 1:
+            raise ValueError("RADIANT_MAX_MODAL_BUILDS_PARALLEL must be at least 1")
         if s.api_rate_limit_read_per_min < 0 or s.api_rate_limit_write_per_min < 0:
             raise ValueError("RADIANT_API_RATE_LIMIT_* must be non-negative")
         if s.api_cache_max_entries < 1 or s.api_cache_max_bytes < 1 or s.api_cache_max_entry_bytes < 1:

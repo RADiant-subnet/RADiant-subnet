@@ -15,9 +15,19 @@ cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.
 cd my-miner
 cp .env.template .env
 radiant-sdk prepare . --out build
-radiant-sdk validate build/solution.zip --campaign testnet-cxr-01
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-001
 ```
 
 To improve it, fine-tune on your own data, push the weights to a private
 Hugging Face repo, point `.env` at that repo's commit with a fine-grained
 read-only token, and change `map_to_labels`.
+
+Tune your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`,
+`memory_mib`, `batch_size`) within the campaign manifest's `hardware` and
+`harness` caps. You may also set `"gpu": null` for a GPU-less CPU-only
+submission (always allowed, with `$0` GPU cost). On newly built/rebuilt images,
+the validator harness never pre-imports `torch` on either GPU or CPU sandboxes
+(existing GPU images built before this change still use their baked-in harness),
+so you only pay for the frameworks your `model.py` actually imports. Round cost
+accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so keep `cpus` and
+`memory_mib` right-sized for your model.

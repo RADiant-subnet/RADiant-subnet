@@ -299,7 +299,7 @@ def test_validate_weight_vector_and_auditor() -> None:
     res = auditor.run_once(
         api_url="http://127.0.0.1:8000",
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="aud",
         wallet_hotkey="hk",
         dry_run=False,
@@ -332,7 +332,7 @@ def test_submit_weights_on_chain_uses_bt_set_weights_intent() -> None:
 
     ok, msg = submit_weights_on_chain(
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="w",
         wallet_hotkey="hk",
         weights={0: 0.9, 7: 0.1},
@@ -344,7 +344,7 @@ def test_submit_weights_on_chain_uses_bt_set_weights_intent() -> None:
     assert len(executed) == 1
     intent, wallet = executed[0]
     assert type(intent).__name__ == "SetWeights"
-    assert intent.netuid == 292
+    assert intent.netuid == 706
     assert intent.uids == [0, 7]
     assert intent.weights == pytest.approx([0.9, 0.1])
     assert wallet == "fake-wallet"
@@ -1003,6 +1003,60 @@ def test_verify_burn_uid_owner_enforces_subnet_owner_and_optional_hotkey() -> No
         verify_burn_uid_owner(network="finney", netuid=1, burn_uid=99, metagraph=meta)
 
 
+def test_run_once_bypasses_burn_uid_owner_check_on_test_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import nullcontext
+    from weights import loop as wloop
+
+    verify_calls: list[dict[str, Any]] = []
+    submit_calls: list[dict[str, Any]] = []
+
+    class _FakeConn:
+        def execute(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeVec:
+        weight_set_id = 1
+        weights = {0: 1.0}
+
+        def to_public_dict(self) -> dict[str, Any]:
+            return {"weight_set_id": 1, "block_number": 100, "burn_uid": 0, "weights": {"0": 1.0}, "breakdown": []}
+
+    monkeypatch.setattr(wloop, "connect", lambda *_a, **_kw: nullcontext(_FakeConn()))
+    monkeypatch.setattr(wloop, "build_weight_vector", lambda *_a, **_kw: _FakeVec())
+    monkeypatch.setattr(
+        wloop,
+        "verify_burn_uid_owner",
+        lambda **kw: verify_calls.append(kw) or ("5OWNER_HK", "5OWNER_CK"),
+    )
+    monkeypatch.setattr(
+        wloop,
+        "submit_weights_on_chain",
+        lambda **kw: submit_calls.append(kw) or (True, "0xtx"),
+    )
+
+    def _make_settings(network: str) -> Any:
+        return types.SimpleNamespace(
+            network=network,
+            netuid=706 if network == "test" else 1,
+            burn_uid=0,
+            burn_hotkey="",
+            validator_wallet_name="val",
+            validator_wallet_hotkey="hk",
+            require_database=lambda: "postgres://fake",
+        )
+
+    for net in ("local", "test"):
+        res = wloop.run_once(_make_settings(net), block_override=100, dry_run=False)
+        assert res["set_on_chain"] is True
+    assert verify_calls == []
+    assert len(submit_calls) == 2
+
+    res = wloop.run_once(_make_settings("finney"), block_override=100, dry_run=False)
+    assert res["set_on_chain"] is True
+    assert len(verify_calls) == 1
+    assert verify_calls[0]["network"] == "finney"
+
+
 def test_publish_reveal_prechecks_hf_before_s3_and_clears_unpublished_private_intent() -> None:
     files = {"model.py": b"class M: pass\n", "radiant_solution.json": b"{}\n"}
     stripped_zip = deterministic_zip(files)
@@ -1254,3 +1308,91 @@ def test_publish_reveal_prechecks_hf_before_s3_and_clears_unpublished_private_in
     assert conn5.sub["revealed_at"] is None
     assert conn5.sub["lease_until"] == replacement_lease
     assert conn5.events == []
+
+
+def test_vacant_completed_round_never_triggers_fast_reveal() -> None:
+    """A completed round that stayed vacant (winner_submission_id=None) uses the standard reveal delay."""
+    t0 = datetime(2026, 12, 15, 0, 0, 0, tzinfo=timezone.utc)
+    policy = {
+        "mode": "public_after_reveal",
+        "reveal_delay_s": 48 * 3600,
+        "fast_reveal_quality_threshold": 0.50,
+        "fast_reveal_delay_s": 6 * 3600,
+    }
+    base_sub = {
+        "id": 77,
+        "campaign_id": "cxr-v2",
+        "sha256": "sha256:" + "a" * 64,
+        "code_sha256": "sha256:" + "b" * 64,
+        "stripped_object_key": "private/77.zip",
+        "public_object_key": None,
+        "revealed_at": None,
+        "pin_repo": "org/rad-77",
+        "pin_revision": "c" * 40,
+        "pin_public": False,
+    }
+
+    # Even if a vacant round stored placeholder leader_quality=0.0 (or None under v2),
+    # winner_submission_id=None must keep the full 48 h delay rather than fast-revealing at 6 h.
+    for placeholder_q in (0.0, None):
+        conn = _FakeRevealConn(
+            sub=dict(base_sub),
+            campaign={"visibility": policy},
+            first_round={
+                "round_id": 1,
+                "settled_at": t0,
+                "leader_quality": placeholder_q,
+                "winner_submission_id": None,
+                "status": "completed",
+                "entry_status": "scored",
+            },
+        )
+        e_6h = reveal_eligibility(conn, 77, now=t0 + timedelta(hours=6))
+        assert e_6h is not None
+        assert e_6h.fast_reveal is False
+        assert e_6h.leader_quality is None
+        assert e_6h.delay_s == 48 * 3600
+        assert e_6h.is_due is False
+
+        e_48h = reveal_eligibility(conn, 77, now=t0 + timedelta(hours=48))
+        assert e_48h is not None and e_48h.is_due is True
+
+    # A crashed incumbent that retained the crown (winner_status='failed', crash-assigned
+    # leader_quality=0.0) also has no measured leader quality and must NOT fast-reveal.
+    conn_crashed_incumbent = _FakeRevealConn(
+        sub=dict(base_sub),
+        campaign={"visibility": policy},
+        first_round={
+            "round_id": 2,
+            "settled_at": t0,
+            "leader_quality": 0.0,
+            "winner_submission_id": 10,
+            "winner_status": "failed",
+            "status": "completed",
+            "entry_status": "scored",
+        },
+    )
+    e_crashed_6h = reveal_eligibility(conn_crashed_incumbent, 77, now=t0 + timedelta(hours=6))
+    assert e_crashed_6h is not None
+    assert e_crashed_6h.fast_reveal is False
+    assert e_crashed_6h.leader_quality is None
+    assert e_crashed_6h.delay_s == 48 * 3600
+    assert e_crashed_6h.is_due is False
+
+    # Contrast: an actual scored low-quality winner (winner_submission_id != None,
+    # winner_status == 'scored') still triggers fast reveal.
+    conn_low_winner = _FakeRevealConn(
+        sub=dict(base_sub),
+        campaign={"visibility": policy},
+        first_round={
+            "round_id": 3,
+            "settled_at": t0,
+            "leader_quality": 0.30,
+            "winner_submission_id": 77,
+            "winner_status": "scored",
+            "status": "completed",
+            "entry_status": "scored",
+        },
+    )
+    e_fast = reveal_eligibility(conn_low_winner, 77, now=t0 + timedelta(hours=6))
+    assert e_fast is not None and e_fast.fast_reveal is True and e_fast.delay_s == 6 * 3600 and e_fast.is_due is True

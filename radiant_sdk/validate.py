@@ -26,6 +26,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import shutil
 import signal
@@ -50,7 +51,8 @@ RECEIPT_MAX_AGE = timedelta(hours=24)
 SDK_DIR = Path(__file__).resolve().parent
 BASE_REQUIREMENTS = SDK_DIR / "base_image" / "requirements.txt"
 HARNESS_REQUIREMENTS = SDK_DIR / "base_image" / "harness-requirements.txt"
-# Approximate Modal list prices (USD per second, https://modal.com/pricing, verified Dec 2026) for the cost line only.
+# Locked Modal Sandbox list prices (USD per second, `modal billing rates --json`, verified Dec 2026)
+# matching sandbox/pricing.py (including Modal's 3x Sandbox multiplier on CPU and memory).
 APPROX_USD_PER_S = {
     "T4": 0.000150,
     "L4": 0.000206,
@@ -62,6 +64,28 @@ APPROX_USD_PER_S = {
     "H200": 0.001386,
     "B200": 0.002081,
 }
+APPROX_CPU_USD_PER_S = 0.00003942        # $0.1419/core-hr (3x Sandbox rate)
+APPROX_MEMORY_USD_PER_GIB_S = 0.00000667  # $0.0240/GiB-hr  (3x Sandbox rate)
+
+
+def approx_sandbox_cost_usd(
+    gpu: str | None,
+    wall_s: float,
+    *,
+    cpus: float = 0.0,
+    memory_mib: float = 0.0,
+) -> float:
+    """Estimate Modal Sandbox USD cost from GPU tier (or None for CPU-only), physical CPUs, and RAM (MiB)."""
+    if wall_s <= 0:
+        return 0.0
+    gpu_rate = APPROX_USD_PER_S.get(gpu, 0.0) if gpu is not None else 0.0
+    mem_gib = max(0.0, float(memory_mib)) / 1024.0
+    rate = (
+        gpu_rate
+        + max(0.0, float(cpus)) * APPROX_CPU_USD_PER_S
+        + mem_gib * APPROX_MEMORY_USD_PER_GIB_S
+    )
+    return round(wall_s * rate, 8)
 
 Log = Callable[[str, str], None]
 
@@ -91,14 +115,23 @@ def resolve_api_url(api_url: str | None = None) -> str:
     return _check_url(raw)
 
 
-def _get_checked(url: str, *, timeout: float = 20, max_redirects: int = 5):
+def _get_checked(
+    url: str,
+    *,
+    timeout: float = 20,
+    max_redirects: int = 5,
+    headers: dict[str, str] | None = None,
+):
     import requests
 
     _check_url(url)
     initial_scheme = urlparse(url).scheme
     current = url
+    req_kwargs: dict[str, Any] = {"timeout": timeout, "allow_redirects": False}
+    if headers is not None:
+        req_kwargs["headers"] = headers
     for _ in range(max_redirects + 1):
-        r = requests.get(current, timeout=timeout, allow_redirects=False)
+        r = requests.get(current, **req_kwargs)
         if r.is_redirect or r.is_permanent_redirect:
             loc = r.headers.get("location")
             if not loc:
@@ -113,13 +146,21 @@ def _get_checked(url: str, *, timeout: float = 20, max_redirects: int = 5):
     raise ValueError(f"too many redirects fetching {url}")
 
 
-def fetch_campaign(campaign_id: str, *, api_url: str | None = None, manifest_file: Path | None = None) -> dict:
+def fetch_campaign(
+    campaign_id: str,
+    *,
+    api_url: str | None = None,
+    manifest_file: Path | None = None,
+    fresh: bool = False,
+) -> dict:
     """The campaign as /v1/campaigns/{id} returns it, with its hash checked."""
     if manifest_file is not None:
         body = json.loads(Path(manifest_file).read_text())
     else:
         url = f"{resolve_api_url(api_url)}/v1/campaigns/{campaign_id}"
-        r = _get_checked(url, timeout=20)
+        if fresh:
+            url += "?fresh=1"
+        r = _get_checked(url, timeout=20, headers={"Cache-Control": "no-cache"} if fresh else None)
         r.raise_for_status()
         body = r.json()
     if body.get("campaign_id") != campaign_id:
@@ -300,7 +341,8 @@ _WHEEL_SCAN_PY = (
     'sys.exit(f"refusing non-wheel artifacts: {non_whl}") if non_whl else None; '
     'bad = [f"{w}:{n}" for w in sorted(glob.glob(d + "/*.whl")) '
     'for n in zipfile.ZipFile(w).namelist() '
-    'if n.lower().endswith(".pth") '
+    'if n.startswith("/") or "\\\\" in n or ".." in n.split("/") '
+    'or n.lower().endswith(".pth") '
     'or posixpath.basename(n) in ("sitecustomize.py", "usercustomize.py") '
     'or posixpath.normpath(n).lstrip("/").split("/", 1)[0] in ("radiant_sdk", "radiant_sdk.py")]; '
     'sys.exit(f"refusing wheel startup/SDK hooks: {bad}") if bad else None'
@@ -394,10 +436,44 @@ for rel in expected:
 """
 _HF_WEIGHTS_FETCH_B64 = base64.b64encode(_HF_WEIGHTS_FETCH_PY.encode("utf-8")).decode("ascii")
 
+# Unpacks the already-verified stripped .code.zip inside Modal's remote image
+# builder (using the hermetic harness Python), verifying zero .env entries and
+# exact code_sha256 before populating /solution so miner archives are never
+# extracted on the validator host.
+_CODE_UNPACK_PY = """\
+import pathlib, shutil, sys
+sys.path.insert(0, "/opt/radiant")
+from radiant_sdk.checks import code_sha256, read_zip
+
+expected = sys.argv[1]
+max_zip_mb = int(sys.argv[2])
+max_unzipped_mb = int(sys.argv[3])
+zip_path = pathlib.Path("/tmp/radiant_code.zip")
+try:
+    raw = zip_path.read_bytes()
+finally:
+    zip_path.unlink(missing_ok=True)
+files = read_zip(raw, max_zip_mb=max_zip_mb, max_unzipped_mb=max_unzipped_mb)
+if any(name == ".env" or name.endswith("/.env") for name in files):
+    sys.exit("refusing code archive containing .env")
+actual = code_sha256(files)
+if actual != expected:
+    sys.exit(f"code_sha256 mismatch during image build: expected {expected}, got {actual}")
+root = pathlib.Path("/solution")
+shutil.rmtree(root, ignore_errors=True)
+root.mkdir(parents=True, exist_ok=True)
+for name, content in sorted(files.items()):
+    dest = root / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(content)
+"""
+_CODE_UNPACK_B64 = base64.b64encode(_CODE_UNPACK_PY.encode("utf-8")).decode("ascii")
+_CODE_SHA_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
 
 def solution_image(
     modal,
-    code_dir: Path,
+    code_dir: Path | None,
     weights_dir: Path | None,
     lock_text: str,
     *,
@@ -405,6 +481,10 @@ def solution_image(
     hf_token: str = "",
     hf_infra_marker: str = "",
     spec_dir: Path | None = None,
+    code_zip: Path | None = None,
+    expected_code_sha256: str = "",
+    max_zip_mb: int = 64,
+    max_unzipped_mb: int = 256,
 ):
     """Base, then hash-locked wheels, then weights (local or streamed on Modal), then SDK and code.
 
@@ -416,10 +496,29 @@ def solution_image(
     verifies ``/weights`` directly from Hugging Face (using an ephemeral
     build-time Secret when ``hf_token`` is set), so zero weight bytes touch the
     validator host and ``HF_TOKEN`` is never baked into the built image.
+
+    When ``code_zip`` is given (instead of ``code_dir``), Modal's remote cloud
+    builder unpacks and verifies ``/solution`` directly from the stripped
+    ``.code.zip`` archive so miner code is never extracted on the validator host.
     """
+    if code_zip is None and code_dir is None:
+        raise ValueError("solution_image requires either code_dir or code_zip")
     image = base_image(modal)
     if any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines()):
-        image = image.add_local_file(str(code_dir / "requirements.lock"), "/tmp/requirements.lock", copy=True) \
+        if code_dir is not None:
+            lock_file = code_dir / "requirements.lock"
+        elif spec_dir is not None:
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = spec_dir / "requirements.lock"
+            lock_file.write_text(lock_text)
+        else:
+            fd, tmp_lock = tempfile.mkstemp(prefix="radiant-lock-", suffix=".txt")
+            os.chmod(tmp_lock, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(lock_text)
+            lock_file = Path(tmp_lock)
+            atexit.register(lock_file.unlink, missing_ok=True)
+        image = image.add_local_file(str(lock_file), "/tmp/requirements.lock", copy=True) \
             .run_commands(_PIP_INSTALL_CMD)
     if weights_spec is not None:
         spec_payload = json.dumps(
@@ -463,8 +562,20 @@ def solution_image(
         image.env({"PYTHONPATH": "/opt/radiant", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(str(SDK_DIR), "/opt/radiant/radiant_sdk", copy=True,
                        ignore=["**/__pycache__", "reference_miner", "docs", "**/*.pyc", "**/*.md"])
-        .add_local_dir(str(code_dir), "/solution", copy=True)
     )
+    if code_zip is not None:
+        if not _CODE_SHA_RE.fullmatch(expected_code_sha256 or ""):
+            raise ValueError("solution_image(code_zip=...) requires a valid expected_code_sha256")
+        image = (
+            image.add_local_file(str(code_zip), "/tmp/radiant_code.zip", copy=True)
+            .run_commands(
+                f"{HARNESS_PYTHON} -P -c 'import base64; exec(base64.b64decode(\"{_CODE_UNPACK_B64}\"))' "
+                f"{expected_code_sha256} {int(max_zip_mb)} {int(max_unzipped_mb)} && chmod -R a+rX /solution"
+            )
+        )
+    else:
+        assert code_dir is not None
+        image = image.add_local_dir(str(code_dir), "/solution", copy=True)
     if weights_spec is None:
         image = image.add_local_dir(str(weights_dir), "/weights", copy=True)
     return image
@@ -671,7 +782,8 @@ def eval_timeout_for(limits: dict, megapixels: float) -> float:
 
 def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, eval_timeout_s: float | None = None,
                       gpu_wait_s: float = 900, sink: list[str] | None = None, echo: bool = True,
-                      restart_after_s: float = 120, token: str = "", check_isolation: bool = False) -> dict:
+                      restart_after_s: float = 120, token: str = "", check_isolation: bool = False,
+                      tags: dict[str, str] | None = None) -> dict:
     """Qualify in an offline sandbox. ``sink`` collects the sandbox's log (shown to the miner).
 
     Timing of ``load_model`` and evaluation is enforced externally from the
@@ -694,14 +806,23 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
     if check_isolation:
         cmd += ["--check-isolation"]
+    # Omit --device on GPU sandboxes (defaults to 'auto', which probes NVML/nvidia-smi
+    # in the parent harness before STARTED_MARKER without importing torch).
+    if descriptor.get("gpu") is None:
+        cmd += ["--device", "cpu"]
+    max_mem_mib = int(manifest["hardware"]["max_memory_mib"])
+    mem_mib = int(descriptor.get("memory_mib") or min(4096, max_mem_mib))
+    sandbox_tags = {"purpose": "radiant-qualification"}
+    if tags:
+        sandbox_tags.update(tags)
     kwargs = dict(
         app=app, image=image, gpu=descriptor["gpu"],
         cpu=(float(descriptor["cpus"]), float(descriptor["cpus"])),
-        memory=(min(4096, manifest["hardware"]["max_memory_mib"]), manifest["hardware"]["max_memory_mib"]),
+        memory=(mem_mib, mem_mib),
         block_network=True,
         timeout=int(limits["model_load_timeout_s"] + eval_timeout_s + 120),
         secrets=[], include_oidc_identity_token=False, workdir="/solution",
-        tags={"purpose": "radiant-qualification"},
+        tags=sandbox_tags,
     )
     if token:
         # Pass via env (never argv) so /proc/<ppid>/cmdline is never readable by the unprivileged worker.
@@ -718,6 +839,39 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     load_deadline = started + load_limit + LOAD_MARKER_SKEW_GRACE_S  # 2s grace for watchdog & marker transport skew
     total_deadline = started + load_limit + float(eval_timeout_s) + 30.0
     eval_deadline = total_deadline
+    pending_line = ""
+    discard_log_line = False
+    max_non_result_line = max(MAX_QUAL_LINE_CHARS + 1, len(started_marker) + 16, len(loaded_marker) + 16, len(result_prefix) + 16)
+
+    def _handle_qual_line(text: str) -> None:
+        nonlocal loaded_at, eval_deadline, result_bytes, sink_bytes, sink_truncated
+        stripped = text.strip()
+        if stripped == started_marker:
+            return
+        if stripped == loaded_marker:
+            if loaded_at is None:
+                loaded_at = time.monotonic()
+                eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
+            return
+        if text.startswith(result_prefix):
+            if len(result_lines) < MAX_QUAL_RESULT_LINES and (result_bytes + len(text)) <= MAX_QUAL_RESULT_BYTES:
+                result_lines.append(text)
+                result_bytes += len(text)
+                return
+            raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+        clean_line = text.rstrip("\r\n")
+        if len(clean_line) > MAX_QUAL_LINE_CHARS:
+            clean_line = clean_line[:MAX_QUAL_LINE_CHARS] + "... [line truncated]"
+        if sink is not None and not sink_truncated:
+            if sink_bytes + len(clean_line) + 1 <= MAX_QUAL_LOG_BYTES:
+                sink.append(clean_line)
+                sink_bytes += len(clean_line) + 1
+            else:
+                sink.append(f"... [stdout truncated after {MAX_QUAL_LOG_BYTES} chars]")
+                sink_truncated = True
+        if echo and not sink_truncated:
+            print(f"  | {clean_line}", file=sys.stderr, flush=True)
+
     try:
         while True:
             now = time.monotonic()
@@ -733,37 +887,48 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
                 if loaded_at is None:
                     raise R.SolutionRejected(R.LOAD_TIMEOUT, f"import + load_model exceeded {load_limit:.0f}s (host clock)")
                 raise R.SolutionRejected(R.EVAL_TIMEOUT, f"evaluation exceeded {eval_timeout_s:.0f}s (host clock)")
+            if isinstance(chunk, BaseException):
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"sandbox stdout stream interrupted: {type(chunk).__name__}: {chunk}",
+                )
             if chunk is None:
+                if pending_line:
+                    _handle_qual_line(pending_line)
+                    pending_line = ""
                 break
-            for text in chunk.splitlines(keepends=True):
-                stripped = text.strip()
-                if stripped == started_marker:
+            pos = 0
+            while pos < len(chunk):
+                nl = chunk.find("\n", pos)
+                if discard_log_line:
+                    if nl == -1:
+                        break
+                    discard_log_line = False
+                    pos = nl + 1
                     continue
-                if stripped == loaded_marker:
-                    if loaded_at is None:
-                        loaded_at = time.monotonic()
-                        eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
-                    continue
-                is_result = text.startswith(result_prefix) or text.startswith(RESULT_PREFIX)
-                if is_result:
-                    if len(result_lines) < MAX_QUAL_RESULT_LINES and (result_bytes + len(text)) <= MAX_QUAL_RESULT_BYTES:
-                        result_lines.append(text)
-                        result_bytes += len(text)
-                    else:
-                        raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+                if nl != -1:
+                    line = pending_line + chunk[pos : nl + 1]
+                    pending_line = ""
+                    pos = nl + 1
+                    _handle_qual_line(line)
                 else:
-                    clean_line = text.rstrip("\n")
-                    if len(clean_line) > MAX_QUAL_LINE_CHARS:
-                        clean_line = clean_line[:MAX_QUAL_LINE_CHARS] + "... [line truncated]"
-                    if sink is not None and not sink_truncated:
-                        if sink_bytes + len(clean_line) + 1 <= MAX_QUAL_LOG_BYTES:
-                            sink.append(clean_line)
-                            sink_bytes += len(clean_line) + 1
+                    tail = chunk[pos:]
+                    if pending_line.startswith(result_prefix) or (
+                        len(pending_line) < len(result_prefix)
+                        and (pending_line + tail).startswith(result_prefix[: min(len(result_prefix), len(pending_line) + len(tail))])
+                    ):
+                        if (result_bytes + len(pending_line) + len(tail)) > MAX_QUAL_RESULT_BYTES:
+                            raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+                        pending_line += tail
+                    else:
+                        if len(pending_line) + len(tail) > max_non_result_line:
+                            full = pending_line + tail[: max(0, max_non_result_line - len(pending_line))]
+                            pending_line = ""
+                            discard_log_line = True
+                            _handle_qual_line(full + "\n")
                         else:
-                            sink.append(f"... [stdout truncated after {MAX_QUAL_LOG_BYTES} chars]")
-                            sink_truncated = True
-                    if echo and not sink_truncated:
-                        print(f"  | {clean_line}", file=sys.stderr, flush=True)
+                            pending_line += tail
+                    break
         completed, wait_exc = _bounded_wait_qual(sb, QUAL_POST_EOF_WAIT_S)
         if not completed:
             raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "sandbox wait timed out after stdout EOF")
@@ -782,11 +947,17 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     result = parse_result("".join(result_lines), prefix=prefix)
     wall = time.monotonic() - started
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
+    result["cpus"] = int(descriptor["cpus"])
+    result["memory_mib"] = mem_mib
+    result["batch_size"] = int(descriptor["batch_size"])
     result["sandbox_wall_s"] = round(wall, 1)
     result["gpu_wait_s"] = round(started - t0, 1)
     if host_load_s is not None:
         result["host_load_s"] = host_load_s
-    result["approx_cost_usd"] = round(wall * APPROX_USD_PER_S.get(descriptor["gpu"], 0.0), 4)
+    result["approx_cost_usd"] = round(
+        approx_sandbox_cost_usd(descriptor["gpu"], wall, cpus=descriptor["cpus"], memory_mib=mem_mib),
+        6,
+    )
     if result.get("status") != "passed":
         code = R.sanitize_sandbox_reason(result.get("reason_code"), default=R.SANDBOX_FAILED)
         raise R.SolutionRejected(code, str(result.get("detail", ""))[:2000])
@@ -816,7 +987,7 @@ def _is_capacity_error(exc: Exception) -> bool:
     return "resourceexhausted" in name or "capacity" in msg or "insufficient" in msg
 
 
-def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: float, restart_after_s: float = 120,
+def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str | None, wait_s: float, restart_after_s: float = 120,
                   started_marker: str = STARTED_MARKER):
     """Create a sandbox and wait for the harness's start marker; (sandbox, output queue, started_at).
 
@@ -825,16 +996,23 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
     ``Sandbox.create`` itself can block while it waits. So create runs in a
     thread, and a request that hasn't started within ``restart_after_s`` is
     cancelled and made again, until ``wait_s`` is used up. Then it is
-    ``GPU_UNAVAILABLE``: infrastructure, never the miner's fault, and nothing
-    was billed for the wait. The queue carries everything the sandbox prints,
-    from the start marker on, then None when it exits.
+    ``GPU_UNAVAILABLE`` (or ``SANDBOX_START_FAILED`` for CPU-only): infrastructure,
+    never the miner's fault, and nothing was billed for the wait. The queue carries
+    everything the sandbox prints, from the start marker on, then None when it exits.
     """
     t0 = time.monotonic()
     deadline = t0 + wait_s
     attempt = 0
+    hw_label = gpu or "CPU-only"
     while True:
         now = time.monotonic()
         if now >= deadline:
+            if gpu is None:
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"Modal didn't start a CPU-only sandbox within {wait_s:.0f}s ({attempt} requests); nothing was "
+                    "billed for the wait. Retry later or raise --gpu-wait",
+                )
             raise R.InfraUnavailable(
                 R.GPU_UNAVAILABLE,
                 f"Modal didn't start a {gpu} sandbox within {wait_s:.0f}s ({attempt} requests); nothing was billed "
@@ -877,13 +1055,13 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
             err = box.get("error")
             sb = box.get("sb")
         if abandoned:
-            log("qualify", f"no {gpu} scheduled after {time.monotonic() - t0:.0f}s; making a fresh request")
+            log("qualify", f"no {hw_label} scheduled after {time.monotonic() - t0:.0f}s; making a fresh request")
             continue
         if err is not None:
             if _is_capacity_error(err):
                 rem = deadline - time.monotonic()
                 if rem > 0:
-                    log("qualify", f"{gpu} capacity refused ({type(err).__name__}); retrying")
+                    log("qualify", f"{hw_label} capacity refused ({type(err).__name__}); retrying")
                     time.sleep(min(2.0, rem))
                 continue
             raise R.InfraUnavailable(R.SANDBOX_START_FAILED, f"{type(err).__name__}: {err}")
@@ -893,14 +1071,17 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
             try:
                 for chunk in sb.stdout:
                     raw.put(chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace"))
-            except Exception:
-                pass
+            except Exception as exc:
+                raw.put(exc)
             finally:
                 raw.put(None)
 
         threading.Thread(target=pump, daemon=True).start()
         seen: list[str] = []
         seen_bytes = 0
+        pre_line = ""
+        pre_line_dropped = False
+        max_pre_line = max(MAX_PRE_START_BYTES, len(started_marker) + 64)
         while True:
             left = attempt_end - time.monotonic()
             if left <= 0:
@@ -909,6 +1090,15 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
                 chunk = raw.get(timeout=left)
             except queue.Empty:
                 break
+            if isinstance(chunk, BaseException):
+                try:
+                    sb.terminate()
+                except Exception:
+                    pass
+                raise R.InfraUnavailable(
+                    R.SANDBOX_START_FAILED,
+                    f"sandbox stdout stream failed before start: {type(chunk).__name__}: {chunk}",
+                )
             if chunk is None:
                 # Container exited before the harness ever printed STARTED_MARKER:
                 # image pull failure, OOM at boot, or failed isolation probe -> infra, never miner fault.
@@ -918,14 +1108,37 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
                     pass
                 raise R.InfraUnavailable(R.SANDBOX_START_FAILED,
                                          "sandbox exited before the harness started (no start marker)")
-            has_marker = any(line.strip() == started_marker for line in chunk.splitlines())
+            if pre_line_dropped:
+                nl = chunk.find("\n")
+                if nl == -1:
+                    continue
+                pre_line_dropped = False
+                chunk = chunk[nl + 1:]
+                if not chunk:
+                    continue
+            combined = pre_line + chunk
+            parts = combined.split("\n")
+            has_marker = any(line.strip() == started_marker for line in parts[:-1])
             if has_marker:
-                seen.append(chunk)
-            elif seen_bytes < MAX_PRE_START_BYTES:
-                keep = chunk[: MAX_PRE_START_BYTES - seen_bytes]
-                seen.append(keep)
-                seen_bytes += len(keep)
-            if not has_marker:
+                seen.append(combined)
+                pre_line = ""
+            else:
+                for completed_line in parts[:-1]:
+                    if seen_bytes < MAX_PRE_START_BYTES:
+                        line_with_nl = completed_line + "\n"
+                        keep = line_with_nl[: MAX_PRE_START_BYTES - seen_bytes]
+                        seen.append(keep)
+                        seen_bytes += len(keep)
+                tail = parts[-1]
+                if len(tail) > max_pre_line:
+                    if seen_bytes < MAX_PRE_START_BYTES:
+                        keep = tail[: MAX_PRE_START_BYTES - seen_bytes]
+                        seen.append(keep)
+                        seen_bytes += len(keep)
+                    pre_line = ""
+                    pre_line_dropped = True
+                else:
+                    pre_line = tail
                 continue
             out: queue.Queue = queue.Queue()
             for c in seen:
@@ -946,7 +1159,7 @@ def start_sandbox(modal, cmd: list[str], kwargs: dict, *, gpu: str, wait_s: floa
             sb.terminate()
         except Exception:
             pass
-        log("qualify", f"{gpu} sandbox not started after {time.monotonic() - t0:.0f}s; making a fresh request")
+        log("qualify", f"{hw_label} sandbox not started after {time.monotonic() - t0:.0f}s; making a fresh request")
 
 
 # ── receipt ─────────────────────────────────────────────────────────────────
@@ -1019,6 +1232,9 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
     campaign = fetch_campaign(opts.campaign_id, api_url=opts.api_url, manifest_file=opts.manifest_file)
     manifest = campaign["manifest"]
     log("campaign", f"{campaign['campaign_id']} ({campaign.get('status')}) {campaign['manifest_hash']}")
+    if campaign.get("status") not in (None, "open", "fixture") or campaign.get("accepting_submissions") is False:
+        log("warning", f"campaign {campaign['campaign_id']} is not currently accepting new submissions "
+                       f"(status={campaign.get('status')!r})")
     data = zip_path.read_bytes()
     report = run_static_checks(data, manifest)
     descriptor = dict(report.descriptor)
@@ -1070,7 +1286,11 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
         )
         image = modal.Image.from_id(image_id)
         log("build", f"done in {time.monotonic() - t0:.0f}s")
-        log("qualify", f"offline sandbox on {descriptor['gpu']}, {descriptor['cpus']} CPUs; harness log follows")
+        log(
+            "qualify",
+            f"offline sandbox on {descriptor['gpu'] or 'CPU-only'}, {descriptor['cpus']} CPUs, "
+            f"{descriptor['memory_mib']} MiB RAM; harness log follows",
+        )
         qual = run_qualification(modal, app, image, descriptor, manifest, gpu_wait_s=opts.gpu_wait_s,
                                  token=secrets.token_hex(16), check_isolation=True)
     log("qualify", f"passed: load {qual['load_total_s']}s (limit {manifest['limits']['model_load_timeout_s']}s), "

@@ -17,13 +17,16 @@ Before opening any new campaign, verify these four layers in order:
 
 ## 2. Manifest Design & Pinning
 
-Create or review the campaign manifest (see [`campaign/fixtures/testnet-cxr-01.json`](../campaign/fixtures/testnet-cxr-01.json)):
+Create or review the campaign manifest (see [`campaign/fixtures/testnet-cxr-001.json`](../campaign/fixtures/testnet-cxr-001.json)):
 
 - **`labels`**: Exact lowercase condition names matching DataHive's agreed taxonomy (e.g. `["tuberculosis", "silicosis", "pneumonia", "fibrosis"]`). Matching is exact after `.strip().lower()`.
 - **`data_pool`**:
   - `source: "datahive"`, `api_version: "v1"`
   - `countries`: `[]` for any country, or ISO 3166-1 alpha-2 codes (e.g. `["ZA"]`).
   - `positive_certainty`: Default `["definite", "probable"]` — both count as positive (`1.0`) for pre-screening, while `possible` and `normal` / `no finding` count as negative (`0.0`).
+- **`hardware`**:
+  - `allowed_gpus`: Subset of Modal GPU tiers (default `["L40S", "T4"]`), or `null` for a CPU-only campaign. Miners can always submit `"gpu": null` (CPU-only) on any campaign; setting `allowed_gpus: null` disallows GPUs completely.
+  - `max_cpus` / `max_memory_mib`: Upper bounds per submission (defaults `8` physical cores / `32768` MiB).
 - **`rounds`**:
   - `round_sample_size`: Studies per round (default `100`).
   - `min_positives_per_label` / `min_negatives_per_label`: Hard per-label eligibility floors (default `15` / `20`). Any label falling short after download/decode is skipped for that round; if all labels skip, the round voids and reports served images `unused`.
@@ -75,10 +78,10 @@ RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) str
 export DATAHIVE_API_BASE="https://<datahive-host>/api"
 # Prompts securely for DATAHIVE_API_KEY if unset on a TTY
 uv run python -m scripts.campaign_draw_uac \
-  --manifest campaign/fixtures/testnet-cxr-01.json \
+  --manifest campaign/fixtures/testnet-cxr-001.json \
   --simulate-rounds 3 \
-  --out /tmp/testnet-cxr-01-draw-uac.md \
-  --json-out /tmp/testnet-cxr-01-draw-uac.json
+  --out /tmp/testnet-cxr-001-draw-uac.md \
+  --json-out /tmp/testnet-cxr-001-draw-uac.json
 ```
 
 Useful flags:
@@ -132,7 +135,7 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 
    ```bash
    uv run --extra validator python -m campaign.seed \
-     campaign/fixtures/testnet-cxr-01.json \
+     campaign/fixtures/testnet-cxr-001.json \
      --status open
    ```
 
@@ -151,6 +154,6 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 
 ## 7. Operational Lifecycle Controls
 
-- **Pause / reopen / close a campaign:** `uv run --extra validator python -m campaign.set_status <campaign-id> <open|paused|closed>`
+- **Open / close submissions / close a campaign:** `uv run --extra validator python -m campaign.set_status <campaign-id> <open|submissions_closed|closed>` (or directly in SQL editor: `UPDATE campaigns SET status = 'submissions_closed' WHERE id = '<campaign-id>';`). Before first using `submissions_closed`, ensure the API, watcher, gate worker, round worker, weights loop, and independent auditors are upgraded past migration `0006` so older gate workers cannot reject draining submissions or older weight producers omit active emissions.
 - **Adjust submission fee (effective at a future block):** `uv run --extra validator python -m campaign.set_fee <campaign-id> --amount-tao <tao> --effective-block <block>`
 - **Disqualify or requeue a submission:** See `python -m worker.admin --help`.

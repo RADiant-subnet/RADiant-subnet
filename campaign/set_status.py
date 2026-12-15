@@ -1,9 +1,12 @@
-"""Move a campaign along draft -> open <-> closed -> archived.
+"""Move a campaign along draft -> open <-> submissions_closed -> closed -> archived.
 
-    python -m campaign.set_status testnet-cxr-01 open
+    python -m campaign.set_status testnet-cxr-001 open
+    python -m campaign.set_status testnet-cxr-001 submissions_closed
+    python -m campaign.set_status testnet-cxr-001 closed
 
-The database trigger refuses any other move, and refuses opening a campaign
-when the open campaigns' emission start weights would sum past 1.
+The database trigger refuses any other move, and refuses activating a campaign
+(``open`` or ``submissions_closed``) when active campaigns' emission start
+weights would sum past 1.
 """
 
 from __future__ import annotations
@@ -16,12 +19,13 @@ import psycopg
 from db.connection import connect
 
 from . import store
+from .models import CAMPAIGN_STATUSES
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m campaign.set_status")
     p.add_argument("campaign_id")
-    p.add_argument("status", choices=("draft", "open", "closed", "archived"))
+    p.add_argument("status", choices=CAMPAIGN_STATUSES)
     p.add_argument("--at-block", type=int, default=None,
                    help="chain block when opening (rejects payment proofs from earlier blocks)")
     args = p.parse_args(argv)

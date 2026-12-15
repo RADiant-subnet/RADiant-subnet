@@ -197,7 +197,7 @@ def main() -> int:
         print(f"[r7_gate] 1/6 seeding isolated campaign {campaign_id} in {dedicated_dbname}...", flush=True)
         fee_rec = os.environ.get("RADIANT_FEE_RECIPIENT", "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a")
         base_mf = load_manifest_file(
-            Path("campaign/fixtures/testnet-cxr-01.json"),
+            Path("campaign/fixtures/testnet-cxr-001.json"),
             submission_fee={"amount_tao": "0.01", "recipient": fee_rec},
         )
         pinned = dict(base_mf.pinned)
@@ -309,10 +309,11 @@ def main() -> int:
 
         # 3. Compute & persist emission weight vectors using least-privilege `radiant_weights` pooled role!
         print("[r7_gate] 3/6 verifying linear_decay weight vectors via radiant_weights pooled role...", flush=True)
+        decay_blocks = int(manifest_obj.pinned["emission_rule"]["decay_blocks"])
         with connect(weights_url, autocommit=True) as wconn:
             v_start = build_weight_vector(wconn, current_block=8540010, burn_uid=0, persist=False)
-            v_mid = build_weight_vector(wconn, current_block=8540010 + 100800, burn_uid=0, persist=False)
-            v_floor = build_weight_vector(wconn, current_block=8540010 + 201600, burn_uid=0, persist=True)
+            v_mid = build_weight_vector(wconn, current_block=8540010 + decay_blocks // 2, burn_uid=0, persist=False)
+            v_floor = build_weight_vector(wconn, current_block=8540010 + decay_blocks, burn_uid=0, persist=True)
 
         assert abs(v_start.weights.get(uid_win, 0.0) - 0.10) < 1e-6, f"start weight wrong: {v_start.weights}"
         assert abs(v_mid.weights.get(uid_win, 0.0) - 0.06) < 1e-6, f"mid weight wrong: {v_mid.weights}"

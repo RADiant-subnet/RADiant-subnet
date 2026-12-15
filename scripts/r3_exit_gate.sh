@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R3 exit gate on testnet (netuid 292): a paid submission is ingested exactly
+# R3 exit gate on testnet (netuid 706): a paid submission is ingested exactly
 # once, and reused, underpaid, wrong-recipient and foreign-locator proofs are
 # rejected.
 #
@@ -91,12 +91,12 @@ MINIO_ROOT_PASSWORD=$(rand)
 RADIANT_HTTP_BIND=127.0.0.1:${HTTP_PORT}
 RADIANT_HTTPS_BIND=127.0.0.1:${HTTPS_PORT}
 RADIANT_NETWORK=test
-RADIANT_NETUID=292
+RADIANT_NETUID=706
 RADIANT_FEE_RECIPIENT=${RECIPIENT}
 RADIANT_FEE_TAO=0.01
 RADIANT_POLL_INTERVAL_S=12
 RADIANT_S3_PRESIGN_ENDPOINT_URL=http://127.0.0.1:${MINIO_PORT}
-RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-01.json
+RADIANT_SEED_MANIFEST=campaign/fixtures/testnet-cxr-001.json
 EOF
   )
   if [[ "$STORAGE" == "hippius" ]]; then
@@ -141,11 +141,11 @@ if [[ -z "$RESUME" || "$STORAGE" != "minio" ]]; then
   dc down -v --remove-orphans >/dev/null 2>&1 || true
 fi
 dc up -d --build --wait >/dev/null
-dc run --rm --no-deps init python -m campaign.set_status testnet-cxr-01 open >/dev/null
-curl -fsS "$API/v1/info" | grep -q '"netuid":292' || fail "/v1/info does not report netuid 292"
-SEEDED=$(curl -fsS "$API/v1/campaigns/testnet-cxr-01" | python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_fee"]["recipient"])')
+dc run --rm --no-deps init python -m campaign.set_status testnet-cxr-001 open >/dev/null
+curl -fsS "$API/v1/info" | grep -q '"netuid":706' || fail "/v1/info does not report netuid 706"
+SEEDED=$(curl -fsS "$API/v1/campaigns/testnet-cxr-001" | python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_fee"]["recipient"])')
 [[ "$SEEDED" == "$RECIPIENT" ]] || fail "campaign fee recipient is $SEEDED, .env says $RECIPIENT"
-pass "API at $API on test/292; campaign fee goes to ${RECIPIENT:0:8}… (from .env)"
+pass "API at $API on test/706; campaign fee goes to ${RECIPIENT:0:8}… (from .env)"
 # The API presigns only for registered hotkeys, which the watcher syncs.
 for i in $(seq 1 20); do
   dc exec -T postgres psql -U radiant -d radiant -Atc "SELECT count(*) FROM registered_hotkeys" 2>/dev/null \
@@ -153,10 +153,10 @@ for i in $(seq 1 20); do
   sleep 3
   [[ $i -eq 20 ]] && fail "the watcher has not synced the metagraph"
 done
-pass "watcher synced netuid 292's registered hotkeys"
+pass "watcher synced netuid 706's registered hotkeys"
 if [[ $STACK_ONLY -eq 1 ]]; then
   dc run --rm --no-deps watcher python -m worker.watcher --once > "$W/scan.json" || fail "watcher scan failed"
-  pass "watcher scanned netuid 292: $(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$W/scan.json") RADiant commitments on chain"
+  pass "watcher scanned netuid 706: $(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$W/scan.json") RADiant commitments on chain"
   echo "stack-only check passed."; exit 0
 fi
 
@@ -166,16 +166,16 @@ if [[ -n "$RESUME" ]]; then
 else
   echo "2. reference miner: prepare and validate (Modal)"
   cp -r radiant_sdk/reference_miner "$W/miner" && cp "$W/miner/.env.template" "$W/miner/.env"
-  printf 'RADIANT_API_URL=%s\nRADIANT_NETWORK=test\nRADIANT_NETUID=292\nWALLET_NAME=%s\nWALLET_HOTKEY=%s\n' \
+  printf 'RADIANT_API_URL=%s\nRADIANT_NETWORK=test\nRADIANT_NETUID=706\nWALLET_NAME=%s\nWALLET_HOTKEY=%s\n' \
     "$API" "$WALLET" "$HOTKEY" > "$W/miner/miner.env"
   sdk() { (cd "$W/miner" && uv run --project "$REPO" --extra sdk radiant-sdk "$@"); }
   sdk prepare . --out build >/dev/null
-  sdk validate build/solution.zip --campaign testnet-cxr-01 > "$W/validate.json" 2> "$W/validate.log" \
+  sdk validate build/solution.zip --campaign testnet-cxr-001 > "$W/validate.json" 2> "$W/validate.log" \
     || { tail -25 "$W/validate.log"; fail "validate did not pass"; }
   pass "validate passed; receipt written"
 
   echo "3. submit: upload, pay (you will be asked to confirm and for the coldkey password), commit"
-  sdk submit build/solution.zip --campaign testnet-cxr-01 \
+  sdk submit build/solution.zip --campaign testnet-cxr-001 \
     | tee "$W/submit.json"
   SHA=$(python3 -c 'import json,re,sys; t=open(sys.argv[1]).read(); print(json.loads(t[t.index("{"):t.rindex("}")+1])["sha256"])' "$W/submit.json")
   pass "committed $SHA"

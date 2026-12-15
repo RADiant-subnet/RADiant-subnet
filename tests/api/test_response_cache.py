@@ -438,8 +438,32 @@ def test_cache_kill_switch_and_default_rate_limit(monkeypatch) -> None:
     monkeypatch.setenv("RADIANT_API_CACHE_ENABLED", "0")
     client = TestClient(server.app)
 
-    r1 = client.get("/v1/campaigns/testnet-cxr-01")
-    r2 = client.get("/v1/campaigns/testnet-cxr-01")
+    r1 = client.get("/v1/campaigns/testnet-cxr-001")
+    r2 = client.get("/v1/campaigns/testnet-cxr-001")
     assert r1.status_code == 200 and r2.status_code == 200
     assert r1.headers["x-cache"] == "BYPASS" and r2.headers["x-cache"] == "BYPASS"
     assert connect_calls[0] == 2
+
+
+def test_campaign_round_evidence_caches_settled_response(monkeypatch) -> None:
+    fx = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, challenger_better=True)
+    cid = fx["manifest"]["campaign_id"]
+    ev_conn = _EvidenceApiConn({10: fx}, fx["campaign"], [], {})
+    connect_calls = [0]
+
+    @contextmanager
+    def _counted_connect(*_a, **_kw):
+        connect_calls[0] += 1
+        yield ev_conn
+
+    monkeypatch.setattr(server, "connect", _counted_connect)
+    server.reset_response_cache()
+    client = TestClient(server.app)
+
+    r1 = client.get(f"/v1/campaigns/{cid}/rounds/1/evidence")
+    r2 = client.get(f"/v1/campaigns/{cid}/rounds/1/evidence")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.headers["cache-control"] == "public, max-age=30"
+    assert r2.headers["cache-control"] == "public, max-age=30"
+    assert r1.headers["x-cache"] == "MISS" and r2.headers["x-cache"] == "HIT"
+    assert connect_calls[0] == 1

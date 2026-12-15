@@ -1,0 +1,14 @@
+[Unit]
+Description=RADiant Auditor Auto-Updater (origin/main -> auditor)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/radiant-auditor-deploy
+EnvironmentFile=-%h/.config/radiant/auditor-deploy.env
+Environment=PYTHONUNBUFFERED=1
+# Prevent proxy or custom CA bundle injection (git, uv).
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
+Nice=10
+TimeoutStartSec=10min

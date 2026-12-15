@@ -2,7 +2,7 @@
 
 RADiant splits validator responsibilities into two roles:
 
-1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector from `GET /v1/weights`, validate it, and submit it on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**. (In R8, the recomputing auditor will also download round evidence and verify every round's scores and decayed weights before setting weights.)
+1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector (`GET /v1/weights`), replay every open campaign's crown history against settled per-round audit evidence (`GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence`, falling back to `GET /v1/rounds/{round_id}/evidence`), independently verify AUROC + chance-adjusted F2-beta scores, linear decay, and burn allocation bit-for-bit, and submit weights on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**.
 2. **Owner validator:** runs the five-service evaluation stack (`api`, `watcher`, `worker`, `round-worker`, `weights`) backed by Neon Postgres, Hippius S3, Modal, Hugging Face, and DataHive.
 
 ---
@@ -12,7 +12,8 @@ RADiant splits validator responsibilities into two roles:
 ### Prerequisites
 
 - Python 3.12 and [`uv`](https://docs.astral.sh/uv/)
-- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=292`; mainnet: `finney`, netuid TBD)
+- [`pm2`](https://pm2.keymetrics.io/) (`npm install -g pm2`) for running the background daemon
+- A registered Bittensor validator hotkey on the RADiant subnet (testnet: `RADIANT_NETWORK=test`, `RADIANT_NETUID=706`; mainnet: `finney`, netuid TBD). Keep only `coldkeypub.txt` and an **unencrypted** `hotkey` on the auditor host (never the private coldkey) so the background process can sign `set_weights` unattended without an interactive password prompt.
 - The owner validator's public HTTPS API URL (`RADIANT_API_URL`)
 
 ### Install
@@ -23,31 +24,76 @@ cd RADiant-subnet
 uv sync --python 3.12 --frozen --extra chain
 ```
 
-### Dry-run check
+*(Invoke `.venv/bin/python` directly — or `uv run --extra chain python` — after `uv sync` so `uv` does not auto-sync and remove the `chain` extra.)*
 
-Verify you can fetch and validate the latest weight vector without submitting a transaction:
+### Pre-flight dry-run check (one-off only)
+
+Before starting the background daemon, run a single dry-run check to verify you can fetch and recompute the latest weight vector without submitting a transaction:
 
 ```bash
-uv run python -m scripts.auditor \
-  --api-url https://api.radiant.example \
+.venv/bin/python -m scripts.auditor \
+  --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --once --dry-run
 ```
 
-### Continuous 360-block loop
+> Do **not** use `--once` as a manual one-off script for ongoing weight setting. Run `scripts.auditor` continuously in the background (below) so weights are verified and submitted automatically every 360 blocks, fallback state stays warm across ticks, and transient RPC/API errors are retried automatically.
+
+### Running continuously in the background (360-block loop + 60-second auto-updates)
+
+Run `scripts.auditor` continuously under `pm2` so it keeps verifying and setting weights after you close your SSH session, and enable the 60-second `systemd --user` update timer so new `origin/main` commits are fast-forward pulled, dependency-synced (`uv sync --frozen --extra chain` when needed), smoke-checked, and restarted automatically (with automatic rollback on failure):
 
 ```bash
-uv run python -m scripts.auditor \
-  --api-url https://api.radiant.example \
+# 1. Start the auditor daemon under pm2
+mkdir -p ~/.local/state/radiant
+
+pm2 start .venv/bin/python \
+  --name radiant-auditor \
+  --interpreter none \
+  -- -u -m scripts.auditor \
+  --api-url https://api.joinradiant.app \
   --network test \
-  --netuid 292 \
+  --netuid 706 \
   --wallet-name <your-wallet> \
   --wallet-hotkey <your-hotkey> \
+  --state-file ~/.local/state/radiant/auditor-state.json \
   --interval-blocks 360
+
+pm2 save
+pm2 logs radiant-auditor --nostream
+
+# 2. Install and enable the 60-second auto-update timer (pulls origin/main and runs `pm2 restart radiant-auditor`)
+./ops/install_auditor_timer.sh
+systemctl --user enable --now radiant-auditor-deploy.timer
+sudo loginctl enable-linger "$USER"
+
+# Inspect timer / updater logs (edit ~/.config/radiant/auditor-deploy.env to change repo, branch, or service name)
+systemctl --user list-timers radiant-auditor-deploy.timer
+journalctl --user -u radiant-auditor-deploy.service -n 30 --no-pager
 ```
 
-`scripts/auditor.py` checks that the fetched vector is non-empty, finite, non-negative, and sums to `1.0`, then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters).
+*(On testnet `netuid 706`, the owner/burn UID is `0`, so no `--burn-uid` flag is needed. On mainnet `finney`, pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
+
+By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), cross-checks `GET /v1/pricing` against its local locked Modal Sandbox pricing schedules (including the 3× Sandbox CPU & RAM multiplier), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, `cost_usd` from `(gpu_requested, cpus_requested, memory_mib_requested, pricing_version, sandbox_wall_s)`, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
+
+### End-to-End Verification (`scripts.auditor_e2e`)
+
+Verify the full multi-round audit relay (Round 1 overtake → Round 2 defense with decay → Round 3 new overtake → tamper & safe fallback) locally with zero external services, or against a live owner validator API:
+
+```bash
+# Self-contained 3-round local HTTP simulation (real FastAPI + real auditor; requires --extra validator)
+uv run --extra validator python -m scripts.auditor_e2e
+
+# Live owner validator verification + Bittensor metagraph UID ownership check
+# (works with --extra chain only; --require-ordinal-route requires at least one settled round)
+uv run --extra chain python -m scripts.auditor_e2e \
+  --api-url https://api.joinradiant.app \
+  --network test \
+  --netuid 706 \
+  --check-metagraph \
+  --require-ordinal-route
+```
 
 ---
 
@@ -77,7 +123,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
      NEON_DATABASE=neondb
      NEON_OWNER_ROLE=neondb_owner
      ```
-   - **Option B (Direct connection string only):** In **Neon Console → Connect**, turn **OFF** *Connection pooling* (the host must **not** contain `-pooler.`), select `neondb` / `neondb_owner`, and single-quote the URI in `.env` with `sslmode=verify-full&sslrootcert=system` so `&` query parameters are not interpreted by bash and TLS verifies Neon's certificate against the OS CA bundle (installed via `ca-certificates`; `db/connection.py` and `scripts/backup_db.py` automatically resolve the system/certifi CA bundle path even under `systemd` units where `HOME=/tmp`; for manual `psql` on `libpq < 16`, pass `PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt`):
+   - **Option B (Direct connection string only):** In **Neon Console → Connect**, turn **OFF** *Connection pooling* (the host must **not** contain `-pooler.`), select `neondb` / `neondb_owner`, and single-quote the URI in `.env` with `sslmode=verify-full&sslrootcert=system` so `&` query parameters are not interpreted by bash and TLS verifies Neon's certificate against the OS CA bundle (installed via `ca-certificates`; `db/connection.py` and `scripts/backup_db.py` automatically resolve the system/certifi CA bundle path even under `systemd` units where `HOME=/tmp`; for manual `psql` on older `libpq < 16` where `sslrootcert=system` is unsupported, replace `sslrootcert=system` in the URI with `sslrootcert=/etc/ssl/certs/ca-certificates.crt` or omit `sslrootcert` from the URI and set `PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt`):
      ```bash
      RADIANT_DATABASE_URL='postgresql://neondb_owner:<password>@ep-xxxx.<region>.aws.neon.tech/neondb?channel_binding=require&sslmode=verify-full&sslrootcert=system'
      ```
@@ -90,7 +136,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
    - **DataHive:** `DATAHIVE_API_BASE`, `DATAHIVE_API_KEY`, `DATAHIVE_API_MODE=spec`, and `RADIANT_VALIDATOR_EGRESS_IP` (verify your VM's public IPv4 with `curl -4 -s https://api.ipify.org`). Set `DATAHIVE_MAX_RPM=55` for production's 60 req/min limit (`0` is fine on staging). If `radiant-round-worker` is already running, edit `DATAHIVE_MAX_RPM=55` directly in `/etc/radiant/round-worker.env` (do **not** run a bare `bootstrap_systemd_env --apply` without `--api-site`, as regenerating all files without your API site resets `caddy.env` to `:80`), then run `sudo systemctl restart radiant-round-worker`. `radiant-round-worker` exits immediately when idle and drains any in-flight round cleanly on `SIGTERM` before exiting (`TimeoutStopSec=14400`, covering a full 16-contender round), so do **not** close campaigns just to restart it.
    - **Modal:** `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
    - **Solution storage & HF pins:** `RADIANT_S3_*`, `HF_PIN_ORG`, `HF_PIN_TOKEN`.
-   - **Operator alerts (required for R8.2 rollout gate):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto`.
+   - **Operator alerts (optional):** `RADIANT_ALERT_WEBHOOK_URL` (Discord, Slack, or generic JSON webhook URL) and `RADIANT_ALERT_WEBHOOK_FORMAT=auto` (leave blank if you do not use webhook alerting).
 
 4. **Load `.env` and verify Neon & DataHive before launching:**
 
@@ -115,16 +161,16 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 
 ### Stand Up the Full Isolated `systemd` Stack
 
-Once `.env` is verified above, run these steps on your Linux validator host (Ubuntu 24.04 / Debian 12+ / Hippius AMD SEV-SNP CVM) to deploy the full production `systemd` + Caddy stack. Ensure DNS for your public API domain (e.g. `api.radiant.example`) points to this host's public IPv4 and ports `80/tcp` and `443/tcp` are open for Let's Encrypt TLS.
+Once `.env` is verified above, run these steps on your Linux validator host (Ubuntu 24.04 / Debian 12+ / Hippius AMD SEV-SNP CVM) to deploy the full production `systemd` + Caddy stack. Ensure DNS for your public API domain (e.g. `api.joinradiant.app`) points to this host's public IPv4 and ports `80/tcp` and `443/tcp` are open for Let's Encrypt TLS.
 
-1. **Install prerequisites (`postgresql-client-17`, `uv`, Caddy, `rsync`) and install `systemd` units:**
+1. **Install prerequisites (`postgresql-client-18`, `uv`, Caddy, `rsync`) and install `systemd` units:**
 
    ```bash
-   # Base tools + PGDG PostgreSQL 17 client (matches Neon Postgres 17 for pg_dump/pg_restore)
+   # Base tools + PGDG PostgreSQL 18 client (matches Neon Postgres 18 for pg_dump/pg_restore; backward-compatible with Postgres 17)
    sudo apt-get update && sudo apt-get install -y curl gnupg rsync ca-certificates lsb-release
    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
    echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-   sudo apt-get update && sudo apt-get install -y postgresql-client-17
+   sudo apt-get update && sudo apt-get install -y postgresql-client-18
 
    # uv (https://docs.astral.sh/uv/) and Caddy (https://caddyserver.com/docs/install)
    curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -205,8 +251,8 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
      cd /opt/radiant
      .venv/bin/python -m db.migrate
      .venv/bin/python -m storage.bucket
-     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
-     .venv/bin/python -m campaign.set_status testnet-cxr-01 open
+     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
+     .venv/bin/python -m campaign.set_status testnet-cxr-001 open
    ' && sudo systemctl enable --now \
      radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights \
      radiant-usage-audit.timer radiant-db-backup.timer caddy \
@@ -217,37 +263,34 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
 
 6. **Verify the live stack end-to-end (R8.2 exit gate):**
 
-   Requires `RADIANT_ALERT_WEBHOOK_URL` configured in `/etc/radiant/alerts.env` so `--test-alert` verifies live webhook delivery:
-
    ```bash
    sudo ./scripts/r8_2_exit_gate.sh \
-     --api-url https://<your-api-domain> \
-     --test-alert
+     --api-url https://<your-api-domain>
    ```
 
-   *(Add `--cvm-id <hippius-vm-id>` on a Hippius AMD SEV-SNP CVM to verify hardware attestation, or `--skip-tmpfs` only on non-production scratch hosts without `tmpfs`. See [ops/README.md](../ops/README.md) for upgrades, log commands, and Day-2 operations.)*
+   *(Webhook alerting is optional and excluded from the default R8.2 exit gate; pass `--test-alert` only if you configure `RADIANT_ALERT_WEBHOOK_URL` in `/etc/radiant/alerts.env` and want to verify live webhook delivery. Add `--cvm-id <hippius-vm-id>` on a Hippius AMD SEV-SNP CVM to verify hardware attestation, or `--skip-tmpfs` only on non-production scratch hosts without `tmpfs`. See [ops/README.md](../ops/README.md) for upgrades, log commands, and Day-2 operations.)*
 
 #### Optional: Fronting or Redirecting the Validator API via a Vercel App
 
 Normally, point your public API domain's DNS (`A` record) directly to the validator host so Caddy terminates TLS directly and sees each caller's real IP for per-IP rate limiting. If your primary domain is managed on **Vercel** and you want a Vercel app to redirect or proxy to your validator's Caddy HTTPS endpoint:
 
-1. **Point DNS and configure HTTPS on the validator VM's Caddy** using a dedicated origin hostname (e.g. `origin-api.radiant.example`):
-   - First create a DNS `A` record for `origin-api.radiant.example` pointing to your validator host's public IPv4 address (required so Caddy can issue a TLS certificate and so Vercel/clients can resolve the origin).
-   - Set `RADIANT_API_SITE=origin-api.radiant.example` in `/etc/radiant/caddy.env` and restart Caddy so it serves TLS for the origin hostname before enabling Vercel redirects or rewrites:
+1. **Point DNS and configure HTTPS on the validator VM's Caddy** using a dedicated origin hostname (e.g. `origin-api.joinradiant.app`):
+   - First create a DNS `A` record for `origin-api.joinradiant.app` pointing to your validator host's public IPv4 address (required so Caddy can issue a TLS certificate and so Vercel/clients can resolve the origin).
+   - Set `RADIANT_API_SITE=origin-api.joinradiant.app` in `/etc/radiant/caddy.env` and restart Caddy so it serves TLS for the origin hostname before enabling Vercel redirects or rewrites:
      ```bash
      sudo systemctl restart caddy
-     curl -fsS https://origin-api.radiant.example/health
+     curl -fsS https://origin-api.joinradiant.app/health
      ```
 2. **Create a minimal Vercel redirect/proxy project** with `vercel.json`:
 
-   - **Option 1 — Permanent Redirect (`308`, recommended when using Vercel):** redirects every request from your Vercel domain (e.g. `api.radiant.example`) straight to Caddy while preserving HTTP methods & JSON bodies for `POST /v1/uploads/solution` **and** preserving each caller's real IP for `api/server.py` rate limiting:
+   - **Option 1 — Permanent Redirect (`308`, recommended when using Vercel):** redirects every request from your Vercel domain (e.g. `api.joinradiant.app`) straight to Caddy while preserving HTTP methods & JSON bodies for `POST /v1/uploads/solution` **and** preserving each caller's real IP for `api/server.py` rate limiting:
 
      ```json
      {
        "redirects": [
          {
            "source": "/(.*)",
-           "destination": "https://origin-api.radiant.example/$1",
+           "destination": "https://origin-api.joinradiant.app/$1",
            "permanent": true
          }
        ]
@@ -261,7 +304,7 @@ Normally, point your public API domain's DNS (`A` record) directly to the valida
        "rewrites": [
          {
            "source": "/(.*)",
-           "destination": "https://origin-api.radiant.example/$1"
+           "destination": "https://origin-api.joinradiant.app/$1"
          }
        ]
      }
@@ -296,6 +339,7 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | **Round Worker & Audit** | `radiant-round-worker.service` + `radiant-usage-audit.timer` (`radiant-round-worker`) | `radiant_round_worker` (pooled) | DataHive API key, Modal, HMAC & shuffle secrets, alert webhook | HF, S3, wallet |
 | **Weights Loop** | `radiant-weights.service` (`radiant-weights`) | `radiant_weights` (pooled) | Validator **coldkeypub** + **hotkey** only (never private coldkey) | S3, Modal, HF, DataHive |
 | **Daily Off-Neon Backup** | `radiant-db-backup.timer` (`radiant-backup`) | `radiant_readonly` (direct host) | Hippius S3 backup creds, alert webhook | `neondb_owner`, DataHive, Modal, HF, wallet |
+| **Auto-Deploy Timer** | `radiant-deploy.timer` (`root`, out-of-repo stdlib runner) | `radiant_api` (read-only probe via `api.env`) | Repo path & branch only (`deploy.env`); reads `alerts.env` for failure/migration alerts | `admin.env` / `neondb_owner` (migrations stay manual) |
 | **Failure Alerts** | `radiant-alert@.service` (`radiant-alert`) | None | Alert webhook URL only (`alerts.env`) | DB, S3, Modal, HF, DataHive, wallet |
 | **Admin CLIs** | Manual (`admin.env`, never a daemon) | `neondb_owner` (direct host) | Migrations, campaign seed/status, restore drill, `worker.admin` | DataHive, Modal, HF, wallet |
 | **Read-only inspection** | Manual (`psql` over TLS) | `radiant_readonly` | Read-only SELECT on all tables & sequences | Any write |
@@ -316,8 +360,11 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | `GET /v1/campaigns/{id}/submissions` | Submissions in a campaign (filterable by `?hotkey=` and `?state=`) |
 | `GET /v1/campaigns/{id}/rounds` | Recent rounds + current `queued_challengers` count |
 | `GET /v1/campaigns/{id}/rounds/latest` | Full scorecard for the campaign's most recent round |
+| `GET /v1/campaigns/{id}/rounds/{round_ordinal}` | Full scorecard for a campaign round by 1-based ordinal |
+| `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` | 1-hop settled per-item audit evidence (opaque IDs, true labels, 3-decimal predictions, scoring rule) |
 | `GET /v1/rounds/{round_id}` | Full scorecard for one round (sorted by final score; zero raw predictions) |
 | `GET /v1/rounds/{round_id}/entries/{entry_id}/report` | Detailed per-label metrics, timings, cost, and hardware for one entry |
+| `GET /v1/rounds/{round_id}/evidence` | Settled per-item audit evidence by global `round_id` (alias of the campaign-scoped evidence route) |
 | `GET /v1/campaigns/{id}/submissions/{sha256}/solution` | Reveal schedule/status, presigned S3 download URL once revealed (`?raw=1` streams re-verified stripped zip) |
 | `POST /v1/uploads/solution` | Hotkey-signed presigned PUT for registered, non-disqualified hotkeys |
 | `GET /v1/submissions/{sha256}` | Submission state, events, round scores, and intake rejections |
@@ -333,10 +380,12 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 .venv/bin/python -m db.migrate
 .venv/bin/python -m db.migrate --status
 
-# Campaign lifecycle
-.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-01.json
-.venv/bin/python -m campaign.set_status <campaign_id> open      # draft -> open <-> closed -> archived
-.venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-block <block>
+# Campaign lifecycle (ensure all validator services & auditors are upgraded past migration 0006 before using submissions_closed)
+.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
+.venv/bin/python -m campaign.set_status <campaign_id> open                # draft -> open <-> submissions_closed -> closed -> archived
+.venv/bin/python -m campaign.set_status <campaign_id> submissions_closed  # bar new submissions; drain in-flight queue & decay crown to floor until closed
+.venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-from-block <block>
+.venv/bin/python -m campaign.set_emission_rule <campaign_id> --decay-blocks 28800  # then restart radiant-weights & radiant-api
 
 # Submission & hotkey administration
 .venv/bin/python -m worker.admin disqualify <campaign_id> <hotkey> --reason "..."

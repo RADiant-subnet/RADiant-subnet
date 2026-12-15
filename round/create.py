@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from campaign import store as campaign_store
 
 from .budget import can_start_round
+from .score import ensure_supported_scoring_rule
 
 logger = logging.getLogger("radiant.round")
 
@@ -214,8 +215,12 @@ def trigger_round(
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (ROUND_LOCK_KEY,))
 
     camp = campaign_store.get_campaign(conn, campaign_id)
-    if camp is None or camp["status"] != "open":
+    if camp is None or camp["status"] not in campaign_store.ACTIVE_CAMPAIGN_STATUSES:
         return None
+
+    # Fail closed before claiming challengers or starting a round if this worker build
+    # does not understand the campaign's pinned scoring_rule.
+    ensure_supported_scoring_rule((camp["manifest"] or {}).get("scoring_rule") or {})
 
     live = conn.execute(
         "SELECT id FROM rounds WHERE campaign_id = %s AND status = 'running'",
@@ -236,31 +241,57 @@ def trigger_round(
     leader = current_leader(conn, campaign_id)
     leader_sub_id = int(leader["submission_id"]) if leader is not None else None
 
-    queued = conn.execute(
-        """
-        SELECT id, hotkey, gpu, commit_block, updated_at, created_at
-        FROM submissions
-        WHERE campaign_id = %s
-          AND state = 'queued'
-          AND (next_attempt_at IS NULL OR next_attempt_at <= %s)
-          AND (%s::bigint IS NULL OR id <> %s::bigint)
-        ORDER BY commit_block ASC, id ASC
-        LIMIT %s
-        FOR UPDATE
-        """,
-        (campaign_id, ts_now, leader_sub_id, leader_sub_id, max_size),
-    ).fetchall()
+    def _fetch_queued():
+        return conn.execute(
+            """
+            SELECT id, hotkey, gpu, cpus, memory_mib, qualification, commit_block, updated_at, created_at
+            FROM submissions
+            WHERE campaign_id = %s
+              AND state = 'queued'
+              AND (next_attempt_at IS NULL OR next_attempt_at <= %s)
+              AND (%s::bigint IS NULL OR id <> %s::bigint)
+            ORDER BY commit_block ASC, id ASC
+            LIMIT %s
+            FOR UPDATE
+            """,
+            (campaign_id, ts_now, leader_sub_id, leader_sub_id, max_size),
+        ).fetchall()
+
+    queued = _fetch_queued()
 
     if not queued:
         return None
 
     if len(queued) < trigger_size:
-        oldest = min(r["updated_at"] or r["created_at"] for r in queued)
-        if oldest.tzinfo is None:
-            oldest = oldest.replace(tzinfo=timezone.utc)
-        waited_s = (ts_now - oldest).total_seconds()
-        if waited_s < max_wait_s:
-            return None
+        drain_ready = False
+        if camp["status"] == "submissions_closed":
+            inflight = conn.execute(
+                """
+                SELECT 1
+                FROM submissions
+                WHERE campaign_id = %s
+                  AND (
+                      state IN ('pending', 'gating')
+                      OR (state = 'queued' AND next_attempt_at IS NOT NULL AND next_attempt_at > %s)
+                  )
+                LIMIT 1
+                """,
+                (campaign_id, ts_now),
+            ).fetchone()
+            drain_ready = inflight is None
+        if drain_ready:
+            # Re-read queued rows after the inflight check so any submission that
+            # transitioned gating -> queued between READ COMMITTED snapshots joins this round.
+            queued = _fetch_queued()
+            if not queued:
+                return None
+        else:
+            oldest = min(r["updated_at"] or r["created_at"] for r in queued)
+            if oldest.tzinfo is None:
+                oldest = oldest.replace(tzinfo=timezone.utc)
+            waited_s = (ts_now - oldest).total_seconds()
+            if waited_s < max_wait_s:
+                return None
 
     ord_row = conn.execute(
         "SELECT COALESCE(MAX(round_ordinal), 0) + 1 AS next_ord FROM rounds WHERE campaign_id = %s",
@@ -279,26 +310,47 @@ def trigger_round(
     ).fetchone()
     round_id = int(r_row["id"])
 
+    hw = (camp["manifest"] or {}).get("hardware") or {}
+    max_cpus = int(hw.get("max_cpus") or 8)
+    max_mem = int(hw.get("max_memory_mib") or 32768)
+
+    def _hw_tuple(row: dict[str, Any] | None) -> tuple[str | None, int, int]:
+        if not row:
+            return None, min(4, max_cpus), max_mem
+        qual = row.get("qualification") or {}
+        raw_gpu = row.get("gpu")
+        gpu_val = str(raw_gpu) if raw_gpu is not None else None
+        raw_cpus = row.get("cpus") if row.get("cpus") is not None else qual.get("cpus")
+        cpus_val = min(int(raw_cpus), max_cpus) if isinstance(raw_cpus, int) and not isinstance(raw_cpus, bool) and raw_cpus >= 1 else min(4, max_cpus)
+        raw_mem = row.get("memory_mib") if row.get("memory_mib") is not None else qual.get("memory_mib")
+        mem_val = min(int(raw_mem), max_mem) if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem >= 128 else max_mem
+        return gpu_val, cpus_val, mem_val
+
     if leader_sub_id is not None:
-        l_sub = conn.execute("SELECT id, gpu FROM submissions WHERE id = %s", (leader_sub_id,)).fetchone()
+        l_sub = conn.execute(
+            "SELECT id, gpu, cpus, memory_mib, qualification FROM submissions WHERE id = %s",
+            (leader_sub_id,),
+        ).fetchone()
+        l_gpu, l_cpus, l_mem = _hw_tuple(l_sub)
         conn.execute(
             """
-            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested)
-            VALUES (%s, %s, 'leader', 'pending', %s)
+            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested, cpus_requested, memory_mib_requested)
+            VALUES (%s, %s, 'leader', 'pending', %s, %s, %s)
             """,
-            (round_id, leader_sub_id, (l_sub["gpu"] if l_sub and l_sub["gpu"] else "T4")),
+            (round_id, leader_sub_id, l_gpu, l_cpus, l_mem),
         )
 
     challenger_ids: list[int] = []
     for sub in queued:
         sid = int(sub["id"])
         challenger_ids.append(sid)
+        c_gpu, c_cpus, c_mem = _hw_tuple(sub)
         conn.execute(
             """
-            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested)
-            VALUES (%s, %s, 'challenger', 'pending', %s)
+            INSERT INTO round_entries (round_id, submission_id, role, status, gpu_requested, cpus_requested, memory_mib_requested)
+            VALUES (%s, %s, 'challenger', 'pending', %s, %s, %s)
             """,
-            (round_id, sid, sub["gpu"] or "T4"),
+            (round_id, sid, c_gpu, c_cpus, c_mem),
         )
         claimed_sub = conn.execute(
             "UPDATE submissions SET state = 'in_round', updated_at = now() WHERE id = %s AND state = 'queued'",

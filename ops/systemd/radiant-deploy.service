@@ -1,0 +1,22 @@
+[Unit]
+Description=RADiant Pull-Based Auto-Deploy Coordinator (origin/main -> /opt/radiant)
+Documentation=file:///opt/radiant/ops/README.md
+Wants=network-online.target
+After=network-online.target
+OnFailure=radiant-alert@%n.service
+
+[Service]
+Type=oneshot
+# Runs the out-of-repo copy installed by ops/install_systemd.sh so git pull and
+# uv sync mutating /opt/radiant cannot corrupt the running deployer.
+ExecStart=/usr/local/bin/radiant-deploy tick
+EnvironmentFile=-/etc/radiant/deploy.env
+Environment=PYTHONUNBUFFERED=1
+# Prevent proxy or custom CA bundle injection (git, uv, psql, webhook).
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
+Nice=10
+# Covers two 900s installer attempts (forward apply + rollback) plus stop/health/soak headroom.
+TimeoutStartSec=45min
+
+[Install]
+WantedBy=multi-user.target

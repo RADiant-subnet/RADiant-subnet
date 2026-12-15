@@ -7,19 +7,20 @@
     # linear-decay weight vector bit-for-bit before submitting on-chain. Falls back
     # to the last verified vector ONLY when chain/subnet/API identity and current
     # metagraph UID holders still match.
-    python -m scripts.auditor --api-url https://api.radiant.example --once --dry-run
-    python -m scripts.auditor --api-url https://api.radiant.example \\
+    python -m scripts.auditor --api-url https://api.joinradiant.app --once --dry-run
+    python -m scripts.auditor --api-url https://api.joinradiant.app \\
         --wallet-name val --wallet-hotkey default \\
         --burn-hotkey 5OwnerHotkey... \\
-        --state-file /var/lib/radiant/auditor-state.json
+        --state-file ~/.local/state/radiant/auditor-state.json
 
     # Legacy R7 copy-only mode (no evidence recomputation):
-    python -m scripts.auditor --api-url https://api.radiant.example --copy-only --once --dry-run
+    python -m scripts.auditor --api-url https://api.joinradiant.app --copy-only --once --dry-run
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ipaddress
 import json
 import logging
@@ -36,10 +37,12 @@ from typing import Any, Callable, Mapping, Sequence
 
 import config
 from campaign.manifest import compute_manifest_hash
+from campaign.models import ACTIVE_CAMPAIGN_STATUSES
 from chain.weights import submit_weights_on_chain, validate_weight_vector
 from round.quality import compute_entry_quality
 from round.rank import rank_round
-from round.score import EntryMetrics, score_round_entries
+from round.score import EntryMetrics, min_crown_quality_for, score_round_entries
+from sandbox.pricing import CURRENT_PRICING_VERSION, PRICING_SCHEDULES, compute_cost_usd
 from weights.build import _allocate_weights, linear_decay_share
 
 logger = logging.getLogger("radiant.auditor")
@@ -53,6 +56,39 @@ _DEFAULT_MAX_RETRY_AFTER_S = 120.0
 
 class AuditMismatchError(RuntimeError):
     """Raised when recomputed evidence, crowns, or emissions disagree with the owner API."""
+
+
+class _HttpStatusError(RuntimeError):
+    """HTTP error carrying the numeric status code for targeted route fallbacks."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _is_http_not_found(exc: Exception) -> bool:
+    if isinstance(exc, _HttpStatusError):
+        return exc.status_code == 404
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 404
+    return False
+
+
+def _parse_exact_int(value: Any) -> int | None:
+    """Return ``int(value)`` only for exact integer identifiers; reject bools and fractional numbers."""
+    if value is None or isinstance(value, (bool, float)):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -119,7 +155,7 @@ def _http_get_json(
                 sleep_fn(wait_s)
                 continue
             body = exc.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"GET {url} returned HTTP {exc.code}: {body}") from None
+            raise _HttpStatusError(exc.code, f"GET {url} returned HTTP {exc.code}: {body}") from None
     raise RuntimeError(f"GET {url} exhausted {max_429_retries} rate-limit retries")
 
 
@@ -159,14 +195,68 @@ def _close(a: Any, b: Any, *, tol: float = _FLOAT_TOL) -> bool:
     return abs(fa - fb) <= tol
 
 
+def verify_pricing_disclosure(disclosed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Cross-check ``GET /v1/pricing`` against the auditor's local locked schedules.
+
+    Raises ``AuditMismatchError`` if the owner API advertises unknown or tampered
+    GPU/CPU/RAM rates or omits required schedule fields.
+    """
+    if not isinstance(disclosed, Mapping):
+        raise AuditMismatchError("owner /v1/pricing returned a non-object payload")
+    pv = disclosed.get("pricing_version")
+    if not isinstance(pv, str) or pv not in PRICING_SCHEDULES:
+        raise AuditMismatchError(
+            f"owner /v1/pricing advertises unknown pricing_version={pv!r} (known: {sorted(PRICING_SCHEDULES)})"
+        )
+
+    def _check_one(version: str, reported: Mapping[str, Any]) -> dict[str, Any]:
+        expected = PRICING_SCHEDULES.get(version)
+        if expected is None:
+            raise AuditMismatchError(f"owner /v1/pricing schedule {version!r} is not in auditor locked schedules")
+        if not isinstance(reported, Mapping):
+            raise AuditMismatchError(f"owner /v1/pricing schedule {version!r} is malformed")
+        for field in ("sandbox_cpu_mem_multiplier", "cpu_usd_per_core_s", "memory_usd_per_gib_s"):
+            if not _close(expected[field], reported.get(field), tol=1e-9):
+                raise AuditMismatchError(
+                    f"owner /v1/pricing schedule {version!r} {field} mismatch "
+                    f"(api={reported.get(field)!r}, expected={expected[field]!r})"
+                )
+        rep_gpus = reported.get("gpu_usd_per_s")
+        exp_gpus = expected["gpu_usd_per_s"]
+        if not isinstance(rep_gpus, Mapping) or set(rep_gpus) != set(exp_gpus):
+            raise AuditMismatchError(
+                f"owner /v1/pricing schedule {version!r} GPU tier set mismatch "
+                f"(api={sorted(rep_gpus) if isinstance(rep_gpus, Mapping) else rep_gpus!r}, expected={sorted(exp_gpus)})"
+            )
+        for tier, exp_rate in exp_gpus.items():
+            if not _close(exp_rate, rep_gpus.get(tier), tol=1e-9):
+                raise AuditMismatchError(
+                    f"owner /v1/pricing schedule {version!r} GPU {tier!r} rate mismatch "
+                    f"(api={rep_gpus.get(tier)!r}, expected={exp_rate!r})"
+                )
+        return dict(expected)
+
+    verified: dict[str, dict[str, Any]] = {pv: _check_one(pv, disclosed)}
+    schedules = disclosed.get("schedules")
+    if schedules is not None:
+        if not isinstance(schedules, Mapping) or pv not in schedules:
+            raise AuditMismatchError(f"owner /v1/pricing schedules map missing active version {pv!r}")
+        for k, sched in schedules.items():
+            verified[str(k)] = _check_one(str(k), sched)
+    return verified
+
+
 def verify_round_evidence(
     evidence: Mapping[str, Any],
     campaign_manifest: Mapping[str, Any],
     *,
     expected_manifest_hash: str | None = None,
+    verified_pricing: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Recompute every entry's quality (AUROC + chance-adjusted F-beta), speed, cost,
-    final_score, and crown decision from ``GET /v1/rounds/{id}/evidence``.
+    final_score, and crown decision from settled round evidence
+    (``GET /v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence`` or
+    ``GET /v1/rounds/{id}/evidence``).
 
     Raises ``AuditMismatchError`` on any discrepancy.
     """
@@ -253,14 +343,68 @@ def verify_round_evidence(
                         f"round {round_id} sub {sub_id} label {lbl!r}: exclusion reason mismatch "
                         f"(recomputed={rec.get('reason')!r}, reported={rep.get('reason')!r})"
                     )
+            wall_s = float(entry.get("sandbox_wall_s") or 0.0)
+            cpus_req = entry.get("cpus_requested")
+            mem_req = entry.get("memory_mib_requested")
+            manifest_pv = scoring_rule.get("pricing_version") if isinstance(scoring_rule, Mapping) else None
+            entry_pv_raw = entry.get("pricing_version")
+            if manifest_pv is not None and entry_pv_raw is not None and str(entry_pv_raw) != str(manifest_pv):
+                raise AuditMismatchError(
+                    f"round {round_id} sub {sub_id}: pricing_version mismatch "
+                    f"(entry={entry_pv_raw!r}, manifest={manifest_pv!r})"
+                )
+            requires_cost_check = (
+                entry_pv_raw is not None
+                or manifest_pv is not None
+                or cpus_req is not None
+                or mem_req is not None
+            )
+            if requires_cost_check:
+                if (
+                    cpus_req is None
+                    or mem_req is None
+                    or isinstance(cpus_req, bool)
+                    or isinstance(mem_req, bool)
+                ):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: missing or invalid cpus_requested/memory_mib_requested "
+                        f"for independent cost verification"
+                    )
+                raw_gpu_req = entry.get("gpu_requested")
+                gpu_req = None if raw_gpu_req is None else str(raw_gpu_req)
+                entry_pv_str = str(entry_pv_raw or manifest_pv or CURRENT_PRICING_VERSION)
+                if verified_pricing is not None and entry_pv_str not in verified_pricing:
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: pricing_version {entry_pv_str!r} not in verified /v1/pricing schedules"
+                    )
+                try:
+                    recomputed_cost = compute_cost_usd(
+                        gpu_req,
+                        wall_s,
+                        cpus=int(cpus_req),
+                        memory_mib=int(mem_req),
+                        pricing_version=entry_pv_str,
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: invalid hardware for cost verification ({exc})"
+                    ) from None
+                if not _close(recomputed_cost, entry.get("cost_usd")):
+                    raise AuditMismatchError(
+                        f"round {round_id} sub {sub_id}: cost_usd mismatch "
+                        f"(recomputed={recomputed_cost}, reported={entry.get('cost_usd')})"
+                    )
+                verified_cost = recomputed_cost
+            else:
+                verified_cost = float(entry.get("cost_usd") or 0.0)
             metrics_list.append(
                 EntryMetrics(
                     submission_id=sub_id,
                     role=role,
                     status="scored",
                     quality=q_rep.quality,
-                    eval_s=float(entry.get("sandbox_wall_s") or 0.0),
-                    cost_usd=float(entry.get("cost_usd") or 0.0),
+                    eval_s=wall_s,
+                    cost_usd=verified_cost,
                     commit_block=commit_block,
                 )
             )
@@ -298,7 +442,13 @@ def verify_round_evidence(
                 )
 
     overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
-    decision = rank_round(metrics_list, recomputed_scored, overtake_epsilon=overtake_epsilon)
+    min_crown_quality = min_crown_quality_for(scoring_rule)
+    decision = rank_round(
+        metrics_list,
+        recomputed_scored,
+        overtake_epsilon=overtake_epsilon,
+        min_crown_quality=min_crown_quality,
+    )
     if decision.status != "completed":
         raise AuditMismatchError(
             f"round {round_id}: recomputed rank status is {decision.status!r} ({decision.void_reason}), expected 'completed'"
@@ -399,6 +549,8 @@ def verify_campaign_leader_history(
     campaign: Mapping[str, Any],
     history: Sequence[Mapping[str, Any]],
     fetch_round_evidence: Callable[[int], dict[str, Any]],
+    *,
+    verified_pricing: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Replay a campaign's ``leader_history`` chronologically against per-round evidence.
 
@@ -452,7 +604,12 @@ def verify_campaign_leader_history(
                 raise AuditMismatchError(
                     f"campaign {cid} history #{row['id']}: round {rid} belongs to {ev.get('campaign_id')!r}"
                 )
-            round_cache[rid] = verify_round_evidence(ev, manifest, expected_manifest_hash=expected_hash)
+            round_cache[rid] = verify_round_evidence(
+                ev,
+                manifest,
+                expected_manifest_hash=expected_hash,
+                verified_pricing=verified_pricing,
+            )
         rs = round_cache[rid]
 
         sub_id = int(row["submission_id"])
@@ -625,18 +782,19 @@ def audit_owner_weights(
             raise AuditMismatchError(f"invalid or duplicate breakdown entry for campaign {cid!r}")
         breakdown_by_cid[cid] = b
 
-    # Every currently-open campaign that was already open at owner_block MUST appear in breakdown.
-    # Campaigns opened strictly after owner_block (opened_at_block > owner_block) are allowed
-    # to be absent, and campaigns closed after owner_block are fetched individually below.
-    missing_open = [
+    # Every currently-active (open or submissions_closed) campaign that was already open at
+    # owner_block MUST appear in breakdown. Campaigns opened strictly after owner_block
+    # (opened_at_block > owner_block) are allowed to be absent, and campaigns closed after
+    # owner_block are fetched individually below.
+    missing_active = [
         cid
         for cid, c in campaigns_by_id.items()
-        if c.get("status") == "open"
+        if c.get("status") in ACTIVE_CAMPAIGN_STATUSES
         and (c.get("opened_at_block") is None or int(c["opened_at_block"]) <= owner_block)
         and cid not in breakdown_by_cid
     ]
-    if missing_open:
-        raise AuditMismatchError(f"open campaigns missing from owner weight breakdown: {sorted(missing_open)}")
+    if missing_active:
+        raise AuditMismatchError(f"active campaigns missing from owner weight breakdown: {sorted(missing_active)}")
 
     # Resolve every campaign present in breakdown (falling back to GET /v1/campaigns/{cid}
     # if it transitioned out of the default listing after the weight set was persisted).
@@ -656,10 +814,73 @@ def audit_owner_weights(
 
     evidence_cache: dict[int, dict[str, Any]] = {}
 
-    def _fetch_evidence(rid: int) -> dict[str, Any]:
-        if rid not in evidence_cache:
-            evidence_cache[rid] = getter(f"{base}/v1/rounds/{rid}/evidence")
-        return evidence_cache[rid]
+    def _make_evidence_fetcher(cid: str, ordinal_by_round: Mapping[int, int]) -> Callable[[int], dict[str, Any]]:
+        encoded_cid = urllib.parse.quote(cid, safe="")
+
+        def _fetch(rid: int) -> dict[str, Any]:
+            if rid not in evidence_cache:
+                ordinal = ordinal_by_round.get(rid)
+                if ordinal is not None:
+                    ordinal_url = f"{base}/v1/campaigns/{encoded_cid}/rounds/{ordinal}/evidence"
+                    try:
+                        ev = getter(ordinal_url)
+                    except Exception as exc:
+                        if not _is_http_not_found(exc):
+                            raise
+                        logger.info(
+                            "campaign-scoped evidence route %s returned 404; falling back to /v1/rounds/%d/evidence",
+                            ordinal_url,
+                            rid,
+                        )
+                        ev = getter(f"{base}/v1/rounds/{rid}/evidence")
+                else:
+                    ev = getter(f"{base}/v1/rounds/{rid}/evidence")
+
+                if not isinstance(ev, Mapping):
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence payload is not a JSON object"
+                    )
+                ev_rid = ev.get("round_id")
+                ev_rid_int = _parse_exact_int(ev_rid)
+                if ev_rid_int is None:
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence missing valid integer round_id ({ev_rid!r})"
+                    )
+                if ev_rid_int != rid:
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: evidence round_id {ev_rid_int} != expected {rid}"
+                    )
+                if ordinal is not None:
+                    ev_ord = ev.get("round_ordinal")
+                    ev_ord_int = _parse_exact_int(ev_ord)
+                    if ev_ord_int is None:
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: evidence missing valid integer round_ordinal ({ev_ord!r})"
+                        )
+                    if ev_ord_int != ordinal:
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: evidence round_ordinal {ev_ord_int} != expected {ordinal}"
+                        )
+                evidence_cache[rid] = ev
+            return evidence_cache[rid]
+
+        return _fetch
+
+    # Fetch and verify disclosed Modal Sandbox pricing schedule when the API exposes /v1/pricing
+    # (falls back gracefully to local locked schedules only when /v1/pricing returns 404).
+    verified_pricing: dict[str, dict[str, Any]] | None = None
+    pricing_url = f"{base}/v1/pricing"
+    try:
+        disclosed_pricing = getter(pricing_url)
+    except (_HttpStatusError, urllib.error.HTTPError) as exc:
+        if not _is_http_not_found(exc):
+            raise
+        logger.debug("owner API %s returned 404; using local locked pricing schedules", pricing_url)
+    except KeyError:
+        # In-memory test stubs that do not register /v1/pricing fall back to local locked schedules.
+        logger.debug("test getter omitted %s; using local locked pricing schedules", pricing_url)
+    else:
+        verified_pricing = verify_pricing_disclosure(disclosed_pricing)
 
     raw_weights: dict[int, float] = {}
     uid_holders: dict[int, str] = {}
@@ -670,11 +891,35 @@ def audit_owner_weights(
         snapshot_lh_id = b.get("leader_history_id")
         max_id = int(snapshot_lh_id) if snapshot_lh_id is not None else None
         history = _fetch_campaign_history_to_origin(base, cid, getter, max_id=max_id)
+        ordinal_by_round: dict[int, int] = {}
         for h in history:
             if h.get("round_id") is not None:
-                verified_rounds.add(int(h["round_id"]))
+                rid = _parse_exact_int(h["round_id"])
+                if rid is None or rid < 1:
+                    raise AuditMismatchError(
+                        f"campaign {cid} history #{h.get('id')}: invalid round_id {h.get('round_id')!r}"
+                    )
+                verified_rounds.add(rid)
+                raw_ord = h.get("round_ordinal")
+                if raw_ord is not None:
+                    ordinal = _parse_exact_int(raw_ord)
+                    if ordinal is None or ordinal < 1:
+                        raise AuditMismatchError(
+                            f"campaign {cid} history #{h.get('id')}: invalid round_ordinal {raw_ord!r}"
+                        )
+                    prev_ord = ordinal_by_round.get(rid)
+                    if prev_ord is not None and prev_ord != ordinal:
+                        raise AuditMismatchError(
+                            f"campaign {cid} round {rid}: conflicting round_ordinal values ({prev_ord} vs {ordinal})"
+                        )
+                    ordinal_by_round[rid] = ordinal
 
-        leader = verify_campaign_leader_history(camp, history, _fetch_evidence)
+        leader = verify_campaign_leader_history(
+            camp,
+            history,
+            _make_evidence_fetcher(cid, ordinal_by_round),
+            verified_pricing=verified_pricing,
+        )
         b_status = str(b.get("status", ""))
         rule = camp["manifest"]["emission_rule"]
 
@@ -769,6 +1014,7 @@ def audit_owner_weights(
         "uid_holders": uid_holders,
         "breakdown": breakdown,
         "verified": True,
+        "pricing_version": next(iter(verified_pricing), CURRENT_PRICING_VERSION) if verified_pricing else CURRENT_PRICING_VERSION,
         "verified_campaigns": sorted(audit_campaigns),
         "verified_rounds": sorted(verified_rounds),
     }
@@ -939,7 +1185,9 @@ def run_once(
     """Fetch (and optionally recompute-verify) the owner's weight vector, then submit on-chain.
 
     When ``verify=True``, recomputes scores, crowns, and decayed emissions from
-    ``/v1/rounds/{id}/evidence``. On ``AuditMismatchError``, logs an alert and
+    ``/v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence`` (falling
+    back to ``/v1/rounds/{id}/evidence`` if ``round_ordinal`` is unavailable).
+    On ``AuditMismatchError``, logs an alert and
     falls back to ``fallback_state`` (or the chain/holder-bound ``state_file``)
     ONLY if every paid UID still belongs to its recorded holder hotkey;
     otherwise re-raises ``AuditMismatchError`` without submitting.
@@ -1043,6 +1291,34 @@ def run_once(
     return result
 
 
+def _fetch_metagraph_hotkeys(
+    network: str,
+    netuid: int,
+    *,
+    subtensor: Any = None,
+) -> dict[str, int]:
+    """Fetch ``{hotkey: uid}`` for ``netuid`` using Bittensor 11.x async metagraph fetch.
+
+    Falls back to ``subtensor.metagraph(netuid)`` only when a caller/test passes
+    a subtensor object that exposes a callable ``metagraph`` method.
+    """
+    if subtensor is not None and callable(getattr(subtensor, "metagraph", None)):
+        mg = subtensor.metagraph(netuid)
+    else:
+        import bittensor as bt
+        import bittensor.metagraph as mg_mod
+
+        async def _fetch() -> Any:
+            async with bt.Client(network) as client:
+                return await mg_mod.fetch(client, netuid, commitments=False)
+
+        mg = asyncio.run(_fetch())
+    if mg is None:
+        raise RuntimeError(f"subnet {netuid} does not exist on {network}")
+    hotkeys = list(getattr(mg, "hotkeys", []) or [])
+    return {str(hk): int(uid) for uid, hk in enumerate(hotkeys)}
+
+
 def main(argv: list[str] | None = None) -> int:
     s = config.settings()
     p = argparse.ArgumentParser(prog="python -m scripts.auditor")
@@ -1083,16 +1359,25 @@ def main(argv: list[str] | None = None) -> int:
     verify_mode = not args.copy_only
     expected_burn_hotkey = (args.burn_hotkey or "").strip()
     expected_burn_uid = args.burn_uid
+    env_burn_uid_set = bool(os.environ.get("RADIANT_BURN_UID", "").strip())
     if verify_mode and not args.dry_run and expected_burn_uid is None and not expected_burn_hotkey:
-        # On live verification runs, independently pin the burn UID from config if burn_hotkey isn't set.
-        if args.network == "finney" and s.burn_uid == 0:
-            print(
-                "auditor: live verification on finney requires --burn-hotkey / RADIANT_BURN_HOTKEY "
-                "or an explicit --burn-uid",
-                file=sys.stderr,
+        if args.network == "finney":
+            if not env_burn_uid_set or s.burn_uid == 0:
+                print(
+                    "auditor: live verification on finney requires --burn-hotkey / RADIANT_BURN_HOTKEY "
+                    "or an explicit --burn-uid",
+                    file=sys.stderr,
+                )
+                return 2
+            expected_burn_uid = s.burn_uid
+        elif env_burn_uid_set:
+            expected_burn_uid = s.burn_uid
+        else:
+            logger.warning(
+                "no --burn-uid or --burn-hotkey configured on %s; accepting owner-reported burn_uid "
+                "(pass --burn-uid or --burn-hotkey to pin it independently)",
+                args.network,
             )
-            return 2
-        expected_burn_uid = s.burn_uid
 
     last_verified_state: dict[str, Any] | None = None
     last_block: int | None = None
@@ -1100,26 +1385,34 @@ def main(argv: list[str] | None = None) -> int:
         try:
             current_block: int | None = None
             uid_by_hotkey: dict[str, int] | None = None
-            need_chain = (not args.once) or (verify_mode and not args.dry_run) or bool(expected_burn_hotkey)
-            if need_chain:
+            need_block = not args.once
+            need_metagraph = (verify_mode and not args.dry_run) or bool(expected_burn_hotkey)
+            should_wait = False
+            if need_block or need_metagraph:
                 import bittensor as bt
 
-                subtensor = bt.Subtensor(network=args.network)
+                subtensor = None
+                if need_block or callable(getattr(bt.Subtensor, "metagraph", None)):
+                    subtensor = bt.Subtensor(network=args.network)
                 try:
-                    if not args.once:
+                    if need_block:
+                        assert subtensor is not None
                         current_block = int(subtensor.block)
-                    if verify_mode:
-                        mg = subtensor.metagraph(args.netuid)
-                        uid_by_hotkey = {str(hk): int(uid) for uid, hk in enumerate(mg.hotkeys)}
+                        if last_block is not None and (current_block - last_block) < args.interval_blocks:
+                            should_wait = True
+                    if not should_wait and need_metagraph:
+                        uid_by_hotkey = _fetch_metagraph_hotkeys(
+                            args.network, args.netuid, subtensor=subtensor
+                        )
                 finally:
-                    if hasattr(subtensor, "close"):
+                    if subtensor is not None and hasattr(subtensor, "close"):
                         try:
                             subtensor.close()
                         except Exception:
                             pass
-                if not args.once and last_block is not None and current_block is not None and (current_block - last_block) < args.interval_blocks:
-                    time.sleep(args.poll_s)
-                    continue
+            if should_wait:
+                time.sleep(args.poll_s)
+                continue
 
             res = run_once(
                 api_url=args.api_url,
@@ -1129,7 +1422,7 @@ def main(argv: list[str] | None = None) -> int:
                 wallet_hotkey=args.wallet_hotkey,
                 dry_run=args.dry_run,
                 verify=verify_mode,
-                state_file=args.state_file,
+                state_file=args.state_file.expanduser() if args.state_file is not None else None,
                 fallback_state=last_verified_state,
                 uid_by_hotkey=uid_by_hotkey,
                 expected_burn_uid=expected_burn_uid,

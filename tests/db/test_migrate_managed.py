@@ -84,11 +84,13 @@ def test_connect_disables_prepared_statements_for_neon_pooler_urls(monkeypatch):
         ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=prefer", {}),
         ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=require", {}),
         ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-ca", {}),
+        ("postgresql://u:topsecretpw@ep-cool-123.us-east-2.aws.neon.tech/neondb?sslmode=VERIFY-FULL", {}),
         ("postgresql://u:topsecretpw@203.0.113.10:5432/neondb?sslmode=require", {}),
         ("postgresql://u:topsecretpw@127.0.0.1:5432,ep-cool-123.us-east-2.aws.neon.tech:5432/neondb?sslmode=require", {}),
         ("host=ep-cool-123.us-east-2.aws.neon.tech dbname=neondb password=topsecretpw sslmode=require", {}),
         ("postgresql:///radiant", {"PGHOST": "db.example.net", "PGSSLMODE": "disable"}),
         ("postgresql:///radiant", {"PGHOSTADDR": "203.0.113.10"}),
+        ("postgresql:///radiant?host=%40radiant&hostaddr=203.0.113.10", {}),
         ("postgresql:///radiant?service=prod", {}),
         ("postgresql:///radiant", {"PGSERVICE": "prod"}),
         ("not-a-dsn-topsecretpw", {}),
@@ -100,29 +102,44 @@ def test_validate_database_tls_rejects_unverified_remote_urls(bad_url: str, env:
     assert "topsecretpw" not in str(exc_info.value)
 
 
-def test_resolve_database_tls_kwargs_upgrades_legacy_require_and_resolves_system_rootcert():
-    # Plaintext/unset modes are still rejected even with allow_upgrade=True.
+def test_resolve_database_tls_kwargs_upgrades_legacy_require_and_resolves_system_rootcert(tmp_path):
+    no_home_crt_env = {"HOME": str(tmp_path)}
+
+    # Plaintext, unset, or noncanonical uppercase modes are rejected even with allow_upgrade=True.
     for bad in (
         "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb",
         "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=disable",
         "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=prefer",
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=VERIFY-FULL",
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=REQUIRE",
     ):
         with pytest.raises(ValueError, match="sslmode=verify-full"):
-            connection.resolve_database_tls_kwargs(bad, env={}, allow_upgrade=True)
+            connection.resolve_database_tls_kwargs(bad, env=no_home_crt_env, allow_upgrade=True)
 
-    # Legacy require -> upgraded to verify-full + readable CA bundle file.
+    # Legacy require -> upgraded to verify-full + readable CA bundle file when ~/.postgresql/root.crt is absent.
     upgraded = connection.resolve_database_tls_kwargs(
         "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require",
-        env={},
+        env=no_home_crt_env,
         allow_upgrade=True,
     )
     assert upgraded["sslmode"] == "verify-full"
     assert upgraded["sslrootcert"] == connection.default_sslrootcert()
 
-    # sslrootcert=system is mapped to a concrete readable CA bundle for psycopg-binary portability.
+    # Existing ~/.postgresql/root.crt is preserved when sslrootcert is not configured.
+    pg_dir = tmp_path / ".postgresql"
+    pg_dir.mkdir()
+    (pg_dir / "root.crt").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    preserved = connection.resolve_database_tls_kwargs(
+        "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=verify-full",
+        env=no_home_crt_env,
+        allow_upgrade=True,
+    )
+    assert preserved == {}
+
+    # Explicit sslrootcert=system is still mapped to concrete CA bundle even when ~/.postgresql/root.crt exists.
     sys_kw = connection.resolve_database_tls_kwargs(
         "postgresql://u:p@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&sslrootcert=system",
-        env={},
+        env=no_home_crt_env,
         allow_upgrade=True,
     )
     assert "sslmode" not in sys_kw
@@ -142,7 +159,9 @@ def test_resolve_database_tls_kwargs_upgrades_legacy_require_and_resolves_system
         ("postgresql://radiant:test@postgres:5432/radiant", {}),
         ("postgresql:///radiant", {}),
         ("postgresql:///radiant?host=/var/run/postgresql", {}),
+        ("postgresql:///radiant?host=%40radiant", {}),
         ("postgresql:///radiant", {"PGHOST": "/var/run/postgresql"}),
+        ("postgresql:///radiant", {"PGHOST": "@radiant"}),
     ],
 )
 def test_validate_database_tls_allows_verify_full_and_local_hosts(ok_url: str, env: dict[str, str]):

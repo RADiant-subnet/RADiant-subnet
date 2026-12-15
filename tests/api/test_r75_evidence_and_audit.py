@@ -35,7 +35,7 @@ from storage.visibility import RevealEligibility
 from weights.build import _allocate_weights, linear_decay_share
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-01.json"
+FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
 
 
 def _load_fixture_campaign() -> tuple[dict[str, Any], str]:
@@ -103,15 +103,23 @@ def _build_synthetic_round_fixture(
         items=items_db, predictions_by_key=challenger_preds, key_field="opaque_item_id", manifest=manifest,
     )
 
+    from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+
+    leader_eval_s = 20.0
+    chal_eval_s = 18.0 if challenger_better else 24.0
+    pricing_version = str(manifest["scoring_rule"].get("pricing_version") or CURRENT_PRICING_VERSION)
+
     m_leader = EntryMetrics(
         submission_id=leader_sub, role="leader", status="scored",
-        quality=q_leader.quality, eval_s=20.0, cost_usd=0.005, commit_block=seed_block - 100,
+        quality=q_leader.quality, eval_s=leader_eval_s,
+        cost_usd=compute_cost_usd("T4", leader_eval_s, cpus=4, memory_mib=4096, pricing_version=pricing_version),
+        commit_block=seed_block - 100,
     )
     m_chal = EntryMetrics(
         submission_id=challenger_sub, role="challenger", status="scored",
         quality=q_chal.quality,
-        eval_s=18.0 if challenger_better else 24.0,
-        cost_usd=0.0045 if challenger_better else 0.006,
+        eval_s=chal_eval_s,
+        cost_usd=compute_cost_usd("T4", chal_eval_s, cpus=4, memory_mib=4096, pricing_version=pricing_version),
         commit_block=seed_block - 50,
     )
     m_failed = EntryMetrics(
@@ -171,6 +179,9 @@ def _build_synthetic_round_fixture(
             "reason_code": None,
             "gpu_requested": "T4",
             "gpu_observed": "T4",
+            "cpus_requested": 4,
+            "memory_mib_requested": 4096,
+            "pricing_version": pricing_version,
             "host_load_s": 10.0,
             "host_eval_s": 8.0,
             "sandbox_wall_s": m_chal.eval_s,
@@ -197,6 +208,9 @@ def _build_synthetic_round_fixture(
             "reason_code": None,
             "gpu_requested": "T4",
             "gpu_observed": "T4",
+            "cpus_requested": 4,
+            "memory_mib_requested": 4096,
+            "pricing_version": pricing_version,
             "host_load_s": 11.0,
             "host_eval_s": 9.0,
             "sandbox_wall_s": m_leader.eval_s,
@@ -277,6 +291,13 @@ class _EvidenceApiConn:
         if "FROM rounds WHERE id = %s" in q:
             fx = self.rounds_map.get(int(params[0]))
             return _Cursor([fx["round"]] if fx else [])
+        if "FROM rounds WHERE campaign_id = %s AND round_ordinal = %s" in q:
+            cid_param, ord_param = str(params[0]), int(params[1])
+            for fx in self.rounds_map.values():
+                r = fx["round"]
+                if r["campaign_id"] == cid_param and int(r["round_ordinal"]) == ord_param:
+                    return _Cursor([r])
+            return _Cursor([])
         if "FROM round_evidence_items WHERE round_id = %s" in q:
             rid = int(params[0])
             self.queried_evidence_view_for.append(rid)
@@ -365,6 +386,196 @@ def test_round_evidence_route_settled_only_and_sanitized(monkeypatch) -> None:
     assert client.get("/v1/rounds/999/evidence").status_code == 404
 
 
+def test_campaign_round_evidence_route_matches_by_id_and_enforces_guards(monkeypatch) -> None:
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx_done = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, challenger_better=True)
+    fx_running = copy.deepcopy(fx_done)
+    fx_running["round"]["id"] = 11
+    fx_running["round"]["round_ordinal"] = 2
+    fx_running["round"]["status"] = "running"
+    fx_void = copy.deepcopy(fx_done)
+    fx_void["round"]["id"] = 12
+    fx_void["round"]["round_ordinal"] = 3
+    fx_void["round"]["status"] = "void"
+    fx_void["round"]["void_reason"] = "void_leader_infra"
+
+    cid = fx_done["manifest"]["campaign_id"]
+    conn = _EvidenceApiConn({10: fx_done, 11: fx_running, 12: fx_void}, fx_done["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    r_ord = client.get(f"/v1/campaigns/{cid}/rounds/1/evidence")
+    r_id = client.get("/v1/rounds/10/evidence")
+    assert r_ord.status_code == 200
+    assert r_id.status_code == 200
+    assert r_ord.headers["cache-control"] == "public, max-age=30"
+    assert r_ord.json() == r_id.json()
+
+    # Running and void rounds refuse with 409 and never query round_evidence_items.
+    r_run = client.get(f"/v1/campaigns/{cid}/rounds/2/evidence")
+    assert r_run.status_code == 409
+    assert r_run.headers["cache-control"] == "no-store"
+
+    r_void = client.get(f"/v1/campaigns/{cid}/rounds/3/evidence")
+    assert r_void.status_code == 409
+    assert r_void.headers["cache-control"] == "no-store"
+
+    assert conn.queried_evidence_view_for == [10, 10]
+    assert client.get(f"/v1/campaigns/{cid}/rounds/0/evidence").status_code == 404
+    assert client.get(f"/v1/campaigns/{cid}/rounds/99/evidence").status_code == 404
+    assert client.get("/v1/campaigns/no-such-campaign/rounds/1/evidence").status_code == 404
+
+
+def test_auditor_uses_campaign_ordinal_evidence_route_and_falls_back_on_404(monkeypatch) -> None:
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx1 = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=True)
+    fx2 = _build_synthetic_round_fixture(round_id=11, round_ordinal=2, seed_block=8560000, leader_sub=102, challenger_sub=105, challenger_better=False)
+    winner_hk = fx1["entries"][0]["hotkey"]
+    for e in fx2["entries"]:
+        if e["submission_id"] == 102:
+            e["hotkey"] = winner_hk
+
+    cid = fx1["manifest"]["campaign_id"]
+    t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    history = [
+        {
+            "id": 1, "round_id": None, "round_ordinal": None, "submission_id": 101, "sha256": "sha256:" + "b" * 64,
+            "hotkey": fx1["entries"][1]["hotkey"], "event": "seeded", "won_at_block": 8540000,
+            "is_seed_leader": True, "score": None, "quality": None, "created_at": t0,
+        },
+        {
+            "id": 2, "round_id": 10, "round_ordinal": 1, "submission_id": 102, "sha256": "sha256:" + "a" * 64,
+            "hotkey": winner_hk, "event": "overtaken", "won_at_block": 8550000,
+            "is_seed_leader": False, "score": fx1["scored"][102].final_score,
+            "quality": fx1["decision"].leader_quality, "created_at": t0,
+        },
+        {
+            "id": 3, "round_id": 11, "round_ordinal": 2, "submission_id": 102, "sha256": "sha256:" + "a" * 64,
+            "hotkey": winner_hk, "event": "defended", "won_at_block": 8550000,
+            "is_seed_leader": False, "score": fx2["scored"][102].final_score,
+            "quality": fx2["decision"].leader_quality, "created_at": t0,
+        },
+    ]
+
+    owner_block = 8600400
+    expected_share = linear_decay_share(fx1["manifest"]["emission_rule"], owner_block - 8550000)
+    expected_weights = _allocate_weights({7: expected_share}, burn_uid=0)
+    weight_set = {
+        "id": 99,
+        "block_number": owner_block,
+        "burn_uid": 0,
+        "weights_json": {str(u): w for u, w in expected_weights.items()},
+        "breakdown_json": [{
+            "campaign_id": cid,
+            "status": "active",
+            "leader_history_id": 3,
+            "submission_id": 102,
+            "hotkey": winner_hk,
+            "uid": 7,
+            "won_at_block": 8550000,
+            "blocks_held": owner_block - 8550000,
+            "emission_share": round(expected_share, 6),
+        }],
+        "set_on_chain": True,
+        "tx_hash": "0xdead",
+        "created_at": t0,
+    }
+
+    conn = _EvidenceApiConn({10: fx1, 11: fx2}, fx1["campaign"], history, weight_set)
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    seen_paths: list[str] = []
+
+    def _get_json(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        seen_paths.append(path)
+        resp = client.get(path)
+        if resp.status_code >= 400:
+            raise auditor._HttpStatusError(resp.status_code, f"GET {url} returned HTTP {resp.status_code}: {resp.text}")
+        return resp.json()
+
+    # 1. Uses the 1-hop campaign-scoped evidence route when leader-history includes round_ordinal.
+    res = auditor.audit_owner_weights(
+        "https://api.radiant.test",
+        get_json=_get_json,
+        uid_by_hotkey={winner_hk: 7},
+        expected_burn_uid=0,
+    )
+    assert res["verified"] is True
+    assert res["verified_rounds"] == [10, 11]
+    assert f"/v1/campaigns/{cid}/rounds/1/evidence" in seen_paths
+    assert f"/v1/campaigns/{cid}/rounds/2/evidence" in seen_paths
+    assert "/v1/rounds/10/evidence" not in seen_paths
+    assert "/v1/rounds/11/evidence" not in seen_paths
+
+    # 2. Mismatched round_id or round_ordinal in evidence response is rejected.
+    def _wrong_round_id(url: str) -> Any:
+        data = _get_json(url)
+        if url.endswith(f"/v1/campaigns/{cid}/rounds/1/evidence"):
+            data = copy.deepcopy(data)
+            data["round_id"] = 999
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="evidence round_id"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_wrong_round_id)
+
+    def _wrong_round_ordinal(url: str) -> Any:
+        data = _get_json(url)
+        if url.endswith(f"/v1/campaigns/{cid}/rounds/1/evidence"):
+            data = copy.deepcopy(data)
+            data["round_ordinal"] = 99
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="evidence round_ordinal"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_wrong_round_ordinal)
+
+    # 3. Graceful fallback to /v1/rounds/{round_id}/evidence if campaign-scoped route returns 404.
+    fallback_paths: list[str] = []
+
+    def _legacy_404_getter(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        fallback_paths.append(path)
+        if path.startswith(f"/v1/campaigns/{cid}/rounds/") and path.endswith("/evidence"):
+            raise auditor._HttpStatusError(404, f"GET {url} returned HTTP 404: Not Found")
+        resp = client.get(path)
+        assert resp.status_code == 200
+        return resp.json()
+
+    fb_res = auditor.audit_owner_weights(
+        "https://api.radiant.test",
+        get_json=_legacy_404_getter,
+        uid_by_hotkey={winner_hk: 7},
+        expected_burn_uid=0,
+    )
+    assert fb_res["verified"] is True
+    assert f"/v1/campaigns/{cid}/rounds/1/evidence" in fallback_paths
+    assert "/v1/rounds/10/evidence" in fallback_paths
+    assert "/v1/rounds/11/evidence" in fallback_paths
+
+    # 4. Non-404 errors (e.g. HTTP 500) do NOT silently fall back.
+    def _server_500_getter(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        if path.startswith(f"/v1/campaigns/{cid}/rounds/") and path.endswith("/evidence"):
+            raise auditor._HttpStatusError(500, f"GET {url} returned HTTP 500: boom")
+        return _get_json(url)
+
+    with pytest.raises(auditor._HttpStatusError, match="HTTP 500"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_server_500_getter)
+
+
 # ── 2. Recomputing auditor: bit-for-bit verification + tamper detection ─────
 
 def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypatch, tmp_path) -> None:
@@ -447,7 +658,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
     res = auditor.run_once(
         api_url="https://api.radiant.test",
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="aud",
         wallet_hotkey="hk",
         dry_run=True,
@@ -508,7 +719,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
     fb_res = auditor.run_once(
         api_url="https://api.radiant.test",
         network="test",
-        netuid=292,
+        netuid=706,
         wallet_name="aud",
         wallet_hotkey="hk",
         dry_run=False,
@@ -530,7 +741,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         auditor.run_once(
             api_url="https://api.radiant.test",
             network="test",
-            netuid=292,
+            netuid=706,
             wallet_name="aud",
             wallet_hotkey="hk",
             dry_run=False,
@@ -567,7 +778,7 @@ def test_recomputing_auditor_verifies_end_to_end_and_catches_tampering(monkeypat
         auditor.run_once(
             api_url="https://api.radiant.test",
             network="test",
-            netuid=292,
+            netuid=706,
             wallet_name="aud",
             wallet_hotkey="hk",
             dry_run=False,
@@ -1130,13 +1341,702 @@ def test_auditor_cli_once_loads_metagraph_for_live_verification(monkeypatch) -> 
     rc = auditor.main([
         "--api-url", "https://api.radiant.test",
         "--network", "test",
-        "--netuid", "292",
+        "--netuid", "706",
         "--wallet-name", "aud",
         "--wallet-hotkey", "hk",
         "--burn-hotkey", "5OwnerBurn",
         "--once",
     ])
     assert rc == 0
-    assert captured["metagraph_netuid"] == 292
+    assert captured["metagraph_netuid"] == 706
     assert captured["uid_by_hotkey"] == {"5OwnerBurn": 0, "5MinerA": 1}
     assert captured["expected_burn_hotkey"] == "5OwnerBurn"
+
+
+def test_auditor_fetch_metagraph_uses_bittensor_11x_async_client(monkeypatch) -> None:
+    """Bittensor 11.x exposes async bt.Client + bittensor.metagraph.fetch (no Subtensor.metagraph)."""
+    calls: list[tuple[str, int, bool]] = []
+
+    class _FakeClient:
+        def __init__(self, network: str) -> None:
+            self.network = network
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+    async def _fake_fetch(client, netuid: int, *, commitments: bool = False):
+        calls.append((client.network, netuid, commitments))
+        return types.SimpleNamespace(hotkeys=["5OwnerBurn", "5MinerA", "5MinerB"])
+
+    fake_mg_mod = types.SimpleNamespace(fetch=_fake_fetch)
+    fake_bt = types.SimpleNamespace(Client=_FakeClient, metagraph=fake_mg_mod)
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", fake_bt)
+    monkeypatch.setitem(__import__("sys").modules, "bittensor.metagraph", fake_mg_mod)
+
+    uid_map = auditor._fetch_metagraph_hotkeys("test", 706)
+    assert calls == [("test", 706, False)]
+    assert uid_map == {"5OwnerBurn": 0, "5MinerA": 1, "5MinerB": 2}
+
+
+def test_auditor_cli_does_not_pin_default_burn_uid_0_on_testnet(monkeypatch) -> None:
+    """When RADIANT_BURN_UID is unset on testnet, auditor must not silently pin expected_burn_uid=0."""
+    monkeypatch.delenv("RADIANT_BURN_UID", raising=False)
+    monkeypatch.delenv("RADIANT_BURN_HOTKEY", raising=False)
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(auditor, "_fetch_metagraph_hotkeys", lambda _net, _uid, **_kw: {"5Burn7": 7})
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", types.SimpleNamespace(Subtensor=object))
+    monkeypatch.setattr(
+        auditor,
+        "run_once",
+        lambda **kw: (captured.update(kw) or {
+            "weight_set_id": 175, "owner_block_number": 8644658, "burn_uid": 7, "burn_hotkey": None,
+            "weights": {"7": 1.0}, "uid_holders": {},
+            "verified": True, "verified_rounds": [1], "fallback_used": False, "audit_error": None,
+            "dry_run": False, "set_on_chain": True, "message": "ok",
+        }),
+    )
+
+    rc = auditor.main([
+        "--api-url", "https://api.radiant.test",
+        "--network", "test",
+        "--netuid", "706",
+        "--wallet-name", "aud",
+        "--wallet-hotkey", "hk",
+        "--once",
+    ])
+    assert rc == 0
+    assert captured["expected_burn_uid"] is None
+    assert captured["uid_by_hotkey"] == {"5Burn7": 7}
+
+
+def test_auditor_continuous_loop_waits_for_interval_and_refreshes_on_new_round(monkeypatch) -> None:
+    """Continuous loop must skip metagraph/audit while waiting interval_blocks, then refresh & submit."""
+    monkeypatch.delenv("RADIANT_BURN_UID", raising=False)
+    monkeypatch.delenv("RADIANT_BURN_HOTKEY", raising=False)
+
+    blocks = iter([1000, 1100, 1360])  # tick 1: run, tick 2: wait (+100 < 360), tick 3: run (+360 >= 360)
+    metagraph_calls: list[int] = []
+    run_once_blocks: list[int] = []
+
+    class _FakeSubtensor:
+        def __init__(self, network: str) -> None:
+            self.network = network
+
+        @property
+        def block(self) -> int:
+            return next(blocks)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(__import__("sys").modules, "bittensor", types.SimpleNamespace(Subtensor=_FakeSubtensor))
+    monkeypatch.setattr(
+        auditor,
+        "_fetch_metagraph_hotkeys",
+        lambda _net, _uid, **_kw: (metagraph_calls.append(len(metagraph_calls) + 1) or {"5Burn0": 0, "5MinerA": 17}),
+    )
+
+    def _fake_run_once(**kw):
+        idx = len(run_once_blocks) + 1
+        run_once_blocks.append(idx)
+        return {
+            "weight_set_id": 100 + idx,
+            "owner_block_number": 1000 if idx == 1 else 1360,
+            "burn_uid": 0,
+            "burn_hotkey": None,
+            "weights": {"0": 0.9, "17": 0.1},
+            "uid_holders": {"17": "5MinerA"},
+            "verified": True,
+            "verified_rounds": [idx],
+            "fallback_used": False,
+            "audit_error": None,
+            "dry_run": False,
+            "set_on_chain": True,
+            "message": f"tx-{idx}",
+        }
+
+    monkeypatch.setattr(auditor, "run_once", _fake_run_once)
+
+    sleep_calls = 0
+
+    def _fake_sleep(_s: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(auditor.time, "sleep", _fake_sleep)
+
+    with pytest.raises(KeyboardInterrupt):
+        auditor.main([
+            "--api-url", "https://api.radiant.test",
+            "--network", "test",
+            "--netuid", "706",
+            "--wallet-name", "aud",
+            "--wallet-hotkey", "hk",
+            "--interval-blocks", "360",
+            "--poll-s", "1",
+        ])
+
+    # Tick 1 ran, tick 2 waited without fetching metagraph or calling run_once, tick 3 refreshed and submitted!
+    assert metagraph_calls == [1, 2]
+    assert run_once_blocks == [1, 2]
+
+
+def test_auditor_e2e_multi_round_simulation() -> None:
+    from scripts import auditor_e2e
+
+    report = auditor_e2e.run_simulation()
+    assert report["ok"] is True
+    assert [s["stage"] for s in report["stages"]] == [
+        "round_1_overtake",
+        "round_2_defense_decay",
+        "round_3_new_overtake",
+        "tamper_and_safe_fallback",
+    ]
+
+
+def test_auditor_rejects_fractional_round_and_ordinal_identifiers(monkeypatch) -> None:
+    """Fractional floats like 10.9 or 1.9 must not truncate to valid ints in auditor checks."""
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx = _build_synthetic_round_fixture(round_id=10, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=True)
+    cid = fx["manifest"]["campaign_id"]
+    winner_hk = fx["entries"][0]["hotkey"]
+    t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    history = [
+        {
+            "id": 1, "round_id": 10, "round_ordinal": 1, "submission_id": 102,
+            "sha256": "sha256:" + "a" * 64, "hotkey": winner_hk, "event": "overtaken",
+            "won_at_block": 8550000, "is_seed_leader": False,
+            "score": fx["scored"][102].final_score, "quality": fx["decision"].leader_quality, "created_at": t0,
+        },
+    ]
+    owner_block = 8550360
+    expected_share = linear_decay_share(fx["manifest"]["emission_rule"], owner_block - 8550000)
+    expected_weights = _allocate_weights({7: expected_share}, burn_uid=0)
+    weight_set = {
+        "id": 1, "block_number": owner_block, "burn_uid": 0,
+        "weights_json": {str(u): w for u, w in expected_weights.items()},
+        "breakdown_json": [{
+            "campaign_id": cid, "status": "active", "leader_history_id": 1,
+            "submission_id": 102, "hotkey": winner_hk, "uid": 7,
+            "won_at_block": 8550000, "blocks_held": owner_block - 8550000,
+            "emission_share": round(expected_share, 6),
+        }],
+        "set_on_chain": True, "tx_hash": "0x1", "created_at": t0,
+    }
+    conn = _EvidenceApiConn({10: fx}, fx["campaign"], history, weight_set)
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    def _base_get(url: str) -> Any:
+        path = url.split("https://api.radiant.test", 1)[1]
+        resp = client.get(path)
+        assert resp.status_code == 200
+        return resp.json()
+
+    def _frac_ev_rid(url: str) -> Any:
+        data = _base_get(url)
+        if url.endswith("/evidence"):
+            data = copy.deepcopy(data)
+            data["round_id"] = 10.9
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="round_id"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_frac_ev_rid)
+
+    def _frac_ev_ord(url: str) -> Any:
+        data = _base_get(url)
+        if url.endswith("/evidence"):
+            data = copy.deepcopy(data)
+            data["round_ordinal"] = 1.9
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="round_ordinal"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_frac_ev_ord)
+
+    def _frac_hist_ord(url: str) -> Any:
+        data = _base_get(url)
+        if "/leader-history" in url:
+            data = copy.deepcopy(data)
+            data["history"][0]["round_ordinal"] = 1.9
+        return data
+
+    with pytest.raises(auditor.AuditMismatchError, match="invalid round_ordinal"):
+        auditor.audit_owner_weights("https://api.radiant.test", get_json=_frac_hist_ord)
+
+
+def test_auditor_and_e2e_import_without_psycopg() -> None:
+    """Clean --extra chain installs do not include psycopg; auditor CLIs must import without it."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "sys.modules['psycopg'] = None; "
+        "sys.modules['psycopg.types'] = None; "
+        "sys.modules['psycopg.types.json'] = None; "
+        "import scripts.auditor, scripts.auditor_e2e; "
+        "print('ok')"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"import failed without psycopg: {proc.stderr}"
+    assert proc.stdout.strip() == "ok"
+
+
+def test_auditor_e2e_live_check_requires_exercised_ordinal_route_and_matching_target() -> None:
+    from scripts import auditor_e2e
+
+    burn_only_responses = {
+        "https://api.radiant.test/health": {"ok": True, "migrations": 3},
+        "https://api.radiant.test/v1/info": {"network": "test", "netuid": 706, "sdk_versions": ["1.0.0"]},
+        "https://api.radiant.test/v1/weights": {
+            "weight_set_id": 1, "block_number": 100, "burn_uid": 0,
+            "weights": {"0": 1.0}, "breakdown": [],
+        },
+        "https://api.radiant.test/v1/campaigns": [],
+    }
+
+    # Burn-only snapshot with no settled rounds must fail when --require-ordinal-route is set.
+    with pytest.raises(RuntimeError, match="never exercised"):
+        auditor_e2e.run_live_check(
+            api_url="https://api.radiant.test",
+            network="test",
+            netuid=706,
+            burn_uid=0,
+            require_ordinal_route=True,
+            get_json=lambda u: burn_only_responses[u],
+        )
+
+    # Mismatched API network/netuid vs requested metagraph target must fail when --check-metagraph is set.
+    with pytest.raises(RuntimeError, match="does not match requested metagraph target"):
+        auditor_e2e.run_live_check(
+            api_url="https://api.radiant.test",
+            network="finney",
+            netuid=99,
+            burn_uid=0,
+            check_metagraph=True,
+            get_json=lambda u: burn_only_responses[u],
+            fetch_metagraph_fn=lambda _net, _uid: {"5Burn": 0},
+        )
+
+
+def test_auditor_recomputes_sandbox_cost_from_gpu_cpu_and_ram(monkeypatch) -> None:
+    """Auditor verifies cost_usd bit-for-bit from (gpu_requested, cpus_requested, memory_mib_requested, sandbox_wall_s)."""
+    from sandbox.pricing import compute_cost_usd
+
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    fx = _build_synthetic_round_fixture(round_id=20, round_ordinal=1, challenger_better=True)
+
+    # Populate exact 0004 hardware columns and matching 3x Sandbox GPU+CPU+RAM cost_usd, then re-score.
+    hw_by_sub = {101: ("T4", 4, 8192), 102: ("T4", 2, 4096)}
+    metrics_list: list[EntryMetrics] = []
+    for e in fx["entries"]:
+        if e["status"] == "scored":
+            gpu, cpus, mem = hw_by_sub[e["submission_id"]]
+            e["gpu_requested"] = gpu
+            e["cpus_requested"] = cpus
+            e["memory_mib_requested"] = mem
+            e["cost_usd"] = compute_cost_usd(gpu, float(e["sandbox_wall_s"]), cpus=cpus, memory_mib=mem)
+            metrics_list.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status="scored",
+                    quality=float(e["quality_score"]),
+                    eval_s=float(e["sandbox_wall_s"]),
+                    cost_usd=float(e["cost_usd"]),
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+        else:
+            metrics_list.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status=e["status"],
+                    quality=0.0,
+                    eval_s=0.0,
+                    cost_usd=0.0,
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+    rescored = score_round_entries(metrics_list, fx["manifest"]["scoring_rule"])
+    decision = rank_round(metrics_list, rescored, overtake_epsilon=float(fx["manifest"]["scoring_rule"]["overtake_epsilon"]))
+    for e in fx["entries"]:
+        sc = rescored[e["submission_id"]]
+        e["quality_score"] = sc.quality
+        e["speed_score"] = sc.speed
+        e["cost_score"] = sc.cost
+        e["final_score"] = sc.final_score
+    fx["round"]["winner_submission_id"] = decision.winner_submission_id
+    fx["round"]["overtaken"] = decision.overtaken
+    fx["round"]["leader_quality"] = decision.leader_quality
+
+    conn = _EvidenceApiConn({20: fx}, fx["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield conn
+
+    monkeypatch.setattr(server, "connect", _fake_connect)
+    client = TestClient(server.app)
+
+    r = client.get("/v1/rounds/20/evidence")
+    assert r.status_code == 200
+    ev = r.json()
+    by_sub = {e["submission_id"]: e for e in ev["entries"]}
+    assert by_sub[101]["cpus_requested"] == 4
+    assert by_sub[101]["memory_mib_requested"] == 8192
+    assert by_sub[102]["cpus_requested"] == 2
+    assert by_sub[102]["memory_mib_requested"] == 4096
+
+    # 1. Clean evidence passes bit-for-bit cost + score verification.
+    verdict = auditor.verify_round_evidence(ev, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+    assert verdict["winner_submission_id"] == decision.winner_submission_id
+
+    # 2. Tampering cost_usd (e.g., omitting RAM or 3x sandbox multiplier) MUST fail audit.
+    tampered = copy.deepcopy(ev)
+    for e in tampered["entries"]:
+        if e["submission_id"] == 101:
+            e["cost_usd"] = round(float(e["cost_usd"]) * 0.5, 8)
+    with pytest.raises(auditor.AuditMismatchError, match="cost_usd mismatch"):
+        auditor.verify_round_evidence(tampered, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+
+    # 3. Missing hardware fields on a versioned manifest (or entry carrying pricing_version) MUST fail audit
+    # so version-skewed / rolled-back APIs cannot silently skip independent cost verification.
+    stripped_versioned = copy.deepcopy(ev)
+    for e in stripped_versioned["entries"]:
+        e["cpus_requested"] = None
+        e["memory_mib_requested"] = None
+    with pytest.raises(auditor.AuditMismatchError, match="missing or invalid cpus_requested/memory_mib_requested"):
+        auditor.verify_round_evidence(stripped_versioned, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+
+    # 4. Partial hardware fields (one set, one null) MUST also fail audit even on legacy unversioned manifests.
+    legacy_manifest = copy.deepcopy(fx["manifest"])
+    legacy_manifest["scoring_rule"].pop("pricing_version", None)
+    legacy_mhash = compute_manifest_hash(legacy_manifest)
+
+    partial_hw = copy.deepcopy(ev)
+    partial_hw["manifest_hash"] = legacy_mhash
+    for e in partial_hw["entries"]:
+        e["pricing_version"] = None
+        if e["submission_id"] == 101:
+            e["memory_mib_requested"] = None
+    with pytest.raises(auditor.AuditMismatchError, match="missing or invalid cpus_requested/memory_mib_requested"):
+        auditor.verify_round_evidence(partial_hw, legacy_manifest, expected_manifest_hash=legacy_mhash)
+
+    # 5. Truly legacy pre-0004 evidence (unversioned manifest AND null hardware/pricing_version) stays compatible.
+    legacy = copy.deepcopy(ev)
+    legacy["manifest_hash"] = legacy_mhash
+    for e in legacy["entries"]:
+        e["cpus_requested"] = None
+        e["memory_mib_requested"] = None
+        e["pricing_version"] = None
+    assert (
+        auditor.verify_round_evidence(legacy, legacy_manifest, expected_manifest_hash=legacy_mhash)[
+            "winner_submission_id"
+        ]
+        == decision.winner_submission_id
+    )
+
+    # 6. CPU-only challenger (gpu_requested=None, gpu_observed=None) passes bit-for-bit audit on modal-sandbox-v2.
+    cpu_ev = copy.deepcopy(ev)
+    cpu_metrics: list[EntryMetrics] = []
+    for e in cpu_ev["entries"]:
+        if e["status"] == "scored":
+            if e["submission_id"] == 102:
+                e["gpu_requested"] = None
+                e["gpu_observed"] = None
+                e["cost_usd"] = compute_cost_usd(
+                    None,
+                    float(e["sandbox_wall_s"]),
+                    cpus=int(e["cpus_requested"]),
+                    memory_mib=int(e["memory_mib_requested"]),
+                )
+            cpu_metrics.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status="scored",
+                    quality=float(e["quality_score"]),
+                    eval_s=float(e["sandbox_wall_s"]),
+                    cost_usd=float(e["cost_usd"]),
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+        else:
+            cpu_metrics.append(
+                EntryMetrics(
+                    submission_id=e["submission_id"],
+                    role=e["role"],
+                    status=e["status"],
+                    quality=0.0,
+                    eval_s=0.0,
+                    cost_usd=0.0,
+                    commit_block=int(e["commit_block"]),
+                )
+            )
+    cpu_rescored = score_round_entries(cpu_metrics, fx["manifest"]["scoring_rule"])
+    cpu_decision = rank_round(
+        cpu_metrics, cpu_rescored, overtake_epsilon=float(fx["manifest"]["scoring_rule"]["overtake_epsilon"])
+    )
+    for e in cpu_ev["entries"]:
+        sc = cpu_rescored[e["submission_id"]]
+        e["quality_score"] = sc.quality
+        e["speed_score"] = sc.speed
+        e["cost_score"] = sc.cost
+        e["final_score"] = sc.final_score
+    cpu_ev["winner_submission_id"] = cpu_decision.winner_submission_id
+    cpu_ev["overtaken"] = cpu_decision.overtaken
+    cpu_ev["leader_quality"] = cpu_decision.leader_quality
+    cpu_verdict = auditor.verify_round_evidence(cpu_ev, fx["manifest"], expected_manifest_hash=fx["manifest_hash"])
+    assert cpu_verdict["winner_submission_id"] == cpu_decision.winner_submission_id
+
+
+def test_pricing_route_disclosure_and_auditor_verification() -> None:
+    """GET /v1/pricing discloses locked 3x Modal Sandbox rates and auditor rejects any tampered disclosure."""
+    from sandbox.pricing import (
+        CURRENT_PRICING_VERSION,
+        LOCKED_CPU_USD_PER_S,
+        LOCKED_GPU_USD_PER_S,
+        LOCKED_MEMORY_USD_PER_GIB_S,
+    )
+
+    server.reset_rate_limiter()
+    server.reset_response_cache()
+    client = TestClient(server.app)
+
+    r = client.get("/v1/pricing")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["pricing_version"] == CURRENT_PRICING_VERSION == "modal-sandbox-v2"
+    assert body["sandbox_cpu_mem_multiplier"] == 3.0
+    assert body["cpu_usd_per_core_s"] == LOCKED_CPU_USD_PER_S
+    assert body["memory_usd_per_gib_s"] == LOCKED_MEMORY_USD_PER_GIB_S
+    assert body["gpu_usd_per_s"] == LOCKED_GPU_USD_PER_S
+    assert CURRENT_PRICING_VERSION in body["schedules"]
+
+    # /v1/info also reports active pricing_version.
+    info_r = client.get("/v1/info")
+    assert info_r.status_code == 200
+    assert info_r.json()["pricing_version"] == CURRENT_PRICING_VERSION
+
+    # Clean disclosure passes auditor verification.
+    verified = auditor.verify_pricing_disclosure(body)
+    assert CURRENT_PRICING_VERSION in verified
+
+    # Tampering CPU, RAM, GPU, or advertising an unknown pricing_version MUST raise AuditMismatchError.
+    for mutate, err_pat in (
+        (lambda d: d.update(cpu_usd_per_core_s=0.0000131), "cpu_usd_per_core_s"),
+        (lambda d: d.update(memory_usd_per_gib_s=0.0), "memory_usd_per_gib_s"),
+        (lambda d: d["gpu_usd_per_s"].update(T4=0.000001), "GPU 'T4'"),
+        (lambda d: d.update(pricing_version="modal-sandbox-v99"), "unknown pricing_version"),
+    ):
+        bad = copy.deepcopy(body)
+        mutate(bad)
+        with pytest.raises(auditor.AuditMismatchError, match=err_pat):
+            auditor.verify_pricing_disclosure(bad)
+
+
+def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
+    """audit_owner_weights handles HTTP 404 on /v1/pricing via local schedules and propagates non-404 errors."""
+    burn_only_responses = {
+        "https://owner.example/v1/weights": {
+            "weight_set_id": 1,
+            "block_number": 9000000,
+            "burn_uid": 0,
+            "burn_hotkey": "5Burn",
+            "weights": {"0": 1.0},
+            "breakdown": [],
+        },
+        "https://owner.example/v1/campaigns": [],
+    }
+
+    def _get_404_pricing(url: str) -> Any:
+        if url == "https://owner.example/v1/pricing":
+            raise auditor._HttpStatusError(404, "GET https://owner.example/v1/pricing returned HTTP 404: Not Found")
+        return burn_only_responses[url]
+
+    res = auditor.audit_owner_weights(
+        "https://owner.example",
+        expected_burn_uid=0,
+        expected_burn_hotkey="5Burn",
+        uid_by_hotkey={"5Burn": 0},
+        get_json=_get_404_pricing,
+    )
+    assert res["verified"] is True
+    assert res["weights"] == {0: 1.0}
+
+    def _get_500_pricing(url: str) -> Any:
+        if url == "https://owner.example/v1/pricing":
+            raise auditor._HttpStatusError(500, "GET https://owner.example/v1/pricing returned HTTP 500: boom")
+        return burn_only_responses[url]
+
+    with pytest.raises(auditor._HttpStatusError, match="HTTP 500"):
+        auditor.audit_owner_weights(
+            "https://owner.example",
+            expected_burn_uid=0,
+            expected_burn_hotkey="5Burn",
+            uid_by_hotkey={"5Burn": 0},
+            get_json=_get_500_pricing,
+        )
+
+    def _get_tampered_pricing(url: str) -> Any:
+        if url == "https://owner.example/v1/pricing":
+            from sandbox.pricing import pricing_disclosure
+
+            bad = pricing_disclosure()
+            bad["cpu_usd_per_core_s"] = 0.0000131
+            return bad
+        return burn_only_responses[url]
+
+    with pytest.raises(auditor.AuditMismatchError, match="cpu_usd_per_core_s"):
+        auditor.audit_owner_weights(
+            "https://owner.example",
+            expected_burn_uid=0,
+            expected_burn_hotkey="5Burn",
+            uid_by_hotkey={"5Burn": 0},
+            get_json=_get_tampered_pricing,
+        )
+
+
+def test_auditor_verifies_scoring_v2_round_with_null_spoiler() -> None:
+    """R8 auditor recomputes weighted_quality_speed_cost_v2 + min_crown_quality bit-for-bit."""
+    from round.score import min_crown_quality_for
+    from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    raw["scoring_rule"]["name"] = "weighted_quality_speed_cost_v2"
+    raw["scoring_rule"]["min_crown_quality"] = 0.25
+    built = build_manifest(raw)
+    manifest = built.pinned
+    mhash = built.manifest_hash
+    labels = tuple(manifest["labels"])
+
+    items_db: list[dict[str, Any]] = []
+    for i in range(40):
+        oid = hashlib.sha256(f"v2-round-item-{i}".encode()).hexdigest()
+        lbl_map = {lbl: (1 if (i + idx * 3) % 2 == 0 else 0) for idx, lbl in enumerate(labels)}
+        items_db.append({"item_index": i, "opaque_item_id": oid, "labels_json": lbl_map})
+
+    leader_preds = {
+        it["opaque_item_id"]: {lbl: (0.8 if it["labels_json"][lbl] else 0.2) for lbl in labels}
+        for it in items_db
+    }
+    null_preds = {
+        it["opaque_item_id"]: {lbl: 0.0 for lbl in labels}
+        for it in items_db
+    }
+
+    q_leader = compute_entry_quality(items=items_db, predictions_by_key=leader_preds, key_field="opaque_item_id", manifest=manifest)
+    q_null = compute_entry_quality(items=items_db, predictions_by_key=null_preds, key_field="opaque_item_id", manifest=manifest)
+    assert q_leader.quality > 0.25
+    assert q_null.quality == 0.0
+
+    leader_cost = compute_cost_usd("T4", 50.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
+    null_cost = compute_cost_usd(None, 2.0, cpus=1, memory_mib=128, pricing_version=CURRENT_PRICING_VERSION)
+    metrics_list = [
+        EntryMetrics(101, "leader", "scored", q_leader.quality, 50.0, leader_cost, 9000),
+        EntryMetrics(102, "challenger", "scored", q_null.quality, 2.0, null_cost, 9010),
+    ]
+    scored = score_round_entries(metrics_list, manifest["scoring_rule"])
+    decision = rank_round(
+        metrics_list,
+        scored,
+        overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+        min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+    )
+    assert scored[102].final_score == 0.0
+    assert scored[101].speed == 1.0 and scored[101].cost == 1.0
+    assert not decision.overtaken and decision.winner_submission_id == 101
+
+    evidence = {
+        "evidence_version": 1,
+        "round_id": 77,
+        "campaign_id": manifest["campaign_id"],
+        "round_ordinal": 1,
+        "status": "completed",
+        "seed_block": 9100,
+        "manifest_hash": mhash,
+        "labels": list(labels),
+        "prediction_decimals": 3,
+        "overtake_epsilon": 0.01,
+        "scoring_rule": manifest["scoring_rule"],
+        "leader_submission_id": 101,
+        "winner_submission_id": decision.winner_submission_id,
+        "leader_quality": decision.leader_quality,
+        "overtaken": decision.overtaken,
+        "eligible_labels": list(labels),
+        "skipped_labels": [],
+        "items": [{"opaque_item_id": it["opaque_item_id"], "labels": it["labels_json"]} for it in items_db],
+        "entries": [
+            {
+                "entry_id": 1,
+                "round_id": 77,
+                "submission_id": 101,
+                "hotkey": "5Leader",
+                "commit_block": 9000,
+                "role": "leader",
+                "status": "scored",
+                "gpu_requested": "T4",
+                "cpus_requested": 4,
+                "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 50.0,
+                "cost_usd": leader_cost,
+                "quality_score": scored[101].quality,
+                "speed_score": scored[101].speed,
+                "cost_score": scored[101].cost,
+                "final_score": scored[101].final_score,
+                "per_label_metrics": q_leader.per_label,
+                "failed_items": q_leader.failed_items,
+                "predictions": leader_preds,
+            },
+            {
+                "entry_id": 2,
+                "round_id": 77,
+                "submission_id": 102,
+                "hotkey": "5Null",
+                "commit_block": 9010,
+                "role": "challenger",
+                "status": "scored",
+                "gpu_requested": None,
+                "cpus_requested": 1,
+                "memory_mib_requested": 128,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 2.0,
+                "cost_usd": null_cost,
+                "quality_score": scored[102].quality,
+                "speed_score": scored[102].speed,
+                "cost_score": scored[102].cost,
+                "final_score": scored[102].final_score,
+                "per_label_metrics": q_null.per_label,
+                "failed_items": q_null.failed_items,
+                "predictions": null_preds,
+            },
+        ],
+    }
+
+    verified = auditor.verify_round_evidence(evidence, manifest, expected_manifest_hash=mhash)
+    assert verified["winner_submission_id"] == 101
+    assert verified["overtaken"] is False
+
+    # Tampering winner to the null challenger must fail audit.
+    tampered = copy.deepcopy(evidence)
+    tampered["winner_submission_id"] = 102
+    tampered["overtaken"] = True
+    with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
+        auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)

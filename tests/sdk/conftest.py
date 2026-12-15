@@ -15,12 +15,12 @@ REFERENCE = REPO / "radiant_sdk" / "reference_miner"
 @pytest.fixture
 def manifest():
     """The testnet fixture's normalised pin set, as /v1/campaigns/{id} serves it."""
-    return load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-01.json").pinned
+    return load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-001.json").pinned
 
 
 @pytest.fixture
 def campaign_file(tmp_path, manifest):
-    m = load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-01.json")
+    m = load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-001.json")
     body = {"campaign_id": m.campaign_id, "status": "open", "manifest": m.pinned, "manifest_hash": m.manifest_hash}
     path = tmp_path / "campaign.json"
     path.write_text(json.dumps(body))

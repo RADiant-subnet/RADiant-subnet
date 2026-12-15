@@ -7,11 +7,12 @@ Rules:
      VOID (``void_no_challengers``).
   3. A challenger sandbox crash (``failed``) is scored as 0.0, NOT void: if at least
      one challenger was evaluated (``scored`` or ``failed``), the round settles.
-  4. Crown overtake: with an existing leader, the best surviving challenger takes
-     the crown iff ``best.final_score > leader.final_score * (1 + overtake_epsilon)``.
+  4. Crown overtake: with an existing leader, the best surviving challenger
+     meeting ``quality >= min_crown_quality`` takes the crown iff
+     ``best.final_score > leader.final_score * (1 + overtake_epsilon)``.
      Ties go to earlier ``commit_block``, then lower ``submission_id``.
-  5. Vacant crown (no existing leader): the best surviving challenger with
-     ``final_score > 0`` takes the crown.
+  5. Vacant crown (no existing leader): the best surviving challenger meeting
+     ``quality >= min_crown_quality`` with ``final_score > 0`` takes the crown.
 """
 
 from __future__ import annotations
@@ -36,9 +37,11 @@ def rank_round(
     scored: Mapping[int, ScoredEntry],
     *,
     overtake_epsilon: float = 0.01,
+    min_crown_quality: float = 0.0,
 ) -> RankDecision:
     leader_entry = next((e for e in entries if e.role == "leader"), None)
     challengers = [e for e in entries if e.role == "challenger"]
+    min_crown_q = max(0.0, float(min_crown_quality))
 
     # 1. Leader infra failure always voids the round without penalising challengers.
     if leader_entry is not None and leader_entry.status == "infra_failed":
@@ -61,8 +64,11 @@ def rank_round(
             leader_quality=scored[leader_entry.submission_id].quality if leader_entry else None,
         )
 
-    # 3. Pick best surviving challenger (deterministic tie-break: higher score, earlier commit_block, lower id).
-    surviving_challengers = [e for e in challengers if e.status == "scored"]
+    # 3. Pick best surviving challenger meeting min_crown_quality (deterministic tie-break: higher score, earlier commit_block, lower id).
+    surviving_challengers = [
+        e for e in challengers
+        if e.status == "scored" and scored[e.submission_id].quality >= min_crown_q
+    ]
     best_challenger = (
         min(
             surviving_challengers,
@@ -87,7 +93,10 @@ def rank_round(
             void_reason=None,
             winner_submission_id=None,
             overtaken=False,
-            leader_quality=0.0,
+            # Preserve 0.0 for historical v1 (min_crown_quality == 0.0) replay,
+            # and record None under v2 floors so vacancy is never mistaken for a
+            # measured low-quality leader.
+            leader_quality=None if min_crown_q > 0.0 else 0.0,
         )
 
     leader_scored = scored[leader_entry.submission_id]

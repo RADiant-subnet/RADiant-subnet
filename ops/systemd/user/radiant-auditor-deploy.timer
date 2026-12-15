@@ -1,0 +1,11 @@
+[Unit]
+Description=Check RADiant origin/main for auditor updates every 60 seconds
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=60s
+AccuracySec=15s
+Unit=radiant-auditor-deploy.service
+
+[Install]
+WantedBy=timers.target

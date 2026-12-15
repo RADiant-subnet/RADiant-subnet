@@ -1,6 +1,7 @@
 """Public API behind Caddy.
 
 R7.5 adds:
+    GET  /v1/campaigns/{id}/rounds/{round_ordinal}/evidence
     GET  /v1/rounds/{id}/evidence  settled per-item audit evidence (opaque IDs, true labels,
                                    3-decimal predictions, scoring rule & quality breakdown; never images)
     Per-IP sliding-window read/write rate limiting behind Caddy.
@@ -12,7 +13,8 @@ R3 adds:
 
 R1 routes:
     GET /health                    database reachable, migrations applied
-    GET /v1/info                   network, netuid and supported SDK versions
+    GET /v1/info                   network, netuid, supported SDK versions, active pricing version
+    GET /v1/pricing                locked Modal Sandbox GPU/CPU/RAM pricing schedules (active + historical)
     GET /v1/campaigns              every non-draft campaign (drafts with ?include_drafts=1)
     GET /v1/campaigns/{id}         manifest, hash, fee history, reveal policy
 
@@ -43,7 +45,7 @@ from api.cache import CacheKey, CacheResult, ResponseCache, cached_json_response
 from campaign import store
 from db.connection import connect
 
-app = FastAPI(title="RADiant API", version="0.1.0", docs_url=None, redoc_url=None)
+app = FastAPI(title="RADiant API", version="0.1.0")
 
 
 # ── in-process response cache (shields Neon Postgres) ───────────────────────
@@ -180,8 +182,17 @@ async def _rate_limit_middleware(request: Request, call_next):
 
     s = config.settings()
     is_write = request.method.upper() not in ("GET", "HEAD", "OPTIONS")
-    bucket = "write" if is_write else "read"
-    limit = s.api_rate_limit_write_per_min if is_write else s.api_rate_limit_read_per_min
+    fresh_param = (request.query_params.get("fresh") or "").strip().lower()
+    is_fresh_read = (not is_write) and fresh_param in ("1", "true", "yes", "on")
+    if is_write:
+        bucket = "write"
+        limit = s.api_rate_limit_write_per_min
+    elif is_fresh_read:
+        bucket = "fresh_read"
+        limit = s.api_rate_limit_write_per_min
+    else:
+        bucket = "read"
+        limit = s.api_rate_limit_read_per_min
     allowed, retry_after = _rate_limiter.check(bucket, _client_ip(request), limit)
     if not allowed:
         return JSONResponse(
@@ -198,6 +209,7 @@ def _public(row: dict[str, Any]) -> dict[str, Any]:
         "campaign_id": row["id"],
         "title": row["title"],
         "status": row["status"],
+        "accepting_submissions": row["status"] in store.SUBMISSION_ACCEPTING_STATUSES,
         "manifest_hash": row["manifest_hash"],
         "manifest": row["manifest"],
         "labels": row["manifest"]["labels"],
@@ -236,11 +248,28 @@ def info(response: Response) -> dict[str, Any]:
     """Which chain this validator runs on, so the SDK can refuse to pay on the wrong one (R3)."""
     import config
     from radiant_sdk import SDK_VERSION
+    from sandbox.pricing import CURRENT_PRICING_VERSION
 
     s = config.settings()
     response.headers["Cache-Control"] = _public_cc(s.api_cache_ttl_short_s)
-    return {"network": s.network, "netuid": s.netuid, "sdk_versions": [SDK_VERSION], "fee_currency":
-            "testTAO" if s.network == "test" else "TAO"}
+    return {
+        "network": s.network,
+        "netuid": s.netuid,
+        "sdk_versions": [SDK_VERSION],
+        "fee_currency": "testTAO" if s.network == "test" else "TAO",
+        "pricing_version": CURRENT_PRICING_VERSION,
+    }
+
+
+@app.get("/v1/pricing")
+def pricing(response: Response) -> dict[str, Any]:
+    """Disclose the locked Modal Sandbox GPU/CPU/RAM pricing schedules used for round cost scoring."""
+    import config
+    from sandbox.pricing import pricing_disclosure
+
+    s = config.settings()
+    response.headers["Cache-Control"] = _public_cc(s.api_cache_ttl_short_s)
+    return pricing_disclosure()
 
 
 @app.get("/v1/campaigns")
@@ -259,7 +288,7 @@ def campaigns(include_drafts: bool = False) -> Response:
 
 
 @app.get("/v1/campaigns/{campaign_id}")
-def campaign(campaign_id: str) -> Response:
+def campaign(campaign_id: str, fresh: bool = False) -> Response:
     import config
 
     def _load() -> CacheResult:
@@ -268,9 +297,11 @@ def campaign(campaign_id: str) -> Response:
             row = store.get_campaign(conn, campaign_id)
         if row is None:
             raise HTTPException(404, "no such campaign")
-        ttl_s = s.api_cache_ttl_short_s
+        ttl_s = 0 if fresh else s.api_cache_ttl_short_s
         return CacheResult(payload=_public(row), ttl_s=ttl_s, cache_control=_public_cc(ttl_s))
 
+    if fresh:
+        return cached_json_response(_response_cache, ("campaign", campaign_id), _load, enabled=False)
     return _cached(("campaign", campaign_id), _load)
 
 
@@ -307,8 +338,11 @@ def upload_solution(body: UploadRequest, response: Response) -> dict[str, Any]:
         row = store.get_campaign(conn, body.campaign_id)
         if row is None:
             raise HTTPException(404, "no such campaign")
-        if row["status"] != "open":
-            raise HTTPException(400, "campaign is not open")
+        if row["status"] not in store.SUBMISSION_ACCEPTING_STATUSES:
+            raise HTTPException(
+                400,
+                f"campaign {body.campaign_id} is not accepting new submissions (status={row['status']})",
+            )
         # Only the subnet's own, non-disqualified hotkeys may use the bucket the validator pays for.
         synced, registered = store.registration(conn, body.hotkey)
         if not synced:
@@ -352,6 +386,7 @@ def _submission_detail_payload(
         """
         SELECT re.id AS entry_id, re.round_id, rd.round_ordinal, rd.status AS round_status,
                re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+               re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                re.quality_score, re.speed_score, re.cost_score, re.final_score,
                re.per_label_metrics, re.failed_items, rd.settled_at
@@ -372,6 +407,8 @@ def _submission_detail_payload(
         "hotkey": r["hotkey"],
         "code_sha256": r.get("code_sha256"),
         "gpu": r.get("gpu"),
+        "cpus": r.get("cpus"),
+        "memory_mib": r.get("memory_mib"),
         "size_bytes": int(r["size_bytes"]) if r.get("size_bytes") is not None else None,
         "state": r["state"],
         "commit_block": r["commit_block"],
@@ -397,6 +434,9 @@ def _submission_detail_payload(
                 "reason_code": e["reason_code"],
                 "gpu_requested": e["gpu_requested"],
                 "gpu_observed": e["gpu_observed"],
+                "cpus_requested": e.get("cpus_requested"),
+                "memory_mib_requested": e.get("memory_mib_requested"),
+                "pricing_version": e.get("pricing_version"),
                 "host_load_s": e["host_load_s"],
                 "host_eval_s": e["host_eval_s"],
                 "sandbox_wall_s": e["sandbox_wall_s"],
@@ -429,7 +469,7 @@ def submission(sha256: str) -> Response:
                 """
                 SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
                        commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
-                       gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
+                       gpu, cpus, memory_mib, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
                 FROM submissions WHERE sha256 = %s ORDER BY id
                 """,
                 (sha256,),
@@ -469,7 +509,7 @@ def campaign_submission_detail(campaign_id: str, sha256: str) -> Response:
                 """
                 SELECT id, campaign_id, hotkey, coldkey, uid, sha256, code_sha256, object_key, size_bytes,
                        commit_block, payment_block, payment_tx, fee_exempt, state, reason_code, reason_detail,
-                       gpu, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
+                       gpu, cpus, memory_mib, pin_repo, pin_revision, pin_public, revealed_at, created_at, updated_at
                 FROM submissions
                 WHERE campaign_id = %s AND sha256 = %s
                 ORDER BY id DESC LIMIT 1
@@ -810,6 +850,9 @@ def _entry_public(
         "reason_code": row["reason_code"],
         "gpu_requested": row["gpu_requested"],
         "gpu_observed": row["gpu_observed"],
+        "cpus_requested": row.get("cpus_requested"),
+        "memory_mib_requested": row.get("memory_mib_requested"),
+        "pricing_version": row.get("pricing_version"),
         "host_load_s": row["host_load_s"],
         "host_eval_s": row["host_eval_s"],
         "sandbox_wall_s": row["sandbox_wall_s"],
@@ -838,6 +881,7 @@ def _round_detail_payload(
         """
         SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+               re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                re.quality_score, re.speed_score, re.cost_score, re.final_score,
                re.per_label_metrics, re.failed_items, re.completed_at
@@ -903,7 +947,7 @@ def campaign_submissions(
             total = int(total_row["n"]) if total_row else 0
             rows = conn.execute(
                 f"""
-                SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu,
+                SELECT s.id, s.hotkey, s.sha256, s.code_sha256, s.state, s.gpu, s.cpus, s.memory_mib,
                        s.commit_block, s.reason_code, s.revealed_at, s.created_at, s.updated_at,
                        le.round_id AS latest_round_id, le.final_score AS latest_score,
                        le.quality_score AS latest_quality
@@ -934,6 +978,8 @@ def campaign_submissions(
                     "code_sha256": r["code_sha256"],
                     "state": r["state"],
                     "gpu": r["gpu"],
+                    "cpus": r.get("cpus"),
+                    "memory_mib": r.get("memory_mib"),
                     "commit_block": int(r["commit_block"]),
                     "reason_code": r["reason_code"],
                     "revealed": r["revealed_at"] is not None,
@@ -1136,6 +1182,7 @@ def round_entry_report(round_id: int, entry_id: int) -> Response:
                 """
                 SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
                        re.role, re.status, re.reason_code, re.gpu_requested, re.gpu_observed,
+                       re.cpus_requested, re.memory_mib_requested, re.pricing_version,
                        re.host_load_s, re.host_eval_s, re.sandbox_wall_s, re.cost_usd,
                        re.quality_score, re.speed_score, re.cost_score, re.final_score,
                        re.per_label_metrics, re.failed_items, re.completed_at,
@@ -1366,6 +1413,151 @@ def _sanitize_evidence_predictions(
     return out
 
 
+def _round_evidence_payload(
+    conn,
+    r_row: dict[str, Any],
+    *,
+    camp: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the sanitized, settled-only audit evidence bundle for one round."""
+    if r_row["status"] != "completed":
+        raise HTTPException(
+            409,
+            f"round evidence is only published for completed rounds (status={r_row['status']})",
+            headers={"Cache-Control": "no-store"},
+        )
+    if camp is None:
+        camp = store.get_campaign(conn, r_row["campaign_id"])
+    if camp is None:
+        raise HTTPException(404, "no such campaign")
+
+    round_id = int(r_row["id"])
+    manifest = camp["manifest"] or {}
+    labels = tuple(str(lbl) for lbl in (manifest.get("labels") or ()))
+    scoring_rule = manifest.get("scoring_rule") or {}
+    decimals = int((manifest.get("harness") or {}).get("prediction_decimals", 3))
+    overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
+
+    # Query the settled-only SQL view (radiant_api has no grant on raw round_data_items).
+    item_rows = conn.execute(
+        """
+        SELECT item_index, opaque_item_id, labels_json
+        FROM round_evidence_items
+        WHERE round_id = %s
+        ORDER BY item_index ASC
+        """,
+        (round_id,),
+    ).fetchall()
+
+    entry_rows = conn.execute(
+        """
+        SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
+               s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
+               re.gpu_observed, re.cpus_requested, re.memory_mib_requested, re.pricing_version,
+               re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
+               re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
+               re.final_score, re.per_label_metrics, re.failed_items,
+               re.predictions_json, re.completed_at
+        FROM round_entries re
+        JOIN submissions s ON s.id = re.submission_id
+        WHERE re.round_id = %s
+        ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
+        """,
+        (round_id,),
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    valid_opaque_ids: set[str] = set()
+    for it in item_rows:
+        oid = str(it["opaque_item_id"])
+        valid_opaque_ids.add(oid)
+        raw_labels = it["labels_json"] or {}
+        items.append({
+            "opaque_item_id": oid,
+            "labels": {lbl: (1 if raw_labels.get(lbl) else 0) for lbl in labels},
+        })
+
+    entries_out: list[dict[str, Any]] = []
+    for e in entry_rows:
+        pub = _entry_public(e, scoring_rule=scoring_rule)
+        pub["commit_block"] = int(e["commit_block"])
+        if e["status"] == "scored":
+            pub["predictions"] = _sanitize_evidence_predictions(
+                e["predictions_json"],
+                valid_opaque_ids=valid_opaque_ids,
+                labels=labels,
+                decimals=decimals,
+            )
+        else:
+            pub["predictions"] = {}
+        entries_out.append(pub)
+
+    return {
+        "evidence_version": 1,
+        "round_id": round_id,
+        "campaign_id": r_row["campaign_id"],
+        "round_ordinal": int(r_row["round_ordinal"]),
+        "status": r_row["status"],
+        "seed_block": int(r_row["seed_block"]),
+        "manifest_hash": camp["manifest_hash"],
+        "labels": list(labels),
+        "prediction_decimals": decimals,
+        "overtake_epsilon": overtake_epsilon,
+        "scoring_rule": scoring_rule,
+        "leader_submission_id": r_row["leader_submission_id"],
+        "winner_submission_id": r_row["winner_submission_id"],
+        "leader_quality": r_row["leader_quality"],
+        "overtaken": bool(r_row["overtaken"]),
+        "eligible_labels": list(r_row["eligible_labels"] or []),
+        "skipped_labels": list(r_row["skipped_labels"] or []),
+        "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
+        "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
+        "items": items,
+        "entries": entries_out,
+    }
+
+
+@app.get("/v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence")
+def campaign_round_evidence(campaign_id: str, round_ordinal: int) -> Response:
+    """1-hop campaign-scoped per-item audit evidence for a settled (completed) round.
+
+    Mirrors ``GET /v1/rounds/{round_id}/evidence`` while addressing the round by
+    ``(campaign_id, round_ordinal)`` so both the dashboard audit explorer and
+    auditor validators fetch settled round evidence from the same 1-hop route.
+    """
+    import config
+
+    if round_ordinal < 1:
+        raise HTTPException(404, "no such round")
+
+    def _load() -> CacheResult:
+        s = config.settings()
+        with connect() as conn:
+            camp = store.get_campaign(conn, campaign_id)
+            if camp is None:
+                raise HTTPException(404, "no such campaign")
+            r_row = conn.execute(
+                """
+                SELECT id, campaign_id, round_ordinal, status, void_reason, seed_block,
+                       leader_submission_id, winner_submission_id, leader_quality, overtaken,
+                       eligible_labels, skipped_labels, started_at, settled_at
+                FROM rounds
+                WHERE campaign_id = %s AND round_ordinal = %s
+                """,
+                (campaign_id, round_ordinal),
+            ).fetchone()
+            if r_row is None:
+                raise HTTPException(404, "no such round")
+            payload = _round_evidence_payload(conn, r_row, camp=camp)
+        return CacheResult(
+            payload=payload,
+            ttl_s=s.api_cache_ttl_settled_s,
+            cache_control="public, max-age=30",
+        )
+
+    return _cached(("campaign_round_evidence", campaign_id, round_ordinal), _load)
+
+
 @app.get("/v1/rounds/{round_id}/evidence")
 def round_evidence(round_id: int) -> Response:
     """Per-item audit evidence for a settled (completed) round.
@@ -1393,100 +1585,9 @@ def round_evidence(round_id: int) -> Response:
             ).fetchone()
             if r_row is None:
                 raise HTTPException(404, "no such round")
-            if r_row["status"] != "completed":
-                raise HTTPException(
-                    409,
-                    f"round evidence is only published for completed rounds (status={r_row['status']})",
-                    headers={"Cache-Control": "no-store"},
-                )
-            camp = store.get_campaign(conn, r_row["campaign_id"])
-            if camp is None:
-                raise HTTPException(404, "no such campaign")
-
-            manifest = camp["manifest"] or {}
-            labels = tuple(str(lbl) for lbl in (manifest.get("labels") or ()))
-            scoring_rule = manifest.get("scoring_rule") or {}
-            decimals = int((manifest.get("harness") or {}).get("prediction_decimals", 3))
-            overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
-
-            # Query the settled-only SQL view (radiant_api has no grant on raw round_data_items).
-            item_rows = conn.execute(
-                """
-                SELECT item_index, opaque_item_id, labels_json
-                FROM round_evidence_items
-                WHERE round_id = %s
-                ORDER BY item_index ASC
-                """,
-                (round_id,),
-            ).fetchall()
-
-            entry_rows = conn.execute(
-                """
-                SELECT re.id AS entry_id, re.round_id, re.submission_id, s.sha256, s.hotkey,
-                       s.commit_block, re.role, re.status, re.reason_code, re.gpu_requested,
-                       re.gpu_observed, re.host_load_s, re.host_eval_s, re.sandbox_wall_s,
-                       re.cost_usd, re.quality_score, re.speed_score, re.cost_score,
-                       re.final_score, re.per_label_metrics, re.failed_items,
-                       re.predictions_json, re.completed_at
-                FROM round_entries re
-                JOIN submissions s ON s.id = re.submission_id
-                WHERE re.round_id = %s
-                ORDER BY re.final_score DESC NULLS LAST, re.role ASC, re.id ASC
-                """,
-                (round_id,),
-            ).fetchall()
-
-        items: list[dict[str, Any]] = []
-        valid_opaque_ids: set[str] = set()
-        for it in item_rows:
-            oid = str(it["opaque_item_id"])
-            valid_opaque_ids.add(oid)
-            raw_labels = it["labels_json"] or {}
-            items.append({
-                "opaque_item_id": oid,
-                "labels": {lbl: (1 if raw_labels.get(lbl) else 0) for lbl in labels},
-            })
-
-        entries_out: list[dict[str, Any]] = []
-        for e in entry_rows:
-            pub = _entry_public(e, scoring_rule=scoring_rule)
-            pub["commit_block"] = int(e["commit_block"])
-            if e["status"] == "scored":
-                pub["predictions"] = _sanitize_evidence_predictions(
-                    e["predictions_json"],
-                    valid_opaque_ids=valid_opaque_ids,
-                    labels=labels,
-                    decimals=decimals,
-                )
-            else:
-                pub["predictions"] = {}
-            entries_out.append(pub)
-
+            payload = _round_evidence_payload(conn, r_row)
         # Settled round evidence is immutable: cache in-process for api_cache_ttl_settled_s
         # while preserving the R7.5 public HTTP Cache-Control policy (max-age=30).
-        payload = {
-            "evidence_version": 1,
-            "round_id": int(r_row["id"]),
-            "campaign_id": r_row["campaign_id"],
-            "round_ordinal": int(r_row["round_ordinal"]),
-            "status": r_row["status"],
-            "seed_block": int(r_row["seed_block"]),
-            "manifest_hash": camp["manifest_hash"],
-            "labels": list(labels),
-            "prediction_decimals": decimals,
-            "overtake_epsilon": overtake_epsilon,
-            "scoring_rule": scoring_rule,
-            "leader_submission_id": r_row["leader_submission_id"],
-            "winner_submission_id": r_row["winner_submission_id"],
-            "leader_quality": r_row["leader_quality"],
-            "overtaken": bool(r_row["overtaken"]),
-            "eligible_labels": list(r_row["eligible_labels"] or []),
-            "skipped_labels": list(r_row["skipped_labels"] or []),
-            "started_at": r_row["started_at"].isoformat() if r_row["started_at"] else None,
-            "settled_at": r_row["settled_at"].isoformat() if r_row["settled_at"] else None,
-            "items": items,
-            "entries": entries_out,
-        }
         return CacheResult(
             payload=payload,
             ttl_s=s.api_cache_ttl_settled_s,

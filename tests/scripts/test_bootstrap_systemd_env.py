@@ -16,7 +16,7 @@ from scripts import bootstrap_systemd_env, preflight
 def _sample_env() -> dict[str, str]:
     return {
         "RADIANT_NETWORK": "test",
-        "RADIANT_NETUID": "292",
+        "RADIANT_NETUID": "706",
         "RADIANT_DB_READONLY_PASSWORD": "pw_ro",
         "RADIANT_DB_API_PASSWORD": "pw_api",
         "RADIANT_DB_WATCHER_PASSWORD": "pw_watcher",
@@ -210,7 +210,7 @@ def test_preflight_checks_database_tls_and_systemd_units_unset_proxy_env():
         "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
         "SSL_CERT_FILE", "SSL_CERT_DIR", "AWS_CA_BUNDLE",
     }
-    service_files = sorted((repo_root / "ops" / "systemd").glob("radiant-*.service"))
+    service_files = sorted((repo_root / "ops" / "systemd").rglob("radiant-*.service"))
     assert service_files
     for unit in service_files:
         text = unit.read_text(encoding="utf-8")

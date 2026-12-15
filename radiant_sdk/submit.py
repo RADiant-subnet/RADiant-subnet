@@ -1,6 +1,7 @@
 """``submit``: upload, pay and commit one validated solution.
 
-1. The receipt must match this zip, the campaign's current manifest and the
+1. The campaign must be accepting new submissions (``status == "open"``), and
+   the receipt must match this zip, the campaign's current manifest and the
    SDK version, and be under 24 hours old (checked before anything else).
 2. The validator's /v1/info must report the network and netuid in miner.env.
    The fee recipient comes from the campaign (each campaign sets its own),
@@ -10,8 +11,11 @@
 3. The hotkey must be registered on the subnet.
 4. Upload: sign the upload request with the hotkey, get a presigned PUT,
    PUT the zip with its checksum and If-None-Match. No money has moved yet.
-5. Pay: a coldkey transfer of the campaign fee (testTAO on testnet), after a
-   confirmation prompt unless --yes. The proof is (block, extrinsic index).
+5. Pay: re-fetch uncached campaign state (``?fresh=1``) to confirm the campaign
+   is still accepting new submissions and the fee has not changed, then execute
+   a coldkey transfer of the campaign fee (testTAO on testnet), after a
+   confirmation prompt unless --yes (re-checking again after interactive
+   confirmation). The proof is (block, extrinsic index).
 6. Commit: ``r1|campaign|sha256|code|key|block|index`` via
    Commitments.set_commitment, signed by the hotkey.
 
@@ -40,7 +44,10 @@ from .validate import check_receipt, fetch_campaign, resolve_api_url
 # trusted here or in the miner's RADIANT_TRUSTED_FEE_RECIPIENTS. Mainnet's
 # owner address is added at launch (TODO.md).
 TRUSTED_FEE_RECIPIENTS: dict[str, frozenset[str]] = {
-    "test": frozenset({"5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"}),  # owner coldkey (rumayao_coldkey)
+    "test": frozenset({
+        "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR",  # owner coldkey (bruh_dev_coldkey_2)
+        "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a",  # owner coldkey (rumayao_coldkey)
+    }),
     "finney": frozenset(),
 }
 
@@ -93,17 +100,84 @@ def active_fee_at(history: list[dict[str, Any]], block: int) -> dict[str, str]:
     return {"amount_tao": entry["amount_tao"], "recipient": entry["recipient"]}
 
 
-def _check_fee_at_block(base: str, campaign_id: str, block: int, paid: dict[str, str]) -> None:
+def _check_reused_payment_recipient(
+    history: list[dict[str, Any]],
+    block: int,
+    index: int,
+    network: str,
+    trusted: frozenset[str],
+) -> dict[str, str]:
+    hist_fee = active_fee_at(history, block)
+    if hist_fee["recipient"] not in trusted:
+        raise ValueError(
+            f"fee recipient at payment block {block} ({hist_fee['recipient']}) is not trusted on {network}. "
+            "If you already paid a previous owner address before a recipient rotation, verify it independently, "
+            "temporarily add it to RADIANT_TRUSTED_FEE_RECIPIENTS in miner.env, and retry with "
+            f"--payment-block {block} --payment-tx {index}"
+        )
+    return hist_fee
+
+
+def is_accepting_submissions(campaign: dict[str, Any]) -> bool:
+    """Return True only when the campaign is open and accepting new submissions."""
+    accepting = campaign.get("accepting_submissions")
+    if accepting is not None:
+        return bool(accepting) and campaign.get("status") == "open"
+    return campaign.get("status") == "open"
+
+
+def _require_accepting_submissions(
+    campaign: dict[str, Any],
+    campaign_id: str,
+    *,
+    detail: str | None = None,
+) -> None:
+    if is_accepting_submissions(campaign):
+        return
+    status = campaign.get("status") or "unknown"
+    msg = f"campaign {campaign_id} is not accepting new submissions (status={status})"
+    if detail:
+        msg = f"{msg}; {detail}"
+    raise ValueError(msg)
+
+
+def _fetch_campaign_fresh(campaign_id: str, *, api_url: str) -> dict[str, Any]:
+    """Fetch uncached campaign state, tolerating test doubles without a ``fresh`` kwarg."""
+    try:
+        return fetch_campaign(campaign_id, api_url=api_url, fresh=True)
+    except TypeError as exc:
+        if "fresh" not in str(exc):
+            raise
+        return fetch_campaign(campaign_id, api_url=api_url)
+
+
+def _check_fee_at_block(
+    base: str,
+    campaign_id: str,
+    block: int,
+    paid: dict[str, str],
+) -> None:
     """The fee in force at the payment's block must be no more than what was paid, to the same recipient.
 
     A fee change can take effect between quoting and inclusion. Committing an
-    underpaid proof would only be rejected, so stop before committing.
+    underpaid proof would only be rejected, so stop before committing. If the
+    campaign instead moved out of ``open`` while the already-settled transfer was
+    confirming, warn loudly but still post the commitment so the original
+    ``commit_block`` is recorded (avoiding payment-age expiry if reopened).
     """
-    history = fetch_campaign(campaign_id, api_url=base)["submission_fee_history"]
+    fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
+    history = fresh_campaign["submission_fee_history"]
     entry = active_fee_at(history, block)
     if entry["recipient"] != paid["recipient"] or Decimal(entry["amount_tao"]) > Decimal(paid["amount_tao"]):
         raise ValueError(f"payment at block {block} does not meet the fee in force then ({entry['amount_tao']} to "
                          f"{entry['recipient']}). Nothing was committed; don't reuse this payment for this campaign.")
+    if not is_accepting_submissions(fresh_campaign):
+        status = fresh_campaign.get("status") or "unknown"
+        say(
+            f"WARNING: campaign {campaign_id} moved to status={status!r} while your fee transfer was confirming; "
+            "posting the on-chain commitment anyway so your payment block stays within the proof-age window if "
+            "the campaign reopens (intake will remain rejected while submissions are closed)."
+        )
 
 
 def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, network: str, netuid: int, wallet_name: str,
@@ -121,7 +195,8 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
     from .upload import upload_message
 
     base = resolve_api_url(api_url)
-    campaign = fetch_campaign(campaign_id, api_url=base)
+    campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
+    _require_accepting_submissions(campaign, campaign_id, detail="nothing was uploaded or paid")
     receipt = check_receipt(zip_path, campaign_id, campaign["manifest_hash"])  # before anything else
     say(f"receipt OK ({receipt['validated_at']})")
 
@@ -132,10 +207,14 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
     subtensor = bt.Subtensor(network=network)
     current_block = int(subtensor.block)
     fee = active_fee_at(campaign["submission_fee_history"], current_block)
-    if fee["recipient"] not in trusted_recipients(network):
+    trusted = trusted_recipients(network)
+    if fee["recipient"] not in trusted:
         raise ValueError(f"campaign {campaign_id} wants its fee paid to {fee['recipient']}, which you don't trust on "
                          f"{network}. If that is the subnet owner's address, add it to RADIANT_TRUSTED_FEE_RECIPIENTS "
                          "in miner.env; otherwise don't pay")
+    if payment_block is not None:
+        assert payment_tx is not None
+        _check_reused_payment_recipient(campaign["submission_fee_history"], payment_block, payment_tx, network, trusted)
     fee_rao = int(Decimal(fee["amount_tao"]) * RAO_PER_TAO)
     if max_fee_tao is not None and fee_rao > int(Decimal(max_fee_tao) * RAO_PER_TAO) and payment_block is None:
         raise ValueError(f"campaign fee {fee['amount_tao']} is above --max-fee-tao {max_fee_tao}")
@@ -184,13 +263,22 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
         say(f"uploaded {len(data)} bytes to {key}")
 
     if payment_block is not None:
+        assert payment_tx is not None
         block, index = payment_block, payment_tx
-        hist_fee = active_fee_at(fetch_campaign(campaign_id, api_url=base)["submission_fee_history"], block)
-        if hist_fee["recipient"] not in trusted_recipients(network):
-            raise ValueError(f"fee recipient at payment block {block} ({hist_fee['recipient']}) is not trusted")
+        fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
+        _require_accepting_submissions(fresh_campaign, campaign_id, detail="nothing was committed")
+        hist_fee = _check_reused_payment_recipient(
+            fresh_campaign["submission_fee_history"],
+            block,
+            index,
+            network,
+            trusted,
+        )
         say(f"reusing payment {block}-{index} (fee at block {block}: {hist_fee['amount_tao']} {currency})")
     elif fee_rao > 0:
-        fresh = active_fee_at(fetch_campaign(campaign_id, api_url=base)["submission_fee_history"], int(subtensor.block))
+        fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
+        _require_accepting_submissions(fresh_campaign, campaign_id, detail="nothing was paid")
+        fresh = active_fee_at(fresh_campaign["submission_fee_history"], int(subtensor.block))
         if fresh != fee:
             raise ValueError(f"the campaign fee changed to {fresh['amount_tao']} {currency} to {fresh['recipient']} "
                              "while uploading; rerun submit to see and confirm the new fee (nothing was paid)")
@@ -200,6 +288,12 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
             answer = input()
             if answer.strip().lower() not in ("y", "yes"):
                 raise ValueError("cancelled before payment (the upload is kept; rerun to continue)")
+            fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
+            _require_accepting_submissions(fresh_campaign, campaign_id, detail="nothing was paid")
+            fresh = active_fee_at(fresh_campaign["submission_fee_history"], int(subtensor.block))
+            if fresh != fee:
+                raise ValueError(f"the campaign fee changed to {fresh['amount_tao']} {currency} to {fresh['recipient']} "
+                                 "before confirmation; rerun submit to see and confirm the new fee (nothing was paid)")
         say("unlocking the coldkey to pay the fee")
         result = subtensor.execute(bt.Transfer(dest_ss58=fee["recipient"], amount_tao=fee["amount_tao"]), wallet)
         if not getattr(result, "success", False):
@@ -212,6 +306,8 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
         say(f"paid {fee['amount_tao']} {currency} (payment {block}-{index})")
         _check_fee_at_block(base, campaign_id, block, fee)
     else:
+        fresh_campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
+        _require_accepting_submissions(fresh_campaign, campaign_id, detail="nothing was committed")
         block = index = None
 
     payload = encode(campaign_id=campaign_id, sha256=sha, code_sha256=code, object_key=key,

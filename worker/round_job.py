@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ from db.connection import connect
 from round.budget import can_start_round
 from round.create import reap_stale_rounds, trigger_round
 from round.runner import RoundFencedError, execute_round, retry_pending_feedback
+from worker.coordination import GATE_POLL_S, ClaimAborted, maintenance_guard, should_defer_new_work
 
 logger = logging.getLogger("radiant.round_worker")
 
@@ -103,7 +105,12 @@ class _SignalStopper:
                 pass
 
 
-def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> list[dict]:
+def run_once(
+    s: config.Settings,
+    *,
+    stop_event: _StopCheck | None = None,
+    allow_new_rounds: bool = True,
+) -> list[dict]:
     if not s.datahive_api_base or not s.datahive_api_key:
         raise RuntimeError("DATAHIVE_API_BASE and DATAHIVE_API_KEY must be set for round-worker")
     if not s.audit_hmac_secret or not s.shuffle_secret:
@@ -132,6 +139,10 @@ def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> lis
         if retried_fb:
             logger.info("retried pending DataHive feedback for %d draw(s)", retried_fb)
 
+        if not allow_new_rounds or should_defer_new_work():
+            logger.info("deploy drain active; completed stale-round maintenance and deferred new rounds")
+            return settled
+
         # Skip chain RPC polling when the global 24h cap is already exhausted
         # (trigger_round still enforces the authoritative check under ROUND_LOCK_KEY).
         allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
@@ -140,7 +151,8 @@ def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> lis
 
         # Order least-recently-started campaigns first so a tight MAX_ROUNDS_PER_24H
         # cap (default 1) cannot starve campaigns alphabetically behind another.
-        open_campaigns = [
+        # Include 'submissions_closed' so already-ingested queued challengers can drain.
+        active_campaigns = [
             r["id"]
             for r in conn.execute(
                 """
@@ -151,14 +163,17 @@ def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> lis
                     FROM rounds
                     GROUP BY campaign_id
                 ) lr ON lr.campaign_id = c.id
-                WHERE c.status = 'open'
+                WHERE c.status IN ('open', 'submissions_closed')
                 ORDER BY lr.last_started_at ASC NULLS FIRST, c.id ASC
                 """
             ).fetchall()
         ]
-        for cid in open_campaigns:
+        for cid in active_campaigns:
             if stop_event is not None and stop_event.is_set():
                 logger.info("shutdown requested; skipping remaining campaigns")
+                break
+            if should_defer_new_work():
+                logger.info("deploy drain active; deferring remaining campaigns")
                 break
             allowed, _used = can_start_round(conn, max_rounds_per_24h=s.max_rounds_per_24h)
             if not allowed:
@@ -167,14 +182,21 @@ def run_once(s: config.Settings, *, stop_event: _StopCheck | None = None) -> lis
             if stop_event is not None and stop_event.is_set():
                 logger.info("shutdown requested before triggering round for %s; exiting cleanly", cid)
                 break
-            with conn.transaction():
-                created = trigger_round(
-                    conn,
-                    cid,
-                    max_rounds_per_24h=s.max_rounds_per_24h,
-                    seed_block=seed_block,
-                    seed_block_hash=seed_hash,
-                )
+            if should_defer_new_work():
+                logger.info("deploy drain active before triggering round for %s; exiting cleanly", cid)
+                break
+            try:
+                with conn.transaction():
+                    created = trigger_round(
+                        conn,
+                        cid,
+                        max_rounds_per_24h=s.max_rounds_per_24h,
+                        seed_block=seed_block,
+                        seed_block_hash=seed_hash,
+                    )
+            except ValueError as exc:
+                logger.error("skipping campaign %s: %s", cid, exc)
+                continue
             if created is None:
                 continue
             logger.info(
@@ -231,16 +253,28 @@ def main(argv: list[str] | None = None) -> int:
     prev_int = signal.signal(signal.SIGINT, stopper.request_stop)
     try:
         while not stopper.is_set():
+            claims_open = True
             try:
-                done = run_once(s, stop_event=stopper)
+                with maintenance_guard(should_abort=stopper.is_set, once=args.once) as (claims_open, _reason):
+                    run_kwargs: dict[str, object] = {"stop_event": stopper}
+                    if "allow_new_rounds" in inspect.signature(run_once).parameters:
+                        run_kwargs["allow_new_rounds"] = claims_open
+                    done = run_once(s, **run_kwargs)
                 if args.once:
                     print(json.dumps(done, indent=2))
                     return 0
+            except ClaimAborted as exc:
+                if args.once:
+                    logger.info("round_worker --once skipped cycle: %s", exc.reason)
+                    print(json.dumps([], indent=2))
+                    return 0
+                break
             except Exception:
                 logger.exception("round_worker cycle failed; retrying")
                 if args.once:
                     return 1
-            if stopper.wait(s.poll_interval_s):
+            wait_s = s.poll_interval_s if claims_open else min(s.poll_interval_s, GATE_POLL_S)
+            if stopper.wait(wait_s):
                 break
     finally:
         signal.signal(signal.SIGTERM, prev_term)
