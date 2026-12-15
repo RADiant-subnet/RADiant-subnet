@@ -37,6 +37,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import config
 from campaign.manifest import compute_manifest_hash
+from campaign.models import ACTIVE_CAMPAIGN_STATUSES
 from chain.weights import submit_weights_on_chain, validate_weight_vector
 from round.quality import compute_entry_quality
 from round.rank import rank_round
@@ -775,18 +776,19 @@ def audit_owner_weights(
             raise AuditMismatchError(f"invalid or duplicate breakdown entry for campaign {cid!r}")
         breakdown_by_cid[cid] = b
 
-    # Every currently-open campaign that was already open at owner_block MUST appear in breakdown.
-    # Campaigns opened strictly after owner_block (opened_at_block > owner_block) are allowed
-    # to be absent, and campaigns closed after owner_block are fetched individually below.
-    missing_open = [
+    # Every currently-active (open or submissions_closed) campaign that was already open at
+    # owner_block MUST appear in breakdown. Campaigns opened strictly after owner_block
+    # (opened_at_block > owner_block) are allowed to be absent, and campaigns closed after
+    # owner_block are fetched individually below.
+    missing_active = [
         cid
         for cid, c in campaigns_by_id.items()
-        if c.get("status") == "open"
+        if c.get("status") in ACTIVE_CAMPAIGN_STATUSES
         and (c.get("opened_at_block") is None or int(c["opened_at_block"]) <= owner_block)
         and cid not in breakdown_by_cid
     ]
-    if missing_open:
-        raise AuditMismatchError(f"open campaigns missing from owner weight breakdown: {sorted(missing_open)}")
+    if missing_active:
+        raise AuditMismatchError(f"active campaigns missing from owner weight breakdown: {sorted(missing_active)}")
 
     # Resolve every campaign present in breakdown (falling back to GET /v1/campaigns/{cid}
     # if it transitioned out of the default listing after the weight set was persisted).

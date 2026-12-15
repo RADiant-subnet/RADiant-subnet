@@ -165,12 +165,15 @@ Lists campaigns ordered by creation. Excludes `"draft"` campaigns unless `includ
 Full campaign metadata, pinned manifest, fee history, and reveal policy.
 
 - **Path parameters:** `campaign_id` (slug, e.g. `testnet-cxr-01`)
+- **Query parameters:**
+  - `fresh` (`boolean`, default `false`): when `true`, bypasses the in-process API response cache (`X-Cache: BYPASS`, `Cache-Control: no-store`) and reads live campaign state directly from Postgres (used by `radiant-sdk submit` before uploading and right before paying the submission fee).
 - **200 OK**
 ```json
 {
   "campaign_id": "testnet-cxr-01",
   "title": "Testnet Chest X-Ray 01",
   "status": "open",
+  "accepting_submissions": true,
   "manifest_hash": "sha256:...",
   "manifest": {
     "manifest_version": 1,
@@ -273,7 +276,9 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
 }
 ```
 - **404 Not Found:** Campaign does not exist.
-- `status`: `"draft" | "open" | "closed" | "archived"`.
+- `status`: `"draft" | "open" | "submissions_closed" | "closed" | "archived"`.
+  - `"submissions_closed"` sits between `"open"` and `"closed"`: new uploads, payments, and on-chain commitments are barred (`accepting_submissions: false`), already-ingested submissions drain through gating and final rounds, and the crown holder continues earning linearly decaying emissions (down to `floor_weight` in the worst case) until the campaign moves to `"closed"`.
+- `accepting_submissions`: `boolean` (`true` only when `status === "open"`).
 
 ---
 
@@ -919,7 +924,8 @@ export interface VisibilityPolicy {
 export interface Campaign {
   campaign_id: string;
   title: string;
-  status: "draft" | "open" | "closed" | "archived";
+  status: "draft" | "open" | "submissions_closed" | "closed" | "archived";
+  accepting_submissions: boolean;
   manifest_hash: string;
   manifest: Record<string, unknown>;
   labels: string[];

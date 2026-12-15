@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 from .fees import append_fee as _append_fee
 from .fees import genesis_history
 from .manifest import CampaignManifest, compute_manifest_hash, normalise_pins
+from .models import ACTIVE_CAMPAIGN_STATUSES, CAMPAIGN_STATUSES, SUBMISSION_ACCEPTING_STATUSES
 
 COLUMNS = "id, title, status, manifest_version, manifest, manifest_hash, submission_fee_history, visibility, " \
           "opened_at_block, created_at, updated_at"
@@ -88,7 +89,8 @@ def update_emission_rule(
 
     For non-draft campaigns, temporarily disables only ``campaigns_guard_trg``
     inside the transaction (keeping ``campaigns_emission_sum_trg`` active so
-    open campaigns can never sum past 1.0) and re-enables it before commit.
+    active ``open``/``submissions_closed`` campaigns can never sum past 1.0)
+    and re-enables it before commit.
     Callers must run as table owner (``admin.env`` / ``neondb_owner``) and
     immediately refresh ``radiant-weights`` and ``radiant-api`` so auditors see
     a consistent manifest and weight vector.

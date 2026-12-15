@@ -26,6 +26,7 @@ from typing import Any
 
 import config
 from campaign.fees import fee_at_block, submission_fee_rao
+from campaign.models import SUBMISSION_ACCEPTING_STATUSES
 from chain.commitment import SolutionCommitment, build, parse_object_key
 from chain.payment import BlockPaymentView, PaymentCheck, verify_payment
 
@@ -99,7 +100,7 @@ def ingest(conn, com: SolutionCommitment, *, fetch_block: BlockFetcher | None, f
     campaign = store.get_campaign(conn, com.campaign_id)
     if campaign is None:
         return reject("unknown_campaign")
-    if campaign["status"] != "open":
+    if campaign["status"] not in SUBMISSION_ACCEPTING_STATUSES:
         return reject("campaign_not_open")
     if store.get_submission(conn, com.campaign_id, com.sha256) is not None:
         return IngestResult(None, "duplicate")

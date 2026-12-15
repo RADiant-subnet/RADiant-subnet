@@ -28,6 +28,16 @@ METRICS = frozenset({"auroc", "fbeta", "auroc_fbeta"})
 SCORING_RULE_NAMES = frozenset({"weighted_quality_speed_cost_v1"})
 EMISSION_RULE_NAMES = frozenset({"linear_decay"})
 
+# Campaign lifecycle statuses:
+#   draft -> open <-> submissions_closed -> closed -> archived
+#   (open <-> closed, closed -> submissions_closed, and draft -> archived are also permitted)
+CAMPAIGN_STATUSES = ("draft", "open", "submissions_closed", "closed", "archived")
+# Only 'open' campaigns accept new uploads, submission fee payments, and on-chain commitments.
+SUBMISSION_ACCEPTING_STATUSES = frozenset({"open"})
+# 'open' and 'submissions_closed' campaigns continue draining already-ingested work and paying
+# linearly decaying leader emissions until moved to 'closed'.
+ACTIVE_CAMPAIGN_STATUSES = frozenset({"open", "submissions_closed"})
+
 
 class ManifestError(ValueError):
     """A manifest section is malformed. The message names the field."""

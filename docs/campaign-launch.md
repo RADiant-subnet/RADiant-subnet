@@ -154,6 +154,6 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 
 ## 7. Operational Lifecycle Controls
 
-- **Pause / reopen / close a campaign:** `uv run --extra validator python -m campaign.set_status <campaign-id> <open|paused|closed>`
+- **Open / close submissions / close a campaign:** `uv run --extra validator python -m campaign.set_status <campaign-id> <open|submissions_closed|closed>` (or directly in SQL editor: `UPDATE campaigns SET status = 'submissions_closed' WHERE id = '<campaign-id>';`)
 - **Adjust submission fee (effective at a future block):** `uv run --extra validator python -m campaign.set_fee <campaign-id> --amount-tao <tao> --effective-block <block>`
 - **Disqualify or requeue a submission:** See `python -m worker.admin --help`.

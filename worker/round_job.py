@@ -150,7 +150,8 @@ def run_once(
 
         # Order least-recently-started campaigns first so a tight MAX_ROUNDS_PER_24H
         # cap (default 1) cannot starve campaigns alphabetically behind another.
-        open_campaigns = [
+        # Include 'submissions_closed' so already-ingested queued challengers can drain.
+        active_campaigns = [
             r["id"]
             for r in conn.execute(
                 """
@@ -161,12 +162,12 @@ def run_once(
                     FROM rounds
                     GROUP BY campaign_id
                 ) lr ON lr.campaign_id = c.id
-                WHERE c.status = 'open'
+                WHERE c.status IN ('open', 'submissions_closed')
                 ORDER BY lr.last_started_at ASC NULLS FIRST, c.id ASC
                 """
             ).fetchall()
         ]
-        for cid in open_campaigns:
+        for cid in active_campaigns:
             if stop_event is not None and stop_event.is_set():
                 logger.info("shutdown requested; skipping remaining campaigns")
                 break

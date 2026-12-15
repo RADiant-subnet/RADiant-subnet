@@ -382,7 +382,8 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 
 # Campaign lifecycle
 .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
-.venv/bin/python -m campaign.set_status <campaign_id> open      # draft -> open <-> closed -> archived
+.venv/bin/python -m campaign.set_status <campaign_id> open                # draft -> open <-> submissions_closed -> closed -> archived
+.venv/bin/python -m campaign.set_status <campaign_id> submissions_closed  # bar new submissions; drain in-flight queue & decay crown to floor until closed
 .venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-from-block <block>
 .venv/bin/python -m campaign.set_emission_rule <campaign_id> --decay-blocks 28800  # then restart radiant-weights & radiant-api
 

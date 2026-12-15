@@ -115,14 +115,23 @@ def resolve_api_url(api_url: str | None = None) -> str:
     return _check_url(raw)
 
 
-def _get_checked(url: str, *, timeout: float = 20, max_redirects: int = 5):
+def _get_checked(
+    url: str,
+    *,
+    timeout: float = 20,
+    max_redirects: int = 5,
+    headers: dict[str, str] | None = None,
+):
     import requests
 
     _check_url(url)
     initial_scheme = urlparse(url).scheme
     current = url
+    req_kwargs: dict[str, Any] = {"timeout": timeout, "allow_redirects": False}
+    if headers is not None:
+        req_kwargs["headers"] = headers
     for _ in range(max_redirects + 1):
-        r = requests.get(current, timeout=timeout, allow_redirects=False)
+        r = requests.get(current, **req_kwargs)
         if r.is_redirect or r.is_permanent_redirect:
             loc = r.headers.get("location")
             if not loc:
@@ -137,13 +146,21 @@ def _get_checked(url: str, *, timeout: float = 20, max_redirects: int = 5):
     raise ValueError(f"too many redirects fetching {url}")
 
 
-def fetch_campaign(campaign_id: str, *, api_url: str | None = None, manifest_file: Path | None = None) -> dict:
+def fetch_campaign(
+    campaign_id: str,
+    *,
+    api_url: str | None = None,
+    manifest_file: Path | None = None,
+    fresh: bool = False,
+) -> dict:
     """The campaign as /v1/campaigns/{id} returns it, with its hash checked."""
     if manifest_file is not None:
         body = json.loads(Path(manifest_file).read_text())
     else:
         url = f"{resolve_api_url(api_url)}/v1/campaigns/{campaign_id}"
-        r = _get_checked(url, timeout=20)
+        if fresh:
+            url += "?fresh=1"
+        r = _get_checked(url, timeout=20, headers={"Cache-Control": "no-cache"} if fresh else None)
         r.raise_for_status()
         body = r.json()
     if body.get("campaign_id") != campaign_id:
@@ -1212,6 +1229,9 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
     campaign = fetch_campaign(opts.campaign_id, api_url=opts.api_url, manifest_file=opts.manifest_file)
     manifest = campaign["manifest"]
     log("campaign", f"{campaign['campaign_id']} ({campaign.get('status')}) {campaign['manifest_hash']}")
+    if campaign.get("status") not in (None, "open", "fixture") or campaign.get("accepting_submissions") is False:
+        log("warning", f"campaign {campaign['campaign_id']} is not currently accepting new submissions "
+                       f"(status={campaign.get('status')!r})")
     data = zip_path.read_bytes()
     report = run_static_checks(data, manifest)
     descriptor = dict(report.descriptor)
