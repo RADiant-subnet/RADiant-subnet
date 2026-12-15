@@ -650,6 +650,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail C4/C6 if any label falls short of multi_label_share (default: WARN when scarce in pool)",
     )
     p.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds (default: 60)")
+    try:
+        default_max_rpm = max(0, int((os.getenv("DATAHIVE_MAX_RPM") or "0").strip() or "0"))
+    except ValueError:
+        default_max_rpm = 0
+    p.add_argument(
+        "--max-rpm",
+        type=int,
+        default=default_max_rpm,
+        help="Max DataHive requests/minute pacing for GET /files pagination (default: $DATAHIVE_MAX_RPM or 0)",
+    )
     p.add_argument("--out", default=None, metavar="PATH", help="Write Markdown UAC report to PATH")
     p.add_argument("--json-out", default=None, metavar="PATH", help="Write structured JSON report to PATH")
     return p
@@ -663,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
+    list_http_attempts = 0
+    list_pages = 0
     if args.listing_json:
         listing_path = Path(args.listing_json)
         listing = _load_listing_file(listing_path)
@@ -682,8 +694,16 @@ def main(argv: list[str] | None = None) -> int:
             if not api_key:
                 print(f"error: {args.api_key_env} is not set", file=sys.stderr)
                 return 2
-        client = DataHiveClient(base, api_key, mode=args.mode, timeout_s=args.timeout)
+        client = DataHiveClient(
+            base,
+            api_key,
+            mode=args.mode,
+            timeout_s=args.timeout,
+            max_rpm=max(0, args.max_rpm),
+        )
         listing = client.list_all_files(date=args.date, page_size=1000)
+        list_pages = int(getattr(client, "last_list_pages", 0) or 0)
+        list_http_attempts = int(getattr(client, "last_list_http_attempts", 0) or list_pages)
         source_label = f"{args.mode}:{client.base_url}"
         if args.save_listing_json:
             save_p = Path(args.save_listing_json)
@@ -701,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         require_multi_label=args.require_multi_label,
         source_label=source_label,
     )
+    report["list_pages"] = list_pages
+    report["list_http_attempts"] = list_http_attempts
 
     md = render_markdown_report(report)
     print(md, end="")

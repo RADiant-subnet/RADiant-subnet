@@ -30,7 +30,7 @@
     "min_negatives_per_label": 20
   },
   "scoring_rule": {
-    "name": "weighted_quality_speed_cost_v1",
+    "name": "weighted_quality_speed_cost_v2",
     "metric": "auroc_fbeta",
     "pricing_version": "modal-sandbox-v2",
     "auroc": {
@@ -44,10 +44,11 @@
       "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0}
     },
     "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
-    "overtake_epsilon": 0.01
+    "overtake_epsilon": 0.01,
+    "min_crown_quality": 0.25
   },
   "gates": {"obfuscation_rules": "radiant-v1", "weights_formats": ["safetensors"]},
-  "emission_rule": {"name": "linear_decay", "start_weight": 0.1, "floor_weight": 0.02, "decay_blocks": 201600},
+  "emission_rule": {"name": "linear_decay", "start_weight": 0.1, "floor_weight": 0.02, "decay_blocks": 28800},
   "submission_fee": {"amount_tao": "0.02"},
   "visibility": {
     "mode": "public_after_reveal",

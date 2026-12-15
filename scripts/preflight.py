@@ -23,6 +23,7 @@ import argparse
 import ipaddress
 import json
 import os
+import shlex
 import subprocess
 import sys
 import urllib.parse
@@ -229,7 +230,17 @@ def check_weights_wallet_hotkey_only(
 
     symlinks: list[str] = []
     private_coldkeys: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(wallets_dir, followlinks=False):
+    unreadable: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        bad_path = getattr(exc, "filename", None) or str(exc)
+        try:
+            rel_bad = str(Path(bad_path).relative_to(wallets_dir))
+        except Exception:
+            rel_bad = str(bad_path)
+        unreadable.append(f"{rel_bad} ({exc.strerror or exc})")
+
+    for dirpath, dirnames, filenames in os.walk(wallets_dir, followlinks=False, onerror=_on_walk_error):
         base = Path(dirpath)
         for name in sorted(dirnames):
             p = base / name
@@ -247,6 +258,12 @@ def check_weights_wallet_hotkey_only(
             "weights_wallet",
             False,
             f"private coldkey file(s) found under {wallets_dir}: {', '.join(sorted(set(private_coldkeys)))}; keep ONLY coldkeypub.txt + hotkeys/",
+        )
+    if unreadable:
+        return CheckResult(
+            "weights_wallet",
+            False,
+            f"could not inspect all directories under {wallets_dir}: {', '.join(sorted(set(unreadable)))}",
         )
     if symlinks:
         return CheckResult(
@@ -358,6 +375,36 @@ def _extract_effective_pg_host(db_url: str) -> tuple[str | None, str | None]:
     return host, None
 
 
+def _read_db_url_from_env_file(path: Path) -> tuple[str | None, str | None]:
+    """Read ONLY ``RADIANT_DATABASE_URL`` from a systemd EnvironmentFile."""
+    if not path.is_file():
+        return None, f"env file not found: {path}"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"cannot read {path}: {exc}"
+    found: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() != "RADIANT_DATABASE_URL":
+            continue
+        raw_val = v.strip()
+        if not raw_val:
+            found = ""
+            continue
+        try:
+            tokens = shlex.split(raw_val, posix=True)
+            found = tokens[0] if len(tokens) == 1 else raw_val
+        except ValueError:
+            found = raw_val
+    if not found:
+        return None, f"RADIANT_DATABASE_URL not set in {path}"
+    return found, None
+
+
 def _neon_endpoint_hosts(endpoints: Sequence[Mapping[str, Any]]) -> set[str]:
     hosts: set[str] = set()
     for ep in endpoints:
@@ -376,9 +423,11 @@ def check_neon_production(
     *,
     expected_branch: str = "production",
     min_pitr_seconds: int = 86400,
+    extra_db_urls: Mapping[str, str] | None = None,
+    db_env_files: Sequence[Path] | None = None,
     client: Any | None = None,
 ) -> list[CheckResult]:
-    """Verify Neon branch state, PITR history retention, and DB URL endpoint target."""
+    """Verify Neon branch state, PITR history retention, and DB URL endpoint target(s)."""
     e = os.environ if env is None else env
     project_id = e.get("NEON_PROJECT_ID", "").strip()
     api_key = e.get("NEON_API_KEY", "").strip()
@@ -421,26 +470,41 @@ def check_neon_production(
     else:
         results.append(CheckResult("neon_branch", True, f"branch={branch.get('name')} id={branch.get('id')} state={state or 'ready'}"))
 
+    targets: list[tuple[str, str | None, str | None]] = []
     if db_url:
+        targets.append(("neon_db_target", db_url, None))
+    for label, url in (extra_db_urls or {}).items():
+        targets.append((f"neon_db_target:{label}", url, None if url else f"empty RADIANT_DATABASE_URL for {label}"))
+    for env_path in (db_env_files or ()):
+        parsed_url, read_err = _read_db_url_from_env_file(env_path)
+        targets.append((f"neon_db_target:{env_path.name}", parsed_url, read_err))
+
+    if targets:
         try:
-            db_host, host_err = _extract_effective_pg_host(db_url)
-            if host_err is not None or db_host is None:
-                results.append(CheckResult("neon_db_target", False, host_err or "invalid RADIANT_DATABASE_URL"))
-                return results
             endpoints = cli.list_branch_endpoints(project_id, str(branch["id"]))
             valid_hosts = _neon_endpoint_hosts(endpoints)
+        except Exception as exc:
+            results.append(CheckResult("neon_db_target", False, f"failed to verify Neon branch endpoints: {exc}"))
+            return results
+
+        for check_name, target_url, read_err in targets:
+            if read_err is not None or not target_url:
+                results.append(CheckResult(check_name, False, read_err or "empty RADIANT_DATABASE_URL"))
+                continue
+            db_host, host_err = _extract_effective_pg_host(target_url)
+            if host_err is not None or db_host is None:
+                results.append(CheckResult(check_name, False, host_err or "invalid RADIANT_DATABASE_URL"))
+                continue
             if db_host in valid_hosts:
-                results.append(CheckResult("neon_db_target", True, f"RADIANT_DATABASE_URL targets {expected_branch!r} ({db_host})"))
+                results.append(CheckResult(check_name, True, f"targets {expected_branch!r} ({db_host})"))
             else:
                 results.append(
                     CheckResult(
-                        "neon_db_target",
+                        check_name,
                         False,
-                        f"RADIANT_DATABASE_URL host {db_host!r} does not match any endpoint on Neon branch {expected_branch!r} ({sorted(valid_hosts)})",
+                        f"host {db_host!r} does not match any endpoint on Neon branch {expected_branch!r} ({sorted(valid_hosts)})",
                     )
                 )
-        except Exception as exc:
-            results.append(CheckResult("neon_db_target", False, f"failed to verify Neon branch endpoints: {exc}"))
     return results
 
 
@@ -574,6 +638,7 @@ def run_preflight(
     check_mainnet: bool = False,
     neon_branch: str = "",
     min_pitr_seconds: int = 86400,
+    neon_db_env_files: Sequence[Path] | None = None,
     check_db: bool = False,
     check_datahive: bool = False,
     check_systemd: bool = False,
@@ -630,7 +695,14 @@ def run_preflight(
         results.extend(check_datahive_config(e))
 
     if neon_branch:
-        results.extend(check_neon_production(e, expected_branch=neon_branch, min_pitr_seconds=min_pitr_seconds))
+        results.extend(
+            check_neon_production(
+                e,
+                expected_branch=neon_branch,
+                min_pitr_seconds=min_pitr_seconds,
+                db_env_files=neon_db_env_files,
+            )
+        )
 
     if check_db and s is not None:
         results.append(check_database(s.database_url))
@@ -687,6 +759,13 @@ def main(argv: list[str] | None = None) -> int:
         default=24,
         help="minimum Neon PITR history_retention_seconds in hours for --check-neon-branch (default: 24)",
     )
+    p.add_argument(
+        "--neon-db-env-file",
+        action="append",
+        dest="neon_db_env_files",
+        default=None,
+        help="additional systemd env file whose RADIANT_DATABASE_URL must target --check-neon-branch (repeatable)",
+    )
     p.add_argument("--check-db", action="store_true", help="verify DB migrations and round_evidence_items view")
     p.add_argument("--check-datahive", action="store_true", help="verify DataHive spec mode, IPv4 egress IP, and RPM pacing")
     p.add_argument("--check-systemd", action="store_true", help="verify RADiant systemd daemons, timers, and Caddy are active")
@@ -717,6 +796,7 @@ def main(argv: list[str] | None = None) -> int:
         check_mainnet=args.check_mainnet,
         neon_branch=args.check_neon_branch,
         min_pitr_seconds=max(0, args.min_pitr_hours) * 3600,
+        neon_db_env_files=[Path(p) for p in args.neon_db_env_files] if args.neon_db_env_files else None,
         check_db=args.check_db,
         check_datahive=args.check_datahive,
         check_systemd=args.check_systemd,

@@ -177,6 +177,9 @@ if [[ -n "$CVM_ID" ]]; then
 fi
 if [[ "$SKIP_NEON_API" -eq 0 ]]; then
   PREFLIGHT_ARGS+=(--check-neon-branch "$NEON_BRANCH_EXPECTED" --min-pitr-hours "$MIN_PITR_HOURS")
+  for daemon_env in api.env watcher.env worker.env round-worker.env weights.env backup.env; do
+    PREFLIGHT_ARGS+=(--neon-db-env-file "${ETC_DIR}/${daemon_env}")
+  done
 fi
 if [[ "$ALLOW_DEFAULT_BURN_UID" -eq 1 ]]; then
   PREFLIGHT_ARGS+=(--allow-default-burn-uid)
@@ -251,7 +254,7 @@ fi
   source "${ETC_DIR}/round-worker.env"
   set +a
   cd "$INSTALL_DIR"
-  "$PYTHON" -m scripts.campaign_draw_uac "${UAC_ARGS[@]}"
+  "$PYTHON" -m scripts.campaign_draw_uac "${UAC_ARGS[@]}" --max-rpm "${DATAHIVE_MAX_RPM:-55}"
 )
 
 finalize_usage_window 0
@@ -316,5 +319,7 @@ echo "==> [6/6] Recomputing auditor dry-run against ${API_URL}"
 echo "R8.3 exit gate PASSED."
 echo "Reports written to ${REPORT_DIR}."
 echo "Authorized read-only DataHive UAT/UAC UTC window: ${READONLY_START_UTC} .. ${READONLY_END_UTC}"
+echo "Before enabling radiant-usage-audit.timer, reconcile verified operator read-only calls and verify 0 findings:"
+echo "  sudo bash -c 'set -euo pipefail; set -a; source ${ETC_DIR}/round-worker.env; set +a; cd ${INSTALL_DIR}; .venv/bin/python -m data.usage_audit --reconcile-operator-report ${REPORT_DIR}/datahive-uat.json --reconcile-operator-report ${REPORT_DIR}/campaign-draw-uac.json --hours 25'"
 echo "After enabling radiant-usage-audit.timer & radiant-db-backup.timer, verify all units with:"
-echo "  sudo /opt/radiant/.venv/bin/python -m scripts.preflight --check-systemd"
+echo "  sudo ${PYTHON} -m scripts.preflight --check-systemd"

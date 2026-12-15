@@ -1,17 +1,21 @@
-"""Unit tests for R8.3 mainnet cutover preflight guards, Neon checks, and mainnet manifest."""
+"""Unit tests for R8.3 mainnet cutover preflight guards, Neon checks, UAC pacing, operator reconciliation, and manifest."""
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from campaign.manifest import load_manifest_file
-from scripts import preflight
+from data import usage_audit
+from scripts import campaign_draw_uac, preflight
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAINNET_MANIFEST = REPO_ROOT / "campaign" / "fixtures" / "mainnet-cxr-001.json"
-MAINNET_MANIFEST_HASH = "sha256:13f01c4d06ad42f2cf2cc38330692cb64e3e7b28fe07cf85fed11926eeb3be4d"
+MAINNET_MANIFEST_HASH = "sha256:9e7c5ea7899814a1e315420f29cc5ae518eb915e233228b9e81724c73bc15a8a"
 
 
 def test_check_swap_disabled(tmp_path: Path) -> None:
@@ -32,7 +36,7 @@ def test_check_swap_disabled(tmp_path: Path) -> None:
     assert missing.ok is False
 
 
-def test_check_weights_wallet_hotkey_only(tmp_path: Path) -> None:
+def test_check_weights_wallet_hotkey_only(tmp_path: Path, monkeypatch) -> None:
     wallets = tmp_path / "wallets"
     hotkeys = wallets / "val_main" / "hotkeys"
     hotkeys.mkdir(parents=True)
@@ -90,6 +94,20 @@ def test_check_weights_wallet_hotkey_only(tmp_path: Path) -> None:
     root_link = tmp_path / "wallets_link"
     root_link.symlink_to(wallets)
     assert preflight.check_weights_wallet_hotkey_only(env, wallets_dir=root_link).ok is False
+
+    # Unreadable subdirectory during os.walk must fail (not silently skip)
+    real_walk = os.walk
+
+    def _walk_with_err(top, **kwargs):
+        onerror = kwargs.get("onerror")
+        if onerror is not None:
+            onerror(PermissionError(13, "Permission denied", str(wallets / "other_wallet")))
+        yield from real_walk(top, **kwargs)
+
+    monkeypatch.setattr(preflight.os, "walk", _walk_with_err)
+    unreadable_res = preflight.check_weights_wallet_hotkey_only(env, wallets_dir=wallets)
+    assert unreadable_res.ok is False
+    assert "other_wallet" in unreadable_res.detail
 
 
 def test_check_mainnet_launch_readiness() -> None:
@@ -157,7 +175,7 @@ class _FakeNeonClient:
         return list(self._endpoints.get(branch_id, []))
 
 
-def test_check_neon_production() -> None:
+def test_check_neon_production(tmp_path: Path) -> None:
     cli = _FakeNeonClient(retention_s=7 * 86400)
 
     # Direct host on production branch passes
@@ -183,6 +201,34 @@ def test_check_neon_production() -> None:
         client=cli,
     )
     assert all(r.ok for r in ok_pooled), ok_pooled
+
+    # Multi-file daemon env validation catches a staging pooled URL even when admin.env targets production
+    api_env = tmp_path / "api.env"
+    api_env.write_text(
+        "RADIANT_DATABASE_URL='postgresql://radiant_api:pw@ep-stg-xyz-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'\n",
+        encoding="utf-8",
+    )
+    worker_env = tmp_path / "worker.env"
+    worker_env.write_text(
+        "RADIANT_DATABASE_URL='postgresql://radiant_worker:pw@ep-prod-abc-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require'\n",
+        encoding="utf-8",
+    )
+    multi = {
+        r.name: r
+        for r in preflight.check_neon_production(
+            {
+                "NEON_PROJECT_ID": "proj-1",
+                "RADIANT_DATABASE_URL": "postgresql://owner:pw@ep-prod-abc.us-east-2.aws.neon.tech/neondb?sslmode=require",
+            },
+            expected_branch="production",
+            min_pitr_seconds=86400,
+            db_env_files=[api_env, worker_env],
+            client=cli,
+        )
+    }
+    assert multi["neon_db_target"].ok is True
+    assert multi["neon_db_target:worker.env"].ok is True
+    assert multi["neon_db_target:api.env"].ok is False
 
     # Pointing RADIANT_DATABASE_URL at staging endpoint fails neon_db_target
     wrong_host = {
@@ -250,13 +296,133 @@ def test_preflight_skip_systemd_timers(monkeypatch) -> None:
     assert "radiant-db-backup.timer" not in checked
 
 
+def test_campaign_draw_uac_forwards_max_rpm_and_records_attempts(tmp_path: Path, monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeClient:
+        def __init__(self, base, api_key, *, mode="spec", timeout_s=60.0, max_rpm=0):
+            captured["base"] = base
+            captured["max_rpm"] = max_rpm
+            self.base_url = base
+            self.last_list_pages = 3
+            self.last_list_http_attempts = 4
+
+        def list_all_files(self, *, date=None, page_size=1000):
+            return []
+
+    monkeypatch.setattr(campaign_draw_uac, "DataHiveClient", _FakeClient)
+    monkeypatch.setenv("DATAHIVE_API_KEY", "test-key")
+    monkeypatch.setenv("RADIANT_FEE_RECIPIENT", "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR")
+    out_json = tmp_path / "uac.json"
+    campaign_draw_uac.main(
+        [
+            "--manifest",
+            str(MAINNET_MANIFEST),
+            "--base",
+            "https://api.datahive.example/api",
+            "--max-rpm",
+            "55",
+            "--json-out",
+            str(out_json),
+        ]
+    )
+    assert captured["max_rpm"] == 55
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["list_pages"] == 3
+    assert report["list_http_attempts"] == 4
+
+
+def test_usage_audit_operator_reconciliation_extract_and_idempotency(tmp_path: Path) -> None:
+    uat_path = tmp_path / "datahive-uat.json"
+    uat_path.write_text(
+        json.dumps(
+            {
+                "base_url": "https://api.datahive.example/api",
+                "ran_at": "2026-12-15T20:00:00Z",
+                "results": [
+                    {"step_id": "1.1", "section": "1. Access", "title": "GET /dates without x-api-key", "http_status": 401},
+                    {"step_id": "2.1", "section": "2. Listing", "title": "GET /files (page=1)", "http_status": 200},
+                    {"step_id": "2.4", "section": "2. Listing", "title": "GET /files?condition=covid", "http_status": 400},
+                    {
+                        "step_id": "2.8",
+                        "section": "2. Listing",
+                        "title": "GET /metadata/study-1.png",
+                        "http_status": 200,
+                        "output": {"image_file": "study-1.png", "findings": []},
+                    },
+                    # Non-read-only serve step must NEVER be reconciled
+                    {"step_id": "3.1", "section": "3. Download", "title": "GET /files/study-1.png/url", "http_status": 200},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    uac_path = tmp_path / "campaign-draw-uac.json"
+    uac_path.write_text(
+        json.dumps({"ran_at": "2026-12-15T20:01:00Z", "list_pages": 2, "list_http_attempts": 3}),
+        encoding="utf-8",
+    )
+
+    uat_events, _ = usage_audit.extract_operator_read_only_events(json.loads(uat_path.read_text()))
+    assert uat_events == [("listed", None), ("listed", None), ("metadata_read", "study-1.png")]
+    uac_events, _ = usage_audit.extract_operator_read_only_events(json.loads(uac_path.read_text()))
+    assert uac_events == [("listed", None), ("listed", None), ("listed", None)]
+
+    # Verify idempotent DB recording via lightweight fake connection
+    stored: list[dict[str, Any]] = []
+
+    class _FakeCursor:
+        def __init__(self, row: Any = None) -> None:
+            self._row = row
+
+        def fetchone(self) -> Any:
+            return self._row
+
+    class _FakeConn:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()):
+            if "WHERE detail->>'report_sha256'" in sql:
+                digest = params[0]
+                match = next((r for r in stored if r["detail"]["report_sha256"] == digest), None)
+                return _FakeCursor({"exists": 1} if match else None)
+            if "INSERT INTO datahive_fetch_log" in sql:
+                at, ev_type, fname, detail_jsonb = params
+                stored.append(
+                    {"at": at, "event_type": ev_type, "filename": fname, "detail": detail_jsonb.obj}
+                )
+            return _FakeCursor()
+
+    conn = _FakeConn()
+    first = usage_audit.record_operator_reports(conn, [uat_path, uac_path])
+    assert first == 6
+    # Second call with same reports must be a no-op (deduplicated by report_sha256)
+    second = usage_audit.record_operator_reports(conn, [uat_path, uac_path])
+    assert second == 0
+
+    # Reconciling matching remote events produces 0 findings, while an unrelated download still triggers a breach
+    remote_ok = [
+        {"type": "listed", "ip": "203.0.113.10", "status": 200} for _ in range(5)
+    ] + [{"type": "metadata_read", "filename": "study-1.png", "ip": "203.0.113.10", "status": 200}]
+    assert usage_audit.reconcile_usage_events(remote_ok, stored, expected_ip="203.0.113.10") == []
+
+    remote_breach = remote_ok + [{"type": "downloaded", "filename": "study-1.png", "ip": "203.0.113.10"}]
+    findings = usage_audit.reconcile_usage_events(remote_breach, stored, expected_ip="203.0.113.10")
+    assert len(findings) == 1
+    assert findings[0].code == "UNEXPECTED_DOWNLOAD"
+
+
 def test_mainnet_manifest_fixture_valid_and_pinned(monkeypatch) -> None:
     monkeypatch.setenv("RADIANT_FEE_RECIPIENT", "5F4F8jJ4SXSe7s3Yt1gybFPJm49xAX3zHr2xk4iz7RVZnxnR")
     manifest = load_manifest_file(MAINNET_MANIFEST)
     assert manifest.campaign_id == "mainnet-cxr-001"
     assert manifest.manifest_hash == MAINNET_MANIFEST_HASH
     assert manifest.warnings == []
+    assert manifest.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
+    assert manifest.pinned["scoring_rule"]["min_crown_quality"] == 0.25
     assert manifest.pinned["scoring_rule"]["pricing_version"] == "modal-sandbox-v2"
+    assert manifest.pinned["emission_rule"]["decay_blocks"] == 28800
     assert manifest.pinned["rounds"]["round_sample_size"] == 100
     assert manifest.pinned["hardware"]["allowed_gpus"] == ["L40S", "T4"]
 
