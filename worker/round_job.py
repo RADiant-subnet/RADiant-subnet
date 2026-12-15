@@ -184,14 +184,18 @@ def run_once(
             if should_defer_new_work():
                 logger.info("deploy drain active before triggering round for %s; exiting cleanly", cid)
                 break
-            with conn.transaction():
-                created = trigger_round(
-                    conn,
-                    cid,
-                    max_rounds_per_24h=s.max_rounds_per_24h,
-                    seed_block=seed_block,
-                    seed_block_hash=seed_hash,
-                )
+            try:
+                with conn.transaction():
+                    created = trigger_round(
+                        conn,
+                        cid,
+                        max_rounds_per_24h=s.max_rounds_per_24h,
+                        seed_block=seed_block,
+                        seed_block_hash=seed_hash,
+                    )
+            except ValueError as exc:
+                logger.error("skipping campaign %s: %s", cid, exc)
+                continue
             if created is None:
                 continue
             logger.info(

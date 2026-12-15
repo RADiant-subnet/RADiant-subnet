@@ -1910,3 +1910,133 @@ def test_auditor_pricing_route_404_fallback_and_non_404_propagation() -> None:
             uid_by_hotkey={"5Burn": 0},
             get_json=_get_tampered_pricing,
         )
+
+
+def test_auditor_verifies_scoring_v2_round_with_null_spoiler() -> None:
+    """R8 auditor recomputes weighted_quality_speed_cost_v2 + min_crown_quality bit-for-bit."""
+    from round.score import min_crown_quality_for
+    from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+
+    raw = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    raw["scoring_rule"]["name"] = "weighted_quality_speed_cost_v2"
+    raw["scoring_rule"]["min_crown_quality"] = 0.25
+    built = build_manifest(raw)
+    manifest = built.pinned
+    mhash = built.manifest_hash
+    labels = tuple(manifest["labels"])
+
+    items_db: list[dict[str, Any]] = []
+    for i in range(40):
+        oid = hashlib.sha256(f"v2-round-item-{i}".encode()).hexdigest()
+        lbl_map = {lbl: (1 if (i + idx * 3) % 2 == 0 else 0) for idx, lbl in enumerate(labels)}
+        items_db.append({"item_index": i, "opaque_item_id": oid, "labels_json": lbl_map})
+
+    leader_preds = {
+        it["opaque_item_id"]: {lbl: (0.8 if it["labels_json"][lbl] else 0.2) for lbl in labels}
+        for it in items_db
+    }
+    null_preds = {
+        it["opaque_item_id"]: {lbl: 0.0 for lbl in labels}
+        for it in items_db
+    }
+
+    q_leader = compute_entry_quality(items=items_db, predictions_by_key=leader_preds, key_field="opaque_item_id", manifest=manifest)
+    q_null = compute_entry_quality(items=items_db, predictions_by_key=null_preds, key_field="opaque_item_id", manifest=manifest)
+    assert q_leader.quality > 0.25
+    assert q_null.quality == 0.0
+
+    leader_cost = compute_cost_usd("T4", 50.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
+    null_cost = compute_cost_usd(None, 2.0, cpus=1, memory_mib=128, pricing_version=CURRENT_PRICING_VERSION)
+    metrics_list = [
+        EntryMetrics(101, "leader", "scored", q_leader.quality, 50.0, leader_cost, 9000),
+        EntryMetrics(102, "challenger", "scored", q_null.quality, 2.0, null_cost, 9010),
+    ]
+    scored = score_round_entries(metrics_list, manifest["scoring_rule"])
+    decision = rank_round(
+        metrics_list,
+        scored,
+        overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+        min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+    )
+    assert scored[102].final_score == 0.0
+    assert scored[101].speed == 1.0 and scored[101].cost == 1.0
+    assert not decision.overtaken and decision.winner_submission_id == 101
+
+    evidence = {
+        "evidence_version": 1,
+        "round_id": 77,
+        "campaign_id": manifest["campaign_id"],
+        "round_ordinal": 1,
+        "status": "completed",
+        "seed_block": 9100,
+        "manifest_hash": mhash,
+        "labels": list(labels),
+        "prediction_decimals": 3,
+        "overtake_epsilon": 0.01,
+        "scoring_rule": manifest["scoring_rule"],
+        "leader_submission_id": 101,
+        "winner_submission_id": decision.winner_submission_id,
+        "leader_quality": decision.leader_quality,
+        "overtaken": decision.overtaken,
+        "eligible_labels": list(labels),
+        "skipped_labels": [],
+        "items": [{"opaque_item_id": it["opaque_item_id"], "labels": it["labels_json"]} for it in items_db],
+        "entries": [
+            {
+                "entry_id": 1,
+                "round_id": 77,
+                "submission_id": 101,
+                "hotkey": "5Leader",
+                "commit_block": 9000,
+                "role": "leader",
+                "status": "scored",
+                "gpu_requested": "T4",
+                "cpus_requested": 4,
+                "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 50.0,
+                "cost_usd": leader_cost,
+                "quality_score": scored[101].quality,
+                "speed_score": scored[101].speed,
+                "cost_score": scored[101].cost,
+                "final_score": scored[101].final_score,
+                "per_label_metrics": q_leader.per_label,
+                "failed_items": q_leader.failed_items,
+                "predictions": leader_preds,
+            },
+            {
+                "entry_id": 2,
+                "round_id": 77,
+                "submission_id": 102,
+                "hotkey": "5Null",
+                "commit_block": 9010,
+                "role": "challenger",
+                "status": "scored",
+                "gpu_requested": None,
+                "cpus_requested": 1,
+                "memory_mib_requested": 128,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 2.0,
+                "cost_usd": null_cost,
+                "quality_score": scored[102].quality,
+                "speed_score": scored[102].speed,
+                "cost_score": scored[102].cost,
+                "final_score": scored[102].final_score,
+                "per_label_metrics": q_null.per_label,
+                "failed_items": q_null.failed_items,
+                "predictions": null_preds,
+            },
+        ],
+    }
+
+    verified = auditor.verify_round_evidence(evidence, manifest, expected_manifest_hash=mhash)
+    assert verified["winner_submission_id"] == 101
+    assert verified["overtaken"] is False
+
+    # Tampering winner to the null challenger must fail audit.
+    tampered = copy.deepcopy(evidence)
+    tampered["winner_submission_id"] = 102
+    tampered["overtaken"] = True
+    with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
+        auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)

@@ -25,7 +25,11 @@ COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
 KNOWN_GPUS = frozenset({"T4", "L4", "A10G", "L40S", "A100-40GB", "A100-80GB", "H100", "H200", "B200"})
 CERTAINTIES = ("definite", "probable", "possible")
 METRICS = frozenset({"auroc", "fbeta", "auroc_fbeta"})
-SCORING_RULE_NAMES = frozenset({"weighted_quality_speed_cost_v1"})
+SCORING_RULE_V1 = "weighted_quality_speed_cost_v1"
+SCORING_RULE_V2 = "weighted_quality_speed_cost_v2"
+DEFAULT_SCORING_RULE_NAME = SCORING_RULE_V2
+DEFAULT_MIN_CROWN_QUALITY = 0.25
+SCORING_RULE_NAMES = frozenset({SCORING_RULE_V1, SCORING_RULE_V2})
 EMISSION_RULE_NAMES = frozenset({"linear_decay"})
 
 # Campaign lifecycle statuses:
@@ -253,7 +257,10 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 
 # ── scoring ─────────────────────────────────────────────────────────────────
 
-SCORING_KEYS = {"name", "metric", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon", "pricing_version"}
+SCORING_KEYS = {
+    "name", "metric", "auroc", "fbeta", "curve", "weights",
+    "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
+}
 CURVE_KEYS = {"chance", "knee", "knee_value", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
 
@@ -302,9 +309,11 @@ def _validate_curve(
 
 def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     v = _section(value, "scoring_rule", SCORING_KEYS)
-    name = v.get("name", "weighted_quality_speed_cost_v1")
+    name = v.get("name", DEFAULT_SCORING_RULE_NAME)
     if name not in SCORING_RULE_NAMES:
         raise ManifestError(f"scoring_rule.name must be one of {sorted(SCORING_RULE_NAMES)}")
+    if name == SCORING_RULE_V1 and "min_crown_quality" in v:
+        raise ManifestError(f"scoring_rule.min_crown_quality applies only to {SCORING_RULE_V2}")
     metric = v.get("metric", "auroc_fbeta")
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
@@ -392,6 +401,14 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),
     }
+    if name == SCORING_RULE_V2:
+        out["min_crown_quality"] = _num(
+            v.get("min_crown_quality", DEFAULT_MIN_CROWN_QUALITY),
+            "scoring_rule.min_crown_quality",
+            lo=0.0,
+            hi=1.0,
+            hi_open=True,
+        )
     if curve is not None:
         out["curve"] = curve
     if auroc is not None:
@@ -417,11 +434,15 @@ def round_warnings(rounds: Mapping[str, Any], labels: list[str]) -> list[str]:
 def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     """Non-fatal warnings the seed CLI prints.
 
-    A trivial constant model (all-negative or all-positive) scores Q = 0 under
-    AUROC, chance-adjusted F-beta, and their hybrid, and as the fastest,
-    cheapest entry it can take full speed and cost credit. Warn when that alone
-    would tie a model sitting at the knee with no speed or cost credit.
+    Under ``weighted_quality_speed_cost_v1``, a trivial constant model
+    (all-negative or all-positive) scores Q = 0 and can still take full speed
+    and cost credit as the fastest, cheapest entry. Warn when that alone would
+    tie a model sitting at the knee with no speed or cost credit. Under ``v2``,
+    speed and cost credit are quality-gated (``Q * (w_s * S + w_c * C)``), so a
+    constant ``Q = 0`` model always scores ``0.0``.
     """
+    if rule.get("name") == SCORING_RULE_V2:
+        return []
     w = rule["weights"]
     if rule.get("metric") == "auroc_fbeta":
         au, fb = rule["auroc"], rule["fbeta"]

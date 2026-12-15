@@ -459,3 +459,138 @@ def test_five_challenger_round_reproduces_from_evidence():
     assert dec1 == dec2
     assert dec1.status == "completed" and dec1.overtaken
     assert dec1.winner_submission_id == 13
+
+
+# ── 8. Scoring v2: quality-gated S/C, spoiler protection, & min_crown_quality ─
+
+V2_SCORING = {
+    "name": "weighted_quality_speed_cost_v2",
+    "metric": "auroc_fbeta",
+    "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+    "overtake_epsilon": 0.01,
+    "min_crown_quality": 0.25,
+}
+
+
+def test_v2_null_submission_scores_zero_and_does_not_spoil_gpu_leader():
+    """G1 + spoiler regression: a Q=0 CPU null entry scores 0.0 and cannot crush a T4 leader's S/C."""
+    entries = [
+        # T4 GPU leader at Q=0.35 (which a null entry would dethrone under v1).
+        EntryMetrics(submission_id=1, role="leader", status="scored", quality=0.35, eval_s=51.11, cost_usd=0.02663, commit_block=100),
+        # Fast, ultra-cheap Q=0 null challenger (gpu=None, 1 CPU, 128 MiB).
+        EntryMetrics(submission_id=2, role="challenger", status="scored", quality=0.0, eval_s=2.0, cost_usd=0.00008, commit_block=101),
+    ]
+    scored = score_round_entries(entries, V2_SCORING)
+    # Null challenger gets final=0.0 and does not set min_t/min_c for qualified models.
+    assert scored[2].final_score == 0.0
+    assert scored[1].speed == pytest.approx(1.0)
+    assert scored[1].cost == pytest.approx(1.0)
+    assert scored[1].final_score == pytest.approx(0.35, abs=1e-6)
+
+    decision = rank_round(entries, scored, overtake_epsilon=0.01, min_crown_quality=0.25)
+    assert decision.status == "completed"
+    assert not decision.overtaken
+    assert decision.winner_submission_id == 1
+
+
+def test_v2_null_and_subfloor_challengers_cannot_claim_vacant_or_crashed_crown():
+    """Below-floor challengers cannot capture a vacant crown or overtake a crashed leader."""
+    # Vacant crown with Q=0 null and Q=0.213 classical-CV (G2) challengers.
+    vacant_entries = [
+        EntryMetrics(submission_id=10, role="challenger", status="scored", quality=0.0, eval_s=2.0, cost_usd=0.00008, commit_block=100),
+        EntryMetrics(submission_id=11, role="challenger", status="scored", quality=0.2133, eval_s=5.0, cost_usd=0.00020, commit_block=101),
+    ]
+    vacant_scored = score_round_entries(vacant_entries, V2_SCORING)
+    assert vacant_scored[10].final_score == 0.0
+    assert vacant_scored[11].final_score == pytest.approx(0.2133 * (0.7 + 0.15 * 0.4 + 0.15 * 0.4), abs=1e-5)
+    vacant_dec = rank_round(vacant_entries, vacant_scored, overtake_epsilon=0.01, min_crown_quality=0.25)
+    assert vacant_dec.status == "completed"
+    assert not vacant_dec.overtaken
+    assert vacant_dec.winner_submission_id is None
+    assert vacant_dec.leader_quality is None
+
+    # Historical v1 vacant (min_crown_quality=0.0) retains leader_quality=0.0 for R8 replay parity.
+    v1_vacant_entries = [
+        EntryMetrics(submission_id=12, role="challenger", status="failed", quality=0.0, eval_s=0.0, cost_usd=0.0, commit_block=100),
+    ]
+    v1_vacant_scored = score_round_entries(v1_vacant_entries, DEFAULT_SCORING)
+    v1_vacant_dec = rank_round(v1_vacant_entries, v1_vacant_scored, overtake_epsilon=0.01)
+    assert v1_vacant_dec.winner_submission_id is None
+    assert v1_vacant_dec.leader_quality == 0.0
+
+    # Crashed leader with only a sub-floor challenger -> leader is not replaced by junk.
+    crashed_entries = [
+        EntryMetrics(submission_id=20, role="leader", status="failed", quality=0.0, eval_s=5.0, cost_usd=0.005, commit_block=50),
+        EntryMetrics(submission_id=21, role="challenger", status="scored", quality=0.20, eval_s=2.0, cost_usd=0.0001, commit_block=100),
+    ]
+    crashed_scored = score_round_entries(crashed_entries, V2_SCORING)
+    crashed_dec = rank_round(crashed_entries, crashed_scored, overtake_epsilon=0.01, min_crown_quality=0.25)
+    assert crashed_dec.status == "completed"
+    assert not crashed_dec.overtaken
+    assert crashed_dec.winner_submission_id == 20
+
+    # Crashed leader with a qualified challenger (Q >= 0.25) -> qualified challenger overtakes.
+    crashed_entries.append(
+        EntryMetrics(submission_id=22, role="challenger", status="scored", quality=0.40, eval_s=20.0, cost_usd=0.01, commit_block=101)
+    )
+    crashed_scored2 = score_round_entries(crashed_entries, V2_SCORING)
+    crashed_dec2 = rank_round(crashed_entries, crashed_scored2, overtake_epsilon=0.01, min_crown_quality=0.25)
+    assert crashed_dec2.status == "completed"
+    assert crashed_dec2.overtaken
+    assert crashed_dec2.winner_submission_id == 22
+
+
+def test_v2_minimal_cv_at_floor_cannot_beat_modest_gpu_leader_while_strong_efficiency_still_wins():
+    """G2 boundary & strong-model efficiency preservation under v2."""
+    # Even a fast/cheap G2 entry barely clearing the 0.25 floor (final=0.250) loses to a Q=0.36 GPU leader.
+    g2_entries = [
+        EntryMetrics(submission_id=1, role="leader", status="scored", quality=0.36, eval_s=51.11, cost_usd=0.02663, commit_block=100),
+        EntryMetrics(submission_id=2, role="challenger", status="scored", quality=0.25, eval_s=5.0, cost_usd=0.00020, commit_block=101),
+    ]
+    g2_scored = score_round_entries(g2_entries, V2_SCORING)
+    assert g2_scored[2].final_score == pytest.approx(0.25, abs=1e-6)
+    assert g2_scored[1].final_score > g2_scored[2].final_score
+    g2_dec = rank_round(g2_entries, g2_scored, overtake_epsilon=0.01, min_crown_quality=0.25)
+    assert not g2_dec.overtaken and g2_dec.winner_submission_id == 1
+
+    # Among strong clinical models (Q=0.80 vs Q=0.82), 5x faster & cheaper still overtakes cleanly.
+    strong_entries = [
+        EntryMetrics(submission_id=10, role="leader", status="scored", quality=0.82, eval_s=50.0, cost_usd=0.025, commit_block=100),
+        EntryMetrics(submission_id=11, role="challenger", status="scored", quality=0.80, eval_s=10.0, cost_usd=0.005, commit_block=101),
+    ]
+    strong_scored = score_round_entries(strong_entries, V2_SCORING)
+    assert strong_scored[10].final_score == pytest.approx(0.82 * (0.7 + 0.15 * 0.2 + 0.15 * 0.2), abs=1e-5)
+    assert strong_scored[11].final_score == pytest.approx(0.80 * 1.0, abs=1e-5)
+    strong_dec = rank_round(strong_entries, strong_scored, overtake_epsilon=0.01, min_crown_quality=0.25)
+    assert strong_dec.overtaken and strong_dec.winner_submission_id == 11
+
+
+def test_score_round_entries_rejects_unknown_scoring_rule_name():
+    from round.create import trigger_round
+
+    entries = [EntryMetrics(submission_id=1, role="challenger", status="scored", quality=0.5, eval_s=5.0, cost_usd=0.01)]
+    with pytest.raises(ValueError, match="unsupported scoring rule"):
+        score_round_entries(entries, {"name": "weighted_quality_speed_cost_v99", "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15}})
+
+    # trigger_round must also fail closed BEFORE claiming challengers or starting a round.
+    class _StubConn:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def execute(self, sql: str, params=()):
+            self.queries.append(" ".join(sql.split()))
+            class _C:
+                def fetchone(self_inner):
+                    if "FROM campaigns" in sql:
+                        return {
+                            "id": "cxr-v99",
+                            "status": "open",
+                            "manifest": {"scoring_rule": {"name": "weighted_quality_speed_cost_v99"}},
+                        }
+                    return None
+            return _C()
+
+    stub = _StubConn()
+    with pytest.raises(ValueError, match="unsupported scoring rule"):
+        trigger_round(stub, "cxr-v99", max_rounds_per_24h=1, seed_block=100, seed_block_hash="0x" + "a" * 64)
+    assert not any("INSERT INTO rounds" in q for q in stub.queries)

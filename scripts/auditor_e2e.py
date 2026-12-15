@@ -44,7 +44,7 @@ from typing import Any
 from campaign.manifest import compute_manifest_hash, normalise_pins
 from round.quality import compute_entry_quality
 from round.rank import rank_round
-from round.score import EntryMetrics, score_round_entries
+from round.score import EntryMetrics, min_crown_quality_for, score_round_entries
 from sandbox.pricing import compute_cost_usd
 from scripts import auditor
 from weights.build import _allocate_weights, linear_decay_share
@@ -136,6 +136,7 @@ def _synthetic_round(
         metrics,
         scored,
         overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+        min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
     )
     t0 = datetime(2026, 12, 12, 12, round_ordinal, 0, tzinfo=timezone.utc)
     entries = [
