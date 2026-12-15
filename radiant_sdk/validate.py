@@ -324,7 +324,8 @@ _WHEEL_SCAN_PY = (
     'sys.exit(f"refusing non-wheel artifacts: {non_whl}") if non_whl else None; '
     'bad = [f"{w}:{n}" for w in sorted(glob.glob(d + "/*.whl")) '
     'for n in zipfile.ZipFile(w).namelist() '
-    'if n.lower().endswith(".pth") '
+    'if n.startswith("/") or "\\\\" in n or ".." in n.split("/") '
+    'or n.lower().endswith(".pth") '
     'or posixpath.basename(n) in ("sitecustomize.py", "usercustomize.py") '
     'or posixpath.normpath(n).lstrip("/").split("/", 1)[0] in ("radiant_sdk", "radiant_sdk.py")]; '
     'sys.exit(f"refusing wheel startup/SDK hooks: {bad}") if bad else None'
@@ -788,6 +789,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
     if check_isolation:
         cmd += ["--check-isolation"]
+    # Omit --device on GPU sandboxes (defaults to 'auto', which probes NVML/nvidia-smi
+    # in the parent harness before STARTED_MARKER without importing torch).
     if descriptor.get("gpu") is None:
         cmd += ["--device", "cpu"]
     max_mem_mib = int(manifest["hardware"]["max_memory_mib"])

@@ -236,6 +236,9 @@ def run_round_entry(
         "--order-seed", order_seed,
         "--check-isolation",
     ]
+    # Omit --device on GPU sandboxes (defaults to 'auto', which probes NVML/nvidia-smi
+    # in the parent harness before STARTED_MARKER without importing torch, and stays
+    # compatible with already-built Modal images from ongoing campaigns).
     if gpu is None:
         cmd += ["--device", "cpu"]
 

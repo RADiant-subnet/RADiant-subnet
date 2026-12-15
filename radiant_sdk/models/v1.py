@@ -43,7 +43,14 @@ class ChestXRayClassifier(ABC):
 
     @abstractmethod
     def load_model(self, weights_dir: Path, device: str) -> None:
-        """Build the model and load weights from ``weights_dir`` (read-only) onto ``device``."""
+        """Build the model and load weights from ``weights_dir`` (read-only) onto ``device``.
+
+        The validator harness never imports ``torch`` before loading your solution
+        (on either GPU or CPU sandboxes). Miners are responsible for importing only
+        the runtime/libraries their model actually needs (e.g., ``torch``,
+        ``onnxruntime``, ``openvino``, ``tensorrt``, ``jax``, or ``numpy``) so they
+        have full control over cold-start load latency and sandbox wall time.
+        """
 
     @abstractmethod
     def load_model_checkpoint(self, path: Path) -> None:
