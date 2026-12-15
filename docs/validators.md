@@ -383,7 +383,8 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 # Campaign lifecycle
 .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
 .venv/bin/python -m campaign.set_status <campaign_id> open      # draft -> open <-> closed -> archived
-.venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-block <block>
+.venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-from-block <block>
+.venv/bin/python -m campaign.set_emission_rule <campaign_id> --decay-blocks 28800  # then restart radiant-weights & radiant-api
 
 # Submission & hotkey administration
 .venv/bin/python -m worker.admin disqualify <campaign_id> <hotkey> --reason "..."

@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
-# Pinned on 13 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule.pricing_version='modal-sandbox-v2').
+# Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule.pricing_version='modal-sandbox-v2', decay_blocks=28800).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:1d84f4758fd3381854bc472a1a3042bffde0732c2e0b68455fc4f66a90817044"
+FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
 
 def raw():
@@ -52,6 +52,7 @@ def test_defaults_make_the_fixture_and_a_minimal_file_agree():
     assert built.manifest_hash == FIXTURE_HASH
     assert built.pinned["limits"]["model_load_timeout_s"] == 60
     assert built.pinned["harness"]["max_batch_size"] == 5
+    assert built.pinned["emission_rule"]["decay_blocks"] == 28_800
 
 
 def test_meaning_preserving_changes_keep_the_hash():

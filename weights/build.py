@@ -6,7 +6,7 @@ Rules:
     ``blocks_held = max(0, current_block - won_at_block)`` and ``won_at_block``
     is the seed block of the round where the crown was won (defending does not
     reset the clock).
-  - Defaults: ``start_weight = 0.10``, ``floor_weight = 0.02``, ``decay_blocks = 201600``.
+  - Defaults: ``start_weight = 0.10``, ``floor_weight = 0.02``, ``decay_blocks = 28800`` (4 days at 12 s/block).
   - A vacant crown, an owner seed leader (``is_seed_leader = true``), a
     deregistered hotkey (not in ``registered_hotkeys``), or a disqualified
     hotkey pays nobody — its share goes to ``burn_uid``.
