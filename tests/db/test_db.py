@@ -30,6 +30,7 @@ def test_migrations_apply_once_and_detect_edits(db_url, tmp_path):
         "0003_round_evidence_view",
         "0004_round_entry_hardware",
         "0005_nullable_round_entry_gpu",
+        "0006_campaign_submissions_closed",
     ]
     assert mig.migrate(db_url) == []
     edited = tmp_path / "m"
@@ -165,9 +166,29 @@ def test_changed_manifest_needs_replace_draft_and_is_frozen_once_open(migrated, 
 
 def test_status_transitions(migrated, capsys):
     assert seed_out(capsys)[0] == 0
+    # draft cannot jump straight to submissions_closed
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "submissions_closed")
     with connect() as conn:
         store.set_status(conn, "testnet-cxr-001", "open")
+        # Direct SQL editor update into submissions_closed works and keeps manifest frozen.
+        conn.execute("UPDATE campaigns SET status = 'submissions_closed' WHERE id = 'testnet-cxr-001'")
+        assert store.get_campaign(conn, "testnet-cxr-001")["status"] == "submissions_closed"
+        store.set_status(conn, "testnet-cxr-001", "open")
+        store.set_status(conn, "testnet-cxr-001", "submissions_closed")
+    # submissions_closed cannot jump to draft or archived without closing first
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "draft")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "archived")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="frozen"):
+        conn.execute("UPDATE campaigns SET manifest = manifest || '{\"labels\":[\"x\"]}' WHERE id = 'testnet-cxr-001'")
+    with connect() as conn:
         store.set_status(conn, "testnet-cxr-001", "closed")
+    # closed cannot move directly into submissions_closed without explicitly reopening first
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
+        store.set_status(conn, "testnet-cxr-001", "submissions_closed")
+    with connect() as conn:
         store.set_status(conn, "testnet-cxr-001", "open")
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="cannot move"):
         store.set_status(conn, "testnet-cxr-001", "draft")
@@ -197,6 +218,15 @@ def test_open_start_weights_cannot_exceed_one(migrated):
             store.insert_campaign(conn, build_manifest(raw), status="draft")
         store.set_status(conn, "c0x", "open")
     with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="over 1.0"):
+        store.set_status(conn, "c1x", "open")
+    # Moving c0x to submissions_closed still counts toward the 1.0 active emission cap.
+    with connect() as conn:
+        store.set_status(conn, "c0x", "submissions_closed")
+    with connect() as conn, pytest.raises(psycopg.errors.RaiseException, match="over 1.0"):
+        store.set_status(conn, "c1x", "open")
+    # Closing c0x frees its emission allocation so c1x can open.
+    with connect() as conn:
+        store.set_status(conn, "c0x", "closed")
         store.set_status(conn, "c1x", "open")
 
 

@@ -182,8 +182,17 @@ async def _rate_limit_middleware(request: Request, call_next):
 
     s = config.settings()
     is_write = request.method.upper() not in ("GET", "HEAD", "OPTIONS")
-    bucket = "write" if is_write else "read"
-    limit = s.api_rate_limit_write_per_min if is_write else s.api_rate_limit_read_per_min
+    fresh_param = (request.query_params.get("fresh") or "").strip().lower()
+    is_fresh_read = (not is_write) and fresh_param in ("1", "true", "yes", "on")
+    if is_write:
+        bucket = "write"
+        limit = s.api_rate_limit_write_per_min
+    elif is_fresh_read:
+        bucket = "fresh_read"
+        limit = s.api_rate_limit_write_per_min
+    else:
+        bucket = "read"
+        limit = s.api_rate_limit_read_per_min
     allowed, retry_after = _rate_limiter.check(bucket, _client_ip(request), limit)
     if not allowed:
         return JSONResponse(
@@ -200,6 +209,7 @@ def _public(row: dict[str, Any]) -> dict[str, Any]:
         "campaign_id": row["id"],
         "title": row["title"],
         "status": row["status"],
+        "accepting_submissions": row["status"] in store.SUBMISSION_ACCEPTING_STATUSES,
         "manifest_hash": row["manifest_hash"],
         "manifest": row["manifest"],
         "labels": row["manifest"]["labels"],
@@ -278,7 +288,7 @@ def campaigns(include_drafts: bool = False) -> Response:
 
 
 @app.get("/v1/campaigns/{campaign_id}")
-def campaign(campaign_id: str) -> Response:
+def campaign(campaign_id: str, fresh: bool = False) -> Response:
     import config
 
     def _load() -> CacheResult:
@@ -287,9 +297,11 @@ def campaign(campaign_id: str) -> Response:
             row = store.get_campaign(conn, campaign_id)
         if row is None:
             raise HTTPException(404, "no such campaign")
-        ttl_s = s.api_cache_ttl_short_s
+        ttl_s = 0 if fresh else s.api_cache_ttl_short_s
         return CacheResult(payload=_public(row), ttl_s=ttl_s, cache_control=_public_cc(ttl_s))
 
+    if fresh:
+        return cached_json_response(_response_cache, ("campaign", campaign_id), _load, enabled=False)
     return _cached(("campaign", campaign_id), _load)
 
 
@@ -326,8 +338,11 @@ def upload_solution(body: UploadRequest, response: Response) -> dict[str, Any]:
         row = store.get_campaign(conn, body.campaign_id)
         if row is None:
             raise HTTPException(404, "no such campaign")
-        if row["status"] != "open":
-            raise HTTPException(400, "campaign is not open")
+        if row["status"] not in store.SUBMISSION_ACCEPTING_STATUSES:
+            raise HTTPException(
+                400,
+                f"campaign {body.campaign_id} is not accepting new submissions (status={row['status']})",
+            )
         # Only the subnet's own, non-disqualified hotkeys may use the bucket the validator pays for.
         synced, registered = store.registration(conn, body.hotkey)
         if not synced:

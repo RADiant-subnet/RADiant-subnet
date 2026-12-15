@@ -20,7 +20,7 @@ import psycopg
 from db.connection import connect
 
 from . import store
-from .models import ManifestError
+from .models import ACTIVE_CAMPAIGN_STATUSES, ManifestError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{row['id']} ({row['status']}) manifest_hash={row['manifest_hash']} "
         f"emission_rule={json.dumps(row['manifest']['emission_rule'], sort_keys=True)}"
     )
-    if row["status"] == "open":
+    if row["status"] in ACTIVE_CAMPAIGN_STATUSES:
         print(
             "NOTE: immediately restart radiant-weights and radiant-api so /v1/weights and /v1/campaigns "
             "stay in sync for auditor validators.",

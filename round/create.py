@@ -214,7 +214,7 @@ def trigger_round(
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (ROUND_LOCK_KEY,))
 
     camp = campaign_store.get_campaign(conn, campaign_id)
-    if camp is None or camp["status"] != "open":
+    if camp is None or camp["status"] not in campaign_store.ACTIVE_CAMPAIGN_STATUSES:
         return None
 
     live = conn.execute(
@@ -236,31 +236,57 @@ def trigger_round(
     leader = current_leader(conn, campaign_id)
     leader_sub_id = int(leader["submission_id"]) if leader is not None else None
 
-    queued = conn.execute(
-        """
-        SELECT id, hotkey, gpu, cpus, memory_mib, qualification, commit_block, updated_at, created_at
-        FROM submissions
-        WHERE campaign_id = %s
-          AND state = 'queued'
-          AND (next_attempt_at IS NULL OR next_attempt_at <= %s)
-          AND (%s::bigint IS NULL OR id <> %s::bigint)
-        ORDER BY commit_block ASC, id ASC
-        LIMIT %s
-        FOR UPDATE
-        """,
-        (campaign_id, ts_now, leader_sub_id, leader_sub_id, max_size),
-    ).fetchall()
+    def _fetch_queued():
+        return conn.execute(
+            """
+            SELECT id, hotkey, gpu, cpus, memory_mib, qualification, commit_block, updated_at, created_at
+            FROM submissions
+            WHERE campaign_id = %s
+              AND state = 'queued'
+              AND (next_attempt_at IS NULL OR next_attempt_at <= %s)
+              AND (%s::bigint IS NULL OR id <> %s::bigint)
+            ORDER BY commit_block ASC, id ASC
+            LIMIT %s
+            FOR UPDATE
+            """,
+            (campaign_id, ts_now, leader_sub_id, leader_sub_id, max_size),
+        ).fetchall()
+
+    queued = _fetch_queued()
 
     if not queued:
         return None
 
     if len(queued) < trigger_size:
-        oldest = min(r["updated_at"] or r["created_at"] for r in queued)
-        if oldest.tzinfo is None:
-            oldest = oldest.replace(tzinfo=timezone.utc)
-        waited_s = (ts_now - oldest).total_seconds()
-        if waited_s < max_wait_s:
-            return None
+        drain_ready = False
+        if camp["status"] == "submissions_closed":
+            inflight = conn.execute(
+                """
+                SELECT 1
+                FROM submissions
+                WHERE campaign_id = %s
+                  AND (
+                      state IN ('pending', 'gating')
+                      OR (state = 'queued' AND next_attempt_at IS NOT NULL AND next_attempt_at > %s)
+                  )
+                LIMIT 1
+                """,
+                (campaign_id, ts_now),
+            ).fetchone()
+            drain_ready = inflight is None
+        if drain_ready:
+            # Re-read queued rows after the inflight check so any submission that
+            # transitioned gating -> queued between READ COMMITTED snapshots joins this round.
+            queued = _fetch_queued()
+            if not queued:
+                return None
+        else:
+            oldest = min(r["updated_at"] or r["created_at"] for r in queued)
+            if oldest.tzinfo is None:
+                oldest = oldest.replace(tzinfo=timezone.utc)
+            waited_s = (ts_now - oldest).total_seconds()
+            if waited_s < max_wait_s:
+                return None
 
     ord_row = conn.execute(
         "SELECT COALESCE(MAX(round_ordinal), 0) + 1 AS next_ord FROM rounds WHERE campaign_id = %s",

@@ -229,7 +229,7 @@ def g0_identity(conn, run: Run) -> None:
         raise Infra("METAGRAPH_UNSYNCED", "the watcher has not synced the metagraph yet")
     if not registered:
         raise R.SolutionRejected(R.NOT_REGISTERED, "hotkey is no longer registered on the subnet")
-    if campaign["status"] != "open":
+    if campaign["status"] not in store.ACTIVE_CAMPAIGN_STATUSES:
         raise R.SolutionRejected(R.CAMPAIGN_NOT_OPEN, f"campaign is {campaign['status']}")
     dq = conn.execute("SELECT reason FROM campaign_disqualifications WHERE campaign_id = %s AND hotkey = %s",
                       (sub["campaign_id"], sub["hotkey"])).fetchone()
