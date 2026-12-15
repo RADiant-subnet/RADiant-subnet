@@ -507,6 +507,16 @@ def test_v2_null_and_subfloor_challengers_cannot_claim_vacant_or_crashed_crown()
     assert vacant_dec.status == "completed"
     assert not vacant_dec.overtaken
     assert vacant_dec.winner_submission_id is None
+    assert vacant_dec.leader_quality is None
+
+    # Historical v1 vacant (min_crown_quality=0.0) retains leader_quality=0.0 for R8 replay parity.
+    v1_vacant_entries = [
+        EntryMetrics(submission_id=12, role="challenger", status="failed", quality=0.0, eval_s=0.0, cost_usd=0.0, commit_block=100),
+    ]
+    v1_vacant_scored = score_round_entries(v1_vacant_entries, DEFAULT_SCORING)
+    v1_vacant_dec = rank_round(v1_vacant_entries, v1_vacant_scored, overtake_epsilon=0.01)
+    assert v1_vacant_dec.winner_submission_id is None
+    assert v1_vacant_dec.leader_quality == 0.0
 
     # Crashed leader with only a sub-floor challenger -> leader is not replaced by junk.
     crashed_entries = [
@@ -556,6 +566,31 @@ def test_v2_minimal_cv_at_floor_cannot_beat_modest_gpu_leader_while_strong_effic
 
 
 def test_score_round_entries_rejects_unknown_scoring_rule_name():
+    from round.create import trigger_round
+
     entries = [EntryMetrics(submission_id=1, role="challenger", status="scored", quality=0.5, eval_s=5.0, cost_usd=0.01)]
     with pytest.raises(ValueError, match="unsupported scoring rule"):
         score_round_entries(entries, {"name": "weighted_quality_speed_cost_v99", "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15}})
+
+    # trigger_round must also fail closed BEFORE claiming challengers or starting a round.
+    class _StubConn:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def execute(self, sql: str, params=()):
+            self.queries.append(" ".join(sql.split()))
+            class _C:
+                def fetchone(self_inner):
+                    if "FROM campaigns" in sql:
+                        return {
+                            "id": "cxr-v99",
+                            "status": "open",
+                            "manifest": {"scoring_rule": {"name": "weighted_quality_speed_cost_v99"}},
+                        }
+                    return None
+            return _C()
+
+    stub = _StubConn()
+    with pytest.raises(ValueError, match="unsupported scoring rule"):
+        trigger_round(stub, "cxr-v99", max_rounds_per_24h=1, seed_block=100, seed_block_hash="0x" + "a" * 64)
+    assert not any("INSERT INTO rounds" in q for q in stub.queries)

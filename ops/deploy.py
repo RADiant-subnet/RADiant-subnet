@@ -228,6 +228,7 @@ class DbProbeResult:
     applied_migrations: dict[str, str] = field(default_factory=dict)
     running_rounds: list[dict[str, Any]] = field(default_factory=list)
     gating_submissions: list[dict[str, Any]] = field(default_factory=list)
+    open_scoring_rules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -384,6 +385,10 @@ try:
             "FROM submissions WHERE state = 'gating' AND (lease_until IS NULL OR lease_until > now()) "
             "ORDER BY id"
         ).fetchall()
+        rule_rows = conn.execute(
+            "SELECT DISTINCT COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1') AS rule_name "
+            "FROM campaigns WHERE status = 'open' ORDER BY rule_name"
+        ).fetchall()
     print(json.dumps({
         "ok": True,
         "applied_migrations": {str(r["version"]): str(r["sha256"]) for r in mig_rows},
@@ -406,6 +411,7 @@ try:
             }
             for r in sub_rows
         ],
+        "open_scoring_rules": [str(r["rule_name"]) for r in rule_rows if r.get("rule_name")],
     }))
 except Exception as exc:
     print(json.dumps({"ok": False, "error": f"{exc.__class__.__name__}: {exc}"}))
@@ -422,7 +428,10 @@ _PSQL_PROBE_SQL = (
     "FROM rounds WHERE status = 'running'), '[]'::json), "
     "'gating_submissions', COALESCE((SELECT json_agg(json_build_object("
     "'id', id, 'campaign_id', campaign_id, 'state', state, 'lease_until', lease_until) ORDER BY id) "
-    "FROM submissions WHERE state = 'gating' AND (lease_until IS NULL OR lease_until > now())), '[]'::json)"
+    "FROM submissions WHERE state = 'gating' AND (lease_until IS NULL OR lease_until > now())), '[]'::json), "
+    "'open_scoring_rules', COALESCE((SELECT json_agg(DISTINCT "
+    "COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1')) "
+    "FROM campaigns WHERE status = 'open'), '[]'::json)"
     ")::text;"
 )
 
@@ -471,7 +480,34 @@ def _parse_probe_json(raw: str) -> DbProbeResult:
         applied_migrations={str(k): str(v) for k, v in (data.get("applied_migrations") or {}).items()},
         running_rounds=list(data.get("running_rounds") or []),
         gating_submissions=list(data.get("gating_submissions") or []),
+        open_scoring_rules=tuple(sorted({str(r) for r in (data.get("open_scoring_rules") or []) if r})),
     )
+
+
+_SCORING_RULE_RE = re.compile(r"\bweighted_quality_speed_cost_v\d+\b")
+
+
+def _incompatible_open_scoring_rules(
+    cfg: DeployConfig,
+    ops: SystemOps,
+    commit: str,
+    open_scoring_rules: tuple[str, ...],
+) -> list[str]:
+    """Return open campaign scoring rules not supported by ``commit:round/score.py``.
+
+    Pre-v2 commits contain no explicit rule name in ``round/score.py`` and only
+    implement ``weighted_quality_speed_cost_v1``; v2+ commits list every
+    supported rule name verbatim. Fails closed if ``round/score.py`` cannot be
+    inspected when open campaigns exist.
+    """
+    if not open_scoring_rules:
+        return []
+    proc = ops.run_git(cfg, "show", f"{commit}:round/score.py")
+    if proc.returncode != 0:
+        return sorted(open_scoring_rules)
+    found = set(_SCORING_RULE_RE.findall(proc.stdout))
+    supported = found if found else {"weighted_quality_speed_cost_v1"}
+    return sorted(rule for rule in open_scoring_rules if rule not in supported)
 
 
 def _probe_db_via_psql(psql_bin: str, db_url: str) -> DbProbeResult:
@@ -1096,14 +1132,29 @@ def _complete_pending_recovery(
             _save_persistent(cfg, persistent)
 
         if pending:
+            if "radiant-round-worker" in pending and expected_commit:
+                rec_probe = ops.probe_db(cfg)
+                bad_rec_rules = (
+                    _incompatible_open_scoring_rules(cfg, ops, expected_commit, rec_probe.open_scoring_rules)
+                    if rec_probe.ok
+                    else []
+                )
+                if bad_rec_rules:
+                    pending = [u for u in pending if u != "radiant-round-worker"]
+                    print(
+                        f"radiant-deploy: leaving radiant-round-worker stopped during recovery to "
+                        f"{expected_commit[:12]} (unsupported open scoring rule(s): {bad_rec_rules})",
+                        file=sys.stderr,
+                    )
             missing = [u for u in pending if ops.service_active_state(u) != "active"]
             if missing:
                 ok, err = ops.start_services(missing)
                 if not ok:
                     return False, False, f"service recovery failed: {err}"
-            healthy, err = _verify_health(cfg, ops, pending)
-            if not healthy:
-                return False, False, f"service recovery health check failed: {err}"
+            if pending:
+                healthy, err = _verify_health(cfg, ops, pending)
+                if not healthy:
+                    return False, False, f"service recovery health check failed: {err}"
 
         persistent["restore_services"] = []
         persistent["restore_caddy"] = False
@@ -1364,6 +1415,29 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             _save_persistent(cfg, persistent)
             return 0
 
+        unsupported_target_rules = _incompatible_open_scoring_rules(
+            cfg, ops, target, probe.open_scoring_rules
+        )
+        if unsupported_target_rules:
+            _set_runtime_phase(cfg, "idle", target_commit=head)
+            detail = (
+                f"target commit {target[:12]} does not support open campaign scoring rule(s) "
+                f"{unsupported_target_rules}; deferring deploy to keep radiant-round-worker compatible"
+            )
+            print(f"radiant-deploy: {detail}", file=sys.stderr)
+            _maybe_alert(
+                cfg,
+                ops,
+                persistent,
+                dedup_key=f"unsupported-scoring-rules:{target}:{unsupported_target_rules}",
+                severity="critical",
+                title=f"Deploy {target[:12]} blocked (unsupported scoring rule)",
+                detail=detail,
+            )
+            persistent["last_step"] = "unsupported-scoring-rules"
+            _save_persistent(cfg, persistent)
+            return 0
+
         # ── Drain phase: close worker claim gate and wait for active work ────
         rt_state = _set_runtime_phase(cfg, "draining", target_commit=target, preserve_since_if_same=True)
 
@@ -1543,6 +1617,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         except Exception as exc:
             rb_stop_ok, rb_stop_err = False, f"{exc.__class__.__name__}: {exc}"
 
+        rb_blocked_rules: list[str] = []
         if not rb_stop_ok:
             rb_ok, rb_err = False, f"rollback stop failed: {rb_stop_err}"
         else:
@@ -1550,11 +1625,20 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             if reset_proc.returncode != 0:
                 rb_ok, rb_err = False, f"git reset --hard {rollback_commit[:12]} failed: {reset_proc.stderr.strip()[:300]}"
             else:
+                # Never restart a v1-only radiant-round-worker when open campaigns use a newer scoring rule
+                # (e.g. weighted_quality_speed_cost_v2), or the rolled-back worker would settle rounds with v1.
+                rb_services = list(active_services)
+                if "radiant-round-worker" in rb_services:
+                    rb_blocked_rules = _incompatible_open_scoring_rules(
+                        cfg, ops, rollback_commit, probe.open_scoring_rules
+                    )
+                    if rb_blocked_rules:
+                        rb_services = [u for u in rb_services if u != "radiant-round-worker"]
                 rb_ok, rb_err = _apply_and_verify(
                     cfg,
                     ops,
                     persistent,
-                    active_services=active_services,
+                    active_services=rb_services,
                     caddy_active=caddy_active,
                     caddyfile_changed=caddyfile_changed,
                 )
@@ -1573,6 +1657,11 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
         _save_persistent(cfg, persistent)
 
         rb_summary = f"rolled back cleanly to {rollback_commit[:12]}" if rb_ok else f"ROLLBACK FAILED: {rb_err}"
+        if rb_blocked_rules:
+            rb_summary += (
+                f" (radiant-round-worker LEFT STOPPED because {rollback_commit[:12]} does not support "
+                f"open campaign scoring rule(s) {rb_blocked_rules})"
+            )
         detail = f"Deploy of {target[:12]} failed ({apply_err}). {rb_summary}. Auto-deploy will skip {target[:12]} until a newer commit lands or 'sudo radiant-deploy retry' is run."
         _maybe_alert(
             cfg,

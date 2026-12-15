@@ -22,7 +22,7 @@ from sandbox.modal_runner import SandboxEvalOutcome, run_round_entry
 from .create import CreatedRound, current_leader
 from .quality import compute_entry_quality
 from .rank import RankDecision, rank_round
-from .score import EntryMetrics, ScoredEntry, min_crown_quality_for, score_round_entries
+from .score import EntryMetrics, ScoredEntry, ensure_supported_scoring_rule, min_crown_quality_for, score_round_entries
 
 logger = logging.getLogger("radiant.round")
 
@@ -254,6 +254,7 @@ def execute_round(
     if camp is None:
         raise LookupError(f"campaign {created.campaign_id!r} not found")
     manifest = camp["manifest"]
+    ensure_supported_scoring_rule((manifest or {}).get("scoring_rule") or {})
     decimals = int(manifest["harness"]["prediction_decimals"])
 
     # 1. R5 Option A: fetch into RAM tmpfs -> strip PNG->uint16 -> upload label-free Modal Volume.

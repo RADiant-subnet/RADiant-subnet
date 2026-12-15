@@ -93,7 +93,10 @@ def rank_round(
             void_reason=None,
             winner_submission_id=None,
             overtaken=False,
-            leader_quality=0.0,
+            # Preserve 0.0 for historical v1 (min_crown_quality == 0.0) replay,
+            # and record None under v2 floors so vacancy is never mistaken for a
+            # measured low-quality leader.
+            leader_quality=None if min_crown_q > 0.0 else 0.0,
         )
 
     leader_scored = scored[leader_entry.submission_id]

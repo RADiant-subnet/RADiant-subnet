@@ -1154,3 +1154,52 @@ def test_retry_atomic_claim_preserves_newer_retry_published_during_consumption(t
     # The newer retry marker must survive the unlink of the claimed first marker.
     assert cfg.retry_path.exists()
     assert cfg.retry_path.read_text(encoding="utf-8") == "second\n"
+
+
+def test_rollback_leaves_round_worker_stopped_when_rollback_commit_lacks_open_scoring_rule(tmp_path):
+    """Rolling back to a v1-only commit with an open v2 campaign must never restart radiant-round-worker."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    # Commit 1 (v1-only baseline): round/score.py has no v2 rule name.
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        '"""v1 scorer only."""\ndef score_round_entries(e, r):\n    return {}\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v1 scorer baseline")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    v1_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    # Commit 2 (v2-capable target) fails health check and triggers rollback to v1_commit.
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = {"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"}\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v2 scorer target")
+    _git(pusher, "push", "origin", "main")
+    v2_commit = _git(pusher, "rev-parse", "HEAD")
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+    orig_probe = ops.probe_db
+
+    def _probe_with_v2(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        res = orig_probe(c)
+        res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+        return res
+
+    ops.probe_db = _probe_with_v2
+    assert deploy._incompatible_open_scoring_rules(cfg, ops, v1_commit, ("weighted_quality_speed_cost_v2",)) == [
+        "weighted_quality_speed_cost_v2"
+    ]
+
+    # Rollback happens when v2_commit fails health check: other services restart, but
+    # radiant-round-worker MUST stay stopped on the v1-only commit!
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert deploy._incompatible_open_scoring_rules(cfg, ops, v2_commit, ("weighted_quality_speed_cost_v2",)) == []
+    assert _git(host_repo, "rev-parse", "HEAD") == v1_commit
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    assert any("radiant-round-worker LEFT STOPPED" in a["detail"] for a in log["alerts"])

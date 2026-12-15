@@ -45,9 +45,23 @@ class ScoredEntry:
     final_score: float
 
 
+SUPPORTED_SCORING_RULES: frozenset[str] = frozenset({
+    "weighted_quality_speed_cost_v1",
+    "weighted_quality_speed_cost_v2",
+})
+
+
+def ensure_supported_scoring_rule(scoring_rule: Mapping[str, object]) -> str:
+    """Return the validated ``scoring_rule['name']`` or raise ``ValueError`` if unsupported."""
+    rule_name = str(scoring_rule.get("name") or "weighted_quality_speed_cost_v1")
+    if rule_name not in SUPPORTED_SCORING_RULES:
+        raise ValueError(f"unsupported scoring rule: {rule_name!r}")
+    return rule_name
+
+
 def min_crown_quality_for(scoring_rule: Mapping[str, object]) -> float:
     """Return the manifest-pinned crown/anchor quality floor (``0.0`` for ``v1``)."""
-    rule_name = str(scoring_rule.get("name") or "weighted_quality_speed_cost_v1")
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
     if rule_name != "weighted_quality_speed_cost_v2":
         return 0.0
     raw = scoring_rule.get("min_crown_quality", 0.0)
@@ -59,9 +73,7 @@ def score_round_entries(
     scoring_rule: Mapping[str, object],
 ) -> dict[int, ScoredEntry]:
     """Compute relative speed, relative cost, and composite final_score for every entry."""
-    rule_name = str(scoring_rule.get("name") or "weighted_quality_speed_cost_v1")
-    if rule_name not in ("weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"):
-        raise ValueError(f"unsupported scoring rule: {rule_name!r}")
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
     is_v2 = rule_name == "weighted_quality_speed_cost_v2"
     min_crown_q = min_crown_quality_for(scoring_rule)
 

@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from campaign import store as campaign_store
 
 from .budget import can_start_round
+from .score import ensure_supported_scoring_rule
 
 logger = logging.getLogger("radiant.round")
 
@@ -216,6 +217,10 @@ def trigger_round(
     camp = campaign_store.get_campaign(conn, campaign_id)
     if camp is None or camp["status"] != "open":
         return None
+
+    # Fail closed before claiming challengers or starting a round if this worker build
+    # does not understand the campaign's pinned scoring_rule.
+    ensure_supported_scoring_rule((camp["manifest"] or {}).get("scoring_rule") or {})
 
     live = conn.execute(
         "SELECT id FROM rounds WHERE campaign_id = %s AND status = 'running'",
