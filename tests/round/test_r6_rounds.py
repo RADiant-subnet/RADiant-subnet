@@ -49,6 +49,113 @@ def test_quality_curve_matches_r6_table(auroc: float, expected_q: float):
     assert round(quality_curve(auroc, DEFAULT_CURVE), 6) == expected_q
 
 
+@pytest.mark.parametrize(
+    "auroc,expected_q",
+    [
+        (0.50, 0.000000),
+        (0.60, 0.050000),
+        (0.70, 0.200000),
+        (0.80, 0.450000),
+        (0.90, 0.800000),
+        (0.95, 0.950000),
+        (1.00, 1.000000),
+    ],
+)
+def test_parabolic_scurve_values(auroc: float, expected_q: float):
+    parabolic = {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+    assert round(quality_curve(auroc, parabolic), 6) == expected_q
+
+
+def test_geometric_label_aggregation_penalizes_specialist_and_zeroes_ignored_label():
+    # Two labels, 4 items each with 2 positives and 2 negatives.
+    items = [
+        {"opaque_item_id": "i0", "labels_json": {"tb": 1, "silicosis": 1}},
+        {"opaque_item_id": "i1", "labels_json": {"tb": 1, "silicosis": 0}},
+        {"opaque_item_id": "i2", "labels_json": {"tb": 0, "silicosis": 1}},
+        {"opaque_item_id": "i3", "labels_json": {"tb": 0, "silicosis": 0}},
+    ]
+    base_rule = {
+        "name": "weighted_quality_speed_cost_v2",
+        "metric": "auroc",
+        "curve": {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+        "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+        "label_weights": {"tb": 1.0, "silicosis": 1.0},
+        "overtake_epsilon": 0.01,
+        "min_crown_quality": 0.4,
+    }
+    geom_manifest = {
+        "labels": ["tb", "silicosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {**base_rule, "label_aggregation": "geometric"},
+    }
+    arith_manifest = {
+        "labels": ["tb", "silicosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {**base_rule, "label_aggregation": "arithmetic"},
+    }
+
+    # Specialist: perfect on tb (AUROC=1.0 -> q=1.0), constant/chance on silicosis (AUROC=0.5 -> q=0.0).
+    specialist = {
+        "i0": {"tb": 0.9, "silicosis": 0.0},
+        "i1": {"tb": 0.9, "silicosis": 0.0},
+        "i2": {"tb": 0.1, "silicosis": 0.0},
+        "i3": {"tb": 0.1, "silicosis": 0.0},
+    }
+    # Balanced: AUROC=0.75 on both labels -> q(0.75) = 0.8 * (0.25/0.4)^2 = 0.3125.
+    balanced = {
+        "i0": {"tb": 0.9, "silicosis": 0.9},
+        "i1": {"tb": 0.4, "silicosis": 0.6},
+        "i2": {"tb": 0.6, "silicosis": 0.4},
+        "i3": {"tb": 0.1, "silicosis": 0.1},
+    }
+
+    # Under arithmetic mean, specialist (0.5) beats balanced (0.3125) due to convexity.
+    assert compute_entry_quality(items=items, predictions_by_key=specialist, key_field="opaque_item_id", manifest=arith_manifest).quality == 0.5
+    assert compute_entry_quality(items=items, predictions_by_key=balanced, key_field="opaque_item_id", manifest=arith_manifest).quality == 0.3125
+
+    # Under geometric mean, specialist gets 0.0 and balanced keeps 0.3125.
+    assert compute_entry_quality(items=items, predictions_by_key=specialist, key_field="opaque_item_id", manifest=geom_manifest).quality == 0.0
+    assert compute_entry_quality(items=items, predictions_by_key=balanced, key_field="opaque_item_id", manifest=geom_manifest).quality == 0.3125
+
+
+@pytest.mark.parametrize("const_val", [0.0, 0.199, 0.2, 0.5, 1.0])
+def test_f2_at_0_2_parabolic_geometric_zeroes_all_constant_predictors(const_val: float):
+    """Red-team G1 regression check: constant outputs at/below/above 0.2 always score Q=0."""
+    manifest = {
+        "labels": ["tuberculosis", "silicosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {
+            "name": "weighted_quality_speed_cost_v2",
+            "metric": "auroc_fbeta",
+            "label_aggregation": "geometric",
+            "auroc": {
+                "weight": 0.6,
+                "curve": {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "fbeta": {
+                "weight": 0.4,
+                "beta": 2.0,
+                "threshold": 0.2,
+                "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+            "label_weights": {"tuberculosis": 1.0, "silicosis": 1.0},
+            "overtake_epsilon": 0.01,
+            "min_crown_quality": 0.4,
+        },
+    }
+    items = [
+        {"opaque_item_id": f"i{i}", "labels_json": {"tuberculosis": 1 if i < 20 else 0, "silicosis": 1 if i % 5 == 0 else 0}}
+        for i in range(100)
+    ]
+    preds = {f"i{i}": {"tuberculosis": const_val, "silicosis": const_val} for i in range(100)}
+    rep = compute_entry_quality(items=items, predictions_by_key=preds, key_field="opaque_item_id", manifest=manifest)
+    assert rep.quality == 0.0
+    for lbl in ("tuberculosis", "silicosis"):
+        assert rep.per_label[lbl]["q_auroc"] == 0.0
+        assert rep.per_label[lbl]["q_fbeta"] == 0.0
+
+
 # ── 2. AUROC, ties, F-beta, and maximally-wrong failed items ─────────────────
 
 

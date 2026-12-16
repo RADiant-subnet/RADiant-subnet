@@ -11,10 +11,11 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
-# Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', model_load_timeout_s=60, max_batch_size=5, scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25, pricing_version='modal-sandbox-v2', decay_blocks=28800).
+# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 AUROC/F2@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
+FIXTURE_HASH = "sha256:b0ccd90b44195394b9ff3c7e16c146dfbaa119d46eaae5b0d36242d91e4fde35"
+V2_DEFAULT_FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
 
@@ -43,9 +44,7 @@ def test_hash_is_stable_across_processes():
     assert out.stdout.strip() == FIXTURE_HASH
 
 
-def test_defaults_make_the_fixture_and_a_minimal_file_agree():
-    # The fixture states every default explicitly, so with the same id, labels
-    # and fee the two must hash the same.
+def test_defaults_keep_historical_v2_hash_and_testnet_fixture_pins_parabolic_geometric():
     full = raw()
     small = {
         "campaign_id": full["campaign_id"],
@@ -53,13 +52,30 @@ def test_defaults_make_the_fixture_and_a_minimal_file_agree():
         "submission_fee": full["submission_fee"],
         "visibility": full["visibility"],
     }
-    built = build_manifest(small)
-    assert built.manifest_hash == FIXTURE_HASH
-    assert built.pinned["limits"]["model_load_timeout_s"] == 60
-    assert built.pinned["harness"]["max_batch_size"] == 5
-    assert built.pinned["emission_rule"]["decay_blocks"] == 28_800
-    assert built.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
-    assert built.pinned["scoring_rule"]["min_crown_quality"] == 0.25
+    built_default = build_manifest(small)
+    assert built_default.manifest_hash == V2_DEFAULT_FIXTURE_HASH
+    assert built_default.pinned["limits"]["model_load_timeout_s"] == 60
+    assert built_default.pinned["harness"]["max_batch_size"] == 5
+    assert built_default.pinned["emission_rule"]["decay_blocks"] == 28_800
+    assert built_default.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
+    assert built_default.pinned["scoring_rule"]["min_crown_quality"] == 0.25
+    assert "label_aggregation" not in built_default.pinned["scoring_rule"]
+    assert "lower_curvature" not in built_default.pinned["scoring_rule"]["auroc"]["curve"]
+
+    built_fixture = build_manifest(full)
+    assert built_fixture.manifest_hash == FIXTURE_HASH
+    sr = built_fixture.pinned["scoring_rule"]
+    assert sr["label_aggregation"] == "geometric"
+    assert sr["min_crown_quality"] == 0.4
+    assert sr["auroc"]["weight"] == 0.6
+    assert sr["fbeta"]["weight"] == 0.4
+    assert sr["fbeta"]["threshold"] == 0.2
+    assert sr["auroc"]["curve"] == {
+        "chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0,
+    }
+    assert sr["fbeta"]["curve"] == {
+        "chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0,
+    }
 
 
 def test_v1_scoring_rule_keeps_historical_manifest_hash():
@@ -244,6 +260,38 @@ def test_quality_curve_matches_plan_table(auroc, q):
 def test_default_curve_slopes():
     below, above = curve_slopes({"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0})
     assert below == pytest.approx(2.667, abs=1e-3) and above == pytest.approx(2.0)
+
+    # C1-smooth parabolic S-curves match left and right slopes at the knee.
+    au_below, au_above = curve_slopes(
+        {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+    )
+    assert au_below == pytest.approx(4.0) and au_above == pytest.approx(4.0)
+    fb_below, fb_above = curve_slopes(
+        {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+    )
+    assert fb_below == pytest.approx(2.0) and fb_above == pytest.approx(2.0)
+
+
+def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
+    # Explicit default lower_curvature=1.0 and label_aggregation='arithmetic' normalize identically to omitted.
+    base = build_manifest(minimal())
+    explicit_defaults = minimal()
+    explicit_defaults["scoring_rule"] = {
+        "label_aggregation": "arithmetic",
+        "auroc": {"curve": {"lower_curvature": 1.0}},
+        "fbeta": {"curve": {"lower_curvature": 1.0}},
+    }
+    assert build_manifest(explicit_defaults).manifest_hash == base.manifest_hash
+
+    bad_agg = minimal()
+    bad_agg["scoring_rule"] = {"label_aggregation": "harmonic"}
+    with pytest.raises(ManifestError, match="label_aggregation"):
+        build_manifest(bad_agg)
+
+    bad_alpha = minimal()
+    bad_alpha["scoring_rule"] = {"auroc": {"curve": {"lower_curvature": 0.5}}}
+    with pytest.raises(ManifestError, match="lower_curvature"):
+        build_manifest(bad_alpha)
 
 
 def test_weights_formats_default_and_validation():

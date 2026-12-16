@@ -1,0 +1,207 @@
+# Shipping Crown-Holder Models for Clinical Pre-Screening
+
+This guide explains how the **owner validator** (or a downstream clinical integrator) retrieves a RADiant campaign's winning crown-holder model, verifies its provenance, and turns its per-label continuous scores into safe **`true / false`** (or **3-band**) chest X-ray pre-screening decisions — specifically accounting for the **`F₂ @ 0.20`** scoring threshold used on new campaigns as well as legacy `F₂ @ 0.50` campaigns.
+
+> **Clinical safety notice:** RADiant crown-holder models are evaluated as **pre-screening / triage aids** (flagging studies for confirmatory radiologist or microbiological follow-up), not standalone diagnostic devices. Any patient-facing deployment requires local site validation, fail-closed error handling, and applicable clinical/regulatory governance.
+
+---
+
+## 1. Retrieving and Verifying the Crown Artifact
+
+Never deploy a model from an unverified branch or miner-supplied ZIP. Always pull the exact evaluated artifact pinned by the settled round:
+
+1. **Fetch the campaign manifest and current crown holder:**
+   ```bash
+   export API="https://api.joinradiant.app"
+   export CAMPAIGN="testnet-cxr-001"
+
+   curl -fsS "$API/v1/campaigns/$CAMPAIGN" > campaign.json
+   curl -fsS "$API/v1/campaigns/$CAMPAIGN/leader" > leader.json
+   ```
+2. **Verify quality & multi-label coverage before shipping:**
+   - Confirm `leader.quality_score >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-001`).
+   - Fetch the winning round's settled evidence (`GET /v1/campaigns/$CAMPAIGN/rounds/<round_ordinal>/evidence`) and confirm:
+     - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
+     - Per-label AUROC, chance-adjusted $F_2$, sensitivity, and specificity at the manifest's `fbeta.threshold` meet your deployment bar across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average.
+     - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices from the evidence payload.
+3. **Download the pinned code & weights:**
+   - Download the revealed `.code.zip` (`model.py`, `requirements.lock`, `radiant_solution.json`) via `GET /v1/campaigns/$CAMPAIGN/submissions/<sha256>/solution` (or via `radiant-sdk prepare --from <sha256> --campaign $CAMPAIGN`) and verify its `sha256` matches `leader.json`.
+   - Download the exact pinned `safetensors` weights from the Hugging Face `(weights_repo, weights_revision)` recorded on the submission (never a floating `main` ref, and never pickle `.pt`/`.bin` checkpoints).
+   - Install dependencies strictly from `requirements.lock` with `--require-hashes` into an isolated, non-root runtime container with outbound network access disabled.
+
+---
+
+## 2. What the Model's Output Scores Actually Mean
+
+Every v1 chest X-ray solution subclasses `ChestXRayClassifier` ([`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py)) and returns `{label: score}` with `score ∈ [0, 1]` rounded to `prediction_decimals` (default `3`).
+
+How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.threshold`:
+
+| Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
+| --- | :---: | --- | :---: |
+| **New parabolic / geometric campaigns** (`testnet-cxr-001`) | **`0.20`** | Aligned with the Bayes-optimal $F_2$ decision boundary ($t^* = F_2^* / (1 + \beta^2) = F_2^* / 5 \approx 0.16\text{–}0.19$). Honestly calibrated probabilities $P(\text{definite or probable} \mid x)$ under round prevalence naturally maximize $F_2$ without upward logit warping. | **`>= 0.20`** |
+| **Legacy campaigns** (`0.50` threshold) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50`. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
+
+### Two critical caveats even under `F₂ @ 0.20`
+
+1. **Prevalence is still the subnet's balanced round prevalence (`~15–30%`), not clinic prevalence (`1–5%`):**
+   `balanced-v2` rounds draw at least `min_positives_per_label = 15` positives per `100` studies. Even a perfectly calibrated model at `0.20` is calibrated to a `~15–30%` positive rate, so in a `2%` community screening clinic it will flag more false positives unless threshold-adjusted (see Section 4).
+2. **Ground truth pools `definite` + `probable` → `1.0`:**
+   Because `data_pool.positive_certainty` is `["definite", "probable"]`, `score` estimates the likelihood that a study merits pre-screening escalation (`definite` or `probable` pathology), while `possible` and `normal` map to `0.0`. The score does not distinguish urgent cavitary `definite` TB from a subtle `probable` infiltrate except via score magnitude (which is why 3-band triage in Section 4.3 is recommended).
+3. **`F₂ @ 0.20` stops *forcing* miscalibration, but does not *enforce* full-range calibration:**
+   AUROC is strictly rank-invariant and $F_2$ only inspects which side of `0.20` a score lands on. A miner can still apply a monotonic transform that fixes `0.20 → 0.20` while stretching `0.35 → 0.85`. Before displaying numeric probabilities to clinicians, run post-hoc Platt/isotonic calibration on local data.
+
+---
+
+## 3. Production Input Contract (Matching Evaluation Bit-for-Bit)
+
+A leading cause of silent accuracy collapse when shipping CXR models is preprocessing drift between evaluation and clinical DICOM ingestion. Match [`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py) exactly:
+
+- **Array shape & dtype:** 2-D `numpy.uint16` grayscale array `(H, W)`.
+- **Photometric polarity (`MONOCHROME2`):** Higher pixel values must mean **brighter / denser tissue** (bones white, air black). If a DICOM has `PhotometricInterpretation == "MONOCHROME1"`, invert it (`max_val - pixels`, using `(1 << BitsStored) - 1` or `65535`) *before* passing to the model.
+- **Orientation:** Upright PA/AP chest view (apply DICOM orientation/flip tags if present).
+- **No external windowing, CLAHE, 8-bit quantization, or resizing:** Pass raw `uint16` pixels directly — the miner's `model.py` owns all resizing, normalization, and windowing.
+
+---
+
+## 4. Turning Model Scores into `true / false` Decisions
+
+Always read the campaign's pinned threshold from `campaign.json` rather than hardcoding `0.50`:
+
+```python
+manifest_threshold = float(manifest["scoring_rule"]["fbeta"]["threshold"])
+```
+
+> **Warning:** Never apply `>= 0.50` to a crown model won under `fbeta.threshold = 0.20`. Because `0.20` aligns with honest probability calibration, thresholding at `0.50` drops recall dramatically and will miss a large fraction of positive screening cases.
+
+### Tier 1 — Out-of-the-Box Pre-Screening (`true / false`, zero local calibration data)
+
+Use this immediately for staging pipelines, batch backfills, or initial shadow-mode deployments where you do not yet have a local labeled validation set:
+
+- **Per-pathology flag:** `flag[label] = (score[label] >= manifest_threshold)` (`0.20` on new campaigns; `0.50` on legacy).
+- **Study-level pre-screen decision (`true` = refer for radiologist / confirmatory workup, `false` = screen negative):**
+  ```python
+  refer = any(score[label] >= manifest_threshold for label in labels)
+  ```
+
+### Tier 2 — Site-Calibrated Operating Point (Recommended for Real Clinics)
+
+For any live clinical deployment, **calibrate per-label thresholds $\tau_l$ to your target site** without retraining the frozen weights:
+
+1. **Collect a local calibration set:** Run the frozen crown model on `200–500` consecutive de-identified local X-rays from the target clinic/scanners with reference labels (minimum ~30–50 positives per condition where feasible).
+2. **Select $\tau_l$ from the local ROC curve to meet clinical policy:**
+   - **Sensitivity-first screening (e.g., WHO CAD4TB target: ≥90% sensitivity at ≥70% specificity):** choose the highest $\tau_l$ whose empirical local sensitivity is `>= 0.90` (ideally using the lower 95% Wilson confidence bound or bootstrap margin so true sensitivity stays above target).
+   - **Capacity-constrained triage:** if radiologists can review at most `R%` of daily scans, choose $\tau_l$ so the combined OR referral rate `P(any(score[l] >= τ_l))` stays within `R%` while maximizing per-label recall.
+3. **Optional — Bayes prior-odds adjustment (when local prevalence $\pi_{\text{clinic}}$ is known, before a full local ROC set is ready):**
+   For a model calibrated under `F₂ @ 0.20` at round prevalence $\pi_{\text{round}}$ (read from settled round evidence `positives / (positives + negatives)`), a calibrated score $p_{\text{round}}$ shifts to clinic posterior probability $p_{\text{clinic}}$ via:
+   $$\text{odds}_{\text{clinic}} = \frac{p_{\text{round}}}{1 - p_{\text{round}}} \cdot \frac{\pi_{\text{clinic}} / (1 - \pi_{\text{clinic}})}{\pi_{\text{round}} / (1 - \pi_{\text{round}})}, \qquad p_{\text{clinic}} = \frac{\text{odds}_{\text{clinic}}}{1 + \text{odds}_{\text{clinic}}}$$
+   Equivalently, if you want to trigger referral whenever true clinic probability exceeds $t_{\text{clinic}}$ (e.g. `0.05` or `0.10`), solve for the equivalent cutoff on $p_{\text{round}}$ — note that in a low-prevalence clinic ($\pi_{\text{clinic}} < \pi_{\text{round}}$), keeping the same clinic posterior threshold raises the required raw score cutoff above `0.20`, reducing false referrals. *(Only apply Bayes prior-odds adjustment on `0.20`-calibrated models or after Platt/isotonic calibration — never directly on warped `0.50` scores.)*
+
+### Tier 3 — 3-Band Clinical Safety Triage (Safest Production Pattern)
+
+Instead of a single sharp `true / false` cliff, map each study into three operational bands using two per-label thresholds `τ_low < τ_high`:
+
+| Band | Condition | Clinical Action |
+| --- | --- | --- |
+| **`CLEAR`** (`false`) | `all(score[l] < τ_low[l])` | Low risk — routine archival / batch QA audit sample (`τ_low` set for high sensitivity, e.g. `>= 95%`, or `<= manifest_threshold`). |
+| **`REVIEW`** (`true`) | Not `CLEAR` and not `URGENT` | Standard radiologist queue (captures borderline / `probable`-like findings around `0.20–0.60`). |
+| **`URGENT`** (`true`) | `any(score[l] >= τ_high[l])` | Priority workup / confirmatory testing (e.g., rapid molecular TB test or priority read; `τ_high` set for high PPV / `>= 95%` specificity). |
+
+### Reference Python Wrapper (Fail-Closed)
+
+```python
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Mapping, Sequence
+
+
+@dataclass(frozen=True)
+class TriageDecision:
+    refer: bool                       # binary true/false pre-screening output
+    band: str                         # "CLEAR" | "REVIEW" | "URGENT" | "MANUAL_REVIEW"
+    flagged_labels: tuple[str, ...]
+    urgent_labels: tuple[str, ...]
+    scores: dict[str, float]
+    error: str | None = None
+
+
+def triage_xray_scores(
+    scores: Mapping[str, float] | None,
+    *,
+    labels: Sequence[str],
+    thresholds_low: Mapping[str, float],
+    thresholds_high: Mapping[str, float] | None = None,
+) -> TriageDecision:
+    """Convert per-label model scores into a fail-closed pre-screening decision.
+
+    Default thresholds_low should come from manifest['scoring_rule']['fbeta']['threshold']
+    (0.20 on new campaigns; 0.50 on legacy) or from local site ROC calibration.
+    """
+    if not isinstance(scores, Mapping):
+        # Fail CLOSED: never auto-clear a failed/errored study.
+        return TriageDecision(
+            refer=True,
+            band="MANUAL_REVIEW",
+            flagged_labels=(),
+            urgent_labels=(),
+            scores={},
+            error="missing_model_output",
+        )
+
+    cleaned: dict[str, float] = {}
+    for lbl in labels:
+        raw = scores.get(lbl)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return TriageDecision(
+                refer=True, band="MANUAL_REVIEW", flagged_labels=(), urgent_labels=(),
+                scores={}, error=f"invalid_score:{lbl}",
+            )
+        val = float(raw)
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            return TriageDecision(
+                refer=True, band="MANUAL_REVIEW", flagged_labels=(), urgent_labels=(),
+                scores={}, error=f"out_of_range:{lbl}",
+            )
+        cleaned[lbl] = val
+
+    flagged = tuple(lbl for lbl in labels if cleaned[lbl] >= float(thresholds_low[lbl]))
+    urgent = (
+        tuple(lbl for lbl in labels if cleaned[lbl] >= float(thresholds_high[lbl]))
+        if thresholds_high is not None
+        else ()
+    )
+
+    if urgent:
+        band = "URGENT"
+    elif flagged:
+        band = "REVIEW"
+    else:
+        band = "CLEAR"
+
+    return TriageDecision(
+        refer=bool(flagged or urgent),
+        band=band,
+        flagged_labels=flagged,
+        urgent_labels=urgent,
+        scores=cleaned,
+    )
+```
+
+---
+
+## 5. Production Guardrails, Shadow Rollout & Monitoring
+
+1. **Always fail closed:** Any sandbox crash, timeout, `NaN`, missing label, or malformed DICOM must return `refer = True` (`MANUAL_REVIEW`), never `CLEAR`.
+2. **Keep runtime isolation:** Run the crown container with no outbound network access, read-only weights mount, non-root user, and bounded memory/CPU limits — matching the validator's evaluation boundary.
+3. **Shadow-mode upgrades on crown changes:** When a new challenger takes the crown, do not hot-swap thresholds blindly. Run the new crown in **shadow mode** alongside the incumbent for a burn-in window (e.g., 500–1,000 studies or 7 days), compare:
+   - Per-label referral rate delta (`flagged %`),
+   - Disagreement rate (`old=True, new=False` studies audited by a radiologist),
+   - End-to-end latency and GPU memory headroom.
+   Recalibrate $\tau_l$ for the new crown before promoting it to live triage.
+4. **Continuous drift & false-negative auditing:**
+   - Alert on sudden shifts in daily referral rate or score quantiles per X-ray machine (often indicates a scanner software update, flipped `MONOCHROME1` tag, or cropping change).
+   - Continuously route a random `2–5%` QA sample of `CLEAR` studies to radiologist review so sensitivity degradation is caught early.
+5. **Seed-leader note for geometric campaigns:**
+   On campaigns with `label_aggregation: "geometric"`, any model that lacks heads for one or more campaign labels (e.g., an off-the-shelf 2-label backbone returning `0.0` for `tuberculosis` and `silicosis`) scores **`Q = 0.0`**. If the owner validator seeds an initial leader on such a campaign, ensure the seed model outputs real discriminative scores on **all** campaign labels.

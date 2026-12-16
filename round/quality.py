@@ -169,6 +169,9 @@ def compute_entry_quality(
     all_labels = tuple(manifest["labels"])
     decimals = int(manifest["harness"]["prediction_decimals"])
     metric_name = rule["metric"]
+    label_aggregation = str(rule.get("label_aggregation", "arithmetic"))
+    if label_aggregation not in ("arithmetic", "geometric"):
+        raise ValueError(f"unsupported label_aggregation: {label_aggregation!r}")
     curve = rule.get("curve")
     auroc_cfg = rule.get("auroc")
     label_weights = rule["label_weights"]
@@ -206,6 +209,7 @@ def compute_entry_quality(
 
     per_label: dict[str, dict[str, Any]] = {}
     used_labels: list[str] = []
+    used_terms: list[tuple[float, float]] = []
     skipped_labels: list[str] = []
     weighted_sum = 0.0
     weight_total = 0.0
@@ -291,10 +295,19 @@ def compute_entry_quality(
         w = float(label_weights[lbl])
         weighted_sum += w * q_val
         weight_total += w
+        used_terms.append((w, q_val))
         used_labels.append(lbl)
         per_label[lbl] = entry
 
-    Q = (weighted_sum / weight_total) if weight_total > 0 else 0.0
+    if weight_total <= 0:
+        Q = 0.0
+    elif label_aggregation == "geometric":
+        if any(qv <= 0.0 for _, qv in used_terms):
+            Q = 0.0
+        else:
+            Q = max(0.0, min(1.0, math.exp(sum(w * math.log(qv) for w, qv in used_terms) / weight_total)))
+    else:
+        Q = weighted_sum / weight_total
     return QualityReport(
         quality=round(Q, 6),
         per_label=per_label,

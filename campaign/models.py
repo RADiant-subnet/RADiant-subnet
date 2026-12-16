@@ -258,27 +258,32 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 # ── scoring ─────────────────────────────────────────────────────────────────
 
 SCORING_KEYS = {
-    "name", "metric", "auroc", "fbeta", "curve", "weights",
+    "name", "metric", "label_aggregation", "auroc", "fbeta", "curve", "weights",
     "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
 }
-CURVE_KEYS = {"chance", "knee", "knee_value", "curvature"}
+LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
+CURVE_KEYS = {"chance", "knee", "knee_value", "lower_curvature", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
 
 
 def curve_slopes(curve: Mapping[str, float]) -> tuple[float, float]:
     """(slope just below the knee, slope just above it) of the quality curve."""
-    below = curve["knee_value"] / (curve["knee"] - curve["chance"])
+    alpha = float(curve.get("lower_curvature", 1.0))
+    below = alpha * curve["knee_value"] / (curve["knee"] - curve["chance"])
     above = (1 - curve["knee_value"]) * curve["curvature"] / (1 - curve["knee"])
     return below, above
 
 
 def quality_curve(m: float, curve: Mapping[str, float]) -> float:
-    """q(m): linear from chance to the knee, then 1-(1-x)^p diminishing returns."""
+    """q(m): linear or convex power-law climb to the knee, then 1-(1-x)^p diminishing returns."""
     m0, k, qk, p = curve["chance"], curve["knee"], curve["knee_value"], curve["curvature"]
+    alpha = float(curve.get("lower_curvature", 1.0))
     if m <= m0:
         return 0.0
     if m <= k:
-        return qk * (m - m0) / (k - m0)
+        if alpha == 1.0:
+            return qk * (m - m0) / (k - m0)
+        return qk * (((m - m0) / (k - m0)) ** alpha)
     m = min(m, 1.0)  # prevent floating-point overshoot (1.0 + eps) from taking a negative base to a fractional power
     return qk + (1 - qk) * (1 - (1 - (m - k) / (1 - k)) ** p)
 
@@ -291,12 +296,16 @@ def _validate_curve(
     default_knee: float,
 ) -> dict[str, float]:
     c = _section(value, field, CURVE_KEYS)
-    curve = {
+    lower_curvature = _num(c.get("lower_curvature", 1.0), f"{field}.lower_curvature", lo=1.0, hi=10.0)
+    curve: dict[str, float] = {
         "chance": _num(c.get("chance", default_chance), f"{field}.chance", lo=0.0, hi=1.0, hi_open=True),
         "knee": _num(c.get("knee", default_knee), f"{field}.knee", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
         "knee_value": _num(c.get("knee_value", 0.8), f"{field}.knee_value", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
         "curvature": _num(c.get("curvature", 2.0), f"{field}.curvature", lo=1.0, hi=10.0),
     }
+    # Omit default lower_curvature=1.0 so historical linear-below-knee manifests keep identical hashes.
+    if lower_curvature > 1.0:
+        curve["lower_curvature"] = lower_curvature
     if curve["knee"] <= curve["chance"]:
         raise ManifestError(f"{field}.knee must be above chance")
     below, above = curve_slopes(curve)
@@ -317,6 +326,11 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     metric = v.get("metric", "auroc_fbeta")
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
+    label_aggregation = v.get("label_aggregation", "arithmetic")
+    if label_aggregation not in LABEL_AGGREGATIONS:
+        raise ManifestError(
+            f"scoring_rule.label_aggregation must be one of {sorted(LABEL_AGGREGATIONS)}"
+        )
 
     auroc: dict[str, Any] | None = None
     fbeta: dict[str, Any] | None = None
@@ -401,6 +415,9 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),
     }
+    # Omit default label_aggregation='arithmetic' so historical manifests keep identical hashes.
+    if label_aggregation != "arithmetic":
+        out["label_aggregation"] = label_aggregation
     if name == SCORING_RULE_V2:
         out["min_crown_quality"] = _num(
             v.get("min_crown_quality", DEFAULT_MIN_CROWN_QUALITY),
