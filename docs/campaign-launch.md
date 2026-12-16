@@ -73,6 +73,8 @@ RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) str
 
 Configure these directly inside `manifest.rounds.sampling` (`policy`, `normal_reserve_share`, `single_label_share`, `multi_label_share`, `fill_mode`, `min_normal_studies`); omitting `sampling` preserves legacy defaults and historical manifest hashes.
 
+For the exact **DataHive-side unserved pool minimums, multi-round provisioning table, label/normal extraction rules, and anti-shortcut diversity requirements** for 100-study rounds, see [`docs/datahive-pool-requirements.md`](datahive-pool-requirements.md).
+
 ### Running the Draw UAC
 
 `scripts/campaign_draw_uac.py` is **100% read-only** — it fetches `GET /files` (paginated at `page_size=1000`), never calls `/files/{filename}/url`, serves **0 images**, and uses **0 daily quota**:
