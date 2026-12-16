@@ -3,7 +3,7 @@
 RADiant splits validator responsibilities into two roles:
 
 1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector (`GET /v1/weights`), replay every open campaign's crown history against settled per-round audit evidence (`GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence`, falling back to `GET /v1/rounds/{round_id}/evidence`), independently verify AUROC + chance-adjusted F2-beta scores, linear decay, and burn allocation bit-for-bit, and submit weights on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**.
-2. **Owner validator:** runs the five-service evaluation stack (`api`, `watcher`, `worker`, `round-worker`, `weights`) backed by Neon Postgres, Hippius S3, Modal, Hugging Face, and DataHive.
+2. **Owner validator:** runs the five-service evaluation stack (`api`, `watcher`, `worker`, `round-worker`, `weights`) backed by Neon Postgres, Hippius S3, Modal, Hugging Face, and DataHive. For deploying winning crown-holder models as clinical pre-screening triage services, see [`docs/shipping-crown-models.md`](shipping-crown-models.md).
 
 ---
 

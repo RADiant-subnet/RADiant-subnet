@@ -257,16 +257,26 @@ def run_r8_1_gate(
 
     # ── Stage 2: Campaign Pre-Launch Draw UAC (balanced-v2) ──────────────────
     listing = client.list_all_files(page_size=1000)
-    uac_manifest = dict(raw_manifest)
-    uac_rounds = dict(uac_manifest.get("rounds") or {})
-    uac_rounds.update(
-        {
+
+    def _override_rounds(rounds_cfg: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        orig_sample = int(rounds_cfg.get("round_sample_size", sample_size) or sample_size)
+        updated = {
+            **rounds_cfg,
+            **extra,
             "round_sample_size": sample_size,
             "min_positives_per_label": min_positives,
             "min_negatives_per_label": min_negatives,
         }
-    )
-    uac_manifest["rounds"] = uac_rounds
+        sampling = updated.get("sampling")
+        if isinstance(sampling, dict) and int(sampling.get("min_normal_studies", 0)) > 0:
+            orig_min_norm = int(sampling["min_normal_studies"])
+            scaled = round(orig_min_norm * sample_size / orig_sample) if orig_sample > 0 else orig_min_norm
+            scaled = min(scaled, max(0, sample_size - min_positives))
+            updated["sampling"] = {**sampling, "min_normal_studies": scaled}
+        return updated
+
+    uac_manifest = dict(raw_manifest)
+    uac_manifest["rounds"] = _override_rounds(dict(uac_manifest.get("rounds") or {}))
     uac_report = campaign_draw_uac.run_campaign_draw_uac(
         uac_manifest,
         listing,
@@ -308,14 +318,7 @@ def run_r8_1_gate(
     )
     pinned = dict(loaded_mf.pinned)
     pinned["campaign_id"] = campaign_id
-    pinned["rounds"] = {
-        **pinned["rounds"],
-        "round_size": 1,
-        "round_max_size": 1,
-        "round_sample_size": sample_size,
-        "min_positives_per_label": min_positives,
-        "min_negatives_per_label": min_negatives,
-    }
+    pinned["rounds"] = _override_rounds(pinned["rounds"], round_size=1, round_max_size=1)
     with tempfile.TemporaryDirectory(prefix="radiant-r81mf-") as mf_dir:
         tmp_mf = Path(mf_dir) / "manifest.json"
         tmp_mf.write_text(

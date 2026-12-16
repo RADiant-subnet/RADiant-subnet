@@ -246,6 +246,7 @@ def execute_round(
     sample_size_override: int | None = None,
     min_positives_override: int | None = None,
     min_negatives_override: int | None = None,
+    min_normals_override: int | None = None,
     volume_backend: round_volume.VolumeBackend | None = None,
     eval_entry_fn: EvalEntryFn = run_round_entry,
 ) -> RoundSettlement:
@@ -272,6 +273,7 @@ def execute_round(
         sample_size_override=sample_size_override,
         min_positives_override=min_positives_override,
         min_negatives_override=min_negatives_override,
+        min_normals_override=min_normals_override,
         modal_environment=modal_environment,
         volume_backend=volume_backend,
     )

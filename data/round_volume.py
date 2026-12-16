@@ -35,7 +35,17 @@ from psycopg.types.json import Jsonb
 
 from .adapter import InvalidImageError, decode_strip_uint16, opaque_item_id, random_volume_token
 from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
-from .draw import DrawSelection, compute_draw_seed, select_round_studies
+from .draw import (
+    DEFAULT_DRAW_POLICY,
+    DEFAULT_FILL_MODE,
+    DEFAULT_MIN_NORMAL_STUDIES,
+    DEFAULT_MULTI_LABEL_SHARE,
+    DEFAULT_NORMAL_RESERVE_SHARE,
+    DEFAULT_SINGLE_LABEL_SHARE,
+    DrawSelection,
+    compute_draw_seed,
+    select_round_studies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +222,7 @@ def prepare_and_upload_round_volume(
     sample_size_override: int | None = None,
     min_positives_override: int | None = None,
     min_negatives_override: int | None = None,
+    min_normals_override: int | None = None,
     modal_environment: str = "",
     volume_backend: VolumeBackend | None = None,
 ) -> PreparedRoundData:
@@ -271,7 +282,13 @@ def prepare_and_upload_round_volume(
         "exclude_sha256s": excluded_in_listing,
     }
 
-    # 3. Deterministic seeded stratified draw.
+    # 3. Deterministic seeded stratified draw (honoring manifest rounds.sampling when pinned).
+    sampling_cfg = rounds_cfg.get("sampling") or {}
+    min_normals = (
+        int(min_normals_override)
+        if min_normals_override is not None
+        else int(sampling_cfg.get("min_normal_studies", DEFAULT_MIN_NORMAL_STUDIES))
+    )
     draw_seed = compute_draw_seed(seed_block_hash, campaign_id, round_ordinal)
     selection: DrawSelection = select_round_studies(
         listing,
@@ -283,6 +300,12 @@ def prepare_and_upload_round_volume(
         positive_certainty=pos_cert,
         countries=countries,
         exclude_sha256s=excluded_in_listing,
+        policy=str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY)),
+        multi_label_share=float(sampling_cfg.get("multi_label_share", DEFAULT_MULTI_LABEL_SHARE)),
+        single_label_share=float(sampling_cfg.get("single_label_share", DEFAULT_SINGLE_LABEL_SHARE)),
+        normal_reserve_share=float(sampling_cfg.get("normal_reserve_share", DEFAULT_NORMAL_RESERVE_SHARE)),
+        fill_mode=str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)),
+        min_normal_studies=min_normals,
     )
     if not selection.candidates:
         raise RuntimeError(f"no eligible DataHive studies available for {campaign_id} round {round_ordinal}")
@@ -435,16 +458,23 @@ def prepare_and_upload_round_volume(
             raise RuntimeError(f"all {len(selection.candidates)} downloaded images were invalid for draw {draw_id}")
 
         # Recompute per-label eligibility from the successfully staged items so download,
-        # duplicate, or decode rejections cannot drop a label below its quota silently.
+        # duplicate, or decode rejections cannot drop a label or the hard normal floor
+        # below quota silently.
         eligible_labels: list[str] = []
         skipped_labels: list[str] = []
-        for lbl in labels:
-            pos_cnt = sum(1 for it in valid_items if int(it["labels"].get(lbl, 0)) == 1)
-            neg_cnt = len(valid_items) - pos_cnt
-            if pos_cnt >= min_pos and neg_cnt >= min_neg:
-                eligible_labels.append(lbl)
-            else:
-                skipped_labels.append(lbl)
+        valid_normals = sum(
+            1 for it in valid_items if all(int(it["labels"].get(l, 0)) == 0 for l in labels)
+        )
+        if min_normals > 0 and valid_normals < min_normals:
+            skipped_labels = list(labels)
+        else:
+            for lbl in labels:
+                pos_cnt = sum(1 for it in valid_items if int(it["labels"].get(lbl, 0)) == 1)
+                neg_cnt = len(valid_items) - pos_cnt
+                if pos_cnt >= min_pos and neg_cnt >= min_neg:
+                    eligible_labels.append(lbl)
+                else:
+                    skipped_labels.append(lbl)
 
         # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
         expected_tokens = {it["volume_token"] for it in valid_items}

@@ -814,22 +814,35 @@ def _quality_breakdown(
     else:
         au_mean = au_q = fb_mean = fb_adj = fb_q = None
 
-    return {
-        "metric": "auroc_fbeta",
-        "auroc": {
-            "weight": au_cfg.get("weight"),
-            "mean_raw": au_mean,
-            "quality_score": au_q,
-        },
-        "fbeta": {
-            "weight": fb_cfg.get("weight"),
-            "beta": fb_cfg.get("beta"),
-            "threshold": fb_cfg.get("threshold"),
-            "mean_raw": fb_mean,
-            "mean_adjusted": fb_adj,
-            "quality_score": fb_q,
-        },
+    auroc_out: dict[str, Any] = {
+        "weight": au_cfg.get("weight"),
+        "mean_raw": au_mean,
+        "quality_score": au_q,
     }
+    if au_cfg.get("max_fpr") is not None:
+        auroc_out["max_fpr"] = au_cfg["max_fpr"]
+
+    fbeta_out: dict[str, Any] = {
+        "weight": fb_cfg.get("weight"),
+        "beta": fb_cfg.get("beta"),
+        "threshold": fb_cfg.get("threshold"),
+        "mean_raw": fb_mean,
+        "mean_adjusted": fb_adj,
+        "quality_score": fb_q,
+    }
+    if fb_cfg.get("target_prevalence") is not None:
+        fbeta_out["target_prevalence"] = fb_cfg["target_prevalence"]
+
+    out: dict[str, Any] = {
+        "metric": "auroc_fbeta",
+        "auroc": auroc_out,
+        "fbeta": fbeta_out,
+    }
+    if scoring_rule and scoring_rule.get("label_aggregation") not in (None, "arithmetic"):
+        out["label_aggregation"] = scoring_rule["label_aggregation"]
+    if scoring_rule and scoring_rule.get("healthy_negative_weight") is not None:
+        out["healthy_negative_weight"] = scoring_rule["healthy_negative_weight"]
+    return out
 
 
 def _entry_public(
