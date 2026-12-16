@@ -925,3 +925,30 @@ def test_worker_main_passes_connect_fn_and_scales_batch_limit(monkeypatch) -> No
 
     assert seen == [(12, True)]
     assert connect_calls == 2  # coordinator conn + connect_fn() invocation
+
+
+def test_g7_build_persists_full_exc_log_on_failure(tmp_path: Path) -> None:
+    lease = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+    conn = _FakeConn(lease_val=lease)
+    full_build_log = "Step 1: pip download failed on package foo\n" + "trace line\n" * 20
+    short_detail = "exit 1: ImageBuildError: build failed"
+
+    def _failing_build(_code, _weights, _timeout, **_kw):
+        raise R.SolutionRejected(R.BUILD_FAILED, short_detail, log=full_build_log)
+
+    deps = replace(_dummy_deps({}), build=_failing_build)
+    run = Run(
+        sub={"id": 43, "campaign_id": "testnet-cxr-001", "code_sha256": "sha256:" + "a" * 64},
+        campaign={"manifest": {"limits": {"modal_build_timeout_s": 600, "max_solution_zip_mb": 10, "max_solution_unzipped_mb": 50}}},
+        scratch=tmp_path,
+        lease_until=lease,
+        files={"model.py": b"pass", "requirements.lock": b""},
+    )
+    with pytest.raises(R.SolutionRejected) as exc:
+        pipeline_mod.g7_build(conn, run, deps, tmp_path)
+    assert exc.value.detail == short_detail
+    log_inserts = [params for sql, params in conn.queries if "INSERT INTO submission_logs" in sql]
+    assert len(log_inserts) == 1
+    assert log_inserts[0][0] == 43
+    assert log_inserts[0][1] == "build"
+    assert log_inserts[0][2] == full_build_log

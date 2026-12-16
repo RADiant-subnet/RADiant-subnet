@@ -135,8 +135,9 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
   torchvision 0.20.1, numpy 2.2.6, pillow 11.3.0 and safetensors 0.8.0. List
   anything else in `requirements.in` and run `radiant-sdk lock`. Extras
   install from binary wheels only (`--only-binary=:all:`), so a package that
-  ships only a source distribution is refused, and no `.pth` startup hook may
-  be installed. `radiant-subnet` and `radiant-sdk` themselves can't be locked.
+  ships only a source distribution is refused; unsafe archive paths and
+  `radiant_sdk` shadowing are also refused. `radiant-subnet` and `radiant-sdk`
+  themselves can't be locked.
 - **Your code runs offline.** No network or secrets; network and process
   modules (`socket`, `requests`, `subprocess`, ...) can't be imported.
 - **Inputs are raw.** Each image is a 2-D `uint16` array (raw pixels,

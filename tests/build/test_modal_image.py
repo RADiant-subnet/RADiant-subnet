@@ -617,3 +617,122 @@ def test_build_image_and_child_support_opaque_code_zip_bytes_without_code_dir(tm
     with pytest.raises(OSError, match="disk full"):
         build_image(None, None, timeout_s=10, code_zip_bytes=b"abc")
     assert len(created_paths) == 1 and not os.path.exists(created_paths[0])
+
+
+def test_build_image_preserves_full_redacted_log_on_failure_and_timeout(tmp_path, monkeypatch):
+    real_popen = subprocess.Popen
+
+    # 1. Failing build with >15 lines keeps full redacted log on exc.log while exc.detail stays concise.
+    script = (
+        "print('STEP 1: pip download failed with REAL_ROOT_CAUSE hf_secretvalue123456')\n"
+        "for i in range(30):\n"
+        "    print(f'trailing line {i}')\n"
+        "raise SystemExit(1)\n"
+    )
+
+    def fail_popen(cmd, **kwargs):
+        assert "-u" in cmd
+        return real_popen(
+            [sys.executable, "-u", "-c", script],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    with pytest.raises(R.SolutionRejected) as exc:
+        build_image(tmp_path, tmp_path, timeout_s=10)
+    assert exc.value.code == R.BUILD_FAILED
+    assert "REAL_ROOT_CAUSE" not in exc.value.detail  # concise tail only
+    assert exc.value.log is not None
+    assert "REAL_ROOT_CAUSE" in exc.value.log
+    assert "trailing line 29" in exc.value.log
+    assert "hf_secretvalue123456" not in exc.value.log
+    assert "hf_secretvalue123456" not in exc.value.detail
+
+    # 2. Timed-out build preserves partial streamed output (redacted) on exc.log.
+    timeout_script = (
+        "import time\n"
+        "print('partial build step hf_timeoutsecret999', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+
+    def timeout_popen(cmd, **kwargs):
+        return real_popen(
+            [sys.executable, "-u", "-c", timeout_script],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", timeout_popen)
+    with pytest.raises(R.SolutionRejected) as exc_t:
+        build_image(tmp_path, tmp_path, timeout_s=0.4)
+    assert exc_t.value.code == R.BUILD_TIMEOUT
+    assert exc_t.value.log is not None
+    assert "partial build step" in exc_t.value.log
+    assert "hf_timeoutsecret999" not in exc_t.value.log
+    assert "image build exceeded" in exc_t.value.log
+
+
+def test_child_handles_image_build_error_and_fetches_cached_layer_logs(tmp_path, monkeypatch, capsys):
+    import types
+    import radiant_sdk.validate as validate_mod
+    from build.modal_image import INFRA_EXIT_CODE, _child
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "requirements.lock").write_text("")
+
+    class ImageBuildError(Exception):
+        pass
+
+    state = {"stream": "", "fetched": [], "fetch_calls": 0}
+
+    class _FakeLogs:
+        def fetch(self, *, layers=1):
+            assert layers == 1
+            state["fetch_calls"] += 1
+            return [types.SimpleNamespace(message=m) for m in state["fetched"]]
+
+    class _FakeImage:
+        logs = _FakeLogs()
+
+        def build(self, _app):
+            if state["stream"]:
+                print(state["stream"], flush=True)
+            raise ImageBuildError("Image build for im-fail123 failed.")
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = types.SimpleNamespace(lookup=lambda *a, **k: object())  # type: ignore[attr-defined]
+    fake_modal.enable_output = lambda: contextlib.nullcontext()  # type: ignore[attr-defined]
+    monkeypatch.delenv("MODAL_CONFIG_PATH", raising=False)
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.setattr(validate_mod, "solution_image", lambda *a, **k: _FakeImage())
+
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps({
+        "code_dir": str(code_dir),
+        "weights_dir": str(tmp_path),
+        "hf_infra_marker": "RADIANT_HF_INFRA_abc123",
+        "app_name": "radiant-validator",
+        "environment": None,
+    }))
+
+    # Case 1: Fresh failure already streamed logs -> exits 1 cleanly without traceback or duplicate fetch.
+    state.update(stream="Step 1: pip error details\n", fetched=["should not fetch\n"], fetch_calls=0)
+    assert _child(str(spec_file)) == 1
+    out1 = capsys.readouterr().out
+    assert "Step 1: pip error details" in out1
+    assert "ImageBuildError: Image build for im-fail123 failed." in out1
+    assert "Traceback" not in out1
+    assert state["fetch_calls"] == 0
+
+    # Case 2: Cached failure streamed nothing -> fetches failed layer logs cleanly.
+    state.update(stream="", fetched=["Step 1: cached layer error\n"], fetch_calls=0)
+    assert _child(str(spec_file)) == 1
+    out2 = capsys.readouterr().out
+    assert "Step 1: cached layer error" in out2
+    assert "ImageBuildError: Image build for im-fail123 failed." in out2
+    assert state["fetch_calls"] == 1
+
+    # Case 3: Cached failure fetched logs contain hf_infra_marker -> maps to INFRA_EXIT_CODE.
+    state.update(stream="", fetched=["RADIANT_HF_INFRA_abc123 hf http 503\n"], fetch_calls=0)
+    assert _child(str(spec_file)) == INFRA_EXIT_CODE
+    capsys.readouterr()

@@ -76,18 +76,35 @@ WARMUP_SHAPES = ((2500, 2048), (2048, 2048), (3000, 2500), (1760, 2140), (1024, 
                  (2048, 1662), (2500, 3000))
 
 
+def _iter_warmup_images(n: int = len(WARMUP_SHAPES), seed: int = 20261127):
+    """Yield synthetic chest-X-ray-like uint16 arrays one at a time with minimal peak RAM."""
+    rng = np.random.default_rng(seed)
+    for h, w in (WARMUP_SHAPES * (n // len(WARMUP_SHAPES) + 1))[:n]:
+        yy = np.arange(h, dtype=np.float32)[:, None]
+        xx = np.arange(w, dtype=np.float32)[None, :]
+        cx, cy = np.float32(w / 2.0), np.float32(h / 2.0)
+        dx = (xx - cx) / np.float32(0.45 * w)
+        dy = (yy - cy) / np.float32(0.55 * h)
+        img = np.exp(-(dx * dx + dy * dy))
+        img *= np.float32(2400.0)
+        img += np.float32(900.0)
+        lx = (np.abs(xx - cx) - np.float32(0.2 * w)) / np.float32(0.13 * w)
+        ly = (yy - np.float32(0.45 * h)) / np.float32(0.3 * h)
+        lungs = np.exp(-(lx * lx + ly * ly))
+        lungs *= np.float32(1500.0)
+        img -= lungs
+        del lungs
+        noise = rng.standard_normal((h, w), dtype=np.float32)
+        noise *= np.float32(60.0)
+        img += noise
+        del noise
+        np.clip(img, 0, 4095, out=img)
+        yield img.astype(np.uint16)
+
+
 def warmup_images(n: int = len(WARMUP_SHAPES), seed: int = 20261127) -> list[np.ndarray]:
     """Synthetic chest-X-ray-like uint16 arrays: a bright mediastinum, darker lungs, noise."""
-    rng = np.random.default_rng(seed)
-    out = []
-    for h, w in (WARMUP_SHAPES * (n // len(WARMUP_SHAPES) + 1))[:n]:
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        cx, cy = w / 2, h / 2
-        body = np.exp(-(((xx - cx) / (0.45 * w)) ** 2 + ((yy - cy) / (0.55 * h)) ** 2))
-        lungs = np.exp(-(((np.abs(xx - cx) - 0.2 * w) / (0.13 * w)) ** 2 + ((yy - 0.45 * h) / (0.3 * h)) ** 2))
-        img = 2400 * body - 1500 * lungs + 900 + rng.normal(0, 60, (h, w))
-        out.append(np.clip(img, 0, 4095).astype(np.uint16))  # 12-bit, like most CR/DX
-    return out
+    return list(_iter_warmup_images(n=n, seed=seed))
 
 
 def _proto_write(line: str) -> None:
@@ -1067,15 +1084,16 @@ def qualify(args) -> None:
     expected_labels = tuple(args.labels.split(","))
     proc, req_w, res_r, reader, timing = _spawn_and_load(args)
     try:
-        images = warmup_images()
         with tempfile.TemporaryDirectory(prefix="radiant-warmup-") as tmp:
             os.chmod(tmp, 0o755)
             paths = []
-            for idx, img in enumerate(images):
+            for idx, img in enumerate(_iter_warmup_images()):
                 p = Path(tmp) / f"warmup_{idx:02d}.npy"
                 np.save(p, img)
+                del img
                 os.chmod(p, 0o644)
                 paths.append(p)
+            num_images = len(paths)
 
             t0 = time.monotonic()
             single_nonce = secrets.token_hex(16)
@@ -1120,7 +1138,7 @@ def qualify(args) -> None:
     finally:
         _close_worker(proc, req_w, res_r)
     emit({"status": "passed", "mode": "qualify", **timing, "single_s": round(single_s, 4),
-          "batch_s": round(batch_s, 4), "images": len(images), "batch_size": args.batch_size,
+          "batch_s": round(batch_s, 4), "images": num_images, "batch_size": args.batch_size,
           "labels": list(expected_labels), "example_output": single})
 
 

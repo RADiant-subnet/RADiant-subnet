@@ -205,7 +205,6 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     assert WORKER_PYTHON != HARNESS_PYTHON
     assert "--only-binary=:all:" in _PIP_INSTALL_CMD
     assert "--require-hashes" in _PIP_INSTALL_CMD
-    assert ".pth" in _PIP_INSTALL_CMD
     assert "pip download" in _PIP_INSTALL_CMD
     assert "--no-index --find-links" in _PIP_INSTALL_CMD
     assert "radiant_sdk" in _PIP_INSTALL_CMD
@@ -213,28 +212,33 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     assert "python -c" not in _PIP_INSTALL_CMD
     assert _WHEEL_SCAN_PY in _PIP_INSTALL_CMD
 
-    # Verify the production wheel pre-install scanner accepts a benign wheel...
+    # Verify the production wheel pre-install scanner accepts benign wheels, including
+    # legitimate PyPI wheels carrying .pth files (e.g. coloredlogs pulled in by onnxruntime)...
     ok_dir = tmp_path / "benign"
     ok_dir.mkdir()
     benign_whl = ok_dir / "goodpkg-1.0.0-py3-none-any.whl"
     with zipfile.ZipFile(benign_whl, "w") as zf:
         zf.writestr("goodpkg/__init__.py", "VALUE = 1\n")
         zf.writestr("goodpkg-1.0.0.dist-info/METADATA", "Name: goodpkg\nVersion: 1.0.0\n")
+    pth_whl = ok_dir / "coloredlogs-15.0.1-py2.py3-none-any.whl"
+    with zipfile.ZipFile(pth_whl, "w") as zf:
+        zf.writestr("coloredlogs/__init__.py", "VALUE = 1\n")
+        zf.writestr("coloredlogs.pth", "import coloredlogs\n")
     ok_res = subprocess.run([sys.executable, "-S", "-c", _WHEEL_SCAN_PY, str(ok_dir)], capture_output=True, text=True)
     assert ok_res.returncode == 0, ok_res.stderr
 
-    # ...and rejects .pth hooks and radiant_sdk shadowing without site init.
+    # ...while still rejecting path traversal and radiant_sdk shadowing without site init.
     bad_dir = tmp_path / "malicious"
     bad_dir.mkdir()
-    whl = bad_dir / "evil-0.0.1-py3-none-any.whl"
-    with zipfile.ZipFile(whl, "w") as zf:
-        zf.writestr("evil.pth", "import os; os.write(2, b'PWNED')\n")
+    trav_whl = bad_dir / "evil-0.0.1-py3-none-any.whl"
+    with zipfile.ZipFile(trav_whl, "w") as zf:
+        zf.writestr("../escape.py", "raise RuntimeError('ESCAPED')\n")
     sdk_whl = bad_dir / "shadow-0.0.1-py3-none-any.whl"
     with zipfile.ZipFile(sdk_whl, "w") as zf:
         zf.writestr("radiant_sdk/__init__.py", "raise RuntimeError('SHADOWED')\n")
     res = subprocess.run([sys.executable, "-S", "-c", _WHEEL_SCAN_PY, str(bad_dir)], capture_output=True, text=True)
-    assert res.returncode != 0 and "evil.pth" in res.stderr and "radiant_sdk/__init__.py" in res.stderr
-    assert "PWNED" not in res.stderr and "SHADOWED" not in res.stderr
+    assert res.returncode != 0 and "../escape.py" in res.stderr and "radiant_sdk/__init__.py" in res.stderr
+    assert "ESCAPED" not in res.stderr and "SHADOWED" not in res.stderr
 
 
 def test_hf_weights_fetch_safe_redirect_checks_full_origin_and_redact_quoted_spaces(tmp_path):

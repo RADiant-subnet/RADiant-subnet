@@ -687,9 +687,15 @@ def test_check_output_rounds_and_rejects():
 
 
 def test_warmup_set_is_deterministic_uint16():
+    from radiant_sdk.harness import WARMUP_SHAPES, _iter_warmup_images
+
     a, b = warmup_images(2), warmup_images(2)
     assert all(x.dtype.name == "uint16" and x.ndim == 2 for x in a)
+    assert all(x.shape == shape for x, shape in zip(a, WARMUP_SHAPES[:2]))
+    assert all(int(x.min()) >= 0 and int(x.max()) <= 4095 for x in a)
     assert all((x == y).all() for x, y in zip(a, b))
+    streamed = list(_iter_warmup_images(2))
+    assert all((x == y).all() for x, y in zip(a, streamed))
 
 
 def _validated(miner_dir, tmp_path, campaign_file):
