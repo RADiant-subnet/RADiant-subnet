@@ -301,10 +301,11 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
     }
     assert build_manifest(explicit_defaults).manifest_hash == base.manifest_hash
 
-    bad_agg = minimal()
-    bad_agg["scoring_rule"] = {"label_aggregation": "harmonic"}
-    with pytest.raises(ManifestError, match="label_aggregation"):
-        build_manifest(bad_agg)
+    for bad_val in ("harmonic", [], {}, 123):
+        bad_agg = minimal()
+        bad_agg["scoring_rule"] = {"label_aggregation": bad_val}
+        with pytest.raises(ManifestError, match="label_aggregation"):
+            build_manifest(bad_agg)
 
     bad_alpha = minimal()
     bad_alpha["scoring_rule"] = {"auroc": {"curve": {"lower_curvature": 0.5}}}
@@ -320,6 +321,11 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
     bad_sampling["rounds"] = {"sampling": {"single_label_share": 0.7, "multi_label_share": 0.5}}
     with pytest.raises(ManifestError, match="single_label_share \\+ multi_label_share"):
         build_manifest(bad_sampling)
+
+    bad_greedy = minimal()
+    bad_greedy["rounds"] = {"sampling": {"policy": "greedy-v1", "normal_reserve_share": 0.4, "fill_mode": "normal_first"}}
+    with pytest.raises(ManifestError, match="balanced-v2"):
+        build_manifest(bad_greedy)
 
 
 def test_weights_formats_default_and_validation():

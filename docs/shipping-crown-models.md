@@ -19,14 +19,14 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
    curl -fsS "$API/v1/campaigns/$CAMPAIGN/leader" > leader.json
    ```
 2. **Verify quality & multi-label coverage before shipping:**
-   - Confirm `leader.quality_score >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-001`).
+   - Confirm `leader.quality >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-001`; note `/leader` exposes `quality`, not `quality_score`).
    - Fetch the winning round's settled evidence (`GET /v1/campaigns/$CAMPAIGN/rounds/<round_ordinal>/evidence`) and confirm:
      - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
-     - Per-label AUROC / partial AUROC (`auroc.max_fpr`, e.g. `0.30` for `Spec ≥ 70%`), chance-adjusted $F_2$, sensitivity, and specificity at the manifest's `fbeta.threshold` meet your deployment bar across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average.
-     - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices from the evidence payload.
+     - Using the evidence payload's `items[].labels` and the crown entry's `predictions` (the API publishes per-item ground-truth labels and predictions rather than precomputed ROC arrays or confusion matrices), compute per-label ROC curves and the confusion matrix at the pinned `manifest.scoring_rule.fbeta.threshold` to verify sensitivity, specificity, pAUROC (`auroc.max_fpr`), and chance-adjusted $F_2$ across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average.
+     - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices computed from the evidence payload.
      - Audit the revealed `model.py` to confirm single-image invariance (`model.eval()`, no cross-image batch normalization or `/inputs` transductive scaling).
 3. **Download the pinned code & weights:**
-   - Download the revealed `.code.zip` (`model.py`, `requirements.lock`, `radiant_solution.json`) via `GET /v1/campaigns/$CAMPAIGN/submissions/<sha256>/solution` (or via `radiant-sdk prepare --from <sha256> --campaign $CAMPAIGN`) and verify its `sha256` matches `leader.json`.
+   - Download the revealed `.code.zip` (`model.py`, `requirements.lock`, `radiant_solution.json`) via `GET /v1/campaigns/$CAMPAIGN/submissions/<sha256>/solution?raw=1` (without `?raw=1`, `/solution` returns JSON metadata containing `download_url`; or use `radiant-sdk prepare --from <sha256> --campaign $CAMPAIGN`) and verify its `sha256` matches `leader.json`.
    - Download the exact pinned `safetensors` weights from the Hugging Face `(weights_repo, weights_revision)` recorded on the submission (never a floating `main` ref, and never pickle `.pt`/`.bin` checkpoints).
    - Install dependencies strictly from `requirements.lock` with `--require-hashes` into an isolated, non-root runtime container with outbound network access disabled.
 
@@ -34,13 +34,13 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
 
 ## 2. What the Model's Output Scores Actually Mean
 
-Every v1 chest X-ray solution subclasses `ChestXRayClassifier` ([`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py)) and returns `{label: score}` with `score ∈ [0, 1]` rounded to `prediction_decimals` (default `3`).
+Every v1 chest X-ray solution subclasses `ChestXRayClassifier` ([`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py)) and returns `{label: score}` with `score ∈ [0, 1]`; the validator harness rounds each output to `prediction_decimals` (default `3`) before scoring.
 
 How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.threshold`:
 
 | Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
 | --- | :---: | --- | :---: |
-| **New `pAUROC` / parabolic / geometric campaigns** (`testnet-cxr-001`) | **`0.20`** | Aligned with the Bayes-optimal $F_2$ decision boundary ($t^* = F_2^* / (1 + \beta^2) = F_2^* / 5 \approx 0.16\text{–}0.19$), paired with `pAUROC(max_fpr=0.30)` (`Spec ≥ 70%`) and high-normal `rounds.sampling` (`normal_reserve_share=0.40`, `fill_mode="normal_first"`). Honestly calibrated probabilities $P(\text{definite or probable} \mid x)$ under round prevalence naturally maximize $F_2$ without upward logit warping. | **`>= 0.20`** |
+| **New `pAUROC` / parabolic / geometric campaigns** (`testnet-cxr-001`) | **`0.20`** | Campaign operating threshold placed near the typical $F_2$ region ($t^* = F_2^* / (1 + \beta^2) = F_2^* / 5 \approx 0.16\text{–}0.19$), paired with `pAUROC(max_fpr=0.30)` (`Spec ≥ 70%`) and high-normal `rounds.sampling` (`normal_reserve_share=0.40`, `fill_mode="normal_first"`). Avoids the strong upward logit warping forced by `0.50`, though `0.20` is a campaign threshold rather than a mathematical guarantee of optimality for every calibrated distribution. | **`>= 0.20`** |
 | **Legacy campaigns** (`0.50` threshold) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50`. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
 
 ### Two critical caveats even under `F₂ @ 0.20`
@@ -134,11 +134,14 @@ def triage_xray_scores(
     labels: Sequence[str],
     thresholds_low: Mapping[str, float],
     thresholds_high: Mapping[str, float] | None = None,
+    prediction_decimals: int = 3,
 ) -> TriageDecision:
     """Convert per-label model scores into a fail-closed pre-screening decision.
 
-    Default thresholds_low should come from manifest['scoring_rule']['fbeta']['threshold']
-    (0.20 on new campaigns; 0.50 on legacy) or from local site ROC calibration.
+    Applies the same ``prediction_decimals`` rounding as the validator harness
+    before comparing against thresholds. Default ``thresholds_low`` should come
+    from ``manifest['scoring_rule']['fbeta']['threshold']`` (0.20 on new
+    campaigns; 0.50 on legacy) or from local site ROC calibration.
     """
     if not isinstance(scores, Mapping):
         # Fail CLOSED: never auto-clear a failed/errored study.
@@ -165,7 +168,7 @@ def triage_xray_scores(
                 refer=True, band="MANUAL_REVIEW", flagged_labels=(), urgent_labels=(),
                 scores={}, error=f"out_of_range:{lbl}",
             )
-        cleaned[lbl] = val
+        cleaned[lbl] = round(val, prediction_decimals)
 
     flagged = tuple(lbl for lbl in labels if cleaned[lbl] >= float(thresholds_low[lbl]))
     urgent = (

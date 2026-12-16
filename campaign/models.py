@@ -275,6 +275,19 @@ def _validate_round_sampling(value: Any) -> dict[str, Any] | None:
     )
     if single_share + multi_share > 1.0 + 1e-9:
         raise ManifestError("rounds.sampling: single_label_share + multi_label_share must be <= 1.0")
+    if policy == "greedy-v1":
+        balanced_only = [
+            k for k in ("normal_reserve_share", "single_label_share", "multi_label_share", "fill_mode")
+            if k in s and (
+                s[k] != SAMPLING_DEFAULTS[k]
+                if isinstance(SAMPLING_DEFAULTS[k], str)
+                else abs(float(s[k]) - float(SAMPLING_DEFAULTS[k])) > 1e-12
+            )
+        ]
+        if balanced_only:
+            raise ManifestError(
+                f"rounds.sampling: {balanced_only} apply only when policy is 'balanced-v2', not 'greedy-v1'"
+            )
     out = {
         "policy": policy,
         "normal_reserve_share": normal_share,
@@ -383,7 +396,7 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
     label_aggregation = v.get("label_aggregation", "arithmetic")
-    if label_aggregation not in LABEL_AGGREGATIONS:
+    if not isinstance(label_aggregation, str) or label_aggregation not in LABEL_AGGREGATIONS:
         raise ManifestError(
             f"scoring_rule.label_aggregation must be one of {sorted(LABEL_AGGREGATIONS)}"
         )
