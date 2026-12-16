@@ -1,9 +1,9 @@
 # RADiant reference miner
 
 DenseNet-121 from torchxrayvision (`densenet121-res224-all`), wrapped in the
-v1 contract. It is a working starting point, not a competitive entry: labels
-DenseNet has no output for, such as tuberculosis and silicosis, always get
-0.0.
+v2 single-image HTTP `/inference` contract (`radiant_sdk.models.v2:ChestXRayClassifierInference`).
+It is a working starting point, not a competitive entry: labels DenseNet has no
+output for, such as tuberculosis and silicosis, always get 0.0.
 
 You need a Modal account: `validate` builds your image and runs a short
 offline qualification there, usually a few cents. Log in once with
@@ -15,7 +15,13 @@ cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.
 cd my-miner
 cp .env.template .env
 radiant-sdk prepare . --out build
-radiant-sdk validate build/solution.zip --campaign testnet-cxr-001
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
+```
+
+To test or deploy the same solution locally as a production HTTP `/inference` service:
+
+```bash
+radiant-sdk serve . --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis --port 8000
 ```
 
 To improve it, fine-tune on your own data, push the weights to a private
@@ -23,11 +29,11 @@ Hugging Face repo, point `.env` at that repo's commit with a fine-grained
 read-only token, and change `map_to_labels`.
 
 Tune your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`,
-`memory_mib`, `batch_size`) within the campaign manifest's `hardware` and
-`harness` caps. You may also set `"gpu": null` for a GPU-less CPU-only
-submission (always allowed, with `$0` GPU cost). On newly built/rebuilt images,
-the validator harness never pre-imports `torch` on either GPU or CPU sandboxes
-(existing GPU images built before this change still use their baked-in harness),
-so you only pay for the frameworks your `model.py` actually imports. Round cost
-accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so keep `cpus` and
-`memory_mib` right-sized for your model.
+`memory_mib`) within the campaign manifest's `hardware` caps. Single-image
+inference campaigns do not use `batch_size` — the round coordinator sends one
+base64-encoded 16-bit PNG at a time to `/inference`. You may also set
+`"gpu": null` for a GPU-less CPU-only submission (always allowed, with `$0` GPU
+cost). The validator harness never pre-imports `torch` on either GPU or CPU
+sandboxes, so you only pay for the frameworks your `model.py` actually imports.
+Round cost accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so keep `cpus`
+and `memory_mib` right-sized for your model.

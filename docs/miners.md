@@ -115,10 +115,11 @@ example, `BT_WALLET_PASSWORD_FILE=/path/to/pw radiant-sdk submit ... --yes --wai
 ## What a solution is
 
 ```text
-radiant_solution.json   base_class, sdk_version, gpu, cpus, memory_mib, batch_size
+radiant_solution.json   base_class, sdk_version, gpu, cpus, memory_mib (v2; legacy v1 also has batch_size)
 .env                    HF_REPO_ID, HF_REVISION (full 40-char commit), HF_TOKEN (optional)
 requirements.lock       hash-locked extras beyond the base image (radiant-sdk lock)
-model.py                exactly one subclass of radiant_sdk.models.v1:ChestXRayClassifier
+model.py                exactly one subclass of radiant_sdk.models.v2:ChestXRayClassifierInference
+                        (or radiant_sdk.models.v1:ChestXRayClassifier on legacy testnet-cxr-001)
 src/                    optional extra .py / .json / .yaml / .txt / .md files
 ```
 
@@ -153,8 +154,8 @@ src/                    optional extra .py / .json / .yaml / .txt / .md files
   - `cpus` (physical cores; 1 core = 2 vCPUs on Modal) must be an integer from `1` to `hardware.max_cpus` (`CPUS_OVER_LIMIT`).
   - `memory_mib` (RAM in MiB, e.g. `4096` for 4 GiB) must be an integer from `128` to `hardware.max_memory_mib` (`MEMORY_INVALID`), pinned as both reservation and hard limit on Modal.
   - Round cost (`cost_usd`) uses locked Modal Sandbox rates (disclosed live at `GET /v1/pricing`), including Modal's **3× Sandbox multiplier** on CPU (`$0.00003942/core-s` = `$0.1419/core-hr`) and RAM (`$0.00000667/GiB-s` = `$0.024/GiB-hr`) alongside the GPU tier (`null`: `$0/s`, `T4`: `$0.000150/s`, `L40S`: `$0.000553/s`), multiplied by external `sandbox_wall_s`. Right-size `cpus` and `memory_mib` to avoid hurting your cost score (`Q * w_c * C` under `weighted_quality_speed_cost_v2`, default `w_c = 0.15`; see [docs/incentive_mechanism.md](incentive_mechanism.md) for the full scoring specification).
-- **Batch size** (`batch_size` in `radiant_solution.json`) must be between 1 and
-  the campaign's `harness.max_batch_size` (default 5).
+- **Single-image HTTP `/inference` API (v2 campaigns like `testnet-cxr-002`):**
+  V2 campaigns omit `batch_size` / `max_batch_size`. Miner sandboxes mount **no `/inputs` volume** and receive one metadata-stripped base64 16-bit PNG at a time over the SDK-owned `/inference` endpoint from the validator's CPU Coordinator Sandbox (with hidden in-round duplicate probes checking stateless invariance within `0.01`). Implement `predict(image: np.ndarray)` cleanly and statelessly; you can also serve your solution locally or in production via `radiant-sdk serve`. *(Legacy v1 campaigns such as `testnet-cxr-001` still require `batch_size` in `1..harness.max_batch_size`.)*
 
 ## When validate says no
 

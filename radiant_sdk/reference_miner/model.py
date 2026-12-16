@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from radiant_sdk.models.v1 import ChestXRayClassifier
+from radiant_sdk.models.v2 import ChestXRayClassifierInference
 
 # Campaign label (DataHive condition, lower case) -> DenseNet output.
 LABEL_TO_HEAD = {
@@ -45,7 +45,7 @@ LABEL_TO_HEAD = {
 INPUT_SIZE = 224
 
 
-class DenseNetReference(ChestXRayClassifier):
+class DenseNetReference(ChestXRayClassifierInference):
     def __init__(self) -> None:
         self.model = None
         self.device = "cpu"
@@ -62,7 +62,7 @@ class DenseNetReference(ChestXRayClassifier):
 
         self.device = device if (device != "cuda" or torch.cuda.is_available()) else "cpu"
         self.load_model_checkpoint(Path(weights_dir) / "model.safetensors")
-        # Warm up so the first scored batch doesn't pay for CUDA kernel selection.
+        # Warm up so the first scored /inference request doesn't pay for CUDA kernel selection.
         with torch.no_grad():
             self.model(torch.zeros(1, 1, INPUT_SIZE, INPUT_SIZE, device=self.device))
 
@@ -94,35 +94,29 @@ class DenseNetReference(ChestXRayClassifier):
         peak = int(image.max()) if image.size else 0
         return float(max(255, (1 << max(8, peak.bit_length())) - 1))
 
-    def _preprocess(self, images: list[np.ndarray]):
+    def _preprocess(self, image: np.ndarray):
         import torch
         import torch.nn.functional as F
 
-        batch = []
-        for img in images:
-            if img.ndim != 2:
-                raise ValueError(f"expected a 2-D image, got shape {img.shape}")
-            x = torch.from_numpy(img.astype(np.float32))
-            x = (x / self._bit_depth_max(img)) * 2048.0 - 1024.0  # torchxrayvision's [-1024, 1024]
-            h, w = x.shape
-            side = min(h, w)
-            top, left = (h - side) // 2, (w - side) // 2
-            x = x[top:top + side, left:left + side]
-            x = F.interpolate(x[None, None], size=(INPUT_SIZE, INPUT_SIZE), mode="area")[0]
-            batch.append(x)
-        return torch.stack(batch).to(self.device)
+        if image.ndim != 2:
+            raise ValueError(f"expected a 2-D image, got shape {image.shape}")
+        x = torch.from_numpy(image.astype(np.float32))
+        x = (x / self._bit_depth_max(image)) * 2048.0 - 1024.0  # torchxrayvision's [-1024, 1024]
+        h, w = x.shape
+        side = min(h, w)
+        top, left = (h - side) // 2, (w - side) // 2
+        x = x[top:top + side, left:left + side]
+        x = F.interpolate(x[None, None], size=(INPUT_SIZE, INPUT_SIZE), mode="area")
+        return x.to(self.device)
 
-    # ── evaluation ──────────────────────────────────────────────────────────
+    # ── evaluation (single image per /inference request) ────────────────────
 
-    def run_single_evaluation(self, image: np.ndarray) -> Any:
-        return self.run_batched_evaluation([image])[0]
-
-    def run_batched_evaluation(self, images: list[np.ndarray]) -> list[Any]:
+    def predict(self, image: np.ndarray) -> Any:
         import torch
 
         with torch.no_grad():
-            out = self.model(self._preprocess(images))
-        return [row for row in out.float().cpu().numpy()]
+            out = self.model(self._preprocess(image))
+        return out[0].float().cpu().numpy()
 
     def map_to_labels(self, raw: Any) -> dict[str, float]:
         result = {}

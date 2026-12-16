@@ -33,7 +33,15 @@ from typing import Any, Protocol
 import requests
 from psycopg.types.json import Jsonb
 
-from .adapter import InvalidImageError, decode_strip_uint16, opaque_item_id, random_volume_token
+from radiant_sdk.models.v2 import is_inference_base_class
+
+from .adapter import (
+    InvalidImageError,
+    decode_strip_uint16,
+    decode_strip_uint16_png,
+    opaque_item_id,
+    random_volume_token,
+)
 from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
 from .draw import (
     DEFAULT_DRAW_POLICY,
@@ -50,6 +58,7 @@ from .draw import (
 logger = logging.getLogger(__name__)
 
 VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.npy$")
+VOLUME_PNG_FILE_RE = re.compile(r"^[0-9a-f]{32}\.png$")
 # Modal Volumes v2 is required for HIPAA-scoped medical workloads (v1 is out of scope
 # and does not guarantee purge-on-delete). Passing version=2 enforces v2 on create & open.
 MODAL_VOLUME_VERSION = 2
@@ -185,10 +194,21 @@ class PreparedRoundData:
     scratch_dir: Path
 
 
-def assert_volume_is_label_free(remote_files: list[str], expected_tokens: set[str]) -> None:
-    """Hard invariant check: the per-round Volume must hold ONLY `<32hex>.npy` pixel files."""
-    expected_names = {f"{t}.npy" for t in expected_tokens}
-    bad = [f for f in remote_files if not VOLUME_FILE_RE.fullmatch(f)]
+def assert_volume_is_label_free(
+    remote_files: list[str],
+    expected_tokens: set[str],
+    *,
+    ext: str = ".npy",
+) -> None:
+    """Hard invariant check: the per-round Volume must hold ONLY `<32hex>.npy` or `<32hex>.png` pixel files."""
+    if ext == ".png":
+        pattern = VOLUME_PNG_FILE_RE
+    elif ext == ".npy":
+        pattern = VOLUME_FILE_RE
+    else:
+        raise ValueError(f"unsupported round volume extension: {ext!r}")
+    expected_names = {f"{t}{ext}" for t in expected_tokens}
+    bad = [f for f in remote_files if not pattern.fullmatch(f)]
     if bad:
         raise RuntimeError(f"refusing non-pixel files on round Modal Volume: {bad}")
     if set(remote_files) != expected_names:
@@ -231,6 +251,9 @@ def prepare_and_upload_round_volume(
     labels: list[str] = list(manifest["labels"])
     data_pool = manifest.get("data_pool", {})
     rounds_cfg = manifest.get("rounds", {})
+    base_class = str((manifest.get("solution") or {}).get("base_class") or "")
+    use_png_volume = is_inference_base_class(base_class)
+    volume_ext = ".png" if use_png_volume else ".npy"
 
     sample_size = sample_size_override if sample_size_override is not None else int(rounds_cfg["round_sample_size"])
     min_pos = min_positives_override if min_positives_override is not None else int(rounds_cfg["min_positives_per_label"])
@@ -410,7 +433,10 @@ def prepare_and_upload_round_volume(
                     continue
 
                 try:
-                    pixels, npy_bytes = decode_strip_uint16(raw_bytes)
+                    if use_png_volume:
+                        pixels, payload_bytes = decode_strip_uint16_png(raw_bytes)
+                    else:
+                        pixels, payload_bytes = decode_strip_uint16(raw_bytes)
                 except InvalidImageError as exc:
                     reason = ((str(exc) or "").strip() or "invalid image")[:FEEDBACK_REASON_MAX_LEN]
                     invalid_files.append({"filename": fname, "status": "invalid", "reason": reason})
@@ -421,9 +447,9 @@ def prepare_and_upload_round_volume(
                 while token in used_tokens:
                     token = random_volume_token()
                 used_tokens.add(token)
-                remote_name = f"{token}.npy"
+                remote_name = f"{token}{volume_ext}"
                 local_path = round_scratch / remote_name
-                local_path.write_bytes(npy_bytes)
+                local_path.write_bytes(payload_bytes)
                 os.chmod(local_path, 0o644)
                 staged_files[remote_name] = local_path
 
@@ -432,7 +458,7 @@ def prepare_and_upload_round_volume(
                     "opaque_item_id": opaque_item_id(fname, hmac_secret),
                     "volume_token": token,
                     "image_sha256": actual_sha,
-                    "pixel_sha256": hashlib.sha256(npy_bytes).hexdigest(),
+                    "pixel_sha256": hashlib.sha256(payload_bytes).hexdigest(),
                     "height": int(pixels.shape[0]),
                     "width": int(pixels.shape[1]),
                     "raw_bytes": len(raw_bytes),
@@ -478,9 +504,9 @@ def prepare_and_upload_round_volume(
 
         # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
         expected_tokens = {it["volume_token"] for it in valid_items}
-        assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
+        assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens, ext=volume_ext)
         remote_listing = backend.upload_files(volume_name, staged_files)
-        assert_volume_is_label_free(remote_listing, expected_tokens)
+        assert_volume_is_label_free(remote_listing, expected_tokens, ext=volume_ext)
 
         # 6. Persist true labels, findings, opaque IDs, and hashes ONLY in Postgres.
         # Wrap all item inserts + the volume_state -> 'uploaded' transition in one atomic

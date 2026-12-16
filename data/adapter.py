@@ -17,6 +17,8 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+from radiant_sdk.png_codec import encode_uint16_png
+
 DEFAULT_POSITIVE_CERTAINTY = ("definite", "probable")
 NO_FINDING_CONDITIONS = frozenset({"normal", "no finding", "no findings"})
 INACTIVE_STATUSES = frozenset({"previous", "resolved"})
@@ -120,6 +122,19 @@ def decode_strip_uint16(raw_png: bytes) -> tuple[np.ndarray, bytes]:
     buf = io.BytesIO()
     np.save(buf, pixels, allow_pickle=False)
     return pixels, buf.getvalue()
+
+
+def decode_strip_uint16_png(raw_png: bytes) -> tuple[np.ndarray, bytes]:
+    """Decode a PNG and re-encode ONLY bare 2-D uint16 pixel values as a metadata-free 16-bit PNG.
+
+    Used by v2 ``ChestXRayClassifierInference`` campaigns where the Coordinator CPU Sandbox
+    relays base64-encoded PNGs one at a time to each miner's ``/inference`` endpoint.
+    Because the image is decoded to raw uint16 pixels and re-encoded with ONLY ``IHDR``,
+    ``IDAT``, and ``IEND`` chunks, all ancillary chunks (``tEXt``, ``iTXt``, ``zTXt``,
+    ``eXIf``, ``iCCP``, ``pHYs``, DICOM tags, report text) are completely discarded.
+    """
+    pixels, _ = decode_strip_uint16(raw_png)
+    return pixels, encode_uint16_png(pixels)
 
 
 def random_volume_token() -> str:

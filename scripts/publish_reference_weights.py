@@ -104,7 +104,7 @@ def main() -> int:
     ref.labels = ("pneumonia",)
     ref.load_model(args.out, "cpu")
     original = xrv.models.DenseNet(weights="densenet121-res224-all").eval()
-    x = ref._preprocess(warmup_images(4))
+    x = torch.cat([ref._preprocess(img) for img in warmup_images(4)], dim=0)
     with torch.no_grad():
         diff = float((ref.model(x) - original(x)).abs().max())
     print(f"max output difference vs torchxrayvision: {diff}")

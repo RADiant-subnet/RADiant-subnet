@@ -4,7 +4,7 @@
   "title": "Testnet chest X-ray 002: TB, silicosis, pneumonia, fibrosis",
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
   "solution": {
-    "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
+    "base_class": "radiant_sdk.models.v2:ChestXRayClassifierInference",
     "sdk_version": "1.0.0",
     "format": "r1"
   },
@@ -20,7 +20,7 @@
     "eval_timeout_min_s": 300,
     "eval_timeout_per_megapixel_s": 0.05
   },
-  "harness": {"input_dtype": "uint16", "max_batch_size": 5, "prediction_decimals": 3},
+  "harness": {"input_dtype": "uint16", "prediction_decimals": 3},
   "rounds": {
     "round_size": 10,
     "round_max_size": 15,

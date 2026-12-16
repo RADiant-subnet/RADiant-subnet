@@ -16,6 +16,7 @@ from campaign import store as campaign_store
 from data import round_volume
 from data.adapter import sandbox_order_seed
 from data.datahive_client import DataHiveClient
+from radiant_sdk.models.v2 import is_inference_base_class
 from sandbox import submission_app_name
 from sandbox.modal_runner import SandboxEvalOutcome, run_round_entry
 
@@ -55,13 +56,16 @@ def _bounded_positive_int(raw: Any, *, default: int, lo: int = 1, hi: int) -> in
     return min(raw, hi)
 
 
-def _descriptor_for_submission(sub: dict[str, Any], manifest: dict[str, Any]) -> tuple[str | None, int, int, int]:
+def _descriptor_for_submission(
+    sub: dict[str, Any], manifest: dict[str, Any]
+) -> tuple[str | None, int, int, int | None]:
     """Resolve (gpu, cpus, memory_mib, batch_size) from submission columns, qualification metadata, or campaign defaults."""
     qual = sub.get("qualification") or {}
     hw = manifest["hardware"]
     max_cpus = int(hw["max_cpus"])
     max_mem = int(hw["max_memory_mib"])
-    max_batch = int(manifest["harness"]["max_batch_size"])
+    harness_cfg = manifest.get("harness") or {}
+    base_class = str((manifest.get("solution") or {}).get("base_class") or "")
     raw_gpu = sub.get("gpu")
     gpu = str(raw_gpu) if raw_gpu is not None else None
     raw_cpus = sub.get("cpus") if sub.get("cpus") is not None else qual.get("cpus")
@@ -70,7 +74,11 @@ def _descriptor_for_submission(sub: dict[str, Any], manifest: dict[str, Any]) ->
     # Legacy submissions without recorded memory_mib keep the full prior max_memory_mib cap
     # so pinned memory=(m, m) does not shrink their envelope and cause surprise OOMs.
     memory_mib = _bounded_positive_int(raw_mem, default=max_mem, lo=128, hi=max_mem)
-    batch_size = _bounded_positive_int(qual.get("batch_size"), default=min(32, max_batch), lo=1, hi=max_batch)
+    if is_inference_base_class(base_class) or "max_batch_size" not in harness_cfg:
+        batch_size: int | None = None
+    else:
+        max_batch = int(harness_cfg["max_batch_size"])
+        batch_size = _bounded_positive_int(qual.get("batch_size"), default=min(32, max_batch), lo=1, hi=max_batch)
     return gpu, cpus, memory_mib, batch_size
 
 

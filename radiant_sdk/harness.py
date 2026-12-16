@@ -47,6 +47,15 @@ import numpy as np
 
 from . import reasons as R
 from .models.v1 import ChestXRayClassifier
+from .models.v2 import (
+    DEFAULT_INFERENCE_PORT,
+    INFERENCE_BASE_CLASS,
+    V1_BASE_CLASS,
+    ChestXRayClassifierInference,
+    create_inference_http_server,
+    is_inference_base_class,
+)
+from .png_codec import decode_png_b64_uint16, encode_uint16_png_b64
 
 RESULT_PREFIX = "RADIANT_RESULT "
 # Printed first, so the caller can tell "the container started" from "still waiting for a GPU".
@@ -62,12 +71,14 @@ WORKER_PYTHON = "/usr/local/bin/python"
 _PROTO_OUT = None
 _PROTO_PREFIX = ""
 _PROTO_TOKEN_ENV = "RADIANT_PROTO_TOKEN"
+_INFERENCE_TOKEN_ENV = "RADIANT_INFERENCE_TOKEN"
 _FORBIDDEN_ENV = (
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_IDENTITY_TOKEN",
     "HF_TOKEN", "HF_PIN_TOKEN", "AWS_SECRET_ACCESS_KEY",
     "RADIANT_S3_SECRET_KEY", "RADIANT_DATABASE_URL",
     "DATAHIVE_API_KEY", "DATAHIVE_DEMO_API_KEY",
     "RADIANT_AUDIT_HMAC_SECRET", "RADIANT_SHUFFLE_SECRET",
+    _INFERENCE_TOKEN_ENV,
 )
 
 # Public warmup set: sizes like real chest X-rays, including non-square and
@@ -204,18 +215,35 @@ def fail(code: str, detail: str, **extra: Any) -> None:
     os._exit(1)
 
 
-def import_solution(solution_dir: Path) -> type[ChestXRayClassifier]:
+def import_solution(
+    solution_dir: Path,
+    *,
+    base_class: str = "",
+) -> type[ChestXRayClassifier] | type[ChestXRayClassifierInference]:
     sys.path.insert(0, str(solution_dir / "src"))
     sys.path.insert(0, str(solution_dir))
     spec = importlib.util.spec_from_file_location("radiant_solution_model", solution_dir / "model.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    found = [obj for obj in vars(module).values()
-             if inspect.isclass(obj) and issubclass(obj, ChestXRayClassifier) and obj is not ChestXRayClassifier
-             and obj.__module__ == module.__name__]
+    if base_class == INFERENCE_BASE_CLASS:
+        bases: tuple[type, ...] = (ChestXRayClassifierInference,)
+        want_name = "ChestXRayClassifierInference"
+    elif base_class == V1_BASE_CLASS:
+        bases = (ChestXRayClassifier,)
+        want_name = "ChestXRayClassifier"
+    else:
+        bases = (ChestXRayClassifierInference, ChestXRayClassifier)
+        want_name = "ChestXRayClassifier or ChestXRayClassifierInference"
+    found = [
+        obj for obj in vars(module).values()
+        if inspect.isclass(obj)
+        and issubclass(obj, bases)
+        and obj not in bases
+        and obj.__module__ == module.__name__
+    ]
     if len(found) != 1:
-        raise LookupError(f"model.py must define exactly one ChestXRayClassifier subclass, found {len(found)}")
+        raise LookupError(f"model.py must define exactly one {want_name} subclass, found {len(found)}")
     return found[0]
 
 
@@ -715,7 +743,8 @@ def _worker_main(argv: list[str]) -> int:
     p.add_argument("--solution", required=True)
     p.add_argument("--weights", required=True)
     p.add_argument("--labels", required=True)
-    p.add_argument("--batch-size", type=int, required=True)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--base-class", default="")
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     args = p.parse_args(argv)
 
@@ -741,11 +770,12 @@ def _worker_main(argv: list[str]) -> int:
             device, observed_gpu = _device_info(args.device)
         t0 = time.monotonic()
         try:
-            cls = import_solution(Path(args.solution))
+            cls = import_solution(Path(args.solution), base_class=args.base_class)
         except BaseException:
             _ipc_send(res_fd, {"event": "error", "nonce": load_nonce, "code": R.IMPORT_FAILED,
                                "detail": traceback.format_exc()})
             return 1
+        contract = "v2" if issubclass(cls, ChestXRayClassifierInference) else "v1"
         cls.labels = expected_labels
         try:
             model = cls()
@@ -766,6 +796,7 @@ def _worker_main(argv: list[str]) -> int:
             "import_s": round(t_import, 3),
             "device": device,
             "observed_gpu": observed_gpu,
+            "contract": contract,
         })
 
         while True:
@@ -781,7 +812,18 @@ def _worker_main(argv: list[str]) -> int:
             if kind == "exit":
                 _ipc_send(res_fd, {"event": "exiting", "nonce": cmd_nonce})
                 return 0
-            if kind == "eval_single":
+            if kind == "eval_predict":
+                img = np.load(cmd["path"], allow_pickle=False)
+                try:
+                    raw_pred = model.predict(img)
+                    mapped_pred = model.map_to_labels(raw_pred)
+                except BaseException:
+                    _ipc_send(res_fd, {"event": "error", "nonce": cmd_nonce, "code": R.EVAL_CRASH,
+                                       "detail": traceback.format_exc()})
+                    return 1
+                _ipc_send(res_fd, {"event": "predict_done", "nonce": cmd_nonce,
+                                   "mapped": _serialize_mapped(mapped_pred)})
+            elif kind == "eval_single":
                 img = np.load(cmd["path"], allow_pickle=False)
                 try:
                     raw_single = model.run_single_evaluation(img)
@@ -896,9 +938,11 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "--solution", str(args.solution),
         "--weights", str(args.weights),
         "--labels", str(args.labels),
-        "--batch-size", str(args.batch_size),
+        "--batch-size", str(getattr(args, "batch_size", 1) or 1),
         "--device", device,
     ]
+    if getattr(args, "base_class", ""):
+        cmd += ["--base-class", str(args.base_class)]
     child_env = {
         k: v for k, v in os.environ.items()
         if k != _PROTO_TOKEN_ENV and k not in _FORBIDDEN_ENV
@@ -908,7 +952,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
     if sdk_root not in existing_pp:
         existing_pp.insert(0, sdk_root)
     child_env["PYTHONPATH"] = os.pathsep.join(existing_pp)
-    capture_logs = getattr(args, "mode", "qualify") != "run"
+    capture_logs = getattr(args, "mode", "qualify") == "qualify"
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE if capture_logs else subprocess.DEVNULL,
@@ -1006,6 +1050,8 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "device": device,
         "load_timeout_s": args.load_timeout,
     }
+    if isinstance(msg.get("contract"), str) and msg["contract"] in ("v1", "v2"):
+        timing["contract"] = msg["contract"]
     if isinstance(observed_gpu, str) and observed_gpu:
         timing["observed_gpu"] = observed_gpu
     _proto_write(LOADED_MARKER)
@@ -1167,10 +1213,269 @@ def _max_pred_diff(a: dict[str, float], b: dict[str, float], labels: tuple[str, 
     return worst_diff, worst_lbl
 
 
+class _WorkerFatalError(RuntimeError):
+    """Raised when the isolated miner worker crashes, times out, or violates IPC during /inference."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def _eval_predict_via_worker(
+    proc: subprocess.Popen,
+    req_w: int,
+    reader: _IpcReader,
+    path: Path,
+    expected_labels: tuple[str, ...],
+    decimals: int,
+    timeout: float,
+) -> tuple[dict[str, float], float]:
+    """Run one v2 ``predict(image) -> map_to_labels(raw)`` roundtrip over IPC.
+
+    Raises ``ValueError`` for per-item bad output (HTTP 422; item scores maximally wrong)
+    and ``_WorkerFatalError`` for crashes, timeouts, or IPC violations (HTTP 500; entry fails).
+    """
+    t0 = time.monotonic()
+    pred_nonce = secrets.token_hex(16)
+    try:
+        _ipc_send(req_w, {"cmd": "eval_predict", "nonce": pred_nonce, "path": str(path)})
+        msg = reader.recv(t0 + timeout)
+    except TimeoutError:
+        raise _WorkerFatalError(R.EVAL_TIMEOUT, "predict exceeded per-request timeout") from None
+    except Exception as exc:
+        raise _WorkerFatalError(R.EVAL_CRASH, f"worker IPC error during predict: {exc}") from None
+    if msg is None:
+        raise _WorkerFatalError(R.EVAL_CRASH, "solution process exited unexpectedly during predict")
+    if not isinstance(msg, dict) or msg.get("nonce") != pred_nonce:
+        raise _WorkerFatalError(R.EVAL_CRASH, "unsolicited or forged worker IPC message during predict")
+    if msg.get("event") == "error":
+        raise _WorkerFatalError(
+            R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH),
+            str(msg.get("detail") or ""),
+        )
+    if msg.get("event") != "predict_done":
+        raise _WorkerFatalError(R.SANDBOX_FAILED, "unexpected worker event during predict")
+    if reader.has_pending():
+        raise _WorkerFatalError(R.EVAL_CRASH, "unexpected trailing worker IPC message after predict")
+    mapped = _validate_envelope(msg.get("mapped"), expected_labels, decimals)
+    return mapped, time.monotonic() - t0
+
+
+def _make_worker_infer_fn(
+    proc: subprocess.Popen,
+    req_w: int,
+    reader: _IpcReader,
+    expected_labels: tuple[str, ...],
+    decimals: int,
+    per_request_timeout: float,
+    stage_dir: Path,
+):
+    """Build the trusted parent-side ``/inference`` handler that passes ONLY one image at a time to the worker."""
+
+    def _infer(payload: dict[str, Any]) -> dict[str, Any]:
+        image_b64 = payload.get("image_base64")
+        if not isinstance(image_b64, str) or not image_b64.strip():
+            raise ValueError("request body must contain a non-empty 'image_base64' string")
+        pixels = decode_png_b64_uint16(image_b64)
+        tmp_path = stage_dir / f"{secrets.token_hex(16)}.npy"
+        try:
+            np.save(tmp_path, pixels, allow_pickle=False)
+            os.chmod(tmp_path, 0o644)
+            del pixels
+            preds, _ = _eval_predict_via_worker(
+                proc, req_w, reader, tmp_path, expected_labels, decimals, per_request_timeout,
+            )
+            return {"predictions": preds, "labels": list(expected_labels)}
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return _infer
+
+
+def _qualify_v2_inference(
+    args,
+    proc: subprocess.Popen,
+    req_w: int,
+    res_r: int,
+    reader: _IpcReader,
+    timing: dict[str, Any],
+    expected_labels: tuple[str, ...],
+) -> None:
+    """Qualify a v2 ``ChestXRayClassifierInference`` solution over its real HTTP ``/inference`` API."""
+    import urllib.error
+    import urllib.request
+
+    auth_token = secrets.token_hex(32)
+    fatal_box: list[BaseException] = []
+
+    def _post_json(url: str, body: dict[str, Any], *, token: str) -> tuple[int, dict[str, Any]]:
+        data = json.dumps(body).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=max(5.0, float(args.eval_timeout))) as resp:
+                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            try:
+                return int(exc.code), json.loads(raw)
+            except json.JSONDecodeError:
+                return int(exc.code), {"error": raw[:500]}
+
+    with tempfile.TemporaryDirectory(prefix="radiant-infer-stage-") as stage_tmp:
+        os.chmod(stage_tmp, 0o755)
+        stage_dir = Path(stage_tmp)
+        infer_fn = _make_worker_infer_fn(
+            proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
+        )
+        server = create_inference_http_server(
+            infer_fn=infer_fn,
+            labels=expected_labels,
+            host="127.0.0.1",
+            port=0,
+            auth_token=auth_token,
+            fatal_error_fn=lambda exc: fatal_box.append(exc),
+        )
+        port = int(server.server_address[1])
+        base_url = f"http://127.0.0.1:{port}"
+        srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        srv_thread.start()
+        try:
+            # 1. Verify /health and Bearer token enforcement on /inference.
+            with urllib.request.urlopen(base_url + "/health", timeout=5.0) as hresp:
+                hdata = json.loads(hresp.read().decode("utf-8"))
+                if int(hresp.status) != 200 or hdata.get("status") != "ok":
+                    _kill_worker(proc)
+                    fail(R.SANDBOX_FAILED, f"/health check returned unexpected response: {hdata}", **timing)
+            unauth_status, _ = _post_json(base_url + "/inference", {"image_base64": ""}, token="wrong")
+            if unauth_status != 401:
+                _kill_worker(proc)
+                fail(R.SANDBOX_FAILED, f"/inference did not reject unauthorized request (HTTP {unauth_status})", **timing)
+
+            # 2. Send randomized synthetic 16-bit PNGs one at a time to POST /inference.
+            t_eval = time.monotonic()
+            warmup_preds: list[dict[str, float]] = []
+            single_s = 0.0
+            for idx, img in enumerate(_iter_warmup_images(seed=None, jitter_shapes=True)):
+                t_req = time.monotonic()
+                img_b64 = encode_uint16_png_b64(img)
+                del img
+                status, payload = _post_json(base_url + "/inference", {"image_base64": img_b64}, token=auth_token)
+                req_dt = time.monotonic() - t_req
+                if idx == 0:
+                    single_s = req_dt
+                if fatal_box:
+                    exc = fatal_box[0]
+                    _kill_worker(proc)
+                    if isinstance(exc, _WorkerFatalError):
+                        fail(exc.code, exc.detail, **timing)
+                    fail(R.EVAL_CRASH, str(exc), **timing)
+                if status != 200:
+                    _kill_worker(proc)
+                    fail(R.BAD_OUTPUT, f"warmup /inference item {idx} returned HTTP {status}: {payload}", **timing)
+                try:
+                    warmup_preds.append(check_output(payload.get("predictions"), expected_labels, args.decimals))
+                except ValueError as exc:
+                    _kill_worker(proc)
+                    fail(R.BAD_OUTPUT, f"warmup /inference item {idx}: {exc}", **timing)
+            eval_s = time.monotonic() - t_eval
+
+            # 3. Single-image stateless invariance check: send the same random probe PNG three times,
+            #    separated by dark distractors and bright distractors, verifying zero stateful drift.
+            inv_rng = np.random.default_rng(int.from_bytes(secrets.token_bytes(16), "big"))
+            ph = int(inv_rng.integers(512, 897))
+            pw = int(inv_rng.integers(512, 897))
+            probe_b64 = encode_uint16_png_b64(
+                _synth_cxr_image(ph, pw, inv_rng, exposure_scale=1.0, exposure_bias=0.0)
+            )
+
+            def _call_one(b64: str, tag: str) -> dict[str, float]:
+                st, pl = _post_json(base_url + "/inference", {"image_base64": b64}, token=auth_token)
+                if fatal_box:
+                    exc = fatal_box[0]
+                    _kill_worker(proc)
+                    if isinstance(exc, _WorkerFatalError):
+                        fail(exc.code, exc.detail, **timing)
+                    fail(R.EVAL_CRASH, str(exc), **timing)
+                if st != 200:
+                    _kill_worker(proc)
+                    fail(R.BAD_OUTPUT, f"invariance /inference ({tag}) returned HTTP {st}: {pl}", **timing)
+                try:
+                    return check_output(pl.get("predictions"), expected_labels, args.decimals)
+                except ValueError as exc:
+                    _kill_worker(proc)
+                    fail(R.BAD_OUTPUT, f"invariance /inference ({tag}): {exc}", **timing)
+
+            p_probe_1 = _call_one(probe_b64, "probe_1")
+            for k in range(3):
+                dh = int(inv_rng.integers(512, 897))
+                dw = int(inv_rng.integers(512, 897))
+                _call_one(
+                    encode_uint16_png_b64(_synth_cxr_image(dh, dw, inv_rng, exposure_scale=0.10, exposure_bias=0.0)),
+                    f"dark_{k}",
+                )
+            p_probe_2 = _call_one(probe_b64, "probe_2_after_dark")
+            for k in range(3):
+                bh = int(inv_rng.integers(512, 897))
+                bw = int(inv_rng.integers(512, 897))
+                _call_one(
+                    encode_uint16_png_b64(_synth_cxr_image(bh, bw, inv_rng, exposure_scale=0.15, exposure_bias=3550.0)),
+                    f"bright_{k}",
+                )
+            p_probe_3 = _call_one(probe_b64, "probe_3_after_bright")
+
+            max_diff = 0.0
+            for check_name, ref_pred, cmp_pred in (
+                ("probe_vs_after_dark", p_probe_1, p_probe_2),
+                ("probe_vs_after_bright", p_probe_1, p_probe_3),
+                ("after_dark_vs_after_bright", p_probe_2, p_probe_3),
+            ):
+                diff, lbl = _max_pred_diff(ref_pred, cmp_pred, expected_labels)
+                if diff > max_diff:
+                    max_diff = diff
+                if diff > BATCH_INVARIANCE_TOL + 1e-9:
+                    _kill_worker(proc)
+                    fail(
+                        R.BAD_OUTPUT,
+                        f"inference-invariance check failed ({check_name}, label={lbl!r}, "
+                        f"diff={diff:.4f} > tol={BATCH_INVARIANCE_TOL:.4f}): predictions must depend "
+                        "only on each individual image (ensure model.eval(), deterministic inference, "
+                        "and no stateful cross-request running statistics)",
+                        **timing,
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
+            srv_thread.join(timeout=2.0)
+
+    _finish_worker(proc, req_w, res_r, reader)
+    emit({
+        "status": "passed",
+        "mode": "qualify",
+        **timing,
+        "single_s": round(single_s, 4),
+        "eval_s": round(eval_s, 4),
+        "images": len(warmup_preds),
+        "invariance_max_diff": round(max_diff, 6),
+        "labels": list(expected_labels),
+        "example_output": warmup_preds[0],
+    })
+
+
 def qualify(args) -> None:
     expected_labels = tuple(args.labels.split(","))
     proc, req_w, res_r, reader, timing = _spawn_and_load(args)
     try:
+        if is_inference_base_class(getattr(args, "base_class", "")) or timing.get("contract") == "v2":
+            _qualify_v2_inference(args, proc, req_w, res_r, reader, timing, expected_labels)
+            return
+
         with tempfile.TemporaryDirectory(prefix="radiant-warmup-") as tmp:
             os.chmod(tmp, 0o755)
             paths: list[Path] = []
@@ -1344,16 +1649,126 @@ def run(args) -> None:
           "predictions": {p.stem: pr for p, pr in zip(paths, preds)}})
 
 
+def serve(args) -> None:
+    """Serve a v2 ``ChestXRayClassifierInference`` solution over HTTP ``/inference`` inside a network-isolated sandbox.
+
+    The miner sandbox mounts NO ``/inputs`` volume. A trusted CPU Coordinator Sandbox streams one
+    base64-encoded 16-bit grayscale PNG at a time to ``POST /inference`` with a per-entry Bearer
+    token, followed by ``POST /shutdown`` when the round finishes.
+    """
+    expected_labels = tuple(args.labels.split(","))
+    auth_token = str(getattr(args, "_inference_token", "") or "")
+    if not auth_token and not getattr(args, "allow_unauthenticated", False):
+        fail(R.SANDBOX_FAILED, f"serve mode requires {_INFERENCE_TOKEN_ENV} to be set")
+
+    proc, req_w, res_r, reader, timing = _spawn_and_load(args)
+    if timing.get("contract") != "v2":
+        _kill_worker(proc)
+        fail(
+            R.BAD_SIGNATURE,
+            "serve mode requires a v2 ChestXRayClassifierInference solution",
+            **timing,
+        )
+
+    fatal_box: list[BaseException] = []
+    shutdown_requested = threading.Event()
+    timed_out = threading.Event()
+    req_count = 0
+    t_serve_start = time.monotonic()
+    t_first_req: float | None = None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="radiant-infer-stage-") as stage_tmp:
+            os.chmod(stage_tmp, 0o755)
+            stage_dir = Path(stage_tmp)
+            base_infer_fn = _make_worker_infer_fn(
+                proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
+            )
+
+            def _counting_infer(payload: dict[str, Any]) -> dict[str, Any]:
+                nonlocal req_count, t_first_req
+                if t_first_req is None:
+                    t_first_req = time.monotonic()
+                req_count += 1
+                return base_infer_fn(payload)
+
+            server_ref: list[Any] = []
+
+            def _trigger_shutdown() -> None:
+                shutdown_requested.set()
+                srv = server_ref[0] if server_ref else None
+                if srv is not None:
+                    threading.Thread(target=srv.shutdown, daemon=True).start()
+
+            def _on_fatal(exc: BaseException) -> None:
+                if not fatal_box:
+                    fatal_box.append(exc)
+                srv = server_ref[0] if server_ref else None
+                if srv is not None:
+                    threading.Thread(target=srv.shutdown, daemon=True).start()
+
+            server = create_inference_http_server(
+                infer_fn=_counting_infer,
+                labels=expected_labels,
+                host=str(args.host),
+                port=int(args.port),
+                auth_token=auth_token,
+                shutdown_fn=_trigger_shutdown,
+                fatal_error_fn=_on_fatal,
+            )
+            server_ref.append(server)
+
+            def _on_timeout() -> None:
+                timed_out.set()
+                threading.Thread(target=server.shutdown, daemon=True).start()
+
+            watchdog = threading.Timer(float(args.eval_timeout), _on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                server.serve_forever(poll_interval=0.05)
+            finally:
+                watchdog.cancel()
+                server.server_close()
+
+        if fatal_box:
+            exc = fatal_box[0]
+            _kill_worker(proc)
+            if isinstance(exc, _WorkerFatalError):
+                fail(exc.code, exc.detail, **timing)
+            fail(R.EVAL_CRASH, str(exc), **timing)
+        if timed_out.is_set() and not shutdown_requested.is_set():
+            _kill_worker(proc)
+            fail(R.EVAL_TIMEOUT, f"serve evaluation exceeded {args.eval_timeout}s", **timing)
+
+        _finish_worker(proc, req_w, res_r, reader)
+    finally:
+        _close_worker(proc, req_w, res_r)
+
+    eval_s = round(time.monotonic() - (t_first_req if t_first_req is not None else t_serve_start), 4)
+    emit({
+        "status": "completed",
+        "mode": "serve",
+        **timing,
+        "eval_s": eval_s,
+        "requests": req_count,
+    })
+
+
 def main(argv: list[str] | None = None) -> None:
     if argv is None and len(sys.argv) >= 2 and sys.argv[1] == "--_worker":
         os._exit(_worker_main(sys.argv[2:]))
     p = argparse.ArgumentParser(prog="python -m radiant_sdk.harness")
-    p.add_argument("mode", choices=("qualify", "run"))
+    p.add_argument("mode", choices=("qualify", "run", "serve"))
     p.add_argument("--solution", default="/solution")
     p.add_argument("--weights", default="/weights")
     p.add_argument("--inputs", default="/inputs")
     p.add_argument("--labels", required=True)
-    p.add_argument("--batch-size", type=int, required=True)
+    p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--base-class", default="")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=DEFAULT_INFERENCE_PORT)
+    p.add_argument("--allow-unauthenticated", action="store_true")
     p.add_argument("--decimals", type=int, default=3)
     p.add_argument("--load-timeout", type=float, required=True)
     p.add_argument("--eval-timeout", type=float, default=600.0)
@@ -1364,9 +1779,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--token", default="")
     p.add_argument("--check-isolation", action="store_true")
     args = p.parse_args(argv)
-    # Prefer protocol token from env (removed before spawning worker) so /proc/<ppid>/cmdline
-    # never contains it; keep --token as a legacy fallback for direct local CLI tests.
+    # Prefer protocol & inference tokens from env (removed before spawning worker) so
+    # /proc/<ppid>/cmdline never contains them; keep --token as a legacy fallback for direct local CLI tests.
     env_token = os.environ.pop(_PROTO_TOKEN_ENV, "")
+    args._inference_token = os.environ.pop(_INFERENCE_TOKEN_ENV, "")
     token = args.token or env_token
     args.token = ""
     if argv is None:
@@ -1386,7 +1802,15 @@ def main(argv: list[str] | None = None) -> None:
     _setup_protocol_channel(token)
     if args.check_isolation:
         _check_isolation()
-    (qualify if args.mode == "qualify" else run)(args)
+        if args.mode == "serve" and os.path.exists("/inputs"):
+            print("isolation probe failed: /inputs must not be mounted in serve mode", file=sys.stderr, flush=True)
+            os._exit(2)
+    if args.mode == "qualify":
+        qualify(args)
+    elif args.mode == "serve":
+        serve(args)
+    else:
+        run(args)
     sys.stdout.flush()
     os._exit(0)  # don't let miner-started threads keep the sandbox alive
 

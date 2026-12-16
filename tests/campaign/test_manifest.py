@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-002', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.70) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:656ce373f92ba3a9e3872767d3d2d002b6113bee786cee5edef1f0a2c7c0560e"
+# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-002', solution.base_class='radiant_sdk.models.v2:ChestXRayClassifierInference' single-image HTTP /inference without max_batch_size, scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.70) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:87fde695b4e52aff6cdf16fd35b82fae6aae9b6afa23fbfb0b45dad23b9da58a"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 

@@ -13,6 +13,8 @@ import math
 import re
 from typing import Any, Mapping
 
+from radiant_sdk.models.v2 import is_inference_base_class
+
 MANIFEST_VERSION = 1
 
 CAMPAIGN_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9]|-(?!-)){0,22}[a-z0-9]$")
@@ -212,9 +214,27 @@ def validate_limits(value: Any) -> dict[str, Any]:
 
 
 HARNESS_KEYS = {"input_dtype", "max_batch_size", "prediction_decimals"}
+HARNESS_KEYS_V2 = {"input_dtype", "prediction_decimals"}
 
 
-def validate_harness(value: Any) -> dict[str, Any]:
+def validate_harness(
+    value: Any,
+    *,
+    base_class: str = "radiant_sdk.models.v1:ChestXRayClassifier",
+) -> dict[str, Any]:
+    if is_inference_base_class(base_class):
+        if isinstance(value, Mapping) and "max_batch_size" in value:
+            raise ManifestError(
+                "harness.max_batch_size is not allowed for single-image v2 inference campaigns "
+                "(ChestXRayClassifierInference evaluates one image per /inference request)"
+            )
+        v = _section(value, "harness", HARNESS_KEYS_V2)
+        if v.get("input_dtype", "uint16") != "uint16":
+            raise ManifestError("harness.input_dtype must be 'uint16' (raw pixels; miners own preprocessing)")
+        return {
+            "input_dtype": "uint16",
+            "prediction_decimals": _int(v.get("prediction_decimals", 3), "harness.prediction_decimals", lo=1, hi=6),
+        }
     v = _section(value, "harness", HARNESS_KEYS)
     if v.get("input_dtype", "uint16") != "uint16":
         raise ManifestError("harness.input_dtype must be 'uint16' (raw pixels; miners own preprocessing)")
