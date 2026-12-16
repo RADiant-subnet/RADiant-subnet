@@ -219,10 +219,12 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "min_negatives_per_label": 20
     },
     "scoring_rule": {
-      "name": "weighted_quality_speed_cost_v1",
+      "name": "weighted_quality_speed_cost_v2",
       "metric": "auroc_fbeta",
+      "pricing_version": "modal-sandbox-v2",
       "weights": { "quality": 0.7, "speed": 0.15, "cost": 0.15 },
       "overtake_epsilon": 0.01,
+      "min_crown_quality": 0.25,
       "label_weights": {
         "tuberculosis": 1.0,
         "silicosis": 1.0,
@@ -296,7 +298,7 @@ Returns the active crown holder for a campaign, or `leader: null` when vacant. N
     "event": "overtaken",
     "won_at_block": 8549100,
     "is_seed_leader": false,
-    "score": 0.8812,
+    "score": 0.8359,
     "quality": 0.8421,
     "sha256": "sha256:aaaa...",
     "code_sha256": "sha256:cccc...",
@@ -337,7 +339,7 @@ Crown timeline for a campaign, **newest first**.
       "event": "overtaken",
       "won_at_block": 8549100,
       "is_seed_leader": false,
-      "score": 0.8812,
+      "score": 0.8359,
       "quality": 0.8421,
       "created_at": "2026-12-01T21:00:00+00:00"
     }
@@ -366,7 +368,7 @@ Chronological per-round leader and contender score series (oldest round first) f
       "overtaken": true,
       "leader_submission_id": 31,
       "winner_submission_id": 42,
-      "leader_score": 0.8812,
+      "leader_score": 0.8359,
       "leader_quality": 0.8421,
       "settled_at": "2026-12-01T21:00:00+00:00",
       "entries": [
@@ -376,7 +378,7 @@ Chronological per-round leader and contender score series (oldest round first) f
           "hotkey": "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi",
           "role": "challenger",
           "status": "scored",
-          "final_score": 0.8812,
+          "final_score": 0.8359,
           "quality_score": 0.8421
         }
       ]
@@ -417,7 +419,7 @@ Lists submissions in a campaign (newest first), filterable by miner `hotkey` or 
       "reason_code": null,
       "revealed": false,
       "latest_round_id": 12,
-      "latest_score": 0.8812,
+      "latest_score": 0.8359,
       "latest_quality": 0.8421,
       "created_at": "2026-12-01T18:00:00+00:00",
       "updated_at": "2026-12-01T21:00:00+00:00"
@@ -506,7 +508,7 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
           },
           "speed_score": 0.951,
           "cost_score": 1.0,
-          "final_score": 0.8812,
+          "final_score": 0.8359,
           "per_label_metrics": { "...": {} },
           "failed_items": 0,
           "settled_at": "2026-12-01T21:00:00+00:00"
@@ -705,7 +707,7 @@ Full scorecard for the campaign's latest round, a campaign round addressed by 1-
       },
       "speed_score": 0.951,
       "cost_score": 1.0,
-      "final_score": 0.8812,
+      "final_score": 0.8359,
       "per_label_metrics": {
         "tuberculosis": {
           "included": true,
@@ -1234,7 +1236,7 @@ export interface WeightSet {
 | **Campaign Overview (`/campaigns/:id`)** | `GET /v1/campaigns/:id`, `GET /v1/campaigns/:id/leader`, `GET /v1/campaigns/:id/rounds`, `GET /v1/campaigns/:id/leader-history`, `GET /v1/campaigns/:id/score-progress` | Current crown holder + emission decay countdown, queue progress (`queued_challengers / round_size`, `round_max_size`, `round_max_wait_s`), score progress & crown history chart, manifest terms & scoring curve explainer |
 | **Miner Dashboard (`/miners/:hotkey`)** | `GET /v1/campaigns/:id/submissions?hotkey=...` | All submissions for a hotkey across states, latest round score/quality, quick links to logs & reveal status |
 | **Submission Inspector (`/campaigns/:id/submissions/:sha256`)** | `GET /v1/campaigns/:id/submissions/:sha256`, `GET /v1/submissions/:sha256/logs`, `GET /v1/campaigns/:id/submissions/:sha256/solution` | Gate-by-gate timeline (`events[]`), build & qualification log viewer, intake rejections, per-round scorecards, reveal countdown or one-click ZIP download + HF weights link + `radiant-sdk prepare --from` copy box |
-| **Round Scorecard (`/campaigns/:id/rounds/:ordinal`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/entries/:entryId/report` | Ranked contender table (leader vs challengers), quality breakdown (80% AUROC + 20% chance-adjusted F2-beta), per-label metric grid, observed GPU, `sandbox_wall_s`, and `cost_usd` |
+| **Round Scorecard (`/campaigns/:id/rounds/:ordinal`)** | `GET /v1/campaigns/:id/rounds/:ordinal`, `GET /v1/rounds/:roundId/entries/:entryId/report` | Ranked contender table (leader vs challengers), quality breakdown (manifest-pinned AUROC / `pAUROC(max_fpr)` + chance-/prevalence-adjusted F2-beta, `label_aggregation`, `healthy_negative_weight`), per-label metric grid, observed GPU, `sandbox_wall_s`, and `cost_usd` |
 | **Round Audit Explorer (`/campaigns/:id/rounds/:ordinal/audit`)** | `GET /v1/campaigns/:id/rounds/:ordinal/evidence` (or 2-hop `GET /v1/campaigns/:id/rounds/:ordinal` + `GET /v1/rounds/:roundId/evidence`) | Client-side ROC curves, F2-beta threshold analysis, confusion matrices, and live in-browser score verification against `items[]` and `entries[].predictions` (handle `409` gracefully while round is running/void) |
 | **Emissions & Burn (`/emissions`)** | `GET /v1/weights` | Pie/bar breakdown of active campaign leader UIDs vs burn UID, decay progress (`blocks_held / decay_blocks`), and on-chain `tx_hash` |
 

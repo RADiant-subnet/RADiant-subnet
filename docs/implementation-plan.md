@@ -403,17 +403,17 @@ With w\_q = 0.7, every label at the leader's AUROC, and speed and cost tied at 0
 - The curve is applied per label before averaging, so lifting a weak label from 0.65 to 0.75 earns five times more than lifting a strong one from 0.90 to 1.0.
 - The draw fills per-label quotas first (`min_positives_per_label`, default 15, and `min_negatives_per_label`, default 20, preferring multi-label co-occurring studies), then the rest at random. A label that can't meet its quota in a round is left out of that round's Q, and the round report says so.
 
-A failed or invalid item is scored as maximally wrong: probability 0 for its positive labels and 1 for its negative ones. Speed and cost are relative within the round, as in vidaio's cost efficiency:
+A failed or invalid item is scored as maximally wrong: probability 0 for its positive labels and 1 for its negative ones. Speed and cost are relative within the round, as in vidaio's cost efficiency, clamped to `[0, 1]`. Under `weighted_quality_speed_cost_v2` (default for active campaigns), `min_t` and `min_c` are anchored only on survivors meeting `min_crown_quality` (falling back to all survivors if none qualify), and speed/cost credit is quality-gated by `Q`:
 
 ```latex
-S_i = \frac{\min_j t_j}{t_i}, \qquad C_i = \frac{\min_j c_j}{c_i}
+S_i = \min\!\left(1, \frac{\min_{j \in \mathcal{A}} t_j}{t_i}\right), \qquad C_i = \min\!\left(1, \frac{\min_{j \in \mathcal{A}} c_j}{c_i}\right)
 ```
 
 ```latex
-\text{score}_i = w_q Q_i + w_s S_i + w_c C_i, \qquad w_q + w_s + w_c = 1
+\text{score}_i = w_q Q_i + Q_i (w_s S_i + w_c C_i) = Q_i (w_q + w_s S_i + w_c C_i), \qquad w_q + w_s + w_c = 1
 ```
 
-Here t is the validator-measured batched evaluation time, and c is the cost at locked Modal rates for the hardware actually observed. The weights and curve parameters are set in the manifest before launch and signed into `manifest_hash`. There is no separate quality gate. The crown rule, beat the leader's score times (1 + epsilon), applies to this weighted score, and each campaign sets w\_q highest when quality matters most. An all-negative model now gets AUROC 0.5 and Q = 0; the seed CLI still warns when the weights would let it beat a working model on speed and cost alone. The R6 implementation doc carries the curve, its parameters, these imbalance rules and a table of test values.
+Here `t` is the validator-measured external sandbox wall time (`sandbox_wall_s`), and `c` is the cost at locked Modal Sandbox rates for the host-requested hardware. The weights, curve parameters (including optional parabolic `lower_curvature > 1`, `auroc.max_fpr` McClish partial AUROC, `fbeta.target_prevalence`, `healthy_negative_weight`, and `label_aggregation: "geometric"` as pinned in `testnet-cxr-002.json`), and `min_crown_quality` crown floor (`0.25` default; `0.40` on `testnet-cxr-002`) are set in the manifest before launch and signed into `manifest_hash`. Under `v2`, `Q = 0` always scores `0.0`, `Q` is an upper bound (`score_i <= Q_i`), and challengers must satisfy both `Q >= min_crown_quality` and (against an active leader) `score_i > score_leader * (1 + epsilon)` to take the crown. Historical `weighted_quality_speed_cost_v1` rounds (`score_i = w_q Q_i + w_s S_i + w_c C_i`, no crown floor) remain supported for bit-for-bit R8 audit replay. See [`docs/incentive_mechanism.md`](incentive_mechanism.md) for the complete `v2` scoring specification and curve graphs, and [`docs/implementation/R6.md`](implementation/R6.md) for the original R6 baseline.
 
 ### Emissions and reveal
 
