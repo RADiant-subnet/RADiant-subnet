@@ -904,3 +904,116 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
     assert res["reason_code"] == expected_code
     if phase == "load":
         assert f"{tok} {LOADED_MARKER}" not in out.stdout.splitlines()
+
+
+def _run_custom_qualify(tmp_path, code: str, *, batch_size: int = 3) -> dict:
+    sol = tmp_path / "solution"
+    sol.mkdir(exist_ok=True)
+    (sol / "model.py").write_text(code)
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", str(batch_size),
+            "--load-timeout", "30", "--device", "cpu",
+        ],
+        cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    return json.loads(line[len(RESULT_PREFIX):])
+
+
+def test_g8_rejects_batch_zscore_transductive_hacking(tmp_path):
+    """Review 3 M1: cross-image batch z-scoring/quantile normalization must fail g8."""
+    code = '''
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class BatchHacker(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        pass
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        return float(image.mean()) / 4095.0
+    def run_batched_evaluation(self, images):
+        means = np.array([float(im.mean()) for im in images], dtype=np.float64)
+        mu = float(means.mean())
+        sd = float(means.std()) + 1e-6
+        # Transductive batch z-score -> sigmoid (depends heavily on batch peers)
+        return [float(1.0 / (1.0 + np.exp(-(m - mu) / sd))) for m in means]
+    def map_to_labels(self, raw):
+        return {l: max(0.0, min(1.0, float(raw))) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=3)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_rejects_stateful_online_quantile_drift_even_at_batch_size_1(tmp_path):
+    """Review 3 M1: stateful cross-call running stats (e.g. BatchNorm train mode or online quantiles) fail g8."""
+    code = '''
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class StatefulDrift(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        self.seen = []
+    def load_model_checkpoint(self, path):
+        pass
+    def _score(self, image):
+        m = float(image.mean())
+        self.seen.append(m)
+        running_mu = sum(self.seen) / len(self.seen)
+        return max(0.0, min(1.0, 0.5 + (m - running_mu) / 4095.0))
+    def run_single_evaluation(self, image):
+        return self._score(image)
+    def run_batched_evaluation(self, images):
+        return [self._score(im) for im in images]
+    def map_to_labels(self, raw):
+        return {l: float(raw) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=1)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_rejects_nondeterministic_dropout_inference(tmp_path):
+    """Stochastic inference (e.g. dropout left enabled without model.eval()) must fail g8."""
+    code = '''
+import random
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class Noisy(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        self.rng = random.Random(123)
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        return self.rng.random()
+    def run_batched_evaluation(self, images):
+        return [self.rng.random() for _ in images]
+    def map_to_labels(self, raw):
+        return {l: float(raw) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=3)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_uses_randomized_fixtures_across_runs(tmp_path):
+    """Ensure g8 generates distinct random warmup images per run so miners cannot fingerprint defaults."""
+    d1 = tmp_path / "run1"
+    d2 = tmp_path / "run2"
+    d1.mkdir()
+    d2.mkdir()
+    r1 = run_harness(d1)
+    r2 = run_harness(d2)
+    assert r1["status"] == "passed" and r2["status"] == "passed"
+    assert r1["invariance_max_diff"] <= 0.01
+    assert r2["invariance_max_diff"] <= 0.01
+    # Distinct randomized synthetic CXRs yield distinct example_output means with overwhelming probability.
+    assert r1["example_output"] != r2["example_output"]
