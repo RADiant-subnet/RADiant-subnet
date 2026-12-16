@@ -218,6 +218,7 @@ Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/R
   - Weights in `.safetensors` only (`<= 2048 MB`); pin extra packages with `radiant-sdk lock requirements.in --out requirements.lock` (binary wheels only, `--only-binary=:all:`).
   - Strictly offline sandbox (`block_network=True`, no `socket`/`requests`/`subprocess`/`huggingface_hub`, never `pretrained=True` in `model.py`).
   - `model_load_timeout_s: 60`, `max_batch_size: 5`, keep `T4` FP16 LayerNorm/attention math in `float32` to avoid `NaN`.
+  - **Single-vs-batched invariance (`g8`):** Gate `g8` (and `radiant-sdk validate`) runs per-run randomized synthetic CXRs and checks that a probe image gets the same predictions (within `0.01`, reported as `invariance_max_diff`) across `run_single_evaluation`, dark/bright decoy batches in `run_batched_evaluation`, and a repeat single call. Always call `model.eval()`, keep inference deterministic (no active dropout or running BatchNorm updates), avoid cross-image batch/quantile normalization, and keep FP16/AMP batch jitter well below `0.01`.
   - Verify upstream model licenses permit public redistribution (evaluated submissions and weights become public after the campaign's reveal delay).
 
 After building and pushing weights to Hugging Face (pinned by 40-char commit SHA), re-run `radiant-sdk prepare` and `radiant-sdk validate` so a fresh receipt exists for your competitive zip.

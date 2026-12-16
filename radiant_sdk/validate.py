@@ -44,7 +44,15 @@ from urllib.parse import urljoin, urlparse
 from . import DEFAULT_API_URL, SDK_VERSION
 from . import reasons as R
 from .checks import StaticReport, check_weight_files, read_zip, run_static_checks
-from .harness import HARNESS_PYTHON, HARNESS_VENV, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
+from .harness import (
+    BATCH_INVARIANCE_TOL,
+    HARNESS_PYTHON,
+    HARNESS_VENV,
+    LOADED_MARKER,
+    RESULT_PREFIX,
+    STARTED_MARKER,
+    WORKER_PYTHON,
+)
 
 RECEIPT_SCHEMA = 1
 RECEIPT_MAX_AGE = timedelta(hours=24)
@@ -1313,8 +1321,13 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
         )
         qual = run_qualification(modal, app, image, descriptor, manifest, gpu_wait_s=opts.gpu_wait_s,
                                  token=secrets.token_hex(16), check_isolation=True)
+    inv_msg = (
+        f", invariance max_diff {qual['invariance_max_diff']:.4f} (limit {BATCH_INVARIANCE_TOL:.2f})"
+        if isinstance(qual.get("invariance_max_diff"), (int, float))
+        else ""
+    )
     log("qualify", f"passed: load {qual['load_total_s']}s (limit {manifest['limits']['model_load_timeout_s']}s), "
-                   f"single {qual['single_s']}s, {qual['images']} images in {qual['batch_s']}s; "
+                   f"single {qual['single_s']}s, {qual['images']} images in {qual['batch_s']}s{inv_msg}; "
                    f"about ${qual['approx_cost_usd']}")
     path = write_receipt(zip_path, report, campaign, weights, qual)
     log("receipt", f"wrote {path} (valid 24 h for this exact zip and campaign)")
