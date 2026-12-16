@@ -27,7 +27,14 @@
     "round_max_wait_s": 129600,
     "round_sample_size": 100,
     "min_positives_per_label": 15,
-    "min_negatives_per_label": 20
+    "min_negatives_per_label": 50,
+    "sampling": {
+      "policy": "balanced-v2",
+      "normal_reserve_share": 0.4,
+      "single_label_share": 0.5,
+      "multi_label_share": 0.2,
+      "fill_mode": "normal_first"
+    }
   },
   "scoring_rule": {
     "name": "weighted_quality_speed_cost_v2",
@@ -36,7 +43,8 @@
     "pricing_version": "modal-sandbox-v2",
     "auroc": {
       "weight": 0.6,
-      "curve": {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+      "max_fpr": 0.3,
+      "curve": {"chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0}
     },
     "fbeta": {
       "weight": 0.4,

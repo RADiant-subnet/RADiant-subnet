@@ -35,7 +35,16 @@ from psycopg.types.json import Jsonb
 
 from .adapter import InvalidImageError, decode_strip_uint16, opaque_item_id, random_volume_token
 from .datahive_client import ChecksumMismatchError, DataHiveClient, DataHiveError
-from .draw import DrawSelection, compute_draw_seed, select_round_studies
+from .draw import (
+    DEFAULT_DRAW_POLICY,
+    DEFAULT_FILL_MODE,
+    DEFAULT_MULTI_LABEL_SHARE,
+    DEFAULT_NORMAL_RESERVE_SHARE,
+    DEFAULT_SINGLE_LABEL_SHARE,
+    DrawSelection,
+    compute_draw_seed,
+    select_round_studies,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +280,8 @@ def prepare_and_upload_round_volume(
         "exclude_sha256s": excluded_in_listing,
     }
 
-    # 3. Deterministic seeded stratified draw.
+    # 3. Deterministic seeded stratified draw (honoring manifest rounds.sampling when pinned).
+    sampling_cfg = rounds_cfg.get("sampling") or {}
     draw_seed = compute_draw_seed(seed_block_hash, campaign_id, round_ordinal)
     selection: DrawSelection = select_round_studies(
         listing,
@@ -283,6 +293,11 @@ def prepare_and_upload_round_volume(
         positive_certainty=pos_cert,
         countries=countries,
         exclude_sha256s=excluded_in_listing,
+        policy=str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY)),
+        multi_label_share=float(sampling_cfg.get("multi_label_share", DEFAULT_MULTI_LABEL_SHARE)),
+        single_label_share=float(sampling_cfg.get("single_label_share", DEFAULT_SINGLE_LABEL_SHARE)),
+        normal_reserve_share=float(sampling_cfg.get("normal_reserve_share", DEFAULT_NORMAL_RESERVE_SHARE)),
+        fill_mode=str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)),
     )
     if not selection.candidates:
         raise RuntimeError(f"no eligible DataHive studies available for {campaign_id} round {round_ordinal}")

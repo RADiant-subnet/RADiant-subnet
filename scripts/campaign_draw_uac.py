@@ -41,6 +41,8 @@ from campaign.manifest import compute_manifest_hash, normalise_pins
 from data.adapter import extract_labels
 from data.datahive_client import DataHiveClient
 from data.draw import (
+    DEFAULT_DRAW_POLICY,
+    DEFAULT_FILL_MODE,
     DEFAULT_MULTI_LABEL_SHARE,
     DEFAULT_NORMAL_RESERVE_SHARE,
     DEFAULT_SINGLE_LABEL_SHARE,
@@ -204,9 +206,10 @@ def run_campaign_draw_uac(
     *,
     seed_block_hash: str = DEFAULT_SEED_HASH,
     simulate_rounds: int = 3,
-    multi_label_share: float = DEFAULT_MULTI_LABEL_SHARE,
-    single_label_share: float = DEFAULT_SINGLE_LABEL_SHARE,
-    normal_reserve_share: float = DEFAULT_NORMAL_RESERVE_SHARE,
+    multi_label_share: float | None = None,
+    single_label_share: float | None = None,
+    normal_reserve_share: float | None = None,
+    fill_mode: str | None = None,
     require_multi_label: bool = False,
     source_label: str = "datahive",
 ) -> dict[str, Any]:
@@ -226,6 +229,24 @@ def run_campaign_draw_uac(
     labels = tuple(pinned["labels"])
     data_pool = pinned["data_pool"]
     rounds_cfg = pinned["rounds"]
+    sampling_cfg = rounds_cfg.get("sampling") or {}
+    multi_label_share = (
+        float(sampling_cfg.get("multi_label_share", DEFAULT_MULTI_LABEL_SHARE))
+        if multi_label_share is None
+        else float(multi_label_share)
+    )
+    single_label_share = (
+        float(sampling_cfg.get("single_label_share", DEFAULT_SINGLE_LABEL_SHARE))
+        if single_label_share is None
+        else float(single_label_share)
+    )
+    normal_reserve_share = (
+        float(sampling_cfg.get("normal_reserve_share", DEFAULT_NORMAL_RESERVE_SHARE))
+        if normal_reserve_share is None
+        else float(normal_reserve_share)
+    )
+    fill_mode = str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)) if fill_mode is None else str(fill_mode)
+    draw_policy = str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY))
     sample_size = int(rounds_cfg["round_sample_size"])
     min_pos = int(rounds_cfg["min_positives_per_label"])
     min_neg = int(rounds_cfg["min_negatives_per_label"])
@@ -308,10 +329,11 @@ def run_campaign_draw_uac(
             min_negatives=min_neg,
             positive_certainty=pos_cert,
             countries=countries,
-            policy=DRAW_POLICY_BALANCED,
+            policy=draw_policy,
             multi_label_share=multi_label_share,
             single_label_share=single_label_share,
             normal_reserve_share=normal_reserve_share,
+            fill_mode=fill_mode,
         )
         sel1_rev = select_round_studies(
             list(reversed(listing)),
@@ -322,10 +344,11 @@ def run_campaign_draw_uac(
             min_negatives=min_neg,
             positive_certainty=pos_cert,
             countries=countries,
-            policy=DRAW_POLICY_BALANCED,
+            policy=draw_policy,
             multi_label_share=multi_label_share,
             single_label_share=single_label_share,
             normal_reserve_share=normal_reserve_share,
+            fill_mode=fill_mode,
         )
         same_order = [c.entry["filename"] for c in sel1.candidates] == [c.entry["filename"] for c in sel1_rev.candidates]
         same_hash = sel1.listing_sha256 == sel1_rev.listing_sha256
@@ -362,10 +385,11 @@ def run_campaign_draw_uac(
                     positive_certainty=pos_cert,
                     countries=countries,
                     exclude_sha256s=excluded_hashes,
-                    policy=DRAW_POLICY_BALANCED,
+                    policy=draw_policy,
                     multi_label_share=multi_label_share,
                     single_label_share=single_label_share,
                     normal_reserve_share=normal_reserve_share,
+                    fill_mode=fill_mode,
                 )
             rs = _round_summary(
                 sel,
@@ -641,9 +665,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SEED_HASH,
         help="Synthetic finalized block hash used to seed deterministic draw simulation",
     )
-    p.add_argument("--multi-label-share", type=float, default=DEFAULT_MULTI_LABEL_SHARE)
-    p.add_argument("--single-label-share", type=float, default=DEFAULT_SINGLE_LABEL_SHARE)
-    p.add_argument("--normal-reserve-share", type=float, default=DEFAULT_NORMAL_RESERVE_SHARE)
+    p.add_argument("--multi-label-share", type=float, default=None)
+    p.add_argument("--single-label-share", type=float, default=None)
+    p.add_argument("--normal-reserve-share", type=float, default=None)
+    p.add_argument("--fill-mode", choices=("uniform", "normal_first"), default=None)
     p.add_argument(
         "--require-multi-label",
         action="store_true",
@@ -698,6 +723,7 @@ def main(argv: list[str] | None = None) -> int:
         multi_label_share=args.multi_label_share,
         single_label_share=args.single_label_share,
         normal_reserve_share=args.normal_reserve_share,
+        fill_mode=args.fill_mode,
         require_multi_label=args.require_multi_label,
         source_label=source_label,
     )

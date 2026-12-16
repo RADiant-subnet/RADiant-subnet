@@ -24,11 +24,25 @@ from typing import Any, Mapping, Sequence
 from campaign.models import quality_curve
 
 
-def binary_auroc(y_true: Sequence[int], y_score: Sequence[float]) -> float | None:
-    """Exact binary ROC-AUC via Mann-Whitney U with midpoint tie handling.
+def binary_auroc(
+    y_true: Sequence[int],
+    y_score: Sequence[float],
+    *,
+    max_fpr: float = 1.0,
+) -> float | None:
+    """Exact binary ROC-AUC (or McClish-standardized partial AUROC when ``max_fpr < 1.0``).
+
+    When ``max_fpr == 1.0``, computes exact Mann-Whitney U with midpoint tie handling
+    (identical to ``sklearn.metrics.roc_auc_score``). When ``0 < max_fpr < 1.0``,
+    integrates the exact ROC curve over ``FPR in [0, max_fpr]`` (linearly interpolating
+    at ``max_fpr`` across tied/interior segments) and applies McClish standardization
+    ``0.5 * (1 + (area - min_area) / (max_area - min_area))`` so chance is ``0.5`` and
+    perfect separation is ``1.0`` (matching ``sklearn.metrics.roc_auc_score(..., max_fpr=max_fpr)``).
 
     Returns ``None`` when ``y_true`` has only one class (all 0s or all 1s).
     """
+    if not math.isfinite(max_fpr) or not (0.0 < max_fpr <= 1.0):
+        raise ValueError(f"max_fpr must be in (0, 1], got {max_fpr!r}")
     n = len(y_true)
     if n == 0 or n != len(y_score):
         raise ValueError("y_true and y_score must be non-empty and equal length")
@@ -37,23 +51,60 @@ def binary_auroc(y_true: Sequence[int], y_score: Sequence[float]) -> float | Non
     if n_pos == 0 or n_neg == 0:
         return None
 
-    # Assign 1-based average ranks to tied scores in ascending order.
-    order = sorted(range(n), key=lambda i: float(y_score[i]))
-    ranks = [0.0] * n
+    if max_fpr == 1.0:
+        # Assign 1-based average ranks to tied scores in ascending order.
+        order = sorted(range(n), key=lambda i: float(y_score[i]))
+        ranks = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            val = float(y_score[order[i]])
+            while j + 1 < n and float(y_score[order[j + 1]]) == val:
+                j += 1
+            avg_rank = 0.5 * (i + j) + 1.0
+            for k in range(i, j + 1):
+                ranks[order[k]] = avg_rank
+            i = j + 1
+
+        sum_pos_ranks = sum(ranks[idx] for idx in range(n) if y_true[idx])
+        u_stat = sum_pos_ranks - n_pos * (n_pos + 1) / 2.0
+        return float(u_stat / (n_pos * n_neg))
+
+    # Build exact descending-threshold ROC vertices (grouping tied scores).
+    order_desc = sorted(range(n), key=lambda i: float(y_score[i]), reverse=True)
+    tp = 0
+    fp = 0
+    prev_fpr = 0.0
+    prev_tpr = 0.0
+    area = 0.0
     i = 0
     while i < n:
         j = i
-        val = float(y_score[order[i]])
-        while j + 1 < n and float(y_score[order[j + 1]]) == val:
+        val = float(y_score[order_desc[i]])
+        while j + 1 < n and float(y_score[order_desc[j + 1]]) == val:
             j += 1
-        avg_rank = 0.5 * (i + j) + 1.0
         for k in range(i, j + 1):
-            ranks[order[k]] = avg_rank
+            if y_true[order_desc[k]]:
+                tp += 1
+            else:
+                fp += 1
+        fpr = fp / n_neg
+        tpr = tp / n_pos
+        if fpr <= max_fpr:
+            area += 0.5 * (prev_tpr + tpr) * (fpr - prev_fpr)
+            prev_fpr, prev_tpr = fpr, tpr
+            if fpr == max_fpr:
+                break
+        else:
+            frac = (max_fpr - prev_fpr) / (fpr - prev_fpr)
+            interp_tpr = prev_tpr + frac * (tpr - prev_tpr)
+            area += 0.5 * (prev_tpr + interp_tpr) * (max_fpr - prev_fpr)
+            break
         i = j + 1
 
-    sum_pos_ranks = sum(ranks[idx] for idx in range(n) if y_true[idx])
-    u_stat = sum_pos_ranks - n_pos * (n_pos + 1) / 2.0
-    return float(u_stat / (n_pos * n_neg))
+    min_area = 0.5 * max_fpr * max_fpr
+    max_area = max_fpr
+    return float(0.5 * (1.0 + (area - min_area) / (max_area - min_area)))
 
 
 def binary_fbeta(
@@ -235,13 +286,16 @@ def compute_entry_quality(
             continue
 
         if metric_name == "auroc":
-            m_val = binary_auroc(y_true, y_score)
+            au_max_fpr = float(rule.get("max_fpr", 1.0))
+            m_val = binary_auroc(y_true, y_score, max_fpr=au_max_fpr)
             fb_val = None
         elif metric_name == "fbeta":
+            au_max_fpr = 1.0
             m_val = binary_fbeta(y_true, y_score, beta=float(fbeta_cfg["beta"]), threshold=float(fbeta_cfg["threshold"]))
             fb_val = None
         elif metric_name == "auroc_fbeta":
-            m_val = binary_auroc(y_true, y_score)
+            au_max_fpr = float((auroc_cfg or {}).get("max_fpr", 1.0))
+            m_val = binary_auroc(y_true, y_score, max_fpr=au_max_fpr)
             fb_val = binary_fbeta(y_true, y_score, beta=float(fbeta_cfg["beta"]), threshold=float(fbeta_cfg["threshold"]))
         else:
             raise ValueError(f"unsupported metric: {metric_name!r}")
@@ -287,9 +341,13 @@ def compute_entry_quality(
                 "adjusted_fbeta": round(adj, 6),
                 "q_fbeta": round(q_fbeta, 6),
             })
+            if au_max_fpr < 1.0:
+                entry["max_fpr"] = round(au_max_fpr, 6)
         else:
             assert curve is not None
             q_val = quality_curve(m_val, curve)
+            if metric_name == "auroc" and au_max_fpr < 1.0:
+                entry["max_fpr"] = round(au_max_fpr, 6)
 
         entry["q"] = round(q_val, 6)
         w = float(label_weights[lbl])

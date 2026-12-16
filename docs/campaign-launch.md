@@ -66,9 +66,12 @@ RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) str
 
 | Subpopulation | Default Policy Parameter | Meaning (100-study round, `min_positives=15`) |
 | --- | --- | --- |
-| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share = 0.15` | Soft reserve of ~15 all-zero studies, prioritizing explicitly finding-free `normal` scans (zero active or `possible` pathology). |
+| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share` (`0.15` legacy; **`0.40`** on new campaigns) | Soft reserve of all-zero studies (`~40` on `testnet-cxr-001`), prioritizing explicitly finding-free `normal` scans (zero active or `possible` pathology). |
 | **(ii) Single-condition X-rays** | `single_label_share = 0.50` | Isolated single-label floor of `floor(0.50 * 15) = 7` studies per condition (`cardinality == 1`). |
 | **(iii) Multi-condition co-occurring X-rays** | `multi_label_share = 0.20` | Bounded uniform co-occurrence slice of `floor(0.20 * 15) = 3` studies per condition (`cardinality >= 2`). |
+| **(iv) Residual slot fill** | `fill_mode` (`"uniform"` legacy; **`"normal_first"`** on new campaigns) | When `"normal_first"`, negative quota shortfalls and residual slots draw explicitly normal healthy lungs before extra diseased scans, lifting healthy share to `~45–52%` on 100-study rounds (and `~70–80%` on 200–300 study rounds) to better match clinical `1–5%` screening specificity. |
+
+Configure these directly inside `manifest.rounds.sampling` (`policy`, `normal_reserve_share`, `single_label_share`, `multi_label_share`, `fill_mode`); omitting `sampling` preserves legacy defaults and historical manifest hashes.
 
 ### Running the Draw UAC
 

@@ -88,7 +88,14 @@ curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/leader"
 curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/submissions/<sha256>/solution"
 ```
 
-Look closely at the leader's **per-label AUROC and F2 scores**, **hardware choice (`gpu`, `cpus`, `memory_mib`, including whether a GPU-less `"gpu": null` solution could beat it on speed/cost)**, and **evaluation time/cost** — weak labels or slow/expensive inference are your highest-leverage opportunities.
+Look closely at the campaign's pinned `scoring_rule` (from `GET /v1/campaigns/<campaign_id>`) and the leader's **per-label AUROC/pAUROC and F2 scores**, **hardware choice (`gpu`, `cpus`, `memory_mib`, including whether a GPU-less `"gpu": null` solution could beat it on speed/cost)**, and **evaluation time/cost** — weak labels or slow/expensive inference are your highest-leverage opportunities.
+
+> **Important scoring rules for new campaigns (e.g. `testnet-cxr-001`):**
+> - **Low-FPR partial AUROC (`auroc.max_fpr = 0.30`):** When `max_fpr < 1.0`, the AUROC term is McClish-standardized **partial AUROC over `FPR ∈ [0, max_fpr]`** (high-specificity clinical screening band, `Spec ≥ 70%`) mapped through an upward parabolic S-curve (`lower_curvature = 2.0`, `knee = (0.85, 0.70)`). Optimizing only high-FPR ranking does not pay.
+> - **Chance-adjusted `F₂ @ 0.20` (`fbeta.weight = 0.40`, `threshold = 0.20`):** Output honestly calibrated probabilities for each label — `0.20` sits on the Bayes-optimal $F_2$ screening cutoff ($t^* = F_2^*/5$) so you do **not** need to distort probabilities upward to `0.50`. Always read `scoring_rule.fbeta.threshold` from the manifest.
+> - **Geometric label aggregation (`label_aggregation = "geometric"`):** Overall quality is the weighted geometric mean across eligible labels. Leaving **any** campaign label at chance (`0.0` or constant) drives overall `Q = 0.0` (and blocks the `min_crown_quality = 0.40` crown floor).
+> - **Single-image invariance:** Predictions for an image must depend **only** on that image (`model.eval()`, no cross-image batch statistics or transductive quantile normalization across `/inputs` or `eval_batch`).
+> - **High-normal round sampling (`rounds.sampling`):** New campaigns reserve `40%+` healthy normal lungs with `fill_mode = "normal_first"` (`~45–52%` normal scans per round), heavily penalizing false positives on healthy lungs.
 
 > **Rule of thumb — inspect revealed leaders & high scorers first:** Before designing a solution from scratch, check the **`Solution & Reveal`** section (or `/solution` API endpoint) for previous round leaders and high-scoring submissions to see whether their code and Hugging Face weights are already public. Building upon, fine-tuning, or integrating proven components/weights from revealed top scorers is often the fastest way to produce a competitive submission.
 

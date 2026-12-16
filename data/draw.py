@@ -30,6 +30,10 @@ SUPPORTED_DRAW_POLICIES = (DRAW_POLICY_LEGACY, DRAW_POLICY_BALANCED)
 DEFAULT_MULTI_LABEL_SHARE = 0.20
 DEFAULT_SINGLE_LABEL_SHARE = 0.50
 DEFAULT_NORMAL_RESERVE_SHARE = 0.15
+DRAW_FILL_UNIFORM = "uniform"
+DRAW_FILL_NORMAL_FIRST = "normal_first"
+DEFAULT_FILL_MODE = DRAW_FILL_UNIFORM
+SUPPORTED_FILL_MODES = (DRAW_FILL_UNIFORM, DRAW_FILL_NORMAL_FIRST)
 
 
 def compute_draw_seed(seed_block_hash: str, campaign_id: str, round_ordinal: int) -> str:
@@ -365,6 +369,7 @@ def select_round_studies(
     multi_label_share: float = DEFAULT_MULTI_LABEL_SHARE,
     single_label_share: float = DEFAULT_SINGLE_LABEL_SHARE,
     normal_reserve_share: float = DEFAULT_NORMAL_RESERVE_SHARE,
+    fill_mode: str = DEFAULT_FILL_MODE,
 ) -> DrawSelection:
     """Select up to ``sample_size`` studies balancing co-occurring, single-label, and campaign-negative scans.
 
@@ -406,6 +411,8 @@ def select_round_studies(
         raise ValueError("sample_size must be >= 1")
     if policy not in SUPPORTED_DRAW_POLICIES:
         raise ValueError(f"unsupported draw policy {policy!r}; expected one of {SUPPORTED_DRAW_POLICIES}")
+    if fill_mode not in SUPPORTED_FILL_MODES:
+        raise ValueError(f"unsupported fill_mode {fill_mode!r}; expected one of {SUPPORTED_FILL_MODES}")
     for name, val in (
         ("multi_label_share", multi_label_share),
         ("single_label_share", single_label_share),
@@ -498,6 +505,7 @@ def select_round_studies(
         for i in normal_indices
         if _is_explicitly_normal(pool[i].entry.get("findings", []))
     ]
+    pure_normal_set = set(pure_normal_indices)
 
     avail_pos = {lbl: len(pos_indices[lbl]) for lbl in labels}
     avail_neg = {lbl: len(neg_indices[lbl]) for lbl in labels}
@@ -824,6 +832,13 @@ def select_round_studies(
                 neg_safe = [i for i in avail if _preserves_neg_quotas(i)]
                 if neg_safe:
                     avail = neg_safe
+            if fill_mode == DRAW_FILL_NORMAL_FIRST:
+                pure_cands = [i for i in avail if i in pure_normal_set]
+                norm_cands = [i for i in avail if label_cardinality[i] == 0]
+                if pure_cands:
+                    avail = pure_cands
+                elif norm_cands:
+                    avail = norm_cands
             rng.shuffle(avail)
             total_neg_unmet = sum(_neg_need(other) for other in labels)
             if total_neg_unmet > (target - len(selected_idx)):
@@ -855,7 +870,19 @@ def select_round_studies(
             for i in other_norm[: min(need_normals, target - len(selected_idx))]:
                 _pick(i)
 
-    # 3. Random fill up to target.
+    # 3. Fill residual slots up to target. Under ``fill_mode='normal_first'``, prioritize
+    #    explicitly normal then other campaign-negative scans before uniform pool fill so
+    #    rounds stay closer to real-world low-prevalence screening specificity.
+    if fill_mode == DRAW_FILL_NORMAL_FIRST and len(selected_idx) < target:
+        pure_rest = [i for i in pure_normal_indices if i not in chosen]
+        rng.shuffle(pure_rest)
+        for i in pure_rest[: target - len(selected_idx)]:
+            _pick(i)
+    if fill_mode == DRAW_FILL_NORMAL_FIRST and len(selected_idx) < target:
+        other_norm_rest = [i for i in normal_indices if i not in chosen]
+        rng.shuffle(other_norm_rest)
+        for i in other_norm_rest[: target - len(selected_idx)]:
+            _pick(i)
     if len(selected_idx) < target:
         rest = [i for i in range(len(pool)) if i not in chosen]
         rng.shuffle(rest)
@@ -868,6 +895,14 @@ def select_round_studies(
     )
     skipped = tuple(lbl for lbl in labels if lbl not in eligible)
 
+    policy_params: dict[str, Any] = {
+        "multi_label_share": float(multi_label_share),
+        "single_label_share": float(single_label_share),
+        "normal_reserve_share": float(normal_reserve_share),
+    }
+    if fill_mode != DRAW_FILL_UNIFORM:
+        policy_params["fill_mode"] = fill_mode
+
     return DrawSelection(
         draw_seed=draw_seed,
         listing_sha256=listing_hash,
@@ -876,9 +911,5 @@ def select_round_studies(
         skipped_labels=skipped,
         label_counts=counts,
         policy=DRAW_POLICY_BALANCED,
-        policy_params={
-            "multi_label_share": float(multi_label_share),
-            "single_label_share": float(single_label_share),
-            "normal_reserve_share": float(normal_reserve_share),
-        },
+        policy_params=policy_params,
     )

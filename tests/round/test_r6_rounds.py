@@ -156,6 +156,31 @@ def test_f2_at_0_2_parabolic_geometric_zeroes_all_constant_predictors(const_val:
         assert rep.per_label[lbl]["q_fbeta"] == 0.0
 
 
+def test_partial_auroc_mcclish_standardization_and_low_fpr_discrimination():
+    # Perfect separation -> 1.0; constant -> 0.5; inverted -> < 0.5 (clamped to q=0).
+    assert binary_auroc([0, 0, 0, 1, 1], [0.1, 0.2, 0.3, 0.8, 0.9], max_fpr=0.3) == pytest.approx(1.0)
+    assert binary_auroc([0, 0, 0, 1, 1], [0.5, 0.5, 0.5, 0.5, 0.5], max_fpr=0.3) == pytest.approx(0.5)
+    inv = binary_auroc([0, 0, 0, 1, 1], [0.9, 0.8, 0.7, 0.2, 0.1], max_fpr=0.3)
+    assert inv is not None and inv < 0.5
+
+    # Two models with identical full AUROC (0.70) on 2 pos + 10 neg:
+    # Model A puts 1 positive above ALL negatives (50% TPR across FPR <= 0.30).
+    # Model B puts BOTH positives below the top 30% of negatives (0% TPR across FPR <= 0.30).
+    y_true = [1, 1] + [0] * 10
+    scores_a = [0.99, 0.35] + [0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05]
+    scores_b = [0.75, 0.70] + [0.95, 0.90, 0.80, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05]
+    assert binary_auroc(y_true, scores_a, max_fpr=1.0) == pytest.approx(0.70)
+    assert binary_auroc(y_true, scores_b, max_fpr=1.0) == pytest.approx(0.70)
+    pauc_a = binary_auroc(y_true, scores_a, max_fpr=0.3)
+    pauc_b = binary_auroc(y_true, scores_b, max_fpr=0.3)
+    assert pauc_a is not None and pauc_b is not None
+    # Model A has 50% TPR across [0, 0.3] -> area=0.15 -> McClish 0.5*(1 + (0.15-0.045)/0.255) = 0.705882
+    assert pauc_a == pytest.approx(0.5 * (1.0 + (0.15 - 0.045) / 0.255), abs=1e-6)
+    # Model B has 0% TPR across [0, 0.3] -> area=0.0 -> McClish 0.5*(1 - 0.045/0.255) = 0.411765 < 0.5 (scores q=0)
+    assert pauc_b == pytest.approx(0.5 * (1.0 - 0.045 / 0.255), abs=1e-6)
+    assert pauc_a > pauc_b
+
+
 # ── 2. AUROC, ties, F-beta, and maximally-wrong failed items ─────────────────
 
 

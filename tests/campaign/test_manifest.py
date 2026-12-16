@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
-# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 AUROC/F2@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4).
+# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 pAUROC(max_fpr=0.3)/F2@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:b0ccd90b44195394b9ff3c7e16c146dfbaa119d46eaae5b0d36242d91e4fde35"
+FIXTURE_HASH = "sha256:c394d4bf4ac40cde7640b5196c7de34d2888fee360b8d54bc9adc0d1bb6d73e5"
 V2_DEFAULT_FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -68,13 +68,22 @@ def test_defaults_keep_historical_v2_hash_and_testnet_fixture_pins_parabolic_geo
     assert sr["label_aggregation"] == "geometric"
     assert sr["min_crown_quality"] == 0.4
     assert sr["auroc"]["weight"] == 0.6
+    assert sr["auroc"]["max_fpr"] == 0.3
     assert sr["fbeta"]["weight"] == 0.4
     assert sr["fbeta"]["threshold"] == 0.2
     assert sr["auroc"]["curve"] == {
-        "chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0,
+        "chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0,
     }
     assert sr["fbeta"]["curve"] == {
         "chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0,
+    }
+    assert built_fixture.pinned["rounds"]["min_negatives_per_label"] == 50
+    assert built_fixture.pinned["rounds"]["sampling"] == {
+        "policy": "balanced-v2",
+        "normal_reserve_share": 0.4,
+        "single_label_share": 0.5,
+        "multi_label_share": 0.2,
+        "fill_mode": "normal_first",
     }
 
 
@@ -263,7 +272,7 @@ def test_default_curve_slopes():
 
     # C1-smooth parabolic S-curves match left and right slopes at the knee.
     au_below, au_above = curve_slopes(
-        {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+        {"chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0}
     )
     assert au_below == pytest.approx(4.0) and au_above == pytest.approx(4.0)
     fb_below, fb_above = curve_slopes(
@@ -273,12 +282,21 @@ def test_default_curve_slopes():
 
 
 def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
-    # Explicit default lower_curvature=1.0 and label_aggregation='arithmetic' normalize identically to omitted.
+    # Explicit default lower_curvature=1.0, max_fpr=1.0, label_aggregation='arithmetic', and default sampling normalize identically to omitted.
     base = build_manifest(minimal())
     explicit_defaults = minimal()
+    explicit_defaults["rounds"] = {
+        "sampling": {
+            "policy": "balanced-v2",
+            "normal_reserve_share": 0.15,
+            "single_label_share": 0.50,
+            "multi_label_share": 0.20,
+            "fill_mode": "uniform",
+        }
+    }
     explicit_defaults["scoring_rule"] = {
         "label_aggregation": "arithmetic",
-        "auroc": {"curve": {"lower_curvature": 1.0}},
+        "auroc": {"max_fpr": 1.0, "curve": {"lower_curvature": 1.0}},
         "fbeta": {"curve": {"lower_curvature": 1.0}},
     }
     assert build_manifest(explicit_defaults).manifest_hash == base.manifest_hash
@@ -292,6 +310,16 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
     bad_alpha["scoring_rule"] = {"auroc": {"curve": {"lower_curvature": 0.5}}}
     with pytest.raises(ManifestError, match="lower_curvature"):
         build_manifest(bad_alpha)
+
+    bad_fpr = minimal()
+    bad_fpr["scoring_rule"] = {"auroc": {"max_fpr": 0.0}}
+    with pytest.raises(ManifestError, match="max_fpr"):
+        build_manifest(bad_fpr)
+
+    bad_sampling = minimal()
+    bad_sampling["rounds"] = {"sampling": {"single_label_share": 0.7, "multi_label_share": 0.5}}
+    with pytest.raises(ManifestError, match="single_label_share \\+ multi_label_share"):
+        build_manifest(bad_sampling)
 
 
 def test_weights_formats_default_and_validation():

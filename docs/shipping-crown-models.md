@@ -22,8 +22,9 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
    - Confirm `leader.quality_score >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-001`).
    - Fetch the winning round's settled evidence (`GET /v1/campaigns/$CAMPAIGN/rounds/<round_ordinal>/evidence`) and confirm:
      - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
-     - Per-label AUROC, chance-adjusted $F_2$, sensitivity, and specificity at the manifest's `fbeta.threshold` meet your deployment bar across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average.
+     - Per-label AUROC / partial AUROC (`auroc.max_fpr`, e.g. `0.30` for `Spec ≥ 70%`), chance-adjusted $F_2$, sensitivity, and specificity at the manifest's `fbeta.threshold` meet your deployment bar across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average.
      - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices from the evidence payload.
+     - Audit the revealed `model.py` to confirm single-image invariance (`model.eval()`, no cross-image batch normalization or `/inputs` transductive scaling).
 3. **Download the pinned code & weights:**
    - Download the revealed `.code.zip` (`model.py`, `requirements.lock`, `radiant_solution.json`) via `GET /v1/campaigns/$CAMPAIGN/submissions/<sha256>/solution` (or via `radiant-sdk prepare --from <sha256> --campaign $CAMPAIGN`) and verify its `sha256` matches `leader.json`.
    - Download the exact pinned `safetensors` weights from the Hugging Face `(weights_repo, weights_revision)` recorded on the submission (never a floating `main` ref, and never pickle `.pt`/`.bin` checkpoints).
@@ -39,7 +40,7 @@ How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.t
 
 | Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
 | --- | :---: | --- | :---: |
-| **New parabolic / geometric campaigns** (`testnet-cxr-001`) | **`0.20`** | Aligned with the Bayes-optimal $F_2$ decision boundary ($t^* = F_2^* / (1 + \beta^2) = F_2^* / 5 \approx 0.16\text{–}0.19$). Honestly calibrated probabilities $P(\text{definite or probable} \mid x)$ under round prevalence naturally maximize $F_2$ without upward logit warping. | **`>= 0.20`** |
+| **New `pAUROC` / parabolic / geometric campaigns** (`testnet-cxr-001`) | **`0.20`** | Aligned with the Bayes-optimal $F_2$ decision boundary ($t^* = F_2^* / (1 + \beta^2) = F_2^* / 5 \approx 0.16\text{–}0.19$), paired with `pAUROC(max_fpr=0.30)` (`Spec ≥ 70%`) and high-normal `rounds.sampling` (`normal_reserve_share=0.40`, `fill_mode="normal_first"`). Honestly calibrated probabilities $P(\text{definite or probable} \mid x)$ under round prevalence naturally maximize $F_2$ without upward logit warping. | **`>= 0.20`** |
 | **Legacy campaigns** (`0.50` threshold) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50`. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
 
 ### Two critical caveats even under `F₂ @ 0.20`

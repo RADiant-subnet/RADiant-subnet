@@ -233,12 +233,65 @@ ROUND_DEFAULTS = {
     "min_positives_per_label": 15,
     "min_negatives_per_label": 20,
 }
+ROUND_ALLOWED_KEYS = set(ROUND_DEFAULTS) | {"sampling"}
+DRAW_POLICIES = frozenset({"greedy-v1", "balanced-v2"})
+DRAW_FILL_MODES = frozenset({"uniform", "normal_first"})
+SAMPLING_DEFAULTS: dict[str, Any] = {
+    "policy": "balanced-v2",
+    "normal_reserve_share": 0.15,
+    "single_label_share": 0.50,
+    "multi_label_share": 0.20,
+    "fill_mode": "uniform",
+}
+
+
+def _validate_round_sampling(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    s = _section(value, "rounds.sampling", set(SAMPLING_DEFAULTS))
+    policy = s.get("policy", SAMPLING_DEFAULTS["policy"])
+    if not isinstance(policy, str) or policy not in DRAW_POLICIES:
+        raise ManifestError(f"rounds.sampling.policy must be one of {sorted(DRAW_POLICIES)}")
+    fill_mode = s.get("fill_mode", SAMPLING_DEFAULTS["fill_mode"])
+    if not isinstance(fill_mode, str) or fill_mode not in DRAW_FILL_MODES:
+        raise ManifestError(f"rounds.sampling.fill_mode must be one of {sorted(DRAW_FILL_MODES)}")
+    normal_share = _num(
+        s.get("normal_reserve_share", SAMPLING_DEFAULTS["normal_reserve_share"]),
+        "rounds.sampling.normal_reserve_share",
+        lo=0.0,
+        hi=1.0,
+    )
+    single_share = _num(
+        s.get("single_label_share", SAMPLING_DEFAULTS["single_label_share"]),
+        "rounds.sampling.single_label_share",
+        lo=0.0,
+        hi=1.0,
+    )
+    multi_share = _num(
+        s.get("multi_label_share", SAMPLING_DEFAULTS["multi_label_share"]),
+        "rounds.sampling.multi_label_share",
+        lo=0.0,
+        hi=1.0,
+    )
+    if single_share + multi_share > 1.0 + 1e-9:
+        raise ManifestError("rounds.sampling: single_label_share + multi_label_share must be <= 1.0")
+    out = {
+        "policy": policy,
+        "normal_reserve_share": normal_share,
+        "single_label_share": single_share,
+        "multi_label_share": multi_share,
+        "fill_mode": fill_mode,
+    }
+    # Omit when identical to legacy defaults so historical manifests keep identical hashes.
+    if out == SAMPLING_DEFAULTS:
+        return None
+    return out
 
 
 def validate_rounds(value: Any) -> dict[str, Any]:
-    v = _section(value, "rounds", set(ROUND_DEFAULTS))
+    v = _section(value, "rounds", ROUND_ALLOWED_KEYS)
     d = {**ROUND_DEFAULTS, **v}
-    out = {
+    out: dict[str, Any] = {
         "round_size": _int(d["round_size"], "rounds.round_size", lo=1, hi=100),
         "round_max_size": _int(d["round_max_size"], "rounds.round_max_size", lo=1, hi=100),
         "round_max_wait_s": _int(d["round_max_wait_s"], "rounds.round_max_wait_s", lo=60, hi=30 * 86_400),
@@ -246,6 +299,9 @@ def validate_rounds(value: Any) -> dict[str, Any]:
         "min_positives_per_label": _int(d["min_positives_per_label"], "rounds.min_positives_per_label", lo=0, hi=10_000),
         "min_negatives_per_label": _int(d["min_negatives_per_label"], "rounds.min_negatives_per_label", lo=0, hi=10_000),
     }
+    sampling = _validate_round_sampling(v.get("sampling"))
+    if sampling is not None:
+        out["sampling"] = sampling
     if out["round_max_size"] < out["round_size"]:
         raise ManifestError(
             f"rounds.round_max_size ({out['round_max_size']}) must be >= rounds.round_size ({out['round_size']})"
@@ -258,7 +314,7 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 # ── scoring ─────────────────────────────────────────────────────────────────
 
 SCORING_KEYS = {
-    "name", "metric", "label_aggregation", "auroc", "fbeta", "curve", "weights",
+    "name", "metric", "label_aggregation", "max_fpr", "auroc", "fbeta", "curve", "weights",
     "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
 }
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
@@ -335,15 +391,22 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     auroc: dict[str, Any] | None = None
     fbeta: dict[str, Any] | None = None
     curve: dict[str, float] | None = None
+    top_max_fpr: float | None = None
     if metric == "auroc_fbeta":
         if "curve" in v:
             raise ManifestError("scoring_rule.curve applies only when metric is 'auroc' or 'fbeta'; use auroc.curve and fbeta.curve")
-        au = _section(v.get("auroc"), "scoring_rule.auroc", {"weight", "curve"})
+        if "max_fpr" in v:
+            raise ManifestError("scoring_rule.max_fpr applies only when metric is 'auroc'; use auroc.max_fpr")
+        au = _section(v.get("auroc"), "scoring_rule.auroc", {"weight", "curve", "max_fpr"})
         fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"weight", "beta", "threshold", "curve"})
+        au_max_fpr = _num(au.get("max_fpr", 1.0), "scoring_rule.auroc.max_fpr", lo=0.0, hi=1.0, lo_open=True)
         auroc = {
             "weight": _num(au.get("weight", 0.8), "scoring_rule.auroc.weight", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
             "curve": _validate_curve(au.get("curve"), "scoring_rule.auroc.curve", default_chance=0.5, default_knee=0.8),
         }
+        # Omit default max_fpr=1.0 (full AUROC) so historical manifests keep identical hashes.
+        if au_max_fpr < 1.0:
+            auroc["max_fpr"] = au_max_fpr
         fbeta = {
             "weight": _num(fb.get("weight", 0.2), "scoring_rule.fbeta.weight", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
             "beta": _num(fb.get("beta", 2.0), "scoring_rule.fbeta.beta", lo=0.0, hi=10.0, lo_open=True),
@@ -360,6 +423,8 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         if "auroc" in v:
             raise ManifestError("scoring_rule.auroc applies only when metric is 'auroc_fbeta'")
         if metric == "fbeta":
+            if "max_fpr" in v:
+                raise ManifestError("scoring_rule.max_fpr applies only when metric is 'auroc'")
             fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"beta", "threshold"})
             fbeta = {
                 "beta": _num(fb.get("beta", 1.0), "scoring_rule.fbeta.beta", lo=0.0, hi=10.0, lo_open=True),
@@ -368,6 +433,10 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
             }
         elif "fbeta" in v:
             raise ManifestError("scoring_rule.fbeta applies only when metric is 'fbeta' or 'auroc_fbeta'")
+        if metric == "auroc" and "max_fpr" in v:
+            mf = _num(v["max_fpr"], "scoring_rule.max_fpr", lo=0.0, hi=1.0, lo_open=True)
+            if mf < 1.0:
+                top_max_fpr = mf
         # F-beta is chance-adjusted per label against the round's all-positive
         # baseline c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N) into [0, 1]
         # before entering quality_curve, so chance=0.0 maps every trivial
@@ -428,6 +497,8 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         )
     if curve is not None:
         out["curve"] = curve
+    if top_max_fpr is not None:
+        out["max_fpr"] = top_max_fpr
     if auroc is not None:
         out["auroc"] = auroc
     if fbeta is not None:

@@ -203,3 +203,18 @@ def test_campaign_draw_uac_multi_label_warn_vs_require():
     gates_strict = {g["gate_id"]: g["status"] for g in rep_strict["gates"]}
     assert gates_strict["C4"] == "FAIL"
     assert rep_strict["passed"] is False
+
+
+def test_normal_first_fill_mode_boosts_healthy_lungs_over_uniform():
+    raw_manifest = json.loads(TESTNET_MANIFEST.read_text(encoding="utf-8"))
+    pool = _build_balanced_pool(normals=80, singles_per_label=50, pairs_per_combo=20)
+    rep_nf = campaign_draw_uac.run_campaign_draw_uac(
+        raw_manifest, pool, simulate_rounds=1, normal_reserve_share=0.4, fill_mode="normal_first"
+    )
+    rep_uni = campaign_draw_uac.run_campaign_draw_uac(
+        raw_manifest, pool, simulate_rounds=1, normal_reserve_share=0.15, fill_mode="uniform"
+    )
+    n_nf = rep_nf["simulated_rounds"][0]["composition"]["explicitly_normal"]
+    n_uni = rep_uni["simulated_rounds"][0]["composition"]["explicitly_normal"]
+    assert n_nf >= 40
+    assert n_nf > n_uni
