@@ -14,7 +14,7 @@ from PIL import Image
 from data import standin
 from scripts import campaign_draw_uac
 
-TESTNET_MANIFEST = Path("campaign/fixtures/testnet-cxr-001.json")
+TESTNET_MANIFEST = Path("campaign/fixtures/testnet-cxr-002.json")
 LABELS = ("tuberculosis", "silicosis", "pneumonia", "fibrosis")
 
 
@@ -70,8 +70,8 @@ def _build_balanced_pool(*, normals: int, singles_per_label: int, pairs_per_comb
 
 
 def test_campaign_draw_uac_offline_happy_path_and_reports(tmp_path: Path):
-    # 400-study pool: 120 normals, 50 singles/label (200), 20 per pair (80) -> easily supports 3x100 rounds
-    pool = _build_balanced_pool(normals=120, singles_per_label=50, pairs_per_combo=20)
+    # 440-study pool: 160 normals, 50 singles/label (200), 20 per pair (80) -> supports 3x100 rounds with min_normal_studies=35
+    pool = _build_balanced_pool(normals=160, singles_per_label=50, pairs_per_combo=20)
     listing_path = tmp_path / "listing.json"
     listing_path.write_text(json.dumps({"files": pool}), encoding="utf-8")
     md_out = tmp_path / "uac.md"
@@ -173,13 +173,22 @@ def test_campaign_draw_uac_fails_on_scarce_label_and_multi_round_exhaustion():
     assert gates["C3"] == "FAIL"
     assert gates["C6"] == "FAIL"
 
-    # 2) Pool supports 1 round (20/label) but not 3 disjoint rounds -> C6 PASS, C7 FAIL
-    one_round = _build_balanced_pool(normals=30, singles_per_label=20, pairs_per_combo=5)
+    # 2) Pool supports 1 round (40 normals, 20/label) but not 3 disjoint rounds -> C6 PASS, C7 FAIL
+    one_round = _build_balanced_pool(normals=40, singles_per_label=20, pairs_per_combo=5)
     rep_1r = campaign_draw_uac.run_campaign_draw_uac(raw_manifest, one_round, simulate_rounds=3)
     assert rep_1r["passed"] is False
     gates_1r = {g["gate_id"]: g["status"] for g in rep_1r["gates"]}
     assert gates_1r["C6"] == "PASS"
     assert gates_1r["C7"] == "FAIL"
+
+    # 3) Pool with too few normals (< min_normal_studies=35) fails C4 and C6 (voids all labels)
+    low_normal = _build_balanced_pool(normals=10, singles_per_label=30, pairs_per_combo=5)
+    rep_ln = campaign_draw_uac.run_campaign_draw_uac(raw_manifest, low_normal, simulate_rounds=1)
+    assert rep_ln["passed"] is False
+    gates_ln = {g["gate_id"]: g["status"] for g in rep_ln["gates"]}
+    assert gates_ln["C4"] == "FAIL"
+    assert gates_ln["C6"] == "FAIL"
+    assert rep_ln["simulated_rounds"][0]["eligible_labels"] == []
 
 
 def test_campaign_draw_uac_multi_label_warn_vs_require():
@@ -203,3 +212,18 @@ def test_campaign_draw_uac_multi_label_warn_vs_require():
     gates_strict = {g["gate_id"]: g["status"] for g in rep_strict["gates"]}
     assert gates_strict["C4"] == "FAIL"
     assert rep_strict["passed"] is False
+
+
+def test_normal_first_fill_mode_boosts_healthy_lungs_over_uniform():
+    raw_manifest = json.loads(TESTNET_MANIFEST.read_text(encoding="utf-8"))
+    pool = _build_balanced_pool(normals=80, singles_per_label=50, pairs_per_combo=20)
+    rep_nf = campaign_draw_uac.run_campaign_draw_uac(
+        raw_manifest, pool, simulate_rounds=1, normal_reserve_share=0.4, fill_mode="normal_first", min_normal_studies=35
+    )
+    rep_uni = campaign_draw_uac.run_campaign_draw_uac(
+        raw_manifest, pool, simulate_rounds=1, normal_reserve_share=0.15, fill_mode="uniform", min_normal_studies=0
+    )
+    n_nf = rep_nf["simulated_rounds"][0]["composition"]["explicitly_normal"]
+    n_uni = rep_uni["simulated_rounds"][0]["composition"]["explicitly_normal"]
+    assert n_nf >= 40
+    assert n_nf > n_uni

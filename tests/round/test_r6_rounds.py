@@ -49,6 +49,302 @@ def test_quality_curve_matches_r6_table(auroc: float, expected_q: float):
     assert round(quality_curve(auroc, DEFAULT_CURVE), 6) == expected_q
 
 
+@pytest.mark.parametrize(
+    "auroc,expected_q",
+    [
+        (0.50, 0.000000),
+        (0.60, 0.050000),
+        (0.70, 0.200000),
+        (0.80, 0.450000),
+        (0.90, 0.800000),
+        (0.95, 0.950000),
+        (1.00, 1.000000),
+    ],
+)
+def test_parabolic_scurve_values(auroc: float, expected_q: float):
+    parabolic = {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+    assert round(quality_curve(auroc, parabolic), 6) == expected_q
+
+
+def test_geometric_label_aggregation_penalizes_specialist_and_zeroes_ignored_label():
+    # Two labels, 4 items each with 2 positives and 2 negatives.
+    items = [
+        {"opaque_item_id": "i0", "labels_json": {"tb": 1, "silicosis": 1}},
+        {"opaque_item_id": "i1", "labels_json": {"tb": 1, "silicosis": 0}},
+        {"opaque_item_id": "i2", "labels_json": {"tb": 0, "silicosis": 1}},
+        {"opaque_item_id": "i3", "labels_json": {"tb": 0, "silicosis": 0}},
+    ]
+    base_rule = {
+        "name": "weighted_quality_speed_cost_v2",
+        "metric": "auroc",
+        "curve": {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+        "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+        "label_weights": {"tb": 1.0, "silicosis": 1.0},
+        "overtake_epsilon": 0.01,
+        "min_crown_quality": 0.4,
+    }
+    geom_manifest = {
+        "labels": ["tb", "silicosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {**base_rule, "label_aggregation": "geometric"},
+    }
+    arith_manifest = {
+        "labels": ["tb", "silicosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {**base_rule, "label_aggregation": "arithmetic"},
+    }
+
+    # Specialist: perfect on tb (AUROC=1.0 -> q=1.0), constant/chance on silicosis (AUROC=0.5 -> q=0.0).
+    specialist = {
+        "i0": {"tb": 0.9, "silicosis": 0.0},
+        "i1": {"tb": 0.9, "silicosis": 0.0},
+        "i2": {"tb": 0.1, "silicosis": 0.0},
+        "i3": {"tb": 0.1, "silicosis": 0.0},
+    }
+    # Balanced: AUROC=0.75 on both labels -> q(0.75) = 0.8 * (0.25/0.4)^2 = 0.3125.
+    balanced = {
+        "i0": {"tb": 0.9, "silicosis": 0.9},
+        "i1": {"tb": 0.4, "silicosis": 0.6},
+        "i2": {"tb": 0.6, "silicosis": 0.4},
+        "i3": {"tb": 0.1, "silicosis": 0.1},
+    }
+
+    # Under arithmetic mean, specialist (0.5) beats balanced (0.3125) due to convexity.
+    assert compute_entry_quality(items=items, predictions_by_key=specialist, key_field="opaque_item_id", manifest=arith_manifest).quality == 0.5
+    assert compute_entry_quality(items=items, predictions_by_key=balanced, key_field="opaque_item_id", manifest=arith_manifest).quality == 0.3125
+
+    # Under geometric mean, specialist gets 0.0 and balanced keeps 0.3125.
+    assert compute_entry_quality(items=items, predictions_by_key=specialist, key_field="opaque_item_id", manifest=geom_manifest).quality == 0.0
+    assert compute_entry_quality(items=items, predictions_by_key=balanced, key_field="opaque_item_id", manifest=geom_manifest).quality == 0.3125
+
+
+@pytest.mark.parametrize("const_val", [0.0, 0.199, 0.2, 0.5, 1.0])
+def test_f2_at_0_2_parabolic_geometric_zeroes_all_constant_predictors(const_val: float):
+    """Red-team G1 regression check: constant outputs at/below/above 0.2 always score Q=0."""
+    manifest = {
+        "labels": ["tuberculosis", "silicosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {
+            "name": "weighted_quality_speed_cost_v2",
+            "metric": "auroc_fbeta",
+            "label_aggregation": "geometric",
+            "auroc": {
+                "weight": 0.6,
+                "curve": {"chance": 0.5, "knee": 0.9, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "fbeta": {
+                "weight": 0.4,
+                "beta": 2.0,
+                "threshold": 0.2,
+                "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+            "label_weights": {"tuberculosis": 1.0, "silicosis": 1.0},
+            "overtake_epsilon": 0.01,
+            "min_crown_quality": 0.4,
+        },
+    }
+    items = [
+        {"opaque_item_id": f"i{i}", "labels_json": {"tuberculosis": 1 if i < 20 else 0, "silicosis": 1 if i % 5 == 0 else 0}}
+        for i in range(100)
+    ]
+    preds = {f"i{i}": {"tuberculosis": const_val, "silicosis": const_val} for i in range(100)}
+    rep = compute_entry_quality(items=items, predictions_by_key=preds, key_field="opaque_item_id", manifest=manifest)
+    assert rep.quality == 0.0
+    for lbl in ("tuberculosis", "silicosis"):
+        assert rep.per_label[lbl]["q_auroc"] == 0.0
+        assert rep.per_label[lbl]["q_fbeta"] == 0.0
+
+
+def test_partial_auroc_mcclish_standardization_and_low_fpr_discrimination():
+    # Perfect separation -> 1.0; constant -> 0.5; inverted -> < 0.5 (clamped to q=0).
+    assert binary_auroc([0, 0, 0, 1, 1], [0.1, 0.2, 0.3, 0.8, 0.9], max_fpr=0.3) == pytest.approx(1.0)
+    assert binary_auroc([0, 0, 0, 1, 1], [0.5, 0.5, 0.5, 0.5, 0.5], max_fpr=0.3) == pytest.approx(0.5)
+    inv = binary_auroc([0, 0, 0, 1, 1], [0.9, 0.8, 0.7, 0.2, 0.1], max_fpr=0.3)
+    assert inv is not None and inv < 0.5
+
+    # Two models with identical full AUROC (0.70) on 2 pos + 10 neg:
+    # Model A puts 1 positive above ALL negatives (50% TPR across FPR <= 0.30).
+    # Model B puts BOTH positives below the top 30% of negatives (0% TPR across FPR <= 0.30).
+    y_true = [1, 1] + [0] * 10
+    scores_a = [0.99, 0.35] + [0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05]
+    scores_b = [0.75, 0.70] + [0.95, 0.90, 0.80, 0.60, 0.50, 0.40, 0.30, 0.20, 0.10, 0.05]
+    assert binary_auroc(y_true, scores_a, max_fpr=1.0) == pytest.approx(0.70)
+    assert binary_auroc(y_true, scores_b, max_fpr=1.0) == pytest.approx(0.70)
+    pauc_a = binary_auroc(y_true, scores_a, max_fpr=0.3)
+    pauc_b = binary_auroc(y_true, scores_b, max_fpr=0.3)
+    assert pauc_a is not None and pauc_b is not None
+    # Model A has 50% TPR across [0, 0.3] -> area=0.15 -> McClish 0.5*(1 + (0.15-0.045)/0.255) = 0.705882
+    assert pauc_a == pytest.approx(0.5 * (1.0 + (0.15 - 0.045) / 0.255), abs=1e-6)
+    # Model B has 0% TPR across [0, 0.3] -> area=0.0 -> McClish 0.5*(1 - 0.045/0.255) = 0.411765 < 0.5 (scores q=0)
+    assert pauc_b == pytest.approx(0.5 * (1.0 - 0.045 / 0.255), abs=1e-6)
+    assert pauc_a > pauc_b
+
+
+def test_prevalence_adjusted_fbeta_and_healthy_stratified_negative_weighting():
+    # 1) Exact identity: target_prevalence == empirical P/(P+N) reproduces raw binary_fbeta.
+    y_true = [1] * 15 + [0] * 85
+    # 100% sensitivity, 30% FPR (25.5 -> 26 FPs out of 85)
+    overflag_scores = [0.8] * 15 + [0.3] * 26 + [0.05] * 59
+    emp_fb = binary_fbeta(y_true, overflag_scores, beta=2.0, threshold=0.2)
+    same_prev_fb = binary_fbeta(y_true, overflag_scores, beta=2.0, threshold=0.2, target_prevalence=15.0 / 100.0)
+    assert emp_fb is not None and same_prev_fb == pytest.approx(emp_fb, abs=1e-9)
+
+    # 2) At target_prevalence=0.05, a sloppy 100%-sens / ~30%-FPR overflagger drops sharply
+    #    while a strong 90%-sens / ~5%-FPR screener stays high.
+    adj_overflag = binary_fbeta(y_true, overflag_scores, beta=2.0, threshold=0.2, target_prevalence=0.05)
+    assert emp_fb > 0.74
+    assert adj_overflag is not None and adj_overflag < 0.48
+    # Strong screener: 14/15 TP (~93.3% sens), 4/85 FP (~4.7% FPR)
+    strong_scores = [0.8] * 14 + [0.05] + [0.3] * 4 + [0.05] * 81
+    adj_strong = binary_fbeta(y_true, strong_scores, beta=2.0, threshold=0.2, target_prevalence=0.05)
+    assert adj_strong is not None and adj_strong > 0.78
+
+    # 3) All-positive chance baseline matches target_prevalence=0.05 -> 5*0.05 / (5*0.05 + 0.95) = 0.208333
+    c0_05 = fbeta_all_positive_baseline(15, 85, beta=2.0, target_prevalence=0.05)
+    assert c0_05 == pytest.approx(0.25 / 1.20, abs=1e-9)
+    all_pos_fb = binary_fbeta(y_true, [0.9] * 100, beta=2.0, threshold=0.2, target_prevalence=0.05)
+    assert all_pos_fb == pytest.approx(c0_05, abs=1e-9)
+    assert chance_adjusted_fbeta(all_pos_fb, 15, 85, beta=2.0, target_prevalence=0.05) == 0.0
+    assert chance_adjusted_fbeta(0.0, 15, 85, beta=2.0, target_prevalence=0.05) == 0.0
+    assert chance_adjusted_fbeta(1.0, 15, 85, beta=2.0, target_prevalence=0.05) == 1.0
+    # Extreme high target_prevalence where 1 - c0 < 1e-12: perfect score still gets 1.0 while all-positive gets 0.0.
+    ext_pi = 0.999999999999
+    ext_all_pos = binary_fbeta([1, 0], [1.0, 1.0], beta=2.0, threshold=0.5, target_prevalence=ext_pi)
+    assert ext_all_pos is not None
+    assert chance_adjusted_fbeta(ext_all_pos, 1, 1, beta=2.0, target_prevalence=ext_pi) == 0.0
+    assert chance_adjusted_fbeta(1.0, 1, 1, beta=2.0, target_prevalence=ext_pi) == 1.0
+
+    # 4) Weighted pAUROC(0.30) + healthy-stratified F2 penalize healthy-lung false positives
+    #    far more heavily than identical-count cross-pathology false positives.
+    manifest = {
+        "labels": ["tuberculosis", "pneumonia"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {
+            "name": "weighted_quality_speed_cost_v2",
+            "metric": "auroc_fbeta",
+            "label_aggregation": "geometric",
+            "healthy_negative_weight": 0.85,
+            "auroc": {
+                "weight": 0.6,
+                "max_fpr": 0.3,
+                "curve": {"chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "fbeta": {
+                "weight": 0.4,
+                "beta": 2.0,
+                "threshold": 0.2,
+                "target_prevalence": 0.05,
+                "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+            "label_weights": {"tuberculosis": 1.0, "pneumonia": 1.0},
+            "overtake_epsilon": 0.01,
+            "min_crown_quality": 0.4,
+        },
+    }
+    # 20 TB-only, 30 pneumonia-only, 50 healthy (all-zero)
+    items = []
+    for i in range(20):
+        items.append({"opaque_item_id": f"tb{i}", "labels_json": {"tuberculosis": 1, "pneumonia": 0}})
+    for i in range(30):
+        items.append({"opaque_item_id": f"pn{i}", "labels_json": {"tuberculosis": 0, "pneumonia": 1}})
+    for i in range(50):
+        items.append({"opaque_item_id": f"ok{i}", "labels_json": {"tuberculosis": 0, "pneumonia": 0}})
+
+    # Model A: 10 FPs on healthy lungs (0 FPs on pneumonia) for TB head.
+    # Model B: 10 FPs on pneumonia lungs (0 FPs on healthy) for TB head.
+    # Both have identical unweighted TB metrics (10/80 FPs), but Model A overflags healthy lungs!
+    preds_healthy_fp: dict[str, dict[str, float]] = {}
+    preds_other_fp: dict[str, dict[str, float]] = {}
+    for i in range(20):
+        preds_healthy_fp[f"tb{i}"] = {"tuberculosis": 0.8, "pneumonia": 0.05}
+        preds_other_fp[f"tb{i}"] = {"tuberculosis": 0.8, "pneumonia": 0.05}
+    for i in range(30):
+        preds_healthy_fp[f"pn{i}"] = {"tuberculosis": 0.05, "pneumonia": 0.85}
+        preds_other_fp[f"pn{i}"] = {"tuberculosis": 0.9 if i < 10 else 0.05, "pneumonia": 0.85}
+    for i in range(50):
+        preds_healthy_fp[f"ok{i}"] = {"tuberculosis": 0.9 if i < 10 else 0.05, "pneumonia": 0.05}
+        preds_other_fp[f"ok{i}"] = {"tuberculosis": 0.05, "pneumonia": 0.05}
+
+    rep_healthy_fp = compute_entry_quality(
+        items=items, predictions_by_key=preds_healthy_fp, key_field="opaque_item_id", manifest=manifest
+    )
+    rep_other_fp = compute_entry_quality(
+        items=items, predictions_by_key=preds_other_fp, key_field="opaque_item_id", manifest=manifest
+    )
+    tb_h = rep_healthy_fp.per_label["tuberculosis"]
+    tb_o = rep_other_fp.per_label["tuberculosis"]
+    assert tb_h["healthy_negatives"] == 50
+    assert tb_h["other_disease_negatives"] == 30
+    assert tb_h["healthy_negative_weight"] == 0.85
+    assert tb_h["target_prevalence"] == 0.05
+    # Healthy FP rate = 10/50 = 0.20 * 0.85 = 0.17 vs Other-disease FP rate = 10/30 = 0.333 * 0.15 = 0.05
+    assert tb_h["auroc"] < tb_o["auroc"]
+    assert tb_h["fbeta"] < tb_o["fbeta"]
+    assert rep_healthy_fp.quality < rep_other_fp.quality
+
+    # Constant predictor on this exact clinical manifest still scores Q = 0.0 (G1 invariant).
+    for c in (0.0, 0.199, 0.2, 0.5, 1.0):
+        const_preds = {it["opaque_item_id"]: {"tuberculosis": c, "pneumonia": c} for it in items}
+        rep_c = compute_entry_quality(
+            items=items, predictions_by_key=const_preds, key_field="opaque_item_id", manifest=manifest
+        )
+        assert rep_c.quality == 0.0
+
+    # Single-label campaign (0 other-disease negatives) falls back cleanly to uniform negative weights.
+    single_mf = {
+        "labels": ["tuberculosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {
+            **manifest["scoring_rule"],
+            "label_weights": {"tuberculosis": 1.0},
+        },
+    }
+    single_items = [{"opaque_item_id": f"s{i}", "labels_json": {"tuberculosis": 1 if i < 15 else 0}} for i in range(100)]
+    single_preds = {f"s{i}": {"tuberculosis": 0.9 if i < 15 else 0.05} for i in range(100)}
+    rep_single = compute_entry_quality(
+        items=single_items, predictions_by_key=single_preds, key_field="opaque_item_id", manifest=single_mf
+    )
+    assert rep_single.quality == 1.0
+    assert rep_single.per_label["tuberculosis"]["healthy_negatives"] == 85
+    assert rep_single.per_label["tuberculosis"]["other_disease_negatives"] == 0
+
+
+def test_abnormal_only_single_head_exploit_blocked_below_crown_floor_on_testnet_manifest():
+    """Review 3 M10: an oracle normal-vs-abnormal binary detector copied identically to all 4 labels
+    (zero differential diagnosis) must stay far below min_crown_quality=0.40 on testnet-cxr-001."""
+    import json
+    from pathlib import Path
+    from campaign.manifest import build_manifest
+
+    raw = json.loads((Path(__file__).resolve().parents[2] / "campaign" / "fixtures" / "testnet-cxr-002.json").read_text())
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    manifest = build_manifest(raw).pinned
+    labels = tuple(manifest["labels"])
+
+    items = []
+    idx = 0
+    for _ in range(50):
+        items.append({"opaque_item_id": f"i{idx}", "labels_json": {l: 0 for l in labels}})
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            items.append({"opaque_item_id": f"i{idx}", "labels_json": {l: (1 if l == lbl else 0) for l in labels}})
+            idx += 1
+    for pair in (("tuberculosis", "silicosis"), ("pneumonia", "fibrosis")):
+        for _ in range(5):
+            items.append({"opaque_item_id": f"i{idx}", "labels_json": {l: (1 if l in pair else 0) for l in labels}})
+            idx += 1
+
+    oracle_abn_only = {
+        it["opaque_item_id"]: {l: (0.9 if any(it["labels_json"].values()) else 0.05) for l in labels}
+        for it in items
+    }
+    rep = compute_entry_quality(items=items, predictions_by_key=oracle_abn_only, key_field="opaque_item_id", manifest=manifest)
+    assert rep.quality < 0.25 < manifest["scoring_rule"]["min_crown_quality"]
+
+
 # ── 2. AUROC, ties, F-beta, and maximally-wrong failed items ─────────────────
 
 

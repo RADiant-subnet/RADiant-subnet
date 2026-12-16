@@ -149,6 +149,7 @@ def main() -> int:
                     sample_size_override=sample_n,
                     min_positives_override=1,
                     min_negatives_override=1,
+                    min_normals_override=0,
                     modal_environment=modal_env,
                     volume_backend=backend,
                 )

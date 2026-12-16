@@ -1592,3 +1592,126 @@ def test_prepare_round_logs_partial_listing_attempts_for_usage_audit(tmp_path: P
         )
         assert findings == []
         assert db.alerts == []
+
+
+def test_min_normal_studies_hard_floor_reserves_slots_and_voids_zero_normal_pool(tmp_path: Path):
+    labels = ["tuberculosis", "silicosis", "pneumonia", "fibrosis"]
+
+    def _mk(i: int, conds: list[str]) -> dict:
+        return {
+            "filename": f"img_{i:04d}.png",
+            "sha256": f"{i:064x}",
+            "country": "US",
+            "date": "2026-12-16",
+            "findings": [{"condition": c, "certainty": "definite", "status": "active"} for c in conds],
+        }
+
+    # 1) Zero-normal pool MUST void all labels (eligible_labels == ()) when min_normal_studies=35.
+    no_norm_listing = []
+    idx = 0
+    for lbl in labels:
+        for _ in range(30):
+            no_norm_listing.append(_mk(idx, [lbl]))
+            idx += 1
+    sel_zero = draw.select_round_studies(
+        no_norm_listing,
+        manifest_labels=labels,
+        draw_seed="a" * 64,
+        sample_size=100,
+        min_positives=15,
+        min_negatives=50,
+        normal_reserve_share=0.4,
+        fill_mode="normal_first",
+        min_normal_studies=35,
+    )
+    assert sel_zero.eligible_labels == ()
+    assert sel_zero.skipped_labels == tuple(labels)
+    assert sel_zero.policy_params["min_normal_studies"] == 35
+
+    # 2) Tight pool where disjoint positives (4*15=60) + min_normal_studies=45 > 100,
+    #    requiring multi-label packing so >= 45 normal studies are still seated.
+    tight_listing = [_mk(i, ["normal"]) for i in range(50)]
+    idx = 50
+    for lbl in labels:
+        for _ in range(25):
+            tight_listing.append(_mk(idx, [lbl]))
+            idx += 1
+    for c1, c2 in (("tuberculosis", "silicosis"), ("pneumonia", "fibrosis")):
+        for _ in range(20):
+            tight_listing.append(_mk(idx, [c1, c2]))
+            idx += 1
+    sel_tight = draw.select_round_studies(
+        tight_listing,
+        manifest_labels=labels,
+        draw_seed="b" * 64,
+        sample_size=100,
+        min_positives=15,
+        min_negatives=50,
+        normal_reserve_share=0.4,
+        fill_mode="normal_first",
+        min_normal_studies=45,
+    )
+    chosen_normals = sum(1 for c in sel_tight.candidates if all(c.labels[l] == 0 for l in labels))
+    assert chosen_normals >= 45
+    assert sel_tight.eligible_labels == tuple(labels)
+
+    # Replay using stored policy_params stays bit-for-bit identical.
+    replayed = draw.select_round_studies(
+        tight_listing,
+        manifest_labels=labels,
+        draw_seed="b" * 64,
+        sample_size=100,
+        min_positives=15,
+        min_negatives=50,
+        policy=sel_tight.policy,
+        **sel_tight.policy_params,
+    )
+    assert [c.entry["filename"] for c in replayed.candidates] == [c.entry["filename"] for c in sel_tight.candidates]
+
+    # 3) Post-decode enforcement in round_volume: if normal scans fail decode and drop below
+    #    min_normal_studies, eligible_labels must recompute to ().
+    recs = [
+        standin.StandInRecord(
+            filename="pos_tb.png",
+            png_bytes=_make_16bit_png(np.full((8, 8), 10, dtype=np.uint16)),
+            findings=[{"condition": "tuberculosis", "certainty": "definite", "status": "active"}],
+        ),
+        standin.StandInRecord(
+            filename="norm_good.png",
+            png_bytes=_make_16bit_png(np.full((8, 8), 20, dtype=np.uint16)),
+            findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+        ),
+        standin.StandInRecord(
+            filename="norm_corrupt.png",
+            png_bytes=b"not-a-valid-png",
+            findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+        ),
+    ]
+    store = standin.StandInStore(recs, api_key="k")
+    mf = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {
+            "round_sample_size": 3,
+            "min_positives_per_label": 1,
+            "min_negatives_per_label": 1,
+            "sampling": {"policy": "balanced-v2", "fill_mode": "normal_first", "min_normal_studies": 2},
+        },
+    }
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            DataHiveClient(base_url, "k", mode="spec"),
+            campaign_id="testnet-cxr-01",
+            manifest=mf,
+            round_ordinal=1,
+            seed_block=5,
+            seed_block_hash="0xeeee",
+            scratch_root=tmp_path / "scratch-norm-floor",
+            hmac_secret="sec",
+            volume_backend=round_volume.LocalDirVolumeBackend(tmp_path / "vols-norm-floor"),
+        )
+        assert prepared.item_count == 2
+        assert prepared.eligible_labels == ()
+        assert prepared.skipped_labels == ("tuberculosis",)

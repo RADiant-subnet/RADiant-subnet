@@ -2,17 +2,25 @@
 
 Design guarantees:
   - Pure Python + NumPy (no scikit-learn needed on validator hosts; exact match to
-    ``sklearn.metrics.roc_auc_score`` including tied-rank midpoint handling).
+    ``sklearn.metrics.roc_auc_score`` including tied-rank midpoint handling,
+    McClish partial AUROC ``max_fpr``, and ``sample_weight``).
   - Predictions are rounded to ``prediction_decimals`` (default 3) BEFORE metric
     computation so R8 auditors reproduce every number bit-for-bit.
   - Failed/missing items are scored as maximally wrong (0.0 for positive labels,
     1.0 for negative labels), never skipped.
-  - F-beta is chance-adjusted per label against the round's exact all-positive
-    baseline ``c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N)`` before applying
-    the quality curve, so zero-intelligence constant (all-positive or
-    all-negative) and blind random predictors score 0.0 regardless of prevalence.
-  - Quality curve ``q(m)`` is applied per eligible label BEFORE weighted averaging,
-    so a rare label at 5% prevalence moves Q just as much as one at 50%.
+  - Optional ``healthy_negative_weight`` stratifies each label's negative weight
+    between campaign-negative (all-zero) scans and other-disease scans in both
+    ``pAUROC`` and ``F-beta`` so screening specificity on healthy lungs dominates
+    even on compact 100-study rounds.
+  - Optional ``fbeta.target_prevalence`` evaluates prevalence-adjusted ``F-beta``
+    at a target clinic prevalence ``pi*`` (and adjusts the all-positive chance
+    baseline ``c0(pi*)`` identically) so miners optimize for low-prevalence
+    clinical screening without inflating per-round data spend.
+  - F-beta is chance-adjusted per label against the exact all-positive baseline
+    before applying the quality curve, so zero-intelligence constant (all-positive
+    or all-negative) and blind random predictors score 0.0 regardless of prevalence.
+  - Quality curve ``q(m)`` is applied per eligible label BEFORE aggregation,
+    so a rare label moves Q just as much as a common one.
 """
 
 from __future__ import annotations
@@ -24,36 +32,144 @@ from typing import Any, Mapping, Sequence
 from campaign.models import quality_curve
 
 
-def binary_auroc(y_true: Sequence[int], y_score: Sequence[float]) -> float | None:
-    """Exact binary ROC-AUC via Mann-Whitney U with midpoint tie handling.
+def stratified_negative_weights(
+    y_true: Sequence[int],
+    is_campaign_negative: Sequence[bool],
+    healthy_negative_weight: float | None,
+) -> list[float] | None:
+    """Build per-study weights stratifying negative mass between all-zero and other-disease scans.
 
-    Returns ``None`` when ``y_true`` has only one class (all 0s or all 1s).
+    Total positive weight equals ``n_pos`` (1.0 per positive) and total negative
+    weight equals ``n_neg``, with ``healthy_negative_weight`` share of negative mass
+    placed on campaign-negative (all-zero) scans and ``1 - healthy_negative_weight``
+    on other-disease scans.
+
+    Returns ``None`` (unweighted) when ``healthy_negative_weight is None`` or when
+    only one negative stratum is present (e.g., single-label campaigns).
     """
+    if healthy_negative_weight is None:
+        return None
+    if not math.isfinite(healthy_negative_weight) or not (0.0 < healthy_negative_weight < 1.0):
+        raise ValueError(f"healthy_negative_weight must be in (0, 1), got {healthy_negative_weight!r}")
+    if len(y_true) != len(is_campaign_negative):
+        raise ValueError("y_true and is_campaign_negative must have equal length")
+
+    n_healthy = sum(1 for y, h in zip(y_true, is_campaign_negative) if (not y) and h)
+    n_other = sum(1 for y, h in zip(y_true, is_campaign_negative) if (not y) and (not h))
+    if n_healthy == 0 or n_other == 0:
+        return None
+
+    n_neg = float(n_healthy + n_other)
+    w_healthy = n_neg * healthy_negative_weight / n_healthy
+    w_other = n_neg * (1.0 - healthy_negative_weight) / n_other
+    return [1.0 if y else (w_healthy if h else w_other) for y, h in zip(y_true, is_campaign_negative)]
+
+
+def binary_auroc(
+    y_true: Sequence[int],
+    y_score: Sequence[float],
+    *,
+    max_fpr: float = 1.0,
+    sample_weight: Sequence[float] | None = None,
+) -> float | None:
+    """Exact binary ROC-AUC (or McClish-standardized partial AUROC when ``max_fpr < 1.0``).
+
+    When ``max_fpr == 1.0`` and ``sample_weight is None``, computes exact
+    Mann-Whitney U with midpoint tie handling (identical to
+    ``sklearn.metrics.roc_auc_score``). When ``0 < max_fpr < 1.0`` or
+    ``sample_weight`` is provided, integrates the exact weighted ROC curve over
+    ``FPR in [0, max_fpr]`` (linearly interpolating at ``max_fpr`` across tied or
+    interior segments) and applies McClish standardization when ``max_fpr < 1.0``
+    so chance is ``0.5`` and perfect separation is ``1.0`` (matching
+    ``sklearn.metrics.roc_auc_score(..., max_fpr=max_fpr, sample_weight=sample_weight)``).
+
+    Returns ``None`` when ``y_true`` has only one class with positive weight.
+    """
+    if not math.isfinite(max_fpr) or not (0.0 < max_fpr <= 1.0):
+        raise ValueError(f"max_fpr must be in (0, 1], got {max_fpr!r}")
     n = len(y_true)
     if n == 0 or n != len(y_score):
         raise ValueError("y_true and y_score must be non-empty and equal length")
-    n_pos = sum(1 for y in y_true if y)
-    n_neg = n - n_pos
-    if n_pos == 0 or n_neg == 0:
+    if sample_weight is not None:
+        if len(sample_weight) != n:
+            raise ValueError("sample_weight must match length of y_true")
+        weights = [float(w) for w in sample_weight]
+        if any((not math.isfinite(w)) or w < 0.0 for w in weights):
+            raise ValueError("sample_weight entries must be finite and >= 0")
+    else:
+        weights = None
+
+    if weights is None and max_fpr == 1.0:
+        n_pos = sum(1 for y in y_true if y)
+        n_neg = n - n_pos
+        if n_pos == 0 or n_neg == 0:
+            return None
+        # Assign 1-based average ranks to tied scores in ascending order.
+        order = sorted(range(n), key=lambda i: float(y_score[i]))
+        ranks = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            val = float(y_score[order[i]])
+            while j + 1 < n and float(y_score[order[j + 1]]) == val:
+                j += 1
+            avg_rank = 0.5 * (i + j) + 1.0
+            for k in range(i, j + 1):
+                ranks[order[k]] = avg_rank
+            i = j + 1
+
+        sum_pos_ranks = sum(ranks[idx] for idx in range(n) if y_true[idx])
+        u_stat = sum_pos_ranks - n_pos * (n_pos + 1) / 2.0
+        return float(u_stat / (n_pos * n_neg))
+
+    if weights is None:
+        total_pos_w = float(sum(1 for y in y_true if y))
+        total_neg_w = float(n) - total_pos_w
+    else:
+        total_pos_w = sum(w for y, w in zip(y_true, weights) if y)
+        total_neg_w = sum(w for y, w in zip(y_true, weights) if not y)
+    if total_pos_w <= 0.0 or total_neg_w <= 0.0:
         return None
 
-    # Assign 1-based average ranks to tied scores in ascending order.
-    order = sorted(range(n), key=lambda i: float(y_score[i]))
-    ranks = [0.0] * n
+    # Build exact descending-threshold (weighted) ROC vertices, grouping tied scores.
+    order_desc = sorted(range(n), key=lambda i: float(y_score[i]), reverse=True)
+    tp_w = 0.0
+    fp_w = 0.0
+    prev_fpr = 0.0
+    prev_tpr = 0.0
+    area = 0.0
     i = 0
     while i < n:
         j = i
-        val = float(y_score[order[i]])
-        while j + 1 < n and float(y_score[order[j + 1]]) == val:
+        val = float(y_score[order_desc[i]])
+        while j + 1 < n and float(y_score[order_desc[j + 1]]) == val:
             j += 1
-        avg_rank = 0.5 * (i + j) + 1.0
         for k in range(i, j + 1):
-            ranks[order[k]] = avg_rank
+            idx = order_desc[k]
+            w = 1.0 if weights is None else weights[idx]
+            if y_true[idx]:
+                tp_w += w
+            else:
+                fp_w += w
+        fpr = min(1.0, fp_w / total_neg_w)
+        tpr = min(1.0, tp_w / total_pos_w)
+        if fpr <= max_fpr:
+            area += 0.5 * (prev_tpr + tpr) * (fpr - prev_fpr)
+            prev_fpr, prev_tpr = fpr, tpr
+            if fpr == max_fpr:
+                break
+        else:
+            frac = (max_fpr - prev_fpr) / (fpr - prev_fpr)
+            interp_tpr = prev_tpr + frac * (tpr - prev_tpr)
+            area += 0.5 * (prev_tpr + interp_tpr) * (max_fpr - prev_fpr)
+            break
         i = j + 1
 
-    sum_pos_ranks = sum(ranks[idx] for idx in range(n) if y_true[idx])
-    u_stat = sum_pos_ranks - n_pos * (n_pos + 1) / 2.0
-    return float(u_stat / (n_pos * n_neg))
+    if max_fpr == 1.0:
+        return float(area)
+    min_area = 0.5 * max_fpr * max_fpr
+    max_area = max_fpr
+    return float(0.5 * (1.0 + (area - min_area) / (max_area - min_area)))
 
 
 def binary_fbeta(
@@ -62,28 +178,84 @@ def binary_fbeta(
     *,
     beta: float = 1.0,
     threshold: float = 0.5,
+    sample_weight: Sequence[float] | None = None,
+    target_prevalence: float | None = None,
 ) -> float | None:
-    """Binary F-beta score at ``threshold``. Returns ``None`` if only one class exists."""
+    """Binary F-beta score at ``threshold`` with optional negative stratification & prevalence adjustment.
+
+    When ``target_prevalence`` (``pi*`` in ``(0, 1)``) is supplied, computes the
+    importance-weighted clinic F-beta from unbiased (optionally stratified) ``TPR``
+    and ``FPR``:
+
+        F_beta(pi*) = (1 + beta^2) * TPR / (beta^2 + TPR + ((1 - pi*) / pi*) * FPR)
+
+    which reduces identically to standard ``F_beta`` when ``pi* = P / (P + N)`` and
+    ``sample_weight is None``. Returns ``None`` if only one class has positive weight.
+    """
+    if not math.isfinite(beta) or beta <= 0.0:
+        raise ValueError(f"beta must be finite and > 0, got {beta!r}")
+    if target_prevalence is not None and (
+        not math.isfinite(target_prevalence) or not (0.0 < target_prevalence < 1.0)
+    ):
+        raise ValueError(f"target_prevalence must be in (0, 1), got {target_prevalence!r}")
     n = len(y_true)
     if n == 0 or n != len(y_score):
         raise ValueError("y_true and y_score must be non-empty and equal length")
-    n_pos = sum(1 for y in y_true if y)
-    if n_pos == 0 or n_pos == n:
+
+    if sample_weight is None and target_prevalence is None:
+        n_pos = sum(1 for y in y_true if y)
+        if n_pos == 0 or n_pos == n:
+            return None
+        tp = fp = fn = 0
+        for yt, ys in zip(y_true, y_score):
+            pred = float(ys) >= threshold
+            if yt and pred:
+                tp += 1
+            elif not yt and pred:
+                fp += 1
+            elif yt and not pred:
+                fn += 1
+        if tp == 0:
+            return 0.0
+        b2 = beta * beta
+        denom = (1.0 + b2) * tp + b2 * fn + fp
+        return float((1.0 + b2) * tp / denom) if denom > 0 else 0.0
+
+    if sample_weight is not None:
+        if len(sample_weight) != n:
+            raise ValueError("sample_weight must match length of y_true")
+        weights = [float(w) for w in sample_weight]
+        if any((not math.isfinite(w)) or w < 0.0 for w in weights):
+            raise ValueError("sample_weight entries must be finite and >= 0")
+    else:
+        weights = [1.0] * n
+
+    pos_w = sum(w for y, w in zip(y_true, weights) if y)
+    neg_w = sum(w for y, w in zip(y_true, weights) if not y)
+    if pos_w <= 0.0 or neg_w <= 0.0:
         return None
-    tp = fp = fn = 0
-    for yt, ys in zip(y_true, y_score):
-        pred = float(ys) >= threshold
-        if yt and pred:
-            tp += 1
-        elif not yt and pred:
-            fp += 1
-        elif yt and not pred:
-            fn += 1
-    if tp == 0:
+
+    tp_w = 0.0
+    fp_w = 0.0
+    for yt, ys, w in zip(y_true, y_score, weights):
+        if float(ys) >= threshold:
+            if yt:
+                tp_w += w
+            else:
+                fp_w += w
+
+    tpr = tp_w / pos_w
+    fpr = fp_w / neg_w
+    if tpr <= 0.0:
         return 0.0
     b2 = beta * beta
-    denom = (1.0 + b2) * tp + b2 * fn + fp
-    return float((1.0 + b2) * tp / denom) if denom > 0 else 0.0
+    if target_prevalence is not None:
+        num = (1.0 + b2) * target_prevalence * tpr
+        denom = b2 * target_prevalence + target_prevalence * tpr + (1.0 - target_prevalence) * fpr
+        return float(num / denom) if denom > 0.0 else 0.0
+    neg_to_pos = neg_w / pos_w
+    denom = b2 + tpr + neg_to_pos * fpr
+    return float((1.0 + b2) * tpr / denom) if denom > 0.0 else 0.0
 
 
 def fbeta_all_positive_baseline(
@@ -91,6 +263,7 @@ def fbeta_all_positive_baseline(
     negatives: int,
     *,
     beta: float = 1.0,
+    target_prevalence: float | None = None,
 ) -> float | None:
     """Exact raw F-beta achieved by a trivial all-positive predictor.
 
@@ -98,7 +271,9 @@ def fbeta_all_positive_baseline(
     ``[0, 1]``, expected F-beta is strictly increasing in ``r`` and reaches its
     supremum at ``r = 1`` (predicting positive on every study):
 
-        c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N)
+      - Empirical: ``c0 = (1 + beta^2) * P / ((1 + beta^2) * P + N)``
+      - Prevalence-adjusted (``target_prevalence = pi*``):
+        ``c0(pi*) = (1 + beta^2) * pi* / ((1 + beta^2) * pi* + (1 - pi*))``
 
     Returns ``None`` when only one class is present (``P == 0`` or ``N == 0``).
     """
@@ -109,6 +284,11 @@ def fbeta_all_positive_baseline(
     if positives == 0 or negatives == 0:
         return None
     b2 = beta * beta
+    if target_prevalence is not None:
+        if not math.isfinite(target_prevalence) or not (0.0 < target_prevalence < 1.0):
+            raise ValueError(f"target_prevalence must be in (0, 1), got {target_prevalence!r}")
+        num = (1.0 + b2) * target_prevalence
+        return float(num / (num + (1.0 - target_prevalence)))
     num = (1.0 + b2) * positives
     return float(num / (num + negatives))
 
@@ -119,6 +299,7 @@ def chance_adjusted_fbeta(
     negatives: int,
     *,
     beta: float = 1.0,
+    target_prevalence: float | None = None,
 ) -> float | None:
     """Skill-normalize raw F-beta above the label's all-positive chance baseline.
 
@@ -129,16 +310,22 @@ def chance_adjusted_fbeta(
       - All-positive predictor (``raw_fbeta == c0``) -> ``0.0``
       - Any blind random predictor -> expected ``<= c0`` -> ``0.0``
       - Perfect predictor (``raw_fbeta == 1``) -> ``1.0``
-      - Denominator ``1 - c0 = N / ((1 + beta^2) * P + N)`` is strictly positive.
+      - Denominator ``1 - c0`` is strictly positive.
     """
-    c0 = fbeta_all_positive_baseline(positives, negatives, beta=beta)
+    c0 = fbeta_all_positive_baseline(positives, negatives, beta=beta, target_prevalence=target_prevalence)
     if c0 is None:
         return None
-    if raw_fbeta <= c0:
+    b2 = beta * beta
+    if target_prevalence is not None:
+        one_minus_c0 = (1.0 - target_prevalence) / ((1.0 + b2) * target_prevalence + (1.0 - target_prevalence))
+    else:
+        one_minus_c0 = negatives / ((1.0 + b2) * positives + negatives)
+    tol = min(1e-12, 0.25 * one_minus_c0)
+    if raw_fbeta <= c0 + tol:
         return 0.0
-    if raw_fbeta >= 1.0:
+    if raw_fbeta >= 1.0 or one_minus_c0 <= 0.0:
         return 1.0
-    return float((raw_fbeta - c0) / (1.0 - c0))
+    return float(min(1.0, (raw_fbeta - c0) / one_minus_c0))
 
 
 @dataclass(frozen=True)
@@ -169,17 +356,27 @@ def compute_entry_quality(
     all_labels = tuple(manifest["labels"])
     decimals = int(manifest["harness"]["prediction_decimals"])
     metric_name = rule["metric"]
+    label_aggregation = str(rule.get("label_aggregation", "arithmetic"))
+    if label_aggregation not in ("arithmetic", "geometric"):
+        raise ValueError(f"unsupported label_aggregation: {label_aggregation!r}")
+    raw_hnw = rule.get("healthy_negative_weight")
+    healthy_neg_weight = float(raw_hnw) if raw_hnw is not None else None
     curve = rule.get("curve")
     auroc_cfg = rule.get("auroc")
     label_weights = rule["label_weights"]
     fbeta_cfg = rule.get("fbeta") or {"beta": 1.0, "threshold": 0.5}
+    raw_tp = fbeta_cfg.get("target_prevalence")
+    target_prevalence = float(raw_tp) if raw_tp is not None else None
 
     eval_labels = tuple(eligible_labels) if eligible_labels is not None else all_labels
     eval_set = set(eval_labels)
 
     failed_items = 0
     item_preds: list[dict[str, float] | None] = []
+    is_campaign_negative: list[bool] = []
     for it in items:
+        truth_map = it.get("labels_json") if "labels_json" in it else it["labels"]
+        is_campaign_negative.append(all(not truth_map[l] for l in all_labels))
         key = str(it[key_field])
         raw_pred = predictions_by_key.get(key)
         if not isinstance(raw_pred, Mapping):
@@ -206,6 +403,7 @@ def compute_entry_quality(
 
     per_label: dict[str, dict[str, Any]] = {}
     used_labels: list[str] = []
+    used_terms: list[tuple[float, float]] = []
     skipped_labels: list[str] = []
     weighted_sum = 0.0
     weight_total = 0.0
@@ -230,15 +428,34 @@ def compute_entry_quality(
             per_label[lbl] = {"included": False, "reason": "quota_unmet", "positives": pos, "negatives": neg}
             continue
 
+        sample_weight = stratified_negative_weights(y_true, is_campaign_negative, healthy_neg_weight)
+
         if metric_name == "auroc":
-            m_val = binary_auroc(y_true, y_score)
+            au_max_fpr = float(rule.get("max_fpr", 1.0))
+            m_val = binary_auroc(y_true, y_score, max_fpr=au_max_fpr, sample_weight=sample_weight)
             fb_val = None
         elif metric_name == "fbeta":
-            m_val = binary_fbeta(y_true, y_score, beta=float(fbeta_cfg["beta"]), threshold=float(fbeta_cfg["threshold"]))
+            au_max_fpr = 1.0
+            m_val = binary_fbeta(
+                y_true,
+                y_score,
+                beta=float(fbeta_cfg["beta"]),
+                threshold=float(fbeta_cfg["threshold"]),
+                sample_weight=sample_weight,
+                target_prevalence=target_prevalence,
+            )
             fb_val = None
         elif metric_name == "auroc_fbeta":
-            m_val = binary_auroc(y_true, y_score)
-            fb_val = binary_fbeta(y_true, y_score, beta=float(fbeta_cfg["beta"]), threshold=float(fbeta_cfg["threshold"]))
+            au_max_fpr = float((auroc_cfg or {}).get("max_fpr", 1.0))
+            m_val = binary_auroc(y_true, y_score, max_fpr=au_max_fpr, sample_weight=sample_weight)
+            fb_val = binary_fbeta(
+                y_true,
+                y_score,
+                beta=float(fbeta_cfg["beta"]),
+                threshold=float(fbeta_cfg["threshold"]),
+                sample_weight=sample_weight,
+                target_prevalence=target_prevalence,
+            )
         else:
             raise ValueError(f"unsupported metric: {metric_name!r}")
 
@@ -258,19 +475,21 @@ def compute_entry_quality(
         if metric_name == "fbeta":
             assert curve is not None
             beta = float(fbeta_cfg["beta"])
-            c0 = fbeta_all_positive_baseline(pos, neg, beta=beta)
-            adj = chance_adjusted_fbeta(m_val, pos, neg, beta=beta)
+            c0 = fbeta_all_positive_baseline(pos, neg, beta=beta, target_prevalence=target_prevalence)
+            adj = chance_adjusted_fbeta(m_val, pos, neg, beta=beta, target_prevalence=target_prevalence)
             assert c0 is not None and adj is not None
             q_val = quality_curve(adj, curve)
             entry["chance_baseline"] = round(c0, 6)
             entry["adjusted_metric"] = round(adj, 6)
+            if target_prevalence is not None:
+                entry["target_prevalence"] = round(target_prevalence, 6)
         elif metric_name == "auroc_fbeta":
             assert auroc_cfg is not None and fb_val is not None
             beta = float(fbeta_cfg["beta"])
             au_weight = float(auroc_cfg["weight"])
             fb_weight = float(fbeta_cfg["weight"])
-            c0 = fbeta_all_positive_baseline(pos, neg, beta=beta)
-            adj = chance_adjusted_fbeta(fb_val, pos, neg, beta=beta)
+            c0 = fbeta_all_positive_baseline(pos, neg, beta=beta, target_prevalence=target_prevalence)
+            adj = chance_adjusted_fbeta(fb_val, pos, neg, beta=beta, target_prevalence=target_prevalence)
             assert c0 is not None and adj is not None
             q_auroc = quality_curve(m_val, auroc_cfg["curve"])
             q_fbeta = quality_curve(adj, fbeta_cfg["curve"])
@@ -283,18 +502,39 @@ def compute_entry_quality(
                 "adjusted_fbeta": round(adj, 6),
                 "q_fbeta": round(q_fbeta, 6),
             })
+            if au_max_fpr < 1.0:
+                entry["max_fpr"] = round(au_max_fpr, 6)
+            if target_prevalence is not None:
+                entry["target_prevalence"] = round(target_prevalence, 6)
         else:
             assert curve is not None
             q_val = quality_curve(m_val, curve)
+            if metric_name == "auroc" and au_max_fpr < 1.0:
+                entry["max_fpr"] = round(au_max_fpr, 6)
+
+        if healthy_neg_weight is not None:
+            healthy_neg_cnt = sum(1 for y, h in zip(y_true, is_campaign_negative) if (not y) and h)
+            entry["healthy_negative_weight"] = round(healthy_neg_weight, 6)
+            entry["healthy_negatives"] = healthy_neg_cnt
+            entry["other_disease_negatives"] = neg - healthy_neg_cnt
 
         entry["q"] = round(q_val, 6)
         w = float(label_weights[lbl])
         weighted_sum += w * q_val
         weight_total += w
+        used_terms.append((w, q_val))
         used_labels.append(lbl)
         per_label[lbl] = entry
 
-    Q = (weighted_sum / weight_total) if weight_total > 0 else 0.0
+    if weight_total <= 0:
+        Q = 0.0
+    elif label_aggregation == "geometric":
+        if any(qv <= 0.0 for _, qv in used_terms):
+            Q = 0.0
+        else:
+            Q = max(0.0, min(1.0, math.exp(sum(w * math.log(qv) for w, qv in used_terms) / weight_total)))
+    else:
+        Q = weighted_sum / weight_total
     return QualityReport(
         quality=round(Q, 6),
         per_label=per_label,
