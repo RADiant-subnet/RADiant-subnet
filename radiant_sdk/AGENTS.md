@@ -59,8 +59,8 @@ curl -s "https://api.joinradiant.app/v1/pricing"
 ```
 
 Extract and note for the user:
-- **`campaign_id`** (e.g., `testnet-cxr-001` or active mainnet campaign ID) and `status` (`open`).
-- **Target `labels`** (e.g., `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), **`scoring_rule`** (`name`, composite `weights`, `auroc`/`fbeta` weights & `fbeta.threshold`, `min_crown_quality`, `overtake_epsilon`), **`hardware`** (`allowed_gpus`, `max_cpus`, `max_memory_mib`), and **`limits`**.
+- **`campaign_id`** (e.g., `testnet-cxr-002` or active mainnet campaign ID) and `status` (`open`).
+- **Target `labels`** (e.g., `tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), **`scoring_rule`** (`name`, composite `weights`, `auroc.weight` & `auroc.max_fpr`, `fbeta.weight` / `fbeta.threshold` / `fbeta.target_prevalence`, curve `lower_curvature`, `healthy_negative_weight`, `label_aggregation`, `min_crown_quality`, `overtake_epsilon`), **`rounds.sampling`**, **`hardware`** (`allowed_gpus`, `max_cpus`, `max_memory_mib`), and **`limits`**.
 - **Active `network` & `netuid`** from `/v1/info` (`test` / `testTAO` on testnet, or `finney` / `TAO` on mainnet), plus the active submission fee from `submission_fee_history`.
 
 ---
@@ -197,11 +197,11 @@ Before spending any submission fee, replace the reference miner (which outputs `
 
 Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/RADiant-subnet/blob/main/radiant_sdk/docs/miner-resources.md)** in full for detailed architectures, papers, datasets, and preprocessing patterns. Key levers to outrank the current leader:
 
-- **Optimize for the exact campaign `scoring_rule` (always read it from `GET /v1/campaigns`):**
+- **Optimize for the exact campaign `scoring_rule` (always read it from `GET /v1/campaigns`; full math & curve plots in [`docs/incentive_mechanism.md`](https://github.com/RADiant-subnet/RADiant-subnet/blob/main/docs/incentive_mechanism.md)):**
   - Under `weighted_quality_speed_cost_v2` (default for active campaigns), speed and cost credit are **quality-gated by `Q`**:
     `final = Q * (w_q + w_s * S + w_c * C)` (with default weights `0.70 / 0.15 / 0.15`, `final = Q * (0.70 + 0.15 * S + 0.15 * C)`). `Q` is an upper bound (`S = 1.0, C = 1.0` retains 100% of `Q`; slower/pricier entries are discounted down toward `w_q * Q`; `Q = 0` always scores `0.0`).
-  - Only survivors with `Q >= min_crown_quality` are eligible to take the crown (and anchor `min_t`/`min_c` for relative `S` and `C`, clamped to `[0, 1]`, falling back to all survivors if none qualify). Challengers must also beat an active leader by `overtake_epsilon`. *(Legacy `weighted_quality_speed_cost_v1` campaigns used additive `w_q * Q + w_s * S + w_c * C` without a crown quality floor.)*
-  - Check the campaign manifest's `scoring_rule.auroc`, `scoring_rule.fbeta` (especially **`fbeta.threshold`**, which varies by campaign—e.g. `0.2` or `0.5`), curve parameters, and `label_aggregation` (`arithmetic` vs `geometric`) before calibrating outputs. Smooth, **well-calibrated probabilities around the campaign's `fbeta.threshold`** are critical for the F2 term.
+  - Only survivors with `Q >= min_crown_quality` (`0.40` on `testnet-cxr-002`, `0.25` on `testnet-cxr-001`) are eligible to take the crown and anchor `min_t`/`min_c` for relative `S` and `C` (clamped to `[0, 1]`, falling back to all survivors if none qualify). Challengers must also beat an active leader by `overtake_epsilon`. *(Legacy `weighted_quality_speed_cost_v1` campaigns used additive `w_q * Q + w_s * S + w_c * C` without a crown quality floor.)*
+  - Check the campaign manifest's `scoring_rule.auroc` (including `max_fpr`, e.g. `0.30` for McClish `pAUROC(0.30)`), `scoring_rule.fbeta` (especially **`fbeta.threshold`** and **`fbeta.target_prevalence`**, e.g. `0.20` at `5%` clinic prevalence on `testnet-cxr-002` vs `0.50` on legacy campaigns), parabolic curve parameters (`lower_curvature`), `healthy_negative_weight` (`0.70`), and `label_aggregation` (`geometric` vs `arithmetic`). Under `geometric` aggregation, leaving any single label at chance drives overall `Q = 0.0`. Smooth, well-calibrated probabilities around the campaign's `fbeta.threshold` (at `target_prevalence` when set) are critical for the F2 term.
 - **High-leverage modeling patterns (especially for scarce labels like `tuberculosis` and `silicosis`):**
   - **Multi-Aspect Vision-Language Embedding models (MAVL, MedSigLIP, RAD-DINO, BioViL-T, CheXzero):** Pre-compute text-aspect embeddings and visual prototypes offline, save them alongside your visual encoder in `.safetensors`, and drop the text tower at inference time to stay fast and compact.
   - **Design for co-occurring pathologies:** Preserve spatial patch tokens (per-disease attention/cross-attention or patch pooling) and output **independent per-disease sigmoids** — never cross-class `softmax`.

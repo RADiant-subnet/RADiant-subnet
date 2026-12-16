@@ -116,13 +116,15 @@ Because `S` and `C` are clamped to `[0, 1]`, `Q` acts as an upper bound (`Final 
 
 | Component | Default Weight | How It Is Computed |
 | :--- | :---: | :--- |
-| **Quality (`Q`)** | **70%** (base) | Two-factor clinical score combining **AUROC + chance-adjusted F2-beta** (per-campaign weights, `fbeta.threshold`, and curve parameters are pinned in the campaign manifest's `scoring_rule`, computed from predictions rounded to 3 decimals for bit-for-bit auditing). Each eligible label passes through a diminishing-returns curve `q(m)` before aggregation across labels, so rare pathologies count equally and constant/random predictors score `0.0`. |
-| **Speed (`S`)** | **15%** (× `Q`) | Relative external sandbox wall time: `S_i = clamp(min(t) / t_i, 0, 1)`, measured by the validator host outside the container. Under `v2`, `min(t)` is anchored only on survivors meeting `min_crown_quality` (falling back to all survivors if none qualify). |
+| **Quality (`Q`)** | **70%** (base) | Two-factor clinical score combining **AUROC / partial AUROC (`pAUROC(max_fpr)`) + chance-adjusted (and optionally prevalence-adjusted) F2-beta**, with optional healthy-stratified negative weighting (`healthy_negative_weight`) — all pinned in the campaign manifest's `scoring_rule` and computed from predictions rounded to 3 decimals for bit-for-bit auditing. Each eligible label passes through a parabolic S-curve `q(m)` (`lower_curvature`, `curvature`) before label aggregation (`geometric` or `arithmetic`), so rare pathologies count equally and constant/random predictors score `0.0`. |
+| **Speed (`S`)** | **15%** (× `Q`) | Relative external sandbox wall time: `S_i = clamp(min(t) / t_i, 0, 1)`, measured by the validator host outside the container (covering cold-start imports, model load, and inference). Under `v2`, `min(t)` is anchored only on survivors meeting `min_crown_quality` (falling back to all survivors if none qualify). |
 | **Cost (`C`)** | **15%** (× `Q`) | Relative USD compute cost: `C_i = clamp(min(c) / c_i, 0, 1)`, priced from locked Modal Sandbox GPU/CPU/RAM rates (live at `GET /v1/pricing`) multiplied by external wall time, anchored on the same `min_crown_quality`-qualified pool. |
+
+See **[docs/incentive_mechanism.md](docs/incentive_mechanism.md)** for the full mathematical breakdown, timing/pricing details, and parabolic AUROC / F2 quality-curve graphs.
 
 ### Crown Takeover, Decaying Emissions & Open Reveals
 
-- **Crown quality floor (`min_crown_quality`):** Under `weighted_quality_speed_cost_v2`, a challenger must meet the campaign's manifest-pinned `min_crown_quality` (default **`0.25`**; check each campaign's `scoring_rule`) to claim a vacant crown or overtake an incumbent.
+- **Crown quality floor (`min_crown_quality`):** Under `weighted_quality_speed_cost_v2`, a challenger must meet the campaign's manifest-pinned `min_crown_quality` (e.g. **`0.40`** on `testnet-cxr-002`, **`0.25`** default; check each campaign's `scoring_rule`) to claim a vacant crown or overtake an incumbent.
 - **Overtake margin:** A qualifying challenger takes the crown from a seated leader only by beating the incumbent leader's `Final Score` by at least `overtake_epsilon` (default **`+0.01`**).
 - **Linear emission decay:** Each open campaign's crown holder earns a weight share that decays linearly from **`10%`** (`start_weight = 0.10`) down to **`2%`** (`floor_weight = 0.02`) over **`28,800` blocks** (~4 days). Defending the crown does not reset the decay clock, keeping pressure on continual clinical improvement.
 - **Burn residual:** Any unallocated weight (`1.0 - sum(leader_weights)`) — including vacant, seed, or deregistered crowns — is burned to `RADIANT_BURN_UID`.
@@ -334,6 +336,7 @@ RADiant-subnet/
 
 ## Documentation
 
+- **Incentive Mechanism & Scoring Guide:** [docs/incentive_mechanism.md](docs/incentive_mechanism.md) — dedicated deep dive into `weighted_quality_speed_cost_v2`, external wall-clock timing & Modal Sandbox pricing (`/v1/pricing`), McClish `pAUROC(0.30)`, prevalence- & chance-adjusted `F2`, parabolic S-curves (with graphs), geometric label aggregation, and crown emissions.
 - **Technical Whitepaper:** [docs/whitepaper/radiant-whitepaper.pdf](docs/whitepaper/radiant-whitepaper.pdf) ([TeX source](docs/whitepaper/radiant-whitepaper.tex)) — full technical specification of RADiant's decentralised radiology hill-climbing protocol, scoring curves, emission decay, data isolation, and auditor verification.
 - **AI Agent Mining Playbook:** [radiant_sdk/AGENTS.md](radiant_sdk/AGENTS.md) — end-to-end runbook and security guardrails for AI coding agents to mine RADiant autonomously with `radiant-sdk`.
 - **Miners Guide:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.
