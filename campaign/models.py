@@ -242,6 +242,7 @@ SAMPLING_DEFAULTS: dict[str, Any] = {
     "single_label_share": 0.50,
     "multi_label_share": 0.20,
     "fill_mode": "uniform",
+    "min_normal_studies": 0,
 }
 
 
@@ -273,14 +274,28 @@ def _validate_round_sampling(value: Any) -> dict[str, Any] | None:
         lo=0.0,
         hi=1.0,
     )
+    min_normal_studies = _int(
+        s.get("min_normal_studies", SAMPLING_DEFAULTS["min_normal_studies"]),
+        "rounds.sampling.min_normal_studies",
+        lo=0,
+        hi=10_000,
+    )
     if single_share + multi_share > 1.0 + 1e-9:
         raise ManifestError("rounds.sampling: single_label_share + multi_label_share must be <= 1.0")
     if policy == "greedy-v1":
         balanced_only = [
-            k for k in ("normal_reserve_share", "single_label_share", "multi_label_share", "fill_mode")
-            if k in s and (
+            k
+            for k in (
+                "normal_reserve_share",
+                "single_label_share",
+                "multi_label_share",
+                "fill_mode",
+                "min_normal_studies",
+            )
+            if k in s
+            and (
                 s[k] != SAMPLING_DEFAULTS[k]
-                if isinstance(SAMPLING_DEFAULTS[k], str)
+                if isinstance(SAMPLING_DEFAULTS[k], (str, int))
                 else abs(float(s[k]) - float(SAMPLING_DEFAULTS[k])) > 1e-12
             )
         ]
@@ -288,15 +303,17 @@ def _validate_round_sampling(value: Any) -> dict[str, Any] | None:
             raise ManifestError(
                 f"rounds.sampling: {balanced_only} apply only when policy is 'balanced-v2', not 'greedy-v1'"
             )
-    out = {
+    out: dict[str, Any] = {
         "policy": policy,
         "normal_reserve_share": normal_share,
         "single_label_share": single_share,
         "multi_label_share": multi_share,
         "fill_mode": fill_mode,
     }
+    if min_normal_studies > 0:
+        out["min_normal_studies"] = min_normal_studies
     # Omit when identical to legacy defaults so historical manifests keep identical hashes.
-    if out == SAMPLING_DEFAULTS:
+    if {**out, "min_normal_studies": min_normal_studies} == SAMPLING_DEFAULTS:
         return None
     return out
 
@@ -321,13 +338,22 @@ def validate_rounds(value: Any) -> dict[str, Any]:
         )
     if out["min_positives_per_label"] + out["min_negatives_per_label"] > out["round_sample_size"]:
         raise ManifestError("rounds: min_positives_per_label + min_negatives_per_label exceeds round_sample_size")
+    min_normals = int((sampling or {}).get("min_normal_studies", 0))
+    if min_normals > out["round_sample_size"]:
+        raise ManifestError(
+            f"rounds.sampling.min_normal_studies ({min_normals}) exceeds round_sample_size ({out['round_sample_size']})"
+        )
+    if out["min_positives_per_label"] + min_normals > out["round_sample_size"]:
+        raise ManifestError(
+            "rounds: min_positives_per_label + sampling.min_normal_studies exceeds round_sample_size"
+        )
     return out
 
 
 # ── scoring ─────────────────────────────────────────────────────────────────
 
 SCORING_KEYS = {
-    "name", "metric", "label_aggregation", "max_fpr", "auroc", "fbeta", "curve", "weights",
+    "name", "metric", "label_aggregation", "healthy_negative_weight", "max_fpr", "auroc", "fbeta", "curve", "weights",
     "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
 }
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
@@ -400,6 +426,17 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         raise ManifestError(
             f"scoring_rule.label_aggregation must be one of {sorted(LABEL_AGGREGATIONS)}"
         )
+    raw_hnw = v.get("healthy_negative_weight")
+    healthy_negative_weight: float | None = None
+    if raw_hnw is not None:
+        healthy_negative_weight = _num(
+            raw_hnw,
+            "scoring_rule.healthy_negative_weight",
+            lo=0.0,
+            hi=1.0,
+            lo_open=True,
+            hi_open=True,
+        )
 
     auroc: dict[str, Any] | None = None
     fbeta: dict[str, Any] | None = None
@@ -411,7 +448,7 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         if "max_fpr" in v:
             raise ManifestError("scoring_rule.max_fpr applies only when metric is 'auroc'; use auroc.max_fpr")
         au = _section(v.get("auroc"), "scoring_rule.auroc", {"weight", "curve", "max_fpr"})
-        fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"weight", "beta", "threshold", "curve"})
+        fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"weight", "beta", "threshold", "curve", "target_prevalence"})
         au_max_fpr = _num(au.get("max_fpr", 1.0), "scoring_rule.auroc.max_fpr", lo=0.0, hi=1.0, lo_open=True)
         auroc = {
             "weight": _num(au.get("weight", 0.8), "scoring_rule.auroc.weight", lo=0.0, hi=1.0, lo_open=True, hi_open=True),
@@ -427,6 +464,15 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
                               lo_open=True, hi_open=True),
             "curve": _validate_curve(fb.get("curve"), "scoring_rule.fbeta.curve", default_chance=0.0, default_knee=0.6),
         }
+        if fb.get("target_prevalence") is not None:
+            fbeta["target_prevalence"] = _num(
+                fb["target_prevalence"],
+                "scoring_rule.fbeta.target_prevalence",
+                lo=0.0,
+                hi=1.0,
+                lo_open=True,
+                hi_open=True,
+            )
         if abs(auroc["weight"] + fbeta["weight"] - 1.0) > 1e-9:
             raise ManifestError(
                 f"scoring_rule.auroc.weight + scoring_rule.fbeta.weight must sum to 1, "
@@ -438,12 +484,21 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         if metric == "fbeta":
             if "max_fpr" in v:
                 raise ManifestError("scoring_rule.max_fpr applies only when metric is 'auroc'")
-            fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"beta", "threshold"})
+            fb = _section(v.get("fbeta"), "scoring_rule.fbeta", {"beta", "threshold", "target_prevalence"})
             fbeta = {
                 "beta": _num(fb.get("beta", 1.0), "scoring_rule.fbeta.beta", lo=0.0, hi=10.0, lo_open=True),
                 "threshold": _num(fb.get("threshold", 0.5), "scoring_rule.fbeta.threshold", lo=0.0, hi=1.0,
                                   lo_open=True, hi_open=True),
             }
+            if fb.get("target_prevalence") is not None:
+                fbeta["target_prevalence"] = _num(
+                    fb["target_prevalence"],
+                    "scoring_rule.fbeta.target_prevalence",
+                    lo=0.0,
+                    hi=1.0,
+                    lo_open=True,
+                    hi_open=True,
+                )
         elif "fbeta" in v:
             raise ManifestError("scoring_rule.fbeta applies only when metric is 'fbeta' or 'auroc_fbeta'")
         if metric == "auroc" and "max_fpr" in v:
@@ -500,6 +555,8 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     # Omit default label_aggregation='arithmetic' so historical manifests keep identical hashes.
     if label_aggregation != "arithmetic":
         out["label_aggregation"] = label_aggregation
+    if healthy_negative_weight is not None:
+        out["healthy_negative_weight"] = healthy_negative_weight
     if name == SCORING_RULE_V2:
         out["min_crown_quality"] = _num(
             v.get("min_crown_quality", DEFAULT_MIN_CROWN_QUALITY),
@@ -520,14 +577,21 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
 
 
 def round_warnings(rounds: Mapping[str, Any], labels: list[str]) -> list[str]:
-    """Non-fatal warnings when positive quotas exceed round_sample_size without co-occurrence."""
+    """Non-fatal warnings when positive quotas (+ hard normal floor) exceed round_sample_size without co-occurrence."""
     worst_case_pos = len(labels) * int(rounds["min_positives_per_label"])
     sample_size = int(rounds["round_sample_size"])
+    min_normals = int((rounds.get("sampling") or {}).get("min_normal_studies", 0))
     if worst_case_pos > sample_size:
         return [
             f"len(labels) * min_positives_per_label ({len(labels)} * {rounds['min_positives_per_label']} = "
             f"{worst_case_pos}) exceeds round_sample_size ({sample_size}): labels will be skipped unless "
             "DataHive studies carry co-occurring findings; lower min_positives_per_label or raise round_sample_size"
+        ]
+    if min_normals > 0 and worst_case_pos + min_normals > sample_size:
+        return [
+            f"len(labels) * min_positives_per_label + sampling.min_normal_studies "
+            f"({worst_case_pos} + {min_normals} = {worst_case_pos + min_normals}) exceeds "
+            f"round_sample_size ({sample_size}): rounds will void unless DataHive studies carry co-occurring findings"
         ]
     return []
 

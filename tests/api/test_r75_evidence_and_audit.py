@@ -2040,3 +2040,141 @@ def test_auditor_verifies_scoring_v2_round_with_null_spoiler() -> None:
     tampered["overtaken"] = True
     with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
         auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)
+
+
+def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evidence() -> None:
+    """R8 auditor reproduces healthy-stratified weighted pAUROC(0.30) + prevalence-adjusted F2(0.05)@0.20 bit-for-bit."""
+    from round.score import min_crown_quality_for
+    from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+
+    raw = json.loads((REPO / "campaign" / "fixtures" / "testnet-cxr-001.json").read_text())
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    built = build_manifest(raw)
+    manifest = built.pinned
+    mhash = built.manifest_hash
+    labels = tuple(manifest["labels"])
+
+    items_db: list[dict[str, Any]] = []
+    idx = 0
+    # 45 healthy + 15 single-disease per label (4 * 15 = 60? keep 100 total with 50 healthy + 15 pos/label via pairs)
+    for _ in range(50):
+        oid = hashlib.sha256(f"clin-item-{idx}".encode()).hexdigest()
+        items_db.append({"item_index": idx, "opaque_item_id": oid, "labels_json": {l: 0 for l in labels}})
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            oid = hashlib.sha256(f"clin-item-{idx}".encode()).hexdigest()
+            items_db.append({"item_index": idx, "opaque_item_id": oid, "labels_json": {l: (1 if l == lbl else 0) for l in labels}})
+            idx += 1
+    for pair in (("tuberculosis", "silicosis"), ("pneumonia", "fibrosis")):
+        for _ in range(5):
+            oid = hashlib.sha256(f"clin-item-{idx}".encode()).hexdigest()
+            items_db.append({"item_index": idx, "opaque_item_id": oid, "labels_json": {l: (1 if l in pair else 0) for l in labels}})
+            idx += 1
+
+    leader_preds = {
+        it["opaque_item_id"]: {l: (0.85 if it["labels_json"][l] else 0.05) for l in labels}
+        for it in items_db
+    }
+    overflag_preds = {
+        it["opaque_item_id"]: {l: 0.9 for l in labels}
+        for it in items_db
+    }
+    q_leader = compute_entry_quality(items=items_db, predictions_by_key=leader_preds, key_field="opaque_item_id", manifest=manifest)
+    q_overflag = compute_entry_quality(items=items_db, predictions_by_key=overflag_preds, key_field="opaque_item_id", manifest=manifest)
+    assert q_leader.quality == 1.0
+    assert q_overflag.quality == 0.0
+    for l in labels:
+        assert q_leader.per_label[l]["target_prevalence"] == 0.05
+        assert q_leader.per_label[l]["healthy_negative_weight"] == 0.85
+        assert q_leader.per_label[l]["healthy_negatives"] == 50
+        assert q_leader.per_label[l]["other_disease_negatives"] == 35
+
+    leader_cost = compute_cost_usd("T4", 20.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
+    overflag_cost = compute_cost_usd("T4", 10.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
+    metrics_list = [
+        EntryMetrics(201, "leader", "scored", q_leader.quality, 20.0, leader_cost, 9500),
+        EntryMetrics(202, "challenger", "scored", q_overflag.quality, 10.0, overflag_cost, 9510),
+    ]
+    scored = score_round_entries(metrics_list, manifest["scoring_rule"])
+    decision = rank_round(
+        metrics_list,
+        scored,
+        overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+        min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+    )
+
+    evidence = {
+        "evidence_version": 1,
+        "round_id": 88,
+        "campaign_id": manifest["campaign_id"],
+        "round_ordinal": 2,
+        "status": "completed",
+        "seed_block": 9600,
+        "manifest_hash": mhash,
+        "labels": list(labels),
+        "prediction_decimals": 3,
+        "overtake_epsilon": 0.01,
+        "scoring_rule": manifest["scoring_rule"],
+        "leader_submission_id": 201,
+        "winner_submission_id": decision.winner_submission_id,
+        "leader_quality": decision.leader_quality,
+        "overtaken": decision.overtaken,
+        "eligible_labels": list(labels),
+        "skipped_labels": [],
+        "items": [{"opaque_item_id": it["opaque_item_id"], "labels": it["labels_json"]} for it in items_db],
+        "entries": [
+            {
+                "entry_id": 1,
+                "round_id": 88,
+                "submission_id": 201,
+                "hotkey": "5ClinicalLeader",
+                "commit_block": 9500,
+                "role": "leader",
+                "status": "scored",
+                "gpu_requested": "T4",
+                "cpus_requested": 4,
+                "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 20.0,
+                "cost_usd": leader_cost,
+                "quality_score": scored[201].quality,
+                "speed_score": scored[201].speed,
+                "cost_score": scored[201].cost,
+                "final_score": scored[201].final_score,
+                "per_label_metrics": q_leader.per_label,
+                "failed_items": q_leader.failed_items,
+                "predictions": leader_preds,
+            },
+            {
+                "entry_id": 2,
+                "round_id": 88,
+                "submission_id": 202,
+                "hotkey": "5Overflagger",
+                "commit_block": 9510,
+                "role": "challenger",
+                "status": "scored",
+                "gpu_requested": "T4",
+                "cpus_requested": 4,
+                "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 10.0,
+                "cost_usd": overflag_cost,
+                "quality_score": scored[202].quality,
+                "speed_score": scored[202].speed,
+                "cost_score": scored[202].cost,
+                "final_score": scored[202].final_score,
+                "per_label_metrics": q_overflag.per_label,
+                "failed_items": q_overflag.failed_items,
+                "predictions": overflag_preds,
+            },
+        ],
+    }
+
+    verified = auditor.verify_round_evidence(evidence, manifest, expected_manifest_hash=mhash)
+    assert verified["winner_submission_id"] == 201
+
+    tampered = copy.deepcopy(evidence)
+    tampered["entries"][0]["per_label_metrics"]["tuberculosis"]["healthy_negatives"] = 10
+    with pytest.raises(auditor.AuditMismatchError, match="healthy_negatives"):
+        auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)

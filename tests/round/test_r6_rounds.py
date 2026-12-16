@@ -181,6 +181,130 @@ def test_partial_auroc_mcclish_standardization_and_low_fpr_discrimination():
     assert pauc_a > pauc_b
 
 
+def test_prevalence_adjusted_fbeta_and_healthy_stratified_negative_weighting():
+    # 1) Exact identity: target_prevalence == empirical P/(P+N) reproduces raw binary_fbeta.
+    y_true = [1] * 15 + [0] * 85
+    # 100% sensitivity, 30% FPR (25.5 -> 26 FPs out of 85)
+    overflag_scores = [0.8] * 15 + [0.3] * 26 + [0.05] * 59
+    emp_fb = binary_fbeta(y_true, overflag_scores, beta=2.0, threshold=0.2)
+    same_prev_fb = binary_fbeta(y_true, overflag_scores, beta=2.0, threshold=0.2, target_prevalence=15.0 / 100.0)
+    assert emp_fb is not None and same_prev_fb == pytest.approx(emp_fb, abs=1e-9)
+
+    # 2) At target_prevalence=0.05, a sloppy 100%-sens / ~30%-FPR overflagger drops sharply
+    #    while a strong 90%-sens / ~5%-FPR screener stays high.
+    adj_overflag = binary_fbeta(y_true, overflag_scores, beta=2.0, threshold=0.2, target_prevalence=0.05)
+    assert emp_fb > 0.74
+    assert adj_overflag is not None and adj_overflag < 0.48
+    # Strong screener: 14/15 TP (~93.3% sens), 4/85 FP (~4.7% FPR)
+    strong_scores = [0.8] * 14 + [0.05] + [0.3] * 4 + [0.05] * 81
+    adj_strong = binary_fbeta(y_true, strong_scores, beta=2.0, threshold=0.2, target_prevalence=0.05)
+    assert adj_strong is not None and adj_strong > 0.78
+
+    # 3) All-positive chance baseline matches target_prevalence=0.05 -> 5*0.05 / (5*0.05 + 0.95) = 0.208333
+    c0_05 = fbeta_all_positive_baseline(15, 85, beta=2.0, target_prevalence=0.05)
+    assert c0_05 == pytest.approx(0.25 / 1.20, abs=1e-9)
+    all_pos_fb = binary_fbeta(y_true, [0.9] * 100, beta=2.0, threshold=0.2, target_prevalence=0.05)
+    assert all_pos_fb == pytest.approx(c0_05, abs=1e-9)
+    assert chance_adjusted_fbeta(all_pos_fb, 15, 85, beta=2.0, target_prevalence=0.05) == 0.0
+    assert chance_adjusted_fbeta(0.0, 15, 85, beta=2.0, target_prevalence=0.05) == 0.0
+    assert chance_adjusted_fbeta(1.0, 15, 85, beta=2.0, target_prevalence=0.05) == 1.0
+
+    # 4) Weighted pAUROC(0.30) + healthy-stratified F2 penalize healthy-lung false positives
+    #    far more heavily than identical-count cross-pathology false positives.
+    manifest = {
+        "labels": ["tuberculosis", "pneumonia"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {
+            "name": "weighted_quality_speed_cost_v2",
+            "metric": "auroc_fbeta",
+            "label_aggregation": "geometric",
+            "healthy_negative_weight": 0.85,
+            "auroc": {
+                "weight": 0.6,
+                "max_fpr": 0.3,
+                "curve": {"chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "fbeta": {
+                "weight": 0.4,
+                "beta": 2.0,
+                "threshold": 0.2,
+                "target_prevalence": 0.05,
+                "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0},
+            },
+            "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+            "label_weights": {"tuberculosis": 1.0, "pneumonia": 1.0},
+            "overtake_epsilon": 0.01,
+            "min_crown_quality": 0.4,
+        },
+    }
+    # 20 TB-only, 30 pneumonia-only, 50 healthy (all-zero)
+    items = []
+    for i in range(20):
+        items.append({"opaque_item_id": f"tb{i}", "labels_json": {"tuberculosis": 1, "pneumonia": 0}})
+    for i in range(30):
+        items.append({"opaque_item_id": f"pn{i}", "labels_json": {"tuberculosis": 0, "pneumonia": 1}})
+    for i in range(50):
+        items.append({"opaque_item_id": f"ok{i}", "labels_json": {"tuberculosis": 0, "pneumonia": 0}})
+
+    # Model A: 10 FPs on healthy lungs (0 FPs on pneumonia) for TB head.
+    # Model B: 10 FPs on pneumonia lungs (0 FPs on healthy) for TB head.
+    # Both have identical unweighted TB metrics (10/80 FPs), but Model A overflags healthy lungs!
+    preds_healthy_fp: dict[str, dict[str, float]] = {}
+    preds_other_fp: dict[str, dict[str, float]] = {}
+    for i in range(20):
+        preds_healthy_fp[f"tb{i}"] = {"tuberculosis": 0.8, "pneumonia": 0.05}
+        preds_other_fp[f"tb{i}"] = {"tuberculosis": 0.8, "pneumonia": 0.05}
+    for i in range(30):
+        preds_healthy_fp[f"pn{i}"] = {"tuberculosis": 0.05, "pneumonia": 0.85}
+        preds_other_fp[f"pn{i}"] = {"tuberculosis": 0.9 if i < 10 else 0.05, "pneumonia": 0.85}
+    for i in range(50):
+        preds_healthy_fp[f"ok{i}"] = {"tuberculosis": 0.9 if i < 10 else 0.05, "pneumonia": 0.05}
+        preds_other_fp[f"ok{i}"] = {"tuberculosis": 0.05, "pneumonia": 0.05}
+
+    rep_healthy_fp = compute_entry_quality(
+        items=items, predictions_by_key=preds_healthy_fp, key_field="opaque_item_id", manifest=manifest
+    )
+    rep_other_fp = compute_entry_quality(
+        items=items, predictions_by_key=preds_other_fp, key_field="opaque_item_id", manifest=manifest
+    )
+    tb_h = rep_healthy_fp.per_label["tuberculosis"]
+    tb_o = rep_other_fp.per_label["tuberculosis"]
+    assert tb_h["healthy_negatives"] == 50
+    assert tb_h["other_disease_negatives"] == 30
+    assert tb_h["healthy_negative_weight"] == 0.85
+    assert tb_h["target_prevalence"] == 0.05
+    # Healthy FP rate = 10/50 = 0.20 * 0.85 = 0.17 vs Other-disease FP rate = 10/30 = 0.333 * 0.15 = 0.05
+    assert tb_h["auroc"] < tb_o["auroc"]
+    assert tb_h["fbeta"] < tb_o["fbeta"]
+    assert rep_healthy_fp.quality < rep_other_fp.quality
+
+    # Constant predictor on this exact clinical manifest still scores Q = 0.0 (G1 invariant).
+    for c in (0.0, 0.199, 0.2, 0.5, 1.0):
+        const_preds = {it["opaque_item_id"]: {"tuberculosis": c, "pneumonia": c} for it in items}
+        rep_c = compute_entry_quality(
+            items=items, predictions_by_key=const_preds, key_field="opaque_item_id", manifest=manifest
+        )
+        assert rep_c.quality == 0.0
+
+    # Single-label campaign (0 other-disease negatives) falls back cleanly to uniform negative weights.
+    single_mf = {
+        "labels": ["tuberculosis"],
+        "harness": {"prediction_decimals": 3},
+        "scoring_rule": {
+            **manifest["scoring_rule"],
+            "label_weights": {"tuberculosis": 1.0},
+        },
+    }
+    single_items = [{"opaque_item_id": f"s{i}", "labels_json": {"tuberculosis": 1 if i < 15 else 0}} for i in range(100)]
+    single_preds = {f"s{i}": {"tuberculosis": 0.9 if i < 15 else 0.05} for i in range(100)}
+    rep_single = compute_entry_quality(
+        items=single_items, predictions_by_key=single_preds, key_field="opaque_item_id", manifest=single_mf
+    )
+    assert rep_single.quality == 1.0
+    assert rep_single.per_label["tuberculosis"]["healthy_negatives"] == 85
+    assert rep_single.per_label["tuberculosis"]["other_disease_negatives"] == 0
+
+
 # ── 2. AUROC, ties, F-beta, and maximally-wrong failed items ─────────────────
 
 

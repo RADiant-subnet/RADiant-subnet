@@ -30,6 +30,7 @@ SUPPORTED_DRAW_POLICIES = (DRAW_POLICY_LEGACY, DRAW_POLICY_BALANCED)
 DEFAULT_MULTI_LABEL_SHARE = 0.20
 DEFAULT_SINGLE_LABEL_SHARE = 0.50
 DEFAULT_NORMAL_RESERVE_SHARE = 0.15
+DEFAULT_MIN_NORMAL_STUDIES = 0
 DRAW_FILL_UNIFORM = "uniform"
 DRAW_FILL_NORMAL_FIRST = "normal_first"
 DEFAULT_FILL_MODE = DRAW_FILL_UNIFORM
@@ -157,6 +158,7 @@ def _can_complete_quotas(
     avail_masks: dict[int, int],
     *,
     single_needs: Sequence[int] | None = None,
+    normal_need: int = 0,
     max_nodes: int = 512,
 ) -> bool | None:
     """Check whether ``rem_slots`` studies from ``avail_masks`` can jointly satisfy all remaining needs.
@@ -165,15 +167,29 @@ def _can_complete_quotas(
     completion exists, and ``None`` when the ``max_nodes`` search budget is exhausted
     without proving completion (callers must not treat ``None`` as a completion proof).
 
-    When ``single_needs`` is supplied, the required isolated singleton masks ``1 << j``
-    are deducted first (they are uniquely determined), and the remaining positive and
-    negative quotas are checked on the residual slot budget via fast necessary/sufficient
-    bounds plus bounded MRV backtracking with symmetry breaking over distinct bitmasks.
+    When ``single_needs`` or ``normal_need`` is supplied, the uniquely determined
+    singleton masks ``1 << j`` and all-zero mask ``0`` are deducted first, and the
+    remaining positive and negative quotas are checked on the residual slot budget via
+    fast necessary/sufficient bounds plus bounded MRV backtracking with symmetry breaking
+    over distinct bitmasks.
     """
     pn = list(pos_needs)
     nn = list(neg_needs)
     rem = rem_slots
     masks = dict(avail_masks)
+
+    if normal_need > 0:
+        if masks.get(0, 0) < normal_need or rem < normal_need:
+            return False
+        left = masks[0] - normal_need
+        if left == 0:
+            del masks[0]
+        else:
+            masks[0] = left
+        rem -= normal_need
+        for k in range(num_labels):
+            if nn[k] > 0:
+                nn[k] = max(0, nn[k] - normal_need)
 
     if single_needs is not None:
         for j in range(num_labels):
@@ -370,6 +386,7 @@ def select_round_studies(
     single_label_share: float = DEFAULT_SINGLE_LABEL_SHARE,
     normal_reserve_share: float = DEFAULT_NORMAL_RESERVE_SHARE,
     fill_mode: str = DEFAULT_FILL_MODE,
+    min_normal_studies: int = DEFAULT_MIN_NORMAL_STUDIES,
 ) -> DrawSelection:
     """Select up to ``sample_size`` studies balancing co-occurring, single-label, and campaign-negative scans.
 
@@ -413,6 +430,10 @@ def select_round_studies(
         raise ValueError(f"unsupported draw policy {policy!r}; expected one of {SUPPORTED_DRAW_POLICIES}")
     if fill_mode not in SUPPORTED_FILL_MODES:
         raise ValueError(f"unsupported fill_mode {fill_mode!r}; expected one of {SUPPORTED_FILL_MODES}")
+    if isinstance(min_normal_studies, bool) or not isinstance(min_normal_studies, int) or min_normal_studies < 0:
+        raise ValueError(f"min_normal_studies must be a non-negative integer, got {min_normal_studies!r}")
+    if policy == DRAW_POLICY_LEGACY and min_normal_studies > 0:
+        raise ValueError("min_normal_studies requires policy='balanced-v2'")
     for name, val in (
         ("multi_label_share", multi_label_share),
         ("single_label_share", single_label_share),
@@ -520,10 +541,13 @@ def select_round_studies(
     neg_counts = {lbl: 0 for lbl in labels}
     multi_counts = {lbl: 0 for lbl in labels}
     single_counts = {lbl: 0 for lbl in labels}
+    normal_count = 0
     remaining_avail_pos = dict(avail_pos)
     remaining_avail_neg = dict(avail_neg)
+    normal_floor_feasible = min_normal_studies > 0 and len(normal_indices) >= min_normal_studies
 
     def _pick(idx: int) -> None:
+        nonlocal normal_count
         chosen.add(idx)
         selected_idx.append(idx)
         m = label_masks[idx]
@@ -532,6 +556,8 @@ def select_round_studies(
         else:
             all_masks_avail[m] -= 1
         card = label_cardinality[idx]
+        if card == 0:
+            normal_count += 1
         lbls = pool[idx].labels
         for other in labels:
             if lbls[other] == 1:
@@ -544,6 +570,11 @@ def select_round_studies(
             else:
                 neg_counts[other] += 1
                 remaining_avail_neg[other] -= 1
+
+    def _normal_need() -> int:
+        if not normal_floor_feasible:
+            return 0
+        return max(0, min_normal_studies - normal_count)
 
     def _pos_need(lbl: str) -> int:
         if not eligible_possible[lbl]:
@@ -586,7 +617,7 @@ def select_round_studies(
         return extra
 
     def _has_deficit(*, reserve: int) -> bool:
-        effective_reserve = max(reserve, _neg_extra_slots())
+        effective_reserve = max(reserve, _neg_extra_slots(), _normal_need())
         remaining_budget = max(0, (target - len(selected_idx)) - effective_reserve)
         return _achievable_unmet_pos() > remaining_budget
 
@@ -617,8 +648,12 @@ def select_round_studies(
                     return False
         return True
 
-    # Cap campaign-negative reserve by how many all-zero studies actually exist in the pool.
-    normal_reserve = min(round(target * normal_reserve_share), len(normal_indices))
+    # Cap campaign-negative reserve by how many all-zero studies actually exist in the pool,
+    # ensuring the target is at least the hard min_normal_studies floor when feasible.
+    normal_reserve = max(
+        min(round(target * normal_reserve_share), len(normal_indices)),
+        min(min_normal_studies, len(normal_indices)),
+    )
     multi_target = math.floor(min_positives * multi_label_share + 1e-9)
     single_target = math.floor(min_positives * single_label_share + 1e-9)
     single_target_avail = {
@@ -632,7 +667,13 @@ def select_round_studies(
         sn = [max(0, single_target_avail[lbl] - single_counts[lbl]) for lbl in labels] if require_singles else None
         return (
             _can_complete_quotas(
-                num_labels, pn, nn, target - len(selected_idx), all_masks_avail, single_needs=sn
+                num_labels,
+                pn,
+                nn,
+                target - len(selected_idx),
+                all_masks_avail,
+                single_needs=sn,
+                normal_need=_normal_need(),
             )
             is True
         )
@@ -647,6 +688,7 @@ def select_round_studies(
         base_pn = [_pos_need(lbl) for lbl in labels]
         base_nn = [_neg_need(lbl) for lbl in labels]
         base_sn = [max(0, single_target_avail[lbl] - single_counts[lbl]) for lbl in labels] if require_singles else None
+        base_norm = _normal_need()
 
         memo: dict[int, bool] = {}
         out: list[int] = []
@@ -668,12 +710,21 @@ def select_round_studies(
                         (base_sn[j] - 1 if is_single and base_sn[j] > 0 and ((m >> j) & 1) else base_sn[j])
                         for j in range(num_labels)
                     ]
+                norm_after = base_norm - 1 if (base_norm > 0 and m == 0) else base_norm
                 masks_after = dict(all_masks_avail)
                 if masks_after[m] == 1:
                     del masks_after[m]
                 else:
                     masks_after[m] -= 1
-                res = _can_complete_quotas(num_labels, pn, nn, rem_after, masks_after, single_needs=sn)
+                res = _can_complete_quotas(
+                    num_labels,
+                    pn,
+                    nn,
+                    rem_after,
+                    masks_after,
+                    single_needs=sn,
+                    normal_need=norm_after,
+                )
                 # Only a proven completion (`res is True`) admits the candidate; unproven `None` is rejected.
                 memo[m] = res is True
             if memo[m]:
@@ -800,7 +851,11 @@ def select_round_studies(
         #     back to greedy packing when slots are tight (finishing each label sequentially
         #     maximizes eligible labels when total quotas are infeasible).
         for lbl in ordered_labels:
-            while len(selected_idx) < target and pos_counts[lbl] < min_positives:
+            while (
+                len(selected_idx) < target
+                and pos_counts[lbl] < min_positives
+                and (target - len(selected_idx)) > _normal_need()
+            ):
                 avail = [i for i in pos_indices[lbl] if i not in chosen]
                 if not avail:
                     break
@@ -825,6 +880,10 @@ def select_round_studies(
             avail = [i for i in neg_indices[lbl] if i not in chosen]
             if not avail:
                 break
+            if (target - len(selected_idx)) <= _normal_need():
+                avail = [i for i in avail if label_cardinality[i] == 0]
+                if not avail:
+                    break
             safe = _filter_feasible_by_mask(avail, require_singles=False)
             if safe:
                 avail = safe
@@ -832,7 +891,7 @@ def select_round_studies(
                 neg_safe = [i for i in avail if _preserves_neg_quotas(i)]
                 if neg_safe:
                     avail = neg_safe
-            if fill_mode == DRAW_FILL_NORMAL_FIRST:
+            if fill_mode == DRAW_FILL_NORMAL_FIRST or (target - len(selected_idx)) <= _normal_need():
                 pure_cands = [i for i in avail if i in pure_normal_set]
                 norm_cands = [i for i in avail if label_cardinality[i] == 0]
                 if pure_cands:
@@ -890,10 +949,14 @@ def select_round_studies(
             _pick(i)
 
     counts = _counts(selected_idx)
-    eligible = tuple(
-        lbl for lbl in labels if counts[lbl]["pos"] >= min_positives and counts[lbl]["neg"] >= min_negatives
-    )
-    skipped = tuple(lbl for lbl in labels if lbl not in eligible)
+    if min_normal_studies > 0 and normal_count < min_normal_studies:
+        eligible: tuple[str, ...] = ()
+        skipped: tuple[str, ...] = tuple(labels)
+    else:
+        eligible = tuple(
+            lbl for lbl in labels if counts[lbl]["pos"] >= min_positives and counts[lbl]["neg"] >= min_negatives
+        )
+        skipped = tuple(lbl for lbl in labels if lbl not in eligible)
 
     policy_params: dict[str, Any] = {
         "multi_label_share": float(multi_label_share),
@@ -902,6 +965,8 @@ def select_round_studies(
     }
     if fill_mode != DRAW_FILL_UNIFORM:
         policy_params["fill_mode"] = fill_mode
+    if min_normal_studies > 0:
+        policy_params["min_normal_studies"] = int(min_normal_studies)
 
     return DrawSelection(
         draw_seed=draw_seed,

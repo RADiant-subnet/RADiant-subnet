@@ -43,10 +43,10 @@ from data.datahive_client import DataHiveClient
 from data.draw import (
     DEFAULT_DRAW_POLICY,
     DEFAULT_FILL_MODE,
+    DEFAULT_MIN_NORMAL_STUDIES,
     DEFAULT_MULTI_LABEL_SHARE,
     DEFAULT_NORMAL_RESERVE_SHARE,
     DEFAULT_SINGLE_LABEL_SHARE,
-    DRAW_POLICY_BALANCED,
     DrawSelection,
     _is_explicitly_normal,
     canonical_listing_sha256,
@@ -210,6 +210,7 @@ def run_campaign_draw_uac(
     single_label_share: float | None = None,
     normal_reserve_share: float | None = None,
     fill_mode: str | None = None,
+    min_normal_studies: int | None = None,
     require_multi_label: bool = False,
     source_label: str = "datahive",
 ) -> dict[str, Any]:
@@ -246,6 +247,11 @@ def run_campaign_draw_uac(
         else float(normal_reserve_share)
     )
     fill_mode = str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)) if fill_mode is None else str(fill_mode)
+    min_normal_studies = (
+        int(sampling_cfg.get("min_normal_studies", DEFAULT_MIN_NORMAL_STUDIES))
+        if min_normal_studies is None
+        else int(min_normal_studies)
+    )
     draw_policy = str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY))
     sample_size = int(rounds_cfg["round_sample_size"])
     min_pos = int(rounds_cfg["min_positives_per_label"])
@@ -255,7 +261,7 @@ def run_campaign_draw_uac(
 
     single_target = math.floor(min_pos * single_label_share + 1e-9)
     multi_target = math.floor(min_pos * multi_label_share + 1e-9)
-    normal_reserve = round(sample_size * normal_reserve_share)
+    normal_reserve = max(round(sample_size * normal_reserve_share), min_normal_studies)
 
     gates.append(
         GateResult(
@@ -301,7 +307,7 @@ def run_campaign_draw_uac(
     comp = pool["composition"]
     short_single = [lbl for lbl in labels if pool["per_label"][lbl]["single"] < single_target]
     short_multi = [lbl for lbl in labels if pool["per_label"][lbl]["multi"] < multi_target]
-    short_normal = comp["explicitly_normal"] < normal_reserve
+    short_normal = comp["explicitly_normal"] < normal_reserve or comp["all_zero_campaign_negative"] < min_normal_studies
     c4_hard_fail = short_normal or bool(short_single) or (require_multi_label and bool(short_multi))
     if c4_hard_fail:
         c4_status = "FAIL"
@@ -310,7 +316,7 @@ def run_campaign_draw_uac(
     else:
         c4_status = "PASS"
     c4_parts = [
-        f"normal={comp['explicitly_normal']} ({comp['explicitly_normal_pct']}%, target>={normal_reserve})",
+        f"normal={comp['explicitly_normal']} ({comp['explicitly_normal_pct']}%, target>={normal_reserve}, hard_floor>={min_normal_studies})",
         f"single_short={short_single or 'none'} (target>={single_target}/label)",
         f"multi_short={short_multi or 'none'} (target>={multi_target}/label, pool_multi={comp['multi_condition']})",
     ]
@@ -334,6 +340,7 @@ def run_campaign_draw_uac(
             single_label_share=single_label_share,
             normal_reserve_share=normal_reserve_share,
             fill_mode=fill_mode,
+            min_normal_studies=min_normal_studies,
         )
         sel1_rev = select_round_studies(
             list(reversed(listing)),
@@ -349,6 +356,7 @@ def run_campaign_draw_uac(
             single_label_share=single_label_share,
             normal_reserve_share=normal_reserve_share,
             fill_mode=fill_mode,
+            min_normal_studies=min_normal_studies,
         )
         same_order = [c.entry["filename"] for c in sel1.candidates] == [c.entry["filename"] for c in sel1_rev.candidates]
         same_hash = sel1.listing_sha256 == sel1_rev.listing_sha256
@@ -390,6 +398,7 @@ def run_campaign_draw_uac(
                     single_label_share=single_label_share,
                     normal_reserve_share=normal_reserve_share,
                     fill_mode=fill_mode,
+                    min_normal_studies=min_normal_studies,
                 )
             rs = _round_summary(
                 sel,
@@ -422,7 +431,7 @@ def run_campaign_draw_uac(
             for lbl in labels
             if r1["per_label"][lbl]["multi"] < min(multi_target, pool["per_label"][lbl]["multi"])
         ]
-        r1_norm_target = min(normal_reserve, comp["all_zero_campaign_negative"])
+        r1_norm_target = max(min(normal_reserve, comp["all_zero_campaign_negative"]), min_normal_studies)
         r1_norm_ok = r1_comp["all_zero_campaign_negative"] >= r1_norm_target
         c6_ok = (
             r1["drawn_count"] == sample_size
@@ -480,10 +489,12 @@ def run_campaign_draw_uac(
             "warnings": manifest_warnings,
         },
         "policy": {
-            "name": DRAW_POLICY_BALANCED,
+            "name": draw_policy,
             "multi_label_share": multi_label_share,
             "single_label_share": single_label_share,
             "normal_reserve_share": normal_reserve_share,
+            "fill_mode": fill_mode,
+            "min_normal_studies": min_normal_studies,
             "single_target_per_label": single_target,
             "multi_target_per_label": multi_target,
             "normal_reserve_studies": normal_reserve,
@@ -511,7 +522,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Source:** `{report['source']}` (read-only; 0 images served)",
         f"- **Manifest hash:** `{m['manifest_hash']}`",
         f"- **Listing SHA-256:** `{report['listing_sha256']}`",
-        f"- **Draw policy:** `{p['name']}` (normal reserve `{p['normal_reserve_share']:.0%}` = {p['normal_reserve_studies']}, "
+        f"- **Draw policy:** `{p['name']}` (fill_mode `{p['fill_mode']}`, normal reserve `{p['normal_reserve_share']:.0%}` = {p['normal_reserve_studies']}, "
+        f"hard normal floor `{p['min_normal_studies']}`, "
         f"single-label floor `{p['single_label_share']:.0%}` = {p['single_target_per_label']}/label, "
         f"multi-label slice `{p['multi_label_share']:.0%}` = {p['multi_target_per_label']}/label)",
         f"- **Campaign quotas:** `round_sample_size={m['round_sample_size']}`, "
@@ -669,6 +681,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--single-label-share", type=float, default=None)
     p.add_argument("--normal-reserve-share", type=float, default=None)
     p.add_argument("--fill-mode", choices=("uniform", "normal_first"), default=None)
+    p.add_argument("--min-normal-studies", type=int, default=None)
     p.add_argument(
         "--require-multi-label",
         action="store_true",
@@ -724,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         single_label_share=args.single_label_share,
         normal_reserve_share=args.normal_reserve_share,
         fill_mode=args.fill_mode,
+        min_normal_studies=args.min_normal_studies,
         require_multi_label=args.require_multi_label,
         source_label=source_label,
     )

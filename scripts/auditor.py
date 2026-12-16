@@ -332,11 +332,29 @@ def verify_round_evidence(
                         f"(recomputed={rec.get('included')}, reported={rep.get('included')})"
                     )
                 if rec.get("included"):
-                    for field in ("raw_metric", "q", "auroc", "q_auroc", "fbeta", "chance_baseline", "adjusted_fbeta", "q_fbeta"):
+                    for field in (
+                        "raw_metric",
+                        "q",
+                        "auroc",
+                        "q_auroc",
+                        "fbeta",
+                        "chance_baseline",
+                        "adjusted_fbeta",
+                        "q_fbeta",
+                        "max_fpr",
+                        "target_prevalence",
+                        "healthy_negative_weight",
+                    ):
                         if field in rec and not _close(rec[field], rep.get(field)):
                             raise AuditMismatchError(
                                 f"round {round_id} sub {sub_id} label {lbl!r} {field}: mismatch "
                                 f"(recomputed={rec[field]}, reported={rep.get(field)})"
+                            )
+                    for int_field in ("healthy_negatives", "other_disease_negatives"):
+                        if int_field in rec and rep.get(int_field) != rec[int_field]:
+                            raise AuditMismatchError(
+                                f"round {round_id} sub {sub_id} label {lbl!r} {int_field}: mismatch "
+                                f"(recomputed={rec[int_field]}, reported={rep.get(int_field)})"
                             )
                 elif rec.get("reason") and rep.get("reason") != rec.get("reason"):
                     raise AuditMismatchError(

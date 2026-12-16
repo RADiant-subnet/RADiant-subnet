@@ -66,12 +66,12 @@ RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) str
 
 | Subpopulation | Default Policy Parameter | Meaning (100-study round, `min_positives=15`) |
 | --- | --- | --- |
-| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share` (`0.15` legacy; **`0.40`** on new campaigns) | Soft reserve of all-zero studies (`~40` on `testnet-cxr-001`), prioritizing explicitly finding-free `normal` scans (zero active or `possible` pathology). |
+| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share` (`0.15` legacy; **`0.40`** on new campaigns) + `min_normal_studies` (`0` legacy; **`35`** on new campaigns) | Soft reserve of `~40` all-zero studies prioritizing explicitly finding-free `normal` scans, backed by a **hard floor of `35` all-zero studies** (rounds below `min_normal_studies` void cleanly and report images `unused` instead of settling disease-only draws). |
 | **(ii) Single-condition X-rays** | `single_label_share = 0.50` | Isolated single-label floor of `floor(0.50 * 15) = 7` studies per condition (`cardinality == 1`). |
 | **(iii) Multi-condition co-occurring X-rays** | `multi_label_share = 0.20` | Bounded uniform co-occurrence slice of `floor(0.20 * 15) = 3` studies per condition (`cardinality >= 2`). |
-| **(iv) Residual slot fill** | `fill_mode` (`"uniform"` legacy; **`"normal_first"`** on new campaigns) | When `"normal_first"`, negative quota shortfalls and residual slots draw explicitly normal healthy lungs before extra diseased scans, lifting healthy share to `~45–52%` on 100-study rounds (and `~70–80%` on 200–300 study rounds) to better match clinical `1–5%` screening specificity. |
+| **(iv) Residual slot fill** | `fill_mode` (`"uniform"` legacy; **`"normal_first"`** on new campaigns) | When `"normal_first"`, negative quota shortfalls and residual slots draw explicitly normal healthy lungs before extra diseased scans, lifting healthy share to `~45–52%` on 100-study rounds (paired with `healthy_negative_weight = 0.85` and `fbeta.target_prevalence = 0.05` so 100-study rounds score at true 5% clinical screening specificity without increasing per-round data spend). |
 
-Configure these directly inside `manifest.rounds.sampling` (`policy`, `normal_reserve_share`, `single_label_share`, `multi_label_share`, `fill_mode`); omitting `sampling` preserves legacy defaults and historical manifest hashes.
+Configure these directly inside `manifest.rounds.sampling` (`policy`, `normal_reserve_share`, `single_label_share`, `multi_label_share`, `fill_mode`, `min_normal_studies`); omitting `sampling` preserves legacy defaults and historical manifest hashes.
 
 ### Running the Draw UAC
 
@@ -100,9 +100,9 @@ Useful flags:
 | **C1** | Manifest validates via `normalise_pins()` and prints canonical `manifest_hash` + warnings. | Fix manifest schema or review warnings before seeding. |
 | **C2** | Usable unserved studies (after country filter & `sha256` dedup) `>= round_sample_size`. | Wait for DataHive pool ingestion or widen `data_pool.countries`. |
 | **C3** | Pool has `>= min_positives_per_label` and `>= min_negatives_per_label` for every manifest label. | Lower `min_positives_per_label` or confirm DataHive condition volume/naming. |
-| **C4** | Pool has enough explicitly `normal`, isolated single-condition, and multi-condition studies for `balanced-v2` targets. | `FAIL` if normals or isolated singles are short; `WARN` (or `FAIL` with `--require-multi-label`) if multi-label co-occurrences are scarce. |
+| **C4** | Pool has enough explicitly `normal`, all-zero (`>= min_normal_studies`), isolated single-condition, and multi-condition studies for `balanced-v2` targets. | `FAIL` if normals, hard normal floor, or isolated singles are short; `WARN` (or `FAIL` with `--require-multi-label`) if multi-label co-occurrences are scarce. |
 | **C5** | Order-invariance & determinism: reversed listing yields bit-for-bit identical Round 1 selection and `listing_sha256`. | Must always be `PASS`; investigate any regression in `data/draw.py`. |
-| **C6** | Round 1 `balanced-v2` draw hits 100% `eligible_labels` (0 `skipped_labels`), meets all hard quotas, and achieves normal / single / multi targets where pool supply allows. | Inspect Round 1 per-label table and adjust `round_sample_size` or quotas if tight. |
+| **C6** | Round 1 `balanced-v2` draw hits 100% `eligible_labels` (0 `skipped_labels`), meets all hard quotas including `min_normal_studies`, and achieves normal / single / multi targets where pool supply allows. | Inspect Round 1 per-label table and adjust `round_sample_size` or quotas if tight. |
 | **C7** | All `--simulate-rounds N` consecutive non-overlapping rounds achieve 0 `skipped_labels`. | Confirms the pool won't deplete a rare condition after round 1; coordinate daily replenishment with DataHive if short. |
 
 Archive the generated Markdown & JSON reports as part of the campaign's launch sign-off record.

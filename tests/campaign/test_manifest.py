@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
-# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 pAUROC(max_fpr=0.3)/F2@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling).
+# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.85) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:c394d4bf4ac40cde7640b5196c7de34d2888fee360b8d54bc9adc0d1bb6d73e5"
+FIXTURE_HASH = "sha256:fb2dc91a9b726d71fb1e5976fd4ec7d78f26c6c08483d35e3bd07c8d2e5a1ddd"
 V2_DEFAULT_FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -66,11 +66,13 @@ def test_defaults_keep_historical_v2_hash_and_testnet_fixture_pins_parabolic_geo
     assert built_fixture.manifest_hash == FIXTURE_HASH
     sr = built_fixture.pinned["scoring_rule"]
     assert sr["label_aggregation"] == "geometric"
+    assert sr["healthy_negative_weight"] == 0.85
     assert sr["min_crown_quality"] == 0.4
     assert sr["auroc"]["weight"] == 0.6
     assert sr["auroc"]["max_fpr"] == 0.3
     assert sr["fbeta"]["weight"] == 0.4
     assert sr["fbeta"]["threshold"] == 0.2
+    assert sr["fbeta"]["target_prevalence"] == 0.05
     assert sr["auroc"]["curve"] == {
         "chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0,
     }
@@ -84,6 +86,7 @@ def test_defaults_keep_historical_v2_hash_and_testnet_fixture_pins_parabolic_geo
         "single_label_share": 0.5,
         "multi_label_share": 0.2,
         "fill_mode": "normal_first",
+        "min_normal_studies": 35,
     }
 
 
@@ -292,20 +295,47 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
             "single_label_share": 0.50,
             "multi_label_share": 0.20,
             "fill_mode": "uniform",
+            "min_normal_studies": 0,
         }
     }
     explicit_defaults["scoring_rule"] = {
         "label_aggregation": "arithmetic",
+        "healthy_negative_weight": None,
         "auroc": {"max_fpr": 1.0, "curve": {"lower_curvature": 1.0}},
-        "fbeta": {"curve": {"lower_curvature": 1.0}},
+        "fbeta": {"target_prevalence": None, "curve": {"lower_curvature": 1.0}},
     }
     assert build_manifest(explicit_defaults).manifest_hash == base.manifest_hash
+    assert "healthy_negative_weight" not in base.pinned["scoring_rule"]
+    assert "target_prevalence" not in base.pinned["scoring_rule"]["fbeta"]
 
     for bad_val in ("harmonic", [], {}, 123):
         bad_agg = minimal()
         bad_agg["scoring_rule"] = {"label_aggregation": bad_val}
         with pytest.raises(ManifestError, match="label_aggregation"):
             build_manifest(bad_agg)
+
+    for bad_hnw in (0.0, 1.0, -0.1, 1.2, True, "0.85"):
+        bad = minimal()
+        bad["scoring_rule"] = {"healthy_negative_weight": bad_hnw}
+        with pytest.raises(ManifestError, match="healthy_negative_weight"):
+            build_manifest(bad)
+
+    for bad_tp in (0.0, 1.0, -0.05, 1.5, False, "0.05"):
+        bad = minimal()
+        bad["scoring_rule"] = {"fbeta": {"target_prevalence": bad_tp}}
+        with pytest.raises(ManifestError, match="target_prevalence"):
+            build_manifest(bad)
+
+    # Standalone fbeta metric also supports target_prevalence + healthy_negative_weight
+    standalone_fb = minimal()
+    standalone_fb["scoring_rule"] = {
+        "metric": "fbeta",
+        "healthy_negative_weight": 0.85,
+        "fbeta": {"beta": 2.0, "threshold": 0.2, "target_prevalence": 0.05},
+    }
+    built_fb = build_manifest(standalone_fb)
+    assert built_fb.pinned["scoring_rule"]["healthy_negative_weight"] == 0.85
+    assert built_fb.pinned["scoring_rule"]["fbeta"]["target_prevalence"] == 0.05
 
     bad_alpha = minimal()
     bad_alpha["scoring_rule"] = {"auroc": {"curve": {"lower_curvature": 0.5}}}
@@ -326,6 +356,21 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
     bad_greedy["rounds"] = {"sampling": {"policy": "greedy-v1", "normal_reserve_share": 0.4, "fill_mode": "normal_first"}}
     with pytest.raises(ManifestError, match="balanced-v2"):
         build_manifest(bad_greedy)
+
+    bad_greedy_norm = minimal()
+    bad_greedy_norm["rounds"] = {"sampling": {"policy": "greedy-v1", "min_normal_studies": 10}}
+    with pytest.raises(ManifestError, match="balanced-v2"):
+        build_manifest(bad_greedy_norm)
+
+    bad_norm_over = minimal()
+    bad_norm_over["rounds"] = {"round_sample_size": 50, "min_positives_per_label": 15, "min_negatives_per_label": 20, "sampling": {"min_normal_studies": 40}}
+    with pytest.raises(ManifestError, match="min_positives_per_label \\+ sampling\\.min_normal_studies"):
+        build_manifest(bad_norm_over)
+
+    bad_norm_type = minimal()
+    bad_norm_type["rounds"] = {"sampling": {"min_normal_studies": True}}
+    with pytest.raises(ManifestError, match="min_normal_studies"):
+        build_manifest(bad_norm_type)
 
 
 def test_weights_formats_default_and_validation():

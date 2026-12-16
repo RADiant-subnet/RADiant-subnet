@@ -1042,8 +1042,11 @@ export interface RoundsPage {
 
 export interface QualityBreakdown {
   metric: "auroc_fbeta";
+  label_aggregation?: "geometric";
+  healthy_negative_weight?: number;
   auroc: {
     weight: number | null;
+    max_fpr?: number;
     mean_raw: number | null;
     quality_score: number | null;
   };
@@ -1051,6 +1054,7 @@ export interface QualityBreakdown {
     weight: number | null;
     beta: number | null;
     threshold: number | null;
+    target_prevalence?: number;
     mean_raw: number | null;
     mean_adjusted: number | null;
     quality_score: number | null;
@@ -1066,11 +1070,16 @@ export interface PerLabelMetric {
   positives: number;
   negatives: number;
   auroc?: number;
+  max_fpr?: number;
   q_auroc?: number;
   fbeta?: number;
+  target_prevalence?: number;
   chance_baseline?: number;
   adjusted_fbeta?: number;
   q_fbeta?: number;
+  healthy_negative_weight?: number;
+  healthy_negatives?: number;
+  other_disease_negatives?: number;
   q?: number;
 }
 

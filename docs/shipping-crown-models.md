@@ -40,17 +40,17 @@ How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.t
 
 | Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
 | --- | :---: | --- | :---: |
-| **New `pAUROC` / parabolic / geometric campaigns** (`testnet-cxr-001`) | **`0.20`** | Campaign operating threshold placed near the typical $F_2$ region ($t^* = F_2^* / (1 + \beta^2) = F_2^* / 5 \approx 0.16\text{–}0.19$), paired with `pAUROC(max_fpr=0.30)` (`Spec ≥ 70%`) and high-normal `rounds.sampling` (`normal_reserve_share=0.40`, `fill_mode="normal_first"`). Avoids the strong upward logit warping forced by `0.50`, though `0.20` is a campaign threshold rather than a mathematical guarantee of optimality for every calibrated distribution. | **`>= 0.20`** |
-| **Legacy campaigns** (`0.50` threshold) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50`. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
+| **New clinical screening campaigns** (`testnet-cxr-001`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.85`)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-clinic-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, winning models are incentivized to calibrate directly to a **5% screening prior** at `0.20` (suppressing healthy-lung overflagging even on compact 100-study rounds). | **`>= 0.20`** |
+| **Legacy campaigns** (`0.50` threshold, no `target_prevalence`) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50` under empirical round prevalence. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
 
-### Two critical caveats even under `F₂ @ 0.20`
+### Key caveats even under prevalence-adjusted `F₂(π*=0.05) @ 0.20`
 
-1. **Prevalence is still the subnet's balanced round prevalence (`~15–30%`), not clinic prevalence (`1–5%`):**
-   `balanced-v2` rounds draw at least `min_positives_per_label = 15` positives per `100` studies. Even a perfectly calibrated model at `0.20` is calibrated to a `~15–30%` positive rate, so in a `2%` community screening clinic it will flag more false positives unless threshold-adjusted (see Section 4).
+1. **Local clinic prevalence may still differ from `target_prevalence` (`5%`):**
+   When `scoring_rule.fbeta.target_prevalence = 0.05` is pinned, the `0.20` operating point is already aligned to a **`5%` screening prevalence** (not the round's `15%` empirical positive rate). However, if your deployment clinic has a substantially lower (`0.5–1%` mass community screening) or higher (`15–30%` specialty pulmonology clinic) prevalence, you should still adjust per-label thresholds $\tau_l$ to your local operating policy (see Section 4). *(For campaigns that do **not** pin `target_prevalence`, the effective reference prior is the round's empirical prevalence $\pi_{\text{round}} = P / (P + N)$.)*
 2. **Ground truth pools `definite` + `probable` → `1.0`:**
    Because `data_pool.positive_certainty` is `["definite", "probable"]`, `score` estimates the likelihood that a study merits pre-screening escalation (`definite` or `probable` pathology), while `possible` and `normal` map to `0.0`. The score does not distinguish urgent cavitary `definite` TB from a subtle `probable` infiltrate except via score magnitude (which is why 3-band triage in Section 4.3 is recommended).
-3. **`F₂ @ 0.20` stops *forcing* miscalibration, but does not *enforce* full-range calibration:**
-   AUROC is strictly rank-invariant and $F_2$ only inspects which side of `0.20` a score lands on. A miner can still apply a monotonic transform that fixes `0.20 → 0.20` while stretching `0.35 → 0.85`. Before displaying numeric probabilities to clinicians, run post-hoc Platt/isotonic calibration on local data.
+3. **Operating-point optimization does not enforce full-range calibration:**
+   Weighted `pAUROC` is rank-invariant and $F_2$ only inspects which side of `0.20` a score lands on. A miner can still apply a monotonic transform that fixes `0.20 → 0.20` while stretching `0.35 → 0.85`. Before displaying numeric probabilities to clinicians, run post-hoc Platt/isotonic calibration on local data.
 
 ---
 
@@ -93,10 +93,10 @@ For any live clinical deployment, **calibrate per-label thresholds $\tau_l$ to y
 2. **Select $\tau_l$ from the local ROC curve to meet clinical policy:**
    - **Sensitivity-first screening (e.g., WHO CAD4TB target: ≥90% sensitivity at ≥70% specificity):** choose the highest $\tau_l$ whose empirical local sensitivity is `>= 0.90` (ideally using the lower 95% Wilson confidence bound or bootstrap margin so true sensitivity stays above target).
    - **Capacity-constrained triage:** if radiologists can review at most `R%` of daily scans, choose $\tau_l$ so the combined OR referral rate `P(any(score[l] >= τ_l))` stays within `R%` while maximizing per-label recall.
-3. **Optional — Bayes prior-odds adjustment (when local prevalence $\pi_{\text{clinic}}$ is known, before a full local ROC set is ready):**
-   For a model calibrated under `F₂ @ 0.20` at round prevalence $\pi_{\text{round}}$ (read from settled round evidence `positives / (positives + negatives)`), a calibrated score $p_{\text{round}}$ shifts to clinic posterior probability $p_{\text{clinic}}$ via:
-   $$\text{odds}_{\text{clinic}} = \frac{p_{\text{round}}}{1 - p_{\text{round}}} \cdot \frac{\pi_{\text{clinic}} / (1 - \pi_{\text{clinic}})}{\pi_{\text{round}} / (1 - \pi_{\text{round}})}, \qquad p_{\text{clinic}} = \frac{\text{odds}_{\text{clinic}}}{1 + \text{odds}_{\text{clinic}}}$$
-   Equivalently, if you want to trigger referral whenever true clinic probability exceeds $t_{\text{clinic}}$ (e.g. `0.05` or `0.10`), solve for the equivalent cutoff on $p_{\text{round}}$ — note that in a low-prevalence clinic ($\pi_{\text{clinic}} < \pi_{\text{round}}$), keeping the same clinic posterior threshold raises the required raw score cutoff above `0.20`, reducing false referrals. *(Only apply Bayes prior-odds adjustment on `0.20`-calibrated models or after Platt/isotonic calibration — never directly on warped `0.50` scores.)*
+3. **Optional — Bayes prior-odds adjustment (when local prevalence $\pi_{\text{clinic}}$ differs from the campaign reference prior $\pi_{\text{ref}}$, before a full local ROC set is ready):**
+   Let $\pi_{\text{ref}}$ be `manifest["scoring_rule"]["fbeta"]["target_prevalence"]` when pinned (e.g. `0.05` on `testnet-cxr-001`), or the empirical round prevalence `positives / (positives + negatives)` on campaigns without `target_prevalence`. For a calibrated score $p_{\text{ref}}$, the posterior probability at clinic prevalence $\pi_{\text{clinic}}$ is:
+   $$\text{odds}_{\text{clinic}} = \frac{p_{\text{ref}}}{1 - p_{\text{ref}}} \cdot \frac{\pi_{\text{clinic}} / (1 - \pi_{\text{clinic}})}{\pi_{\text{ref}} / (1 - \pi_{\text{ref}})}, \qquad p_{\text{clinic}} = \frac{\text{odds}_{\text{clinic}}}{1 + \text{odds}_{\text{clinic}}}$$
+   When $\pi_{\text{clinic}} \approx \pi_{\text{ref}} = 0.05$, no shift is needed (`p_clinic ≈ p_ref`). When $\pi_{\text{clinic}} < \pi_{\text{ref}}$ (e.g., `1%` mass screening vs `5%` target), keeping the same posterior threshold raises the required raw score cutoff above `0.20`, further reducing false referrals. *(Only apply Bayes prior-odds adjustment on `0.20`-calibrated models or after Platt/isotonic calibration — never directly on warped `0.50` scores.)*
 
 ### Tier 3 — 3-Band Clinical Safety Triage (Safest Production Pattern)
 
