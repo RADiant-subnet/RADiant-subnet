@@ -460,3 +460,54 @@ def test_run_qualification_untokened_result_spam_does_not_exhaust_result_cap(man
     res = run_qualification(FakeModal(FakeSandbox([out])), None, None, DESCRIPTOR, manifest,
                             gpu_wait_s=5, echo=False, token=tok)
     assert res["status"] == "passed"
+
+
+def test_run_qualification_reports_oom_kill_and_exit_code_in_detail_and_sink(manifest):
+    tok = "tokoom"
+    low_mem_desc = {"gpu": None, "cpus": 1, "memory_mib": 512, "batch_size": 5}
+
+    # 1. SIGKILL (137) after LOADED_MARKER reports likely OOM with memory_mib and populates sink.
+    sb_oom = FakeSandbox([f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n"])
+    sb_oom.returncode = 137
+    sink_oom: list[str] = []
+    with pytest.raises(R.SolutionRejected) as exc:
+        run_qualification(FakeModal(sb_oom), None, None, low_mem_desc, manifest,
+                          gpu_wait_s=5, sink=sink_oom, echo=False, token=tok)
+    assert exc.value.code == R.SANDBOX_FAILED
+    assert "137" in exc.value.detail
+    assert "memory_mib=512" in exc.value.detail
+    assert "after load_model" in exc.value.detail
+    assert any("137" in line and "memory_mib=512" in line for line in sink_oom)
+    assert all(tok not in line for line in sink_oom)
+
+    # 2. SIGKILL (137) before LOADED_MARKER reports during import/load_model.
+    sb_oom_load = FakeSandbox([f"{tok} {STARTED_MARKER}\n"])
+    sb_oom_load.returncode = 137
+    sink_load: list[str] = []
+    with pytest.raises(R.SolutionRejected) as exc2:
+        run_qualification(FakeModal(sb_oom_load), None, None, low_mem_desc, manifest,
+                          gpu_wait_s=5, sink=sink_load, echo=False, token=tok)
+    assert exc2.value.code == R.SANDBOX_FAILED
+    assert "during import/load_model" in exc2.value.detail
+    assert any("during import/load_model" in line for line in sink_load)
+
+    # 3. Other non-zero exit code (e.g. 139 SIGSEGV) includes exit code in detail and sink.
+    sb_segv = FakeSandbox([f"{tok} {STARTED_MARKER}\n{tok} {LOADED_MARKER}\n"])
+    sb_segv.returncode = 139
+    sink_segv: list[str] = []
+    with pytest.raises(R.SolutionRejected) as exc3:
+        run_qualification(FakeModal(sb_segv), None, None, low_mem_desc, manifest,
+                          gpu_wait_s=5, sink=sink_segv, echo=False, token=tok)
+    assert exc3.value.code == R.SANDBOX_FAILED
+    assert "status 139" in exc3.value.detail
+    assert any("status 139" in line for line in sink_segv)
+
+    # 4. Structured failure with empty stdout/stderr still records a diagnostic line in sink.
+    bad = {"status": "failed", "reason_code": "LOAD_CRASH", "detail": "RuntimeError: missing weight"}
+    sb_fail = FakeSandbox([f"{tok} {STARTED_MARKER}\n{tok} {RESULT_PREFIX}{json.dumps(bad)}\n"])
+    sink_fail: list[str] = []
+    with pytest.raises(R.SolutionRejected) as exc4:
+        run_qualification(FakeModal(sb_fail), None, None, DESCRIPTOR, manifest,
+                          gpu_wait_s=5, sink=sink_fail, echo=False, token=tok)
+    assert exc4.value.code == R.LOAD_CRASH
+    assert any("LOAD_CRASH" in line and "missing weight" in line for line in sink_fail)

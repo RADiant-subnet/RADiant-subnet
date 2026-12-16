@@ -329,11 +329,13 @@ def base_image(modal):
     )
 
 
-# Refuse any wheel that carries or installs a .pth / sitecustomize startup hook
-# or attempts to shadow radiant_sdk during the networked build phase. Download
-# pinned binary wheels first, inspect every wheel archive before installing into
-# the default miner Python environment, and run pre/post checks with `python -S`
-# so site initialization never executes a newly unpacked .pth file.
+# Refuse any non-wheel artifact, unsafe archive path, or attempt to shadow
+# radiant_sdk when installing miner dependencies. Legitimate PyPI wheels such as
+# coloredlogs (pulled in by onnxruntime) ship .pth hooks; those only ever load
+# inside the default miner Python environment (WORKER_PYTHON), while all
+# networked/secret-bearing build/pin steps and the trusted parent harness run in
+# hermetic venvs (/opt/radiant-venv, /opt/radiant-pin-venv) and miner sandboxes
+# execute offline with block_network=True and secrets=[].
 _WHEEL_SCAN_PY = (
     'import glob, posixpath, sys, zipfile; '
     'd = sys.argv[1]; '
@@ -342,24 +344,16 @@ _WHEEL_SCAN_PY = (
     'bad = [f"{w}:{n}" for w in sorted(glob.glob(d + "/*.whl")) '
     'for n in zipfile.ZipFile(w).namelist() '
     'if n.startswith("/") or "\\\\" in n or ".." in n.split("/") '
-    'or n.lower().endswith(".pth") '
-    'or posixpath.basename(n) in ("sitecustomize.py", "usercustomize.py") '
     'or posixpath.normpath(n).lstrip("/").split("/", 1)[0] in ("radiant_sdk", "radiant_sdk.py")]; '
-    'sys.exit(f"refusing wheel startup/SDK hooks: {bad}") if bad else None'
+    'sys.exit(f"refusing unsafe wheel entries: {bad}") if bad else None'
 )
 
 _PIP_INSTALL_CMD = (
     "rm -rf /tmp/wheels && mkdir -p /tmp/wheels && "
-    "python -S -c 'import glob, site; open(\"/tmp/.pth_before\", \"w\").write("
-    "\"\\n\".join(sorted(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\"))))' && "
     "pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock && "
     f"python -S -c '{_WHEEL_SCAN_PY}' /tmp/wheels && "
     "pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
-    "python -S -c 'import glob, site, sys; before = set(open(\"/tmp/.pth_before\").read().splitlines()); "
-    "after = set(p for d in site.getsitepackages() for p in glob.glob(d + \"/*.pth\")); "
-    "extra = sorted(after - before); "
-    "sys.exit(f\"refusing wheel-installed .pth hooks: {extra}\") if extra else None' && "
-    "rm -rf /tmp/wheels /tmp/.pth_before"
+    "rm -rf /tmp/wheels"
 )
 
 
@@ -835,6 +829,7 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     sink_bytes = 0
     sink_truncated = False
     loaded_at: float | None = None
+    exit_code: int | None = None
     load_limit = float(limits["model_load_timeout_s"])
     load_deadline = started + load_limit + LOAD_MARKER_SKEW_GRACE_S  # 2s grace for watchdog & marker transport skew
     total_deadline = started + load_limit + float(eval_timeout_s) + 30.0
@@ -934,6 +929,9 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
             raise R.InfraUnavailable(R.SANDBOX_START_FAILED, "sandbox wait timed out after stdout EOF")
         if wait_exc is not None:
             raise R.InfraUnavailable(R.SANDBOX_START_FAILED, f"sandbox wait failed: {type(wait_exc).__name__}: {wait_exc}")
+        raw_rc = getattr(sb, "returncode", None)
+        if isinstance(raw_rc, int) and not isinstance(raw_rc, bool):
+            exit_code = raw_rc
         for text in _read_stderr_bounded(sb.stderr):
             if sink is not None:
                 sink.append("! " + text)
@@ -944,7 +942,26 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
             sb.terminate()
         except Exception:
             pass
-    result = parse_result("".join(result_lines), prefix=prefix)
+    try:
+        result = parse_result("".join(result_lines), prefix=prefix)
+    except R.SolutionRejected as exc:
+        if exc.code == R.SANDBOX_FAILED and not result_lines:
+            phase = "after load_model (during warmup/eval)" if loaded_at is not None else "during import/load_model"
+            if exit_code in (137, -9):
+                detail = (
+                    f"sandbox was killed with exit code {exit_code} (SIGKILL / likely out of memory at "
+                    f"memory_mib={mem_mib}) {phase} — increase memory_mib in radiant_solution.json"
+                )
+            elif exit_code is not None and exit_code != 0:
+                detail = f"sandbox exited with status {exit_code} without a harness result ({phase})"
+            else:
+                detail = f"{exc.detail} ({phase})"
+            if sink is not None:
+                sink.append(f"[radiant] {detail}")
+            if echo:
+                print(f"  ! [radiant] {detail}", file=sys.stderr)
+            raise R.SolutionRejected(R.SANDBOX_FAILED, detail) from None
+        raise
     wall = time.monotonic() - started
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
     result["cpus"] = int(descriptor["cpus"])
@@ -960,7 +977,10 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     )
     if result.get("status") != "passed":
         code = R.sanitize_sandbox_reason(result.get("reason_code"), default=R.SANDBOX_FAILED)
-        raise R.SolutionRejected(code, str(result.get("detail", ""))[:2000])
+        detail = str(result.get("detail", ""))[:2000]
+        if sink is not None and not sink and detail:
+            sink.append(f"[radiant] {code}: {detail}")
+        raise R.SolutionRejected(code, detail)
     if token and loaded_at is None:
         raise R.SolutionRejected(R.SANDBOX_FAILED, "sandbox ended without completing model load")
     reported_load = result.get("load_total_s")

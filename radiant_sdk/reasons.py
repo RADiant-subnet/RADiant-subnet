@@ -11,9 +11,10 @@ from __future__ import annotations
 class SolutionRejected(Exception):
     """A solution failed a check. ``code`` is one of the constants below."""
 
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str, *, log: str | None = None) -> None:
         self.code = code
         self.detail = detail
+        self.log = log
         super().__init__(f"{code}: {detail}")
 
 

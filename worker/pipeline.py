@@ -563,7 +563,7 @@ def g7_build(conn, run: Run, deps: Deps, weights_ref: Path | dict[str, Any] | No
     except R.InfraUnavailable as exc:
         raise Infra(exc.code, exc.detail) from None
     except R.SolutionRejected as exc:
-        save_log(conn, run.sub["id"], "build", exc.detail, expected_lease=run.lease_until)
+        save_log(conn, run.sub["id"], "build", exc.log or exc.detail, expected_lease=run.lease_until)
         raise
     with conn.transaction():
         update(conn, run.sub["id"], expected_lease=run.lease_until, image_id=built.image_id)

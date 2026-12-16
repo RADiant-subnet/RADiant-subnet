@@ -115,6 +115,57 @@ def _tail(text: str) -> str:
     return text if len(text) <= MAX_LOG_BYTES else "[earlier output trimmed]\n" + text[-MAX_LOG_BYTES:]
 
 
+def _format_output(chunks: deque[str], *, trimmed: bool, hf_infra_marker: str) -> tuple[str, str]:
+    out = "".join(chunks)
+    if hf_infra_marker:
+        out = out.replace(hf_infra_marker, "[HF_INFRA]")
+    log = redact_text(("[earlier output trimmed]\n" + out) if trimmed else _tail(out))
+    return out, log
+
+
+class _CountingStream:
+    """Forwards writes to an underlying stream while counting non-whitespace characters written."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self.chars_written = 0
+
+    def write(self, data: str) -> int:
+        if data:
+            self.chars_written += len(data.strip())
+        return self._stream.write(data)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def _fetch_failed_image_logs(image) -> str:
+    """Best-effort fetch of the failed layer's build logs (covers cached failed Modal layers)."""
+    logs_mgr = getattr(image, "logs", None)
+    fetch = getattr(logs_mgr, "fetch", None)
+    if not callable(fetch):
+        return ""
+    parts: list[str] = []
+    total = 0
+    try:
+        for entry in fetch(layers=1):
+            msg = getattr(entry, "message", None)
+            if isinstance(msg, str) and msg:
+                parts.append(msg)
+                total += len(msg)
+                if total >= MAX_LOG_BYTES:
+                    break
+    except Exception:
+        return ""
+    return "".join(parts)
+
+
 def build_image(
     code_dir: Path | None,
     weights_dir: Path | None,
@@ -166,7 +217,7 @@ def build_image(
         cred_path = _write_modal_config()
         t0 = time.monotonic()
         deadline = t0 + timeout_s
-        proc = subprocess.Popen([sys.executable, "-m", "build.modal_image", spec_path], stdout=subprocess.PIPE,
+        proc = subprocess.Popen([sys.executable, "-u", "-m", "build.modal_image", spec_path], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, start_new_session=True,
                                 env=_child_env(modal_config_path=cred_path),
                                 cwd=str(Path(__file__).resolve().parents[1]))
@@ -247,7 +298,10 @@ def build_image(
                 pass
             proc.wait()
             reader.join(timeout=5.0)
-            raise R.SolutionRejected(R.BUILD_TIMEOUT, f"image build exceeded {timeout_s:.0f}s") from None
+            _, partial_log = _format_output(chunks, trimmed=trimmed, hf_infra_marker=hf_infra_marker)
+            timeout_msg = f"image build exceeded {timeout_s:.0f}s"
+            full_log = f"{partial_log}\n{timeout_msg}" if partial_log.strip() else timeout_msg
+            raise R.SolutionRejected(R.BUILD_TIMEOUT, timeout_msg, log=full_log) from None
     finally:
         for path in (spec_path, cred_path, temp_code_zip):
             if path is not None:
@@ -255,16 +309,14 @@ def build_image(
                     os.unlink(path)
                 except FileNotFoundError:
                     pass
-    out = "".join(chunks)
-    if hf_infra_marker:
-        out = out.replace(hf_infra_marker, "[HF_INFRA]")
-    log = redact_text(("[earlier output trimmed]\n" + out) if trimmed else _tail(out))
+    out, log = _format_output(chunks, trimmed=trimmed, hf_infra_marker=hf_infra_marker)
     if proc.returncode == INFRA_EXIT_CODE or (proc.returncode != 0 and hf_infra_hit):
         last = redact_text("\n".join(out.strip().splitlines()[-15:]))
         raise R.InfraUnavailable(R.BUILD_INFRA_ERROR, f"Modal build infrastructure error: {last[-1500:]}")
     if proc.returncode != 0 or not ids:
         last = redact_text("\n".join(out.strip().splitlines()[-15:]))
-        raise R.SolutionRejected(R.BUILD_FAILED, f"exit {proc.returncode}: {last[-1500:]}")
+        detail = f"exit {proc.returncode}: {last[-1500:]}"
+        raise R.SolutionRejected(R.BUILD_FAILED, detail, log=log or detail)
     return Built(ids[-1], log, time.monotonic() - t0)
 
 
@@ -322,8 +374,22 @@ def _child(spec_path: str) -> int:
                 image = solution_image(modal, code_dir, weights_dir, lock, **extra)
             else:
                 image = solution_image(modal, code_dir, weights_dir, lock)
-            with modal.enable_output():
-                built = image.build(app)
+            tee = _CountingStream(sys.stdout)
+            try:
+                with contextlib.redirect_stdout(tee), modal.enable_output():
+                    built = image.build(app)
+            except Exception as exc:
+                if type(exc).__name__ != "ImageBuildError":
+                    raise
+                fetched = _fetch_failed_image_logs(image) if tee.chars_written == 0 else ""
+                if fetched:
+                    print(fetched, end="" if fetched.endswith("\n") else "\n", flush=True)
+                if hf_infra_marker and (hf_infra_marker in str(exc) or hf_infra_marker in fetched):
+                    print(f"modal infra error: {type(exc).__name__}: {exc}", flush=True)
+                    return INFRA_EXIT_CODE
+                print(f"{type(exc).__name__}: {exc}", flush=True)
+                sys.stderr.flush()
+                return 1
     except Exception as exc:
         if (
             type(exc).__name__ in _MODAL_INFRA_EXC
