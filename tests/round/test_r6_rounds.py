@@ -305,6 +305,40 @@ def test_prevalence_adjusted_fbeta_and_healthy_stratified_negative_weighting():
     assert rep_single.per_label["tuberculosis"]["other_disease_negatives"] == 0
 
 
+def test_abnormal_only_single_head_exploit_blocked_below_crown_floor_on_testnet_manifest():
+    """Review 3 M10: an oracle normal-vs-abnormal binary detector copied identically to all 4 labels
+    (zero differential diagnosis) must stay far below min_crown_quality=0.40 on testnet-cxr-001."""
+    import json
+    from pathlib import Path
+    from campaign.manifest import build_manifest
+
+    raw = json.loads((Path(__file__).resolve().parents[2] / "campaign" / "fixtures" / "testnet-cxr-001.json").read_text())
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    manifest = build_manifest(raw).pinned
+    labels = tuple(manifest["labels"])
+
+    items = []
+    idx = 0
+    for _ in range(50):
+        items.append({"opaque_item_id": f"i{idx}", "labels_json": {l: 0 for l in labels}})
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            items.append({"opaque_item_id": f"i{idx}", "labels_json": {l: (1 if l == lbl else 0) for l in labels}})
+            idx += 1
+    for pair in (("tuberculosis", "silicosis"), ("pneumonia", "fibrosis")):
+        for _ in range(5):
+            items.append({"opaque_item_id": f"i{idx}", "labels_json": {l: (1 if l in pair else 0) for l in labels}})
+            idx += 1
+
+    oracle_abn_only = {
+        it["opaque_item_id"]: {l: (0.9 if any(it["labels_json"].values()) else 0.05) for l in labels}
+        for it in items
+    }
+    rep = compute_entry_quality(items=items, predictions_by_key=oracle_abn_only, key_field="opaque_item_id", manifest=manifest)
+    assert rep.quality < 0.25 < manifest["scoring_rule"]["min_crown_quality"]
+
+
 # ── 2. AUROC, ties, F-beta, and maximally-wrong failed items ─────────────────
 
 

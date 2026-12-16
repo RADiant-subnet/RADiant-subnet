@@ -41,7 +41,7 @@
     "name": "weighted_quality_speed_cost_v2",
     "metric": "auroc_fbeta",
     "label_aggregation": "geometric",
-    "healthy_negative_weight": 0.85,
+    "healthy_negative_weight": 0.7,
     "pricing_version": "modal-sandbox-v2",
     "auroc": {
       "weight": 0.6,

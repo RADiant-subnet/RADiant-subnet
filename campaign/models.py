@@ -599,15 +599,35 @@ def round_warnings(rounds: Mapping[str, Any], labels: list[str]) -> list[str]:
 def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     """Non-fatal warnings the seed CLI prints.
 
-    Under ``weighted_quality_speed_cost_v1``, a trivial constant model
-    (all-negative or all-positive) scores Q = 0 and can still take full speed
-    and cost credit as the fastest, cheapest entry. Warn when that alone would
-    tie a model sitting at the knee with no speed or cost credit. Under ``v2``,
-    speed and cost credit are quality-gated (``Q * (w_s * S + w_c * C)``), so a
-    constant ``Q = 0`` model always scores ``0.0``.
+    Checks two classes of misconfiguration:
+      1. Under ``weighted_quality_speed_cost_v1``, warns when speed + cost weight
+         could let a trivial constant model (Q = 0) beat a working model at the
+         knee (under ``v2``, speed/cost are quality-gated so Q = 0 always scores 0).
+      2. When ``healthy_negative_weight`` is combined with partial AUROC
+         (``max_fpr < 1.0``), warns if ``healthy_negative_weight + max_fpr > 1.0``:
+         other-disease negatives then occupy less than ``max_fpr`` of the ROC FPR
+         axis, letting a single-head "abnormal vs normal" detector with zero
+         differential diagnosis earn a flat TPR = 1 plateau across
+         ``[1 - healthy_negative_weight, max_fpr]``.
     """
+    warnings: list[str] = []
+    hnw = rule.get("healthy_negative_weight")
+    if hnw is not None:
+        metric = rule.get("metric")
+        if metric == "auroc_fbeta":
+            au_max_fpr = float((rule.get("auroc") or {}).get("max_fpr", 1.0))
+        elif metric == "auroc":
+            au_max_fpr = float(rule.get("max_fpr", 1.0))
+        else:
+            au_max_fpr = 1.0
+        if au_max_fpr < 1.0 and float(hnw) + au_max_fpr > 1.0 + 1e-9:
+            warnings.append(
+                f"scoring_rule.healthy_negative_weight ({float(hnw):.2f}) + max_fpr ({au_max_fpr:.2f}) > 1.0: "
+                "other-disease negatives occupy less than max_fpr of the FPR axis, allowing an abnormal-only "
+                f"single-head model to clear pAUROC without differential diagnosis; keep healthy_negative_weight <= {1.0 - au_max_fpr:.2f}"
+            )
     if rule.get("name") == SCORING_RULE_V2:
-        return []
+        return warnings
     w = rule["weights"]
     if rule.get("metric") == "auroc_fbeta":
         au, fb = rule["auroc"], rule["fbeta"]
@@ -615,12 +635,12 @@ def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     else:
         knee_q = float(rule["curve"]["knee_value"])
     if w["speed"] + w["cost"] >= w["quality"] * knee_q:
-        return [
+        warnings.append(
             f"speed + cost weight ({w['speed'] + w['cost']:.2f}) is at least quality weight x knee value "
             f"({w['quality'] * knee_q:.2f}): a trivial constant model could beat a "
             "working one on speed and cost alone"
-        ]
-    return []
+        )
+    return warnings
 
 
 # ── gates and emissions ─────────────────────────────────────────────────────

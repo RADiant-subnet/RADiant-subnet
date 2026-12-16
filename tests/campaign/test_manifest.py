@@ -11,10 +11,10 @@ from campaign.models import ManifestError, curve_slopes, quality_curve
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
-# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.85) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.70) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
 # If this changes, every stored campaign of this shape would recompute to a different hash:
 # change it only on purpose.
-FIXTURE_HASH = "sha256:fb2dc91a9b726d71fb1e5976fd4ec7d78f26c6c08483d35e3bd07c8d2e5a1ddd"
+FIXTURE_HASH = "sha256:da251bd5ff05676cba3634c3fe19d0a305439084c043f7386c773cfccf5ca08c"
 V2_DEFAULT_FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -66,7 +66,7 @@ def test_defaults_keep_historical_v2_hash_and_testnet_fixture_pins_parabolic_geo
     assert built_fixture.manifest_hash == FIXTURE_HASH
     sr = built_fixture.pinned["scoring_rule"]
     assert sr["label_aggregation"] == "geometric"
-    assert sr["healthy_negative_weight"] == 0.85
+    assert sr["healthy_negative_weight"] == 0.7
     assert sr["min_crown_quality"] == 0.4
     assert sr["auroc"]["weight"] == 0.6
     assert sr["auroc"]["max_fpr"] == 0.3
@@ -371,6 +371,16 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
     bad_norm_type["rounds"] = {"sampling": {"min_normal_studies": True}}
     with pytest.raises(ManifestError, match="min_normal_studies"):
         build_manifest(bad_norm_type)
+
+    # M10 guard: scoring_warnings stays clean at healthy_negative_weight <= 1 - max_fpr (testnet 0.70 + 0.30)
+    # and warns when healthy_negative_weight + max_fpr > 1.0 (abnormal-only single-head plateau exploit).
+    from campaign.models import scoring_warnings
+
+    assert scoring_warnings(build_manifest(raw()).pinned["scoring_rule"]) == []
+    risky = raw()
+    risky["scoring_rule"]["healthy_negative_weight"] = 0.85
+    warns = scoring_warnings(build_manifest(risky).pinned["scoring_rule"])
+    assert len(warns) == 1 and "healthy_negative_weight" in warns[0] and "0.70" in warns[0]
 
 
 def test_weights_formats_default_and_validation():
