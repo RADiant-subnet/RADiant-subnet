@@ -13,13 +13,13 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
 1. **Fetch the campaign manifest and current crown holder:**
    ```bash
    export API="https://api.joinradiant.app"
-   export CAMPAIGN="testnet-cxr-001"
+   export CAMPAIGN="testnet-cxr-002"
 
    curl -fsS "$API/v1/campaigns/$CAMPAIGN" > campaign.json
    curl -fsS "$API/v1/campaigns/$CAMPAIGN/leader" > leader.json
    ```
 2. **Verify quality & multi-label coverage before shipping:**
-   - Confirm `leader.quality >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-001`; note `/leader` exposes `quality`, not `quality_score`).
+   - Confirm `leader.quality >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-002`; note `/leader` exposes `quality`, not `quality_score`).
    - Fetch the winning round's settled evidence (`GET /v1/campaigns/$CAMPAIGN/rounds/<round_ordinal>/evidence`) and confirm:
      - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
      - Using the evidence payload's `items[].labels` and the crown entry's `predictions` (the API publishes per-item ground-truth labels and predictions rather than precomputed ROC arrays or confusion matrices), compute per-label ROC curves and the confusion matrix at the pinned `manifest.scoring_rule.fbeta.threshold` to verify sensitivity, specificity, pAUROC (`auroc.max_fpr`), and chance-adjusted $F_2$ across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average. **Retain items whose prediction is `null`/missing** and assign each a maximally wrong score per label (`0.0` if positive, `1.0` if negative), matching [`round/quality.py`](../round/quality.py) — dropping nulls will not match validator scores.
@@ -40,7 +40,7 @@ How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.t
 
 | Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
 | --- | :---: | --- | :---: |
-| **New clinical screening campaigns** (`testnet-cxr-001`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.70`, leaving `30% == max_fpr` on other-disease negatives)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, `0.20` avoids the upward logit warping forced by `0.50` — however, campaign scoring rewards ranking and threshold crossing rather than enforcing probability calibration, so independent local calibration evidence is still required before interpreting scores as probabilities. | **`>= 0.20`** |
+| **New clinical screening campaigns** (`testnet-cxr-002`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.70`, leaving `30% == max_fpr` on other-disease negatives)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, `0.20` avoids the upward logit warping forced by `0.50` — however, campaign scoring rewards ranking and threshold crossing rather than enforcing probability calibration, so independent local calibration evidence is still required before interpreting scores as probabilities. | **`>= 0.20`** |
 | **Legacy campaigns** (`0.50` threshold, no `target_prevalence`) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50` under empirical round prevalence. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
 
 ### Key caveats even under prevalence-adjusted `F₂(π*=0.05) @ 0.20`

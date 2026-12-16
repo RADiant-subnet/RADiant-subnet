@@ -1,12 +1,12 @@
 # DataHive Pool Requirements & Minimum Distribution (100-Study Rounds)
 
-This specification defines the **DataHive-side unserved study pool distribution** required to run RADiant evaluation rounds cleanly under the `balanced-v2` high-normal sampling policy (pinned in [`campaign/fixtures/testnet-cxr-001.json`](../campaign/fixtures/testnet-cxr-001.json)).
+This specification defines the **DataHive-side unserved study pool distribution** required to run RADiant evaluation rounds cleanly under the `balanced-v2` high-normal sampling policy (pinned in [`campaign/fixtures/testnet-cxr-002.json`](../campaign/fixtures/testnet-cxr-002.json)).
 
 It is intended for both **DataHive data-supply operators** (provisioning daily/campaign study pools) and **RADiant campaign operators** (validating pools pre-launch with [`scripts/campaign_draw_uac.py`](../scripts/campaign_draw_uac.py)).
 
 ---
 
-## 1. Pinned Reference Manifest Parameters (`testnet-cxr-001`)
+## 1. Pinned Reference Manifest Parameters (`testnet-cxr-002`)
 
 A standard 4-label chest X-ray round (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`) pins the following draw and scoring constraints:
 
@@ -124,7 +124,7 @@ Before opening a campaign or confirming a daily DataHive replenishment batch, ru
 ```bash
 export DATAHIVE_API_BASE="https://<datahive-host>/api"
 uv run python -m scripts.campaign_draw_uac \
-  --manifest campaign/fixtures/testnet-cxr-001.json \
+  --manifest campaign/fixtures/testnet-cxr-002.json \
   --simulate-rounds 3 \
   --out /tmp/draw-uac-report.md \
   --json-out /tmp/draw-uac-report.json

@@ -27,37 +27,25 @@
     "round_max_wait_s": 129600,
     "round_sample_size": 100,
     "min_positives_per_label": 15,
-    "min_negatives_per_label": 50,
-    "sampling": {
-      "policy": "balanced-v2",
-      "normal_reserve_share": 0.4,
-      "single_label_share": 0.5,
-      "multi_label_share": 0.2,
-      "fill_mode": "normal_first",
-      "min_normal_studies": 35
-    }
+    "min_negatives_per_label": 20
   },
   "scoring_rule": {
     "name": "weighted_quality_speed_cost_v2",
     "metric": "auroc_fbeta",
-    "label_aggregation": "geometric",
-    "healthy_negative_weight": 0.7,
     "pricing_version": "modal-sandbox-v2",
     "auroc": {
-      "weight": 0.6,
-      "max_fpr": 0.3,
-      "curve": {"chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0}
+      "weight": 0.8,
+      "curve": {"chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0}
     },
     "fbeta": {
-      "weight": 0.4,
+      "weight": 0.2,
       "beta": 2.0,
-      "threshold": 0.2,
-      "target_prevalence": 0.05,
-      "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
+      "threshold": 0.5,
+      "curve": {"chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0}
     },
     "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
     "overtake_epsilon": 0.01,
-    "min_crown_quality": 0.4
+    "min_crown_quality": 0.25
   },
   "gates": {"obfuscation_rules": "radiant-v1", "weights_formats": ["safetensors"]},
   "emission_rule": {"name": "linear_decay", "start_weight": 0.1, "floor_weight": 0.02, "decay_blocks": 28800},

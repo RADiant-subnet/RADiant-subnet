@@ -2047,7 +2047,7 @@ def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evide
     from round.score import min_crown_quality_for
     from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
 
-    raw = json.loads((REPO / "campaign" / "fixtures" / "testnet-cxr-001.json").read_text())
+    raw = json.loads((REPO / "campaign" / "fixtures" / "testnet-cxr-002.json").read_text())
     raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     built = build_manifest(raw)
     manifest = built.pinned

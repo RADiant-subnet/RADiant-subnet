@@ -318,7 +318,7 @@ def test_abnormal_only_single_head_exploit_blocked_below_crown_floor_on_testnet_
     from pathlib import Path
     from campaign.manifest import build_manifest
 
-    raw = json.loads((Path(__file__).resolve().parents[2] / "campaign" / "fixtures" / "testnet-cxr-001.json").read_text())
+    raw = json.loads((Path(__file__).resolve().parents[2] / "campaign" / "fixtures" / "testnet-cxr-002.json").read_text())
     raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     manifest = build_manifest(raw).pinned
     labels = tuple(manifest["labels"])
