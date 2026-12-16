@@ -4,10 +4,10 @@
         --labels tuberculosis,silicosis --batch-size 5 --load-timeout 60 --decimals 3
 
 Modes:
-    qualify  gate g8 and ``radiant-sdk validate``: no evaluation data. Runs the
-             public warmup set (synthetic, deterministic uint16 X-ray-sized
-             arrays), checks every output, and prints a report. Its whole log
-             is shown to the miner.
+    qualify  gate g8 and ``radiant-sdk validate``: no evaluation data. Runs
+             per-run randomized synthetic uint16 X-ray-sized arrays, enforces
+             5-way single-vs-batched prediction invariance, checks every
+             output, and prints a report. Its whole log is shown to the miner.
     run      a round (R6): reads .npy uint16 images from --inputs and returns
              predictions only. Its log is never shown to the miner.
 
@@ -1196,11 +1196,13 @@ def qualify(args) -> None:
                 fail(R.BAD_OUTPUT, "; ".join(errors[:5]), **timing)
 
             # Single-vs-batched & cross-context invariance check (closes Review 3 M1):
-            # Evaluate one fresh random probe image four ways:
-            #   1. run_single_evaluation(probe)
-            #   2. run_batched_evaluation([probe, dark decoys...])          (probe at idx 0)
-            #   3. run_batched_evaluation([bright decoys..., probe, ...])   (probe at non-zero idx, new filename)
-            #   4. run_single_evaluation(probe_copy)                        (detects stateful/BatchNorm drift)
+            # Construct two full-sized context batches (len == max(2, args.batch_size)) with the
+            # same random probe image placed at randomized nonzero positions so miners cannot key
+            # on len(images) < batch_size, batch index 0, or a fixed probe slot:
+            #   1. run_single_evaluation(probe_a)
+            #   2. run_batched_evaluation([dark decoys + probe_a at dark_probe_idx])
+            #   3. run_batched_evaluation([bright decoys + probe_b at bright_probe_idx]) (new filename)
+            #   4. run_single_evaluation(probe_b)                                        (stateful/BN drift)
             inv_rng = np.random.default_rng(int.from_bytes(secrets.token_bytes(16), "big"))
             ph = int(inv_rng.integers(512, 897))
             pw = int(inv_rng.integers(512, 897))
@@ -1213,7 +1215,8 @@ def qualify(args) -> None:
             os.chmod(probe_path_a, 0o644)
             os.chmod(probe_path_b, 0o644)
 
-            n_decoys = 3
+            context_batch_size = max(2, int(args.batch_size))
+            n_decoys = context_batch_size - 1
             dark_paths: list[Path] = []
             bright_paths: list[Path] = []
             for _ in range(n_decoys):
@@ -1235,25 +1238,34 @@ def qualify(args) -> None:
                 os.chmod(bp, 0o644)
                 bright_paths.append(bp)
 
+            if context_batch_size >= 3:
+                pos_choices = inv_rng.choice(np.arange(1, context_batch_size), size=2, replace=False)
+                dark_probe_idx = int(pos_choices[0])
+                bright_probe_idx = int(pos_choices[1])
+            else:
+                dark_probe_idx = 1
+                bright_probe_idx = 1
+
             p_single_1, _ = _eval_single_via_worker(
                 proc, req_w, reader, probe_path_a, expected_labels, args.decimals, args.eval_timeout,
             )
-            # Batch A: probe at index 1 surrounded by dark decoys (shares chunk for every batch_size >= 2,
-            # and follows dark_0 even when batch_size == 1).
-            batch_a_paths = [dark_paths[0], probe_path_a, dark_paths[1], dark_paths[2]]
+            # Batch A: full context_batch_size chunk with probe at nonzero dark_probe_idx surrounded by dark decoys.
+            batch_a_paths = list(dark_paths)
+            batch_a_paths.insert(dark_probe_idx, probe_path_a)
             preds_a, errs_a, _ = _eval_batch_via_worker(
                 proc, req_w, reader, batch_a_paths, expected_labels, args.decimals, args.eval_timeout,
             )
-            if errs_a or preds_a[1] is None:
+            if errs_a or preds_a[dark_probe_idx] is None:
                 _kill_worker(proc)
                 fail(R.BAD_OUTPUT, f"invariance dark-batch check failed: {'; '.join(errs_a[:3])}", **timing)
 
-            # Batch B: probe at index 2 surrounded by bright decoys under a fresh opaque filename.
-            batch_b_paths = [bright_paths[0], bright_paths[1], probe_path_b, bright_paths[2]]
+            # Batch B: full context_batch_size chunk with probe at nonzero bright_probe_idx under a fresh opaque filename.
+            batch_b_paths = list(bright_paths)
+            batch_b_paths.insert(bright_probe_idx, probe_path_b)
             preds_b, errs_b, _ = _eval_batch_via_worker(
                 proc, req_w, reader, batch_b_paths, expected_labels, args.decimals, args.eval_timeout,
             )
-            if errs_b or preds_b[2] is None:
+            if errs_b or preds_b[bright_probe_idx] is None:
                 _kill_worker(proc)
                 fail(R.BAD_OUTPUT, f"invariance bright-batch check failed: {'; '.join(errs_b[:3])}", **timing)
 
@@ -1261,8 +1273,8 @@ def qualify(args) -> None:
                 proc, req_w, reader, probe_path_b, expected_labels, args.decimals, args.eval_timeout,
             )
 
-            p_batch_a = preds_a[1]
-            p_batch_b = preds_b[2]
+            p_batch_a = preds_a[dark_probe_idx]
+            p_batch_b = preds_b[bright_probe_idx]
             p_warmup_0 = preds[0]
             assert p_batch_a is not None and p_batch_b is not None and p_warmup_0 is not None
 

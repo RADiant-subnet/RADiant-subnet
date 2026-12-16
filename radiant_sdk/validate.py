@@ -796,7 +796,9 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     if eval_timeout_s is None:
         from .harness import WARMUP_SHAPES
 
-        eval_timeout_s = eval_timeout_for(limits, sum(h * w for h, w in WARMUP_SHAPES) / 1e6)
+        warmup_mp = (WARMUP_SHAPES[0][0] * WARMUP_SHAPES[0][1] + sum(h * w for h, w in WARMUP_SHAPES)) / 1e6
+        invariance_mp = (2 + 2 * max(2, int(descriptor["batch_size"]))) * (896 * 896) / 1e6
+        eval_timeout_s = eval_timeout_for(limits, warmup_mp + invariance_mp)
     prefix = f"{token} " if token else ""
     started_marker = prefix + STARTED_MARKER
     loaded_marker = prefix + LOADED_MARKER
