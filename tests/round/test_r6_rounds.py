@@ -208,6 +208,12 @@ def test_prevalence_adjusted_fbeta_and_healthy_stratified_negative_weighting():
     assert chance_adjusted_fbeta(all_pos_fb, 15, 85, beta=2.0, target_prevalence=0.05) == 0.0
     assert chance_adjusted_fbeta(0.0, 15, 85, beta=2.0, target_prevalence=0.05) == 0.0
     assert chance_adjusted_fbeta(1.0, 15, 85, beta=2.0, target_prevalence=0.05) == 1.0
+    # Extreme high target_prevalence where 1 - c0 < 1e-12: perfect score still gets 1.0 while all-positive gets 0.0.
+    ext_pi = 0.999999999999
+    ext_all_pos = binary_fbeta([1, 0], [1.0, 1.0], beta=2.0, threshold=0.5, target_prevalence=ext_pi)
+    assert ext_all_pos is not None
+    assert chance_adjusted_fbeta(ext_all_pos, 1, 1, beta=2.0, target_prevalence=ext_pi) == 0.0
+    assert chance_adjusted_fbeta(1.0, 1, 1, beta=2.0, target_prevalence=ext_pi) == 1.0
 
     # 4) Weighted pAUROC(0.30) + healthy-stratified F2 penalize healthy-lung false positives
     #    far more heavily than identical-count cross-pathology false positives.

@@ -315,11 +315,17 @@ def chance_adjusted_fbeta(
     c0 = fbeta_all_positive_baseline(positives, negatives, beta=beta, target_prevalence=target_prevalence)
     if c0 is None:
         return None
-    if raw_fbeta <= c0 + 1e-12:
+    b2 = beta * beta
+    if target_prevalence is not None:
+        one_minus_c0 = (1.0 - target_prevalence) / ((1.0 + b2) * target_prevalence + (1.0 - target_prevalence))
+    else:
+        one_minus_c0 = negatives / ((1.0 + b2) * positives + negatives)
+    tol = min(1e-12, 0.25 * one_minus_c0)
+    if raw_fbeta <= c0 + tol:
         return 0.0
-    if raw_fbeta >= 1.0:
+    if raw_fbeta >= 1.0 or one_minus_c0 <= 0.0:
         return 1.0
-    return float((raw_fbeta - c0) / (1.0 - c0))
+    return float(min(1.0, (raw_fbeta - c0) / one_minus_c0))
 
 
 @dataclass(frozen=True)

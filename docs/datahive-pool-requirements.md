@@ -34,14 +34,14 @@ On a healthy DataHive pool, `select_round_studies` draws **100 unique studies** 
 
 | Study Bucket in Drawn Round | Expected Count (of 100) | Share of Round | Purpose |
 | --- | :---: | :---: | --- |
-| **(i) Explicitly `normal` (healthy lungs)** | **`48 – 52`** | `~50%` | Anchors healthy-lung screening specificity (`70%` of negative weight in `pAUROC(0.30)` & `F₂`; hard floor `>= 35`) |
+| **(i) Explicitly `normal` / all-zero campaign-negative** | **`48 – 52`** *(pool-dependent)* | `~50%` | Anchors screening specificity (`70%` of negative weight in `pAUROC(0.30)` & `F₂` and the `>= 35` hard floor apply to the **all-zero campaign-negative** group, which can include non-campaign-pathology fallback scans if explicitly `normal` scans run short; UAC `C4` enforces `>= 40` explicitly `normal` scans before launch) |
 | **(ii) Single-condition (`cardinality == 1`)** | **`32 – 38`** | `~35%` | Enforces isolated disease detection & cross-pathology specificity (`>= 7` isolated studies per condition) |
 | **(iii) Multi-condition (`cardinality >= 2`)** | **`10 – 16`** | `~15%` | Prevents single-label-only shortcuts & reflects clinical co-occurrence (`>= 3` multi-label studies per condition when available) |
 
 For each individual pathology (e.g. `tuberculosis`) inside that drawn 100-study round:
-- **Positives:** `15 – 17` studies (`~15–17%` empirical rate; reweighted to `5%` clinic prevalence in `F₂`)
-- **Healthy negatives (all-zero):** `48 – 52` studies (`70%` of negative weight)
-- **Other-disease negatives:** `32 – 36` studies (`30%` of negative weight — equal to `max_fpr = 0.30` so abnormal-only single-head models cannot bypass differential diagnosis)
+- **Positives:** `15 – 17` studies (`~15–17%` empirical rate; reweighted to `5%` target prevalence in `F₂`)
+- **Campaign-negative (all-zero) negatives:** `48 – 52` studies (`70%` of negative weight when both negative strata are present)
+- **Other-disease negatives:** `32 – 36` studies (`30%` of negative weight — equal to `max_fpr = 0.30` so abnormal-only single-head models cannot earn a `pAUROC` plateau when other-disease negatives exist. *Note:* runtime quotas alone do not guarantee other-disease negatives — e.g., `85` normals + `15` all-4-positive studies satisfies runtime quotas and falls back to unweighted scoring; pre-launch UAC gate `C4` rejects such pools by requiring `>= 7` isolated single-condition scans per label.)
 
 ---
 
@@ -99,7 +99,7 @@ To prevent silent post-download quota breaches and miner shortcut exploits:
    - Duplicate `sha256` entries in `/files` are deduplicated before drawing, and any duplicate downloaded PNG bytes (even under a new filename) are rejected as `invalid` in [`data/round_volume.py`](../data/round_volume.py).
 2. **Valid PNG decodability & polarity:**
    - Every study must decode cleanly to a non-empty 2-D `uint16` grayscale array (`MONOCHROME2`: bones bright, air dark; upright PA/AP view; below Pillow decompression-bomb limits).
-   - Post-decode rejections trigger **post-decode eligibility recomputation** (`data/round_volume.py`): if a draw starts with `36` normals and `2` PNGs fail to decode (`34 < 35`), the **entire round voids**. Provisioning `>= 50–55` normals/round eliminates this risk.
+   - Post-decode rejections trigger **post-decode eligibility recomputation** (`data/round_volume.py`): if a draw starts with `36` normals and `2` PNGs fail to decode (`34 < 35`), the **entire round voids**. Provisioning `>= 50–55` normals/round adds headroom that reduces this risk, though a valid draw with zero co-occurrence (at most `40` normals) can still breach the `35` floor if `>= 6` drawn normals fail decoding.
 3. **Site, scanner & resolution parity across classes (anti-shortcut invariant):**
    - **Never source `normal` scans from one hospital/scanner/country and pathology scans from another.** Autonomous AI miners will learn image resolution, border cropping, aspect ratio, or bit-depth shortcuts and achieve near-perfect `pAUROC` without learning lung pathology.
    - `normal`, single-condition, and multi-condition studies should overlap across the same clinical sites, scanner models, resolutions, and countries.
@@ -110,7 +110,8 @@ To prevent silent post-download quota breaches and miner shortcut exploits:
 
 | Pool Condition | Draw / Validator Outcome | DataHive Billing / Feedback |
 | --- | --- | --- |
-| `< min_normal_studies` (`< 35`) valid all-zero studies (either pre-draw or after PNG decode) | `eligible_labels = []`, all 4 labels placed in `skipped_labels` → round settles as **`void` (`void_no_eligible_labels`)**; challengers re-queued without penalty | All served images reported `status = "unused"` via `POST /feedback` (corrupt/duplicate files reported `status = "invalid"`) |
+| `< min_normal_studies` (`< 35`) valid all-zero studies with `>= 1` valid image decoded | `eligible_labels = []`, all 4 labels placed in `skipped_labels` → round settles as **`void` (`void_no_eligible_labels`)**; challengers re-queued without penalty | Valid served images reported `status = "unused"` via `POST /feedback` (corrupt/duplicate files reported `status = "invalid"`) |
+| **All** downloaded images in the draw are corrupt/duplicate (`0` valid items) | `prepare_and_upload_round_volume` raises `RuntimeError` before `runner.py` reaches `void_no_eligible_labels`; the draw is marked `volume_state = 'failed'` and the worker logs the exception (reaper/recovery re-queues the round) | `feedback_status = 'unused'` and `feedback_invalid_json` are persisted on `round_data_draws` for delivery/retry |
 | One label has `< 15` valid positives (e.g. only `10` silicosis scans), others meet quotas + `>= 35` normals | That label is placed in `skipped_labels` and excluded from round `Q`; remaining `3` labels still score and settle | Served images reported `status = "used"` |
 | All 4 labels fail `< 15` positives (or `< 50` negatives) | `eligible_labels = []` → round settles as **`void` (`void_no_eligible_labels`)** | All served images reported `status = "unused"` |
 

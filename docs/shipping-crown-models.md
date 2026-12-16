@@ -22,7 +22,7 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
    - Confirm `leader.quality >= manifest.scoring_rule.min_crown_quality` (e.g. `>= 0.40` on `testnet-cxr-001`; note `/leader` exposes `quality`, not `quality_score`).
    - Fetch the winning round's settled evidence (`GET /v1/campaigns/$CAMPAIGN/rounds/<round_ordinal>/evidence`) and confirm:
      - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
-     - Using the evidence payload's `items[].labels` and the crown entry's `predictions` (the API publishes per-item ground-truth labels and predictions rather than precomputed ROC arrays or confusion matrices), compute per-label ROC curves and the confusion matrix at the pinned `manifest.scoring_rule.fbeta.threshold` to verify sensitivity, specificity, pAUROC (`auroc.max_fpr`), and chance-adjusted $F_2$ across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average.
+     - Using the evidence payload's `items[].labels` and the crown entry's `predictions` (the API publishes per-item ground-truth labels and predictions rather than precomputed ROC arrays or confusion matrices), compute per-label ROC curves and the confusion matrix at the pinned `manifest.scoring_rule.fbeta.threshold` to verify sensitivity, specificity, pAUROC (`auroc.max_fpr`), and chance-adjusted $F_2$ across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average. **Retain items whose prediction is `null`/missing** and assign each a maximally wrong score per label (`0.0` if positive, `1.0` if negative), matching [`round/quality.py`](../round/quality.py) — dropping nulls will not match validator scores.
      - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices computed from the evidence payload.
      - Audit the revealed `model.py` to confirm single-image invariance (`model.eval()`, no cross-image batch normalization or `/inputs` transductive scaling).
 3. **Download the pinned code & weights:**
@@ -40,7 +40,7 @@ How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.t
 
 | Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
 | --- | :---: | --- | :---: |
-| **New clinical screening campaigns** (`testnet-cxr-001`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.70`, leaving `30% == max_fpr` on other-disease negatives so differential diagnosis is mandatory)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-clinic-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, winning models are incentivized to calibrate directly to a **5% screening prior** at `0.20` (suppressing healthy-lung overflagging even on compact 100-study rounds). | **`>= 0.20`** |
+| **New clinical screening campaigns** (`testnet-cxr-001`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.70`, leaving `30% == max_fpr` on other-disease negatives)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, `0.20` avoids the upward logit warping forced by `0.50` — however, campaign scoring rewards ranking and threshold crossing rather than enforcing probability calibration, so independent local calibration evidence is still required before interpreting scores as probabilities. | **`>= 0.20`** |
 | **Legacy campaigns** (`0.50` threshold, no `target_prevalence`) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50` under empirical round prevalence. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
 
 ### Key caveats even under prevalence-adjusted `F₂(π*=0.05) @ 0.20`
@@ -67,22 +67,23 @@ A leading cause of silent accuracy collapse when shipping CXR models is preproce
 
 ## 4. Turning Model Scores into `true / false` Decisions
 
-Always read the campaign's pinned threshold from `campaign.json` rather than hardcoding `0.50`:
+Always read the campaign's pinned threshold and rounding precision from `campaign.json` rather than hardcoding `0.50` or `3`:
 
 ```python
 manifest_threshold = float(manifest["scoring_rule"]["fbeta"]["threshold"])
+prediction_decimals = int(manifest["harness"]["prediction_decimals"])
 ```
 
-> **Warning:** Never apply `>= 0.50` to a crown model won under `fbeta.threshold = 0.20`. Because `0.20` aligns with honest probability calibration, thresholding at `0.50` drops recall dramatically and will miss a large fraction of positive screening cases.
+> **Warning:** Never apply `>= 0.50` to a crown model won under `fbeta.threshold = 0.20`. Because `0.20` sits near the low-prevalence $F_2$ operating region, thresholding at `0.50` drops recall dramatically and will miss a large fraction of positive screening cases.
 
 ### Tier 1 — Out-of-the-Box Pre-Screening (`true / false`, zero local calibration data)
 
 Use this immediately for staging pipelines, batch backfills, or initial shadow-mode deployments where you do not yet have a local labeled validation set:
 
-- **Per-pathology flag:** `flag[label] = (score[label] >= manifest_threshold)` (`0.20` on new campaigns; `0.50` on legacy).
+- **Per-pathology flag:** `flag[label] = (round(score[label], prediction_decimals) >= manifest_threshold)` (`0.20` on new campaigns; `0.50` on legacy).
 - **Study-level pre-screen decision (`true` = refer for radiologist / confirmatory workup, `false` = screen negative):**
   ```python
-  refer = any(score[label] >= manifest_threshold for label in labels)
+  refer = any(round(score[label], prediction_decimals) >= manifest_threshold for label in labels)
   ```
 
 ### Tier 2 — Site-Calibrated Operating Point (Recommended for Real Clinics)
@@ -93,10 +94,10 @@ For any live clinical deployment, **calibrate per-label thresholds $\tau_l$ to y
 2. **Select $\tau_l$ from the local ROC curve to meet clinical policy:**
    - **Sensitivity-first screening (e.g., WHO CAD4TB target: ≥90% sensitivity at ≥70% specificity):** choose the highest $\tau_l$ whose empirical local sensitivity is `>= 0.90` (ideally using the lower 95% Wilson confidence bound or bootstrap margin so true sensitivity stays above target).
    - **Capacity-constrained triage:** if radiologists can review at most `R%` of daily scans, choose $\tau_l$ so the combined OR referral rate `P(any(score[l] >= τ_l))` stays within `R%` while maximizing per-label recall.
-3. **Optional — Bayes prior-odds adjustment (when local prevalence $\pi_{\text{clinic}}$ differs from the campaign reference prior $\pi_{\text{ref}}$, before a full local ROC set is ready):**
-   Let $\pi_{\text{ref}}$ be `manifest["scoring_rule"]["fbeta"]["target_prevalence"]` when pinned (e.g. `0.05` on `testnet-cxr-001`), or the empirical round prevalence `positives / (positives + negatives)` on campaigns without `target_prevalence`. For a calibrated score $p_{\text{ref}}$, the posterior probability at clinic prevalence $\pi_{\text{clinic}}$ is:
+3. **Optional — Bayes prior-odds adjustment (only *after* independent probability calibration, when transferring to a clinic with different prevalence $\pi_{\text{clinic}}$):**
+   Campaign scoring alone does **not** establish probability calibration. First calibrate raw model scores via Platt scaling or isotonic regression on a labeled reference dataset with known prevalence $\pi_{\text{ref}}$ (use the **calibration dataset's actual prevalence** as $\pi_{\text{ref}}$, *not* `scoring_rule.fbeta.target_prevalence`). Then, **only if you have evidence that the class-conditional score distributions $P(s \mid Y=1)$ and $P(s \mid Y=0)$ remain stable** between the calibration population and target clinic (note that label quotas and `normal_first` selection in subnet draws alter sample composition), you may shift calibrated probabilities $p_{\text{ref}}$ to clinic prevalence $\pi_{\text{clinic}}$ via:
    $$\text{odds}_{\text{clinic}} = \frac{p_{\text{ref}}}{1 - p_{\text{ref}}} \cdot \frac{\pi_{\text{clinic}} / (1 - \pi_{\text{clinic}})}{\pi_{\text{ref}} / (1 - \pi_{\text{ref}})}, \qquad p_{\text{clinic}} = \frac{\text{odds}_{\text{clinic}}}{1 + \text{odds}_{\text{clinic}}}$$
-   When $\pi_{\text{clinic}} \approx \pi_{\text{ref}} = 0.05$, no shift is needed (`p_clinic ≈ p_ref`). When $\pi_{\text{clinic}} < \pi_{\text{ref}}$ (e.g., `1%` mass screening vs `5%` target), keeping the same posterior threshold raises the required raw score cutoff above `0.20`, further reducing false referrals. *(Only apply Bayes prior-odds adjustment on `0.20`-calibrated models or after Platt/isotonic calibration — never directly on warped `0.50` scores.)*
+   When $\pi_{\text{clinic}} \approx \pi_{\text{ref}}$, no shift is needed (`p_clinic ≈ p_ref`). When $\pi_{\text{clinic}} < \pi_{\text{ref}}$, keeping the same posterior threshold raises the required score cutoff, reducing false referrals. Never apply Bayes prior-odds adjustment directly to uncalibrated raw outputs (whether from `0.20` or `0.50` campaigns).
 
 ### Tier 3 — 3-Band Clinical Safety Triage (Safest Production Pattern)
 
@@ -134,12 +135,13 @@ def triage_xray_scores(
     labels: Sequence[str],
     thresholds_low: Mapping[str, float],
     thresholds_high: Mapping[str, float] | None = None,
-    prediction_decimals: int = 3,
+    prediction_decimals: int,
 ) -> TriageDecision:
     """Convert per-label model scores into a fail-closed pre-screening decision.
 
-    Applies the same ``prediction_decimals`` rounding as the validator harness
-    before comparing against thresholds. Default ``thresholds_low`` should come
+    Always pass ``prediction_decimals=int(manifest["harness"]["prediction_decimals"])``
+    from ``campaign.json`` so score rounding matches the validator harness bit-for-bit
+    (campaigns may pin values other than 3). Default ``thresholds_low`` should come
     from ``manifest['scoring_rule']['fbeta']['threshold']`` (0.20 on new
     campaigns; 0.50 on legacy) or from local site ROC calibration.
     """
