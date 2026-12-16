@@ -416,7 +416,7 @@ commits immutably to the twelve pinned scientific and economic fields of the cam
 \code{limits} & Yes & 10\,MB ZIP, 2,048\,MB weights, 60\,s load, 300\,s min eval & Anti-DoS \& timeout bounds \\
 \code{harness} & Yes & \code{uint16} pixels, batch $\le 5$, 3 decimals & Raw tensor contract \& rounding precision \\
 \code{rounds} & Yes & 10--15 challengers, 36\,h max wait, 100 studies & Queue batching \& quota floors ($m_+=15, m_-=20$) \\
-\code{scoring\_rule} & Yes & \code{auroc\_fbeta} (0.8/0.2), $w=(0.70,0.15,0.15)$, $\varepsilon=0.01$, \code{modal-sandbox-v2} & Quality curves, speed/cost weights, pricing pin, margin \\
+\code{scoring\_rule} & Yes & \code{weighted\_quality\_speed\_cost\_v2}, \code{auroc\_fbeta}, $w=(0.70,0.15,0.15)$, $\varepsilon=0.01$, $Q_{\min}=0.25$, \code{modal-sandbox-v2} & Quality curves, quality-gated S/C weights, crown floor, pricing pin, margin \\
 \code{gates} & Yes & \code{radiant-v1} obfuscation, \code{safetensors} only & Security \& weight-format invariants \\
 \code{emission\_rule} & Yes & \code{linear\_decay}: $0.10 \to 0.02$ over $201{,}600$ blocks & Crown decay schedule \\
 \code{submission\_fee} & No & 0.01\,TAO (block-versioned history) & Anti-spam coldkey transfer proof \\
@@ -712,50 +712,51 @@ A10G & \$0.000275 & & A100-80GB & \$0.000747 & & B200 & \$0.002081 \\
 \end{tabular}
 \end{table}
 
-Within each round, speed and cost are normalised relative to the best surviving contender in that same round:
+Within each round, under \Radiant{}'s default \code{weighted\_quality\_speed\_cost\_v2} scoring rule, speed and cost are normalised relative to the best surviving contender in the quality-qualified anchor pool $\mathcal{A} = \{j \in \mathcal{S} : Q_j \ge Q_{\min}\}$ (falling back to all survivors $\mathcal{S}$ if $\mathcal{A} = \varnothing$), clamped to $[0, 1]$:
 \begin{equation}
-  S_i = \frac{\min_{j \in \mathcal{S}} t_j}{t_i} \in (0, 1],
+  S_i = \min\!\left(1,\, \frac{\min_{j \in \mathcal{A}} t_j}{t_i}\right) \in (0, 1],
   \qquad
-  C_i = \frac{\min_{j \in \mathcal{S}} c_j}{c_i} \in (0, 1],
+  C_i = \min\!\left(1,\, \frac{\min_{j \in \mathcal{A}} c_j}{c_i}\right) \in (0, 1],
 \end{equation}
-and combined with diagnostic quality via manifest weights $w_Q + w_S + w_C = 1$ ($w_Q > 0$, defaults $w_Q=0.70, w_S=0.15, w_C=0.15$):
+and combined with diagnostic quality via manifest weights $w_Q + w_S + w_C = 1$ ($w_Q > 0$, defaults $w_Q=0.70, w_S=0.15, w_C=0.15$), with speed and cost credit quality-gated by $Q_i$:
 \begin{equation}
-  \text{Score}_i = w_Q\, Q_i + w_S\, S_i + w_C\, C_i.
+  \text{Score}_i = w_Q\, Q_i + Q_i\bigl(w_S\, S_i + w_C\, C_i\bigr) = Q_i\bigl(w_Q + w_S\, S_i + w_C\, C_i\bigr).
   \label{eq:composite}
 \end{equation}
+Historical \code{weighted\_quality\_speed\_cost\_v1} rounds used the additive composite $w_Q Q_i + w_S S_i + w_C C_i$ over all survivors $\mathcal{S}$ and remain supported for bit-for-bit R8 audit replay.
 
 \begin{proposition}[Anti-Triviality Scoring Invariant]
 \label{prop:antitrivial}
-Because every trivial constant predictor (all-positive or all-negative) achieves $Q_{\text{triv}} = 0$ under AUROC, chance-adjusted $F_\beta$, and \code{auroc\_fbeta}, its maximum attainable composite score is $\text{Score}_{\text{triv}} \le w_S + w_C$. Therefore, any campaign satisfying
+Because every trivial constant predictor (all-positive or all-negative) achieves $Q_{\text{triv}} = 0$ under AUROC, chance-adjusted $F_\beta$, and \code{auroc\_fbeta}, quality-gated scoring under Equation~\eqref{eq:composite} guarantees $\text{Score}_{\text{triv}} = 0$ regardless of inference speed or hardware cost, and excluding sub-floor entries ($Q_j < Q_{\min}$) from $\mathcal{A}$ prevents zero-quality submissions from distorting $\min_j t_j$ or $\min_j c_j$ for legitimate contenders. Moreover, because $S_i, C_i \in [0, 1]$ and $w_Q + w_S + w_C = 1$, diagnostic quality bounds the composite from above ($\text{Score}_i \le Q_i$), with the fastest, cheapest qualified model retaining $100\%$ of $Q_i$ and slower or costlier models discounted smoothly toward $w_Q\, Q_i$. For legacy \code{v1} campaigns, enforcing
 \begin{equation}
   w_S + w_C \;<\; w_Q \cdot q_{\text{knee}},
   \qquad
   q_{\text{knee}} = \alpha_{\text{AUROC}}\, q_{k,\text{AUROC}} + \alpha_{F_\beta}\, q_{k,F_\beta},
 \end{equation}
-guarantees that a trivial constant model can never tie or defeat a working model sitting at the clinical knee, even if the constant model is arbitrarily fast and free.
+likewise ensures a constant baseline ($\le w_S + w_C$) cannot defeat a model at the clinical knee.
 \end{proposition}
 
-Under the default campaign parameters ($w_Q = 0.70, w_S = w_C = 0.15, q_{\text{knee}} = 0.80$), we have $w_S + w_C = 0.30 < 0.56 = w_Q q_{\text{knee}}$, leaving a wide safety margin while still awarding up to $30\%$ of composite score to genuine inference-efficiency and hardware-selection innovations.
+Under the default \code{v2} campaign parameters ($w_Q = 0.70, w_S = w_C = 0.15, Q_{\min} = 0.25$), a zero-intelligence model scores exactly $0.0000$, while qualifying models still compete across a $30\%$ quality-gated efficiency band ($0.70\,Q_i$ to $1.00\,Q_i$) that rewards genuine inference-speed and hardware-selection innovations.
 
 \subsection{Crown Overtake Rules and Round Void Semantics}
 
-Because every round draws fresh clinical studies, the incumbent crown holder is re-evaluated inside the same round alongside challengers so all scores reflect identical clinical difficulty. Let $i^\star = \arg\max_{i \in \mathcal{S}_{\text{chall}}} \text{Score}_i$ denote the best surviving challenger (breaking ties deterministically by earlier \code{commit\_block}, then lower \code{submission\_id}).
+Because every round draws fresh clinical studies, the incumbent crown holder is re-evaluated inside the same round alongside challengers so all scores reflect identical clinical difficulty. Under \code{weighted\_quality\_speed\_cost\_v2}, let $\mathcal{S}_{\text{qual}} = \{i \in \mathcal{S}_{\text{chall}} : Q_i \ge Q_{\min}\}$ be the set of surviving challengers meeting the manifest-pinned crown quality floor $Q_{\min} = \code{min\_crown\_quality}$ (with $Q_{\min} = 0$ under legacy \code{v1}), and let $i^\star = \arg\max_{i \in \mathcal{S}_{\text{qual}}} \text{Score}_i$ denote the best qualifying challenger (breaking ties deterministically by earlier \code{commit\_block}, then lower \code{submission\_id}).
 \begin{itemize}
   \item \textbf{Leader Infrastructure Void:} If the incumbent leader hits \code{infra\_failed}, the round short-circuits and voids (\code{void\_leader\_infra}); challengers are requeued without consuming their infrastructure retry, and all studies are reported \code{unused}.
   \item \textbf{Zero-Challenger Void:} If every challenger hits \code{infra\_failed}, the round voids (\code{void\_no\_challengers}). By contrast, miner-fault crashes (\code{failed}) score $0$ and do \emph{not} void the round.
-  \item \textbf{Crown Overtake:} With a seated leader $\ell$, challenger $i^\star$ takes the crown if and only if
+  \item \textbf{Crown Overtake:} With a seated leader $\ell$, challenger $i^\star \in \mathcal{S}_{\text{qual}}$ takes the crown if and only if
   \begin{equation}
     \text{Score}_{i^\star} > \text{Score}_\ell \cdot (1 + \varepsilon) \quad \text{and} \quad \text{Score}_{i^\star} > 0,
   \end{equation}
-  where $\varepsilon = \code{overtake\_epsilon}$ (default $0.01$, i.e., a strict $1\%$ relative improvement). If the crown is vacant (or the leader crashed with $\text{Score}_\ell = 0$), any surviving challenger with $\text{Score}_{i^\star} > 0$ claims the crown.
+  where $\varepsilon = \code{overtake\_epsilon}$ (default $0.01$, i.e., a strict $1\%$ relative improvement). If the crown is vacant (or the leader crashed with $\text{Score}_\ell = 0$), the best challenger in $\mathcal{S}_{\text{qual}}$ with $\text{Score}_{i^\star} > 0$ claims the crown; if no challenger meets $Q_{\min}$, a vacant crown stays vacant and a seated incumbent retains the crown without resetting its emission-decay clock.
 \end{itemize}
 
 \paragraph{Worked Round Walkthrough.}
-Table~\ref{tab:worked-round} illustrates a four-contender 100-study round (20 positives and 80 negatives per label, $c_0 = 0.5556$, $w = (0.70, 0.15, 0.15)$, $\varepsilon = 0.01$, 4 CPUs each, miner-chosen RAM) computed directly under \Radiant{}'s scoring and \code{modal-sandbox-v2} locked-pricing equations. Three mechanism properties appear simultaneously: (i)~Challenger~A (an FP16-optimised model on a commodity T4 right-sized to 4\,GiB RAM) defeats the heavier L40S / 16\,GiB Challenger~B despite trailing by $0.008$ AUROC because diminishing returns past the knee ($0.8$) and $3.7\times$ lower compute cost outweigh marginal accuracy; (ii)~Challenger~C's tiny improvement ($+0.54\%$ composite score) falls short of the $1.01\times$ overtake threshold ($0.7473$), preventing noise-level crown churn; and (iii)~by Proposition~\ref{prop:antitrivial}, any zero-intelligence constant baseline achieves $Q = 0$ and can never exceed $0.3000$.
+Table~\ref{tab:worked-round} illustrates a four-contender 100-study round (20 positives and 80 negatives per label, $c_0 = 0.5556$, \code{weighted\_quality\_speed\_cost\_v2}, $w = (0.70, 0.15, 0.15)$, $\varepsilon = 0.01$, $Q_{\min} = 0.25$, 4 CPUs each, miner-chosen RAM) computed directly under \Radiant{}'s scoring and \code{modal-sandbox-v2} locked-pricing equations. Three mechanism properties appear simultaneously: (i)~Challenger~A (an FP16-optimised model on a commodity T4 right-sized to 4\,GiB RAM) achieves $S_i = C_i = 1.0000$---retaining $100\%$ of its diagnostic quality ($0.9241$)---and defeats the heavier L40S / 16\,GiB Challenger~B despite trailing by $0.008$ AUROC because diminishing returns past the knee ($0.8$) and $3.7\times$ lower compute cost outweigh marginal accuracy; (ii)~Challenger~C's tiny improvement ($+0.60\%$ composite score) falls short of the $1.01\times$ overtake threshold ($0.7256$), preventing noise-level crown churn; and (iii)~by Proposition~\ref{prop:antitrivial}, any zero-intelligence constant baseline achieves $Q = 0$ and scores $0.0000$ while never distorting $S_i$ or $C_i$.
 
 \begin{table}[!htbp]
 \centering
-\caption{Worked 100-study round under default campaign rules ($w=(0.70, 0.15, 0.15)$, $\varepsilon=0.01$, \code{modal-sandbox-v2}, 4 CPUs, $P=20, N=80$ per label). Overtake threshold is $1.01 \times 0.7399 = 0.7473$; Challenger~A claims the crown.}
+\caption{Worked 100-study round under default \code{weighted\_quality\_speed\_cost\_v2} campaign rules ($w=(0.70, 0.15, 0.15)$, $\varepsilon=0.01$, $Q_{\min}=0.25$, \code{modal-sandbox-v2}, 4 CPUs, $P=20, N=80$ per label). Overtake threshold is $1.01 \times 0.7184 = 0.7256$; Challenger~A claims the crown.}
 \label{tab:worked-round}
 \scriptsize
 \renewcommand{\arraystretch}{1.18}
@@ -764,11 +765,11 @@ Table~\ref{tab:worked-round} illustrates a four-contender 100-study round (20 po
 \toprule
 \textbf{Entry} & \textbf{GPU / RAM} & \textbf{AUROC} & \textbf{$F_2$} & \textbf{$Q_i$} & \textbf{$t_i$ (s)} & \textbf{Cost (\$)} & \textbf{$S_i$} & \textbf{$C_i$} & \textbf{Score} & \textbf{Outcome} \\
 \midrule
-Incumbent (DenseNet) & T4 / 8\,G & 0.850 & 0.790 & 0.8507 & 48.0 & 0.01733 & 0.5000 & 0.4631 & 0.7399 & Overtaken \\
+Incumbent (DenseNet) & T4 / 8\,G & 0.850 & 0.790 & 0.8507 & 48.0 & 0.01733 & 0.5000 & 0.4631 & 0.7184 & Overtaken \\
 \rowcolor{RadiantTealBg}
-\textbf{Challenger A (FP16)} & \textbf{T4 / 4\,G} & \textbf{0.892} & \textbf{0.848} & \textbf{0.9241} & \textbf{24.0} & \textbf{0.00802} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.9469} & \textbf{New Crown} \\
-Challenger B (ViT-L) & L40S / 16\,G & 0.900 & 0.855 & 0.9334 & 36.0 & 0.02943 & 0.6667 & 0.2727 & 0.7943 & 2nd (costly) \\
-Challenger C (Tweak) & T4 / 8\,G & 0.852 & 0.792 & 0.8543 & 47.5 & 0.01715 & 0.5053 & 0.4679 & 0.7440 & Below $1{+}\varepsilon$ \\
+\textbf{Challenger A (FP16)} & \textbf{T4 / 4\,G} & \textbf{0.892} & \textbf{0.848} & \textbf{0.9241} & \textbf{24.0} & \textbf{0.00802} & \textbf{1.0000} & \textbf{1.0000} & \textbf{0.9241} & \textbf{New Crown} \\
+Challenger B (ViT-L) & L40S / 16\,G & 0.900 & 0.855 & 0.9334 & 36.0 & 0.02943 & 0.6667 & 0.2727 & 0.7849 & 2nd (costly) \\
+Challenger C (Tweak) & T4 / 8\,G & 0.852 & 0.792 & 0.8543 & 47.5 & 0.01715 & 0.5053 & 0.4679 & 0.7227 & Below $1{+}\varepsilon$ \\
 \bottomrule
 \end{tabularx}
 \end{table}

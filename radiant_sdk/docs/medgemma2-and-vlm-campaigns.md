@@ -14,7 +14,7 @@
 - **Access & license:** Distributed via gated Hugging Face repositories under Google's **Health AI Developer Foundations (HAI-DEF)** Terms of Use.
 
 ### Published chest X-ray benchmarks (metric caveat)
-- **Metric difference:** Google reports **Macro-F1** on MIMIC-CXR top-5 conditions (atelectasis, cardiomegaly, consolidation, edema, pleural effusion), while RADiant's v1 campaigns ([campaign/fixtures/testnet-cxr-001.json](../../campaign/fixtures/testnet-cxr-001.json)) score a per-label hybrid of **80% AUROC + 20% chance-adjusted F2 (`threshold = 0.5`)** mapped through diminishing-returns knee curves (`0.70 quality + 0.15 speed + 0.15 cost`).
+- **Metric difference:** Google reports **Macro-F1** on MIMIC-CXR top-5 conditions (atelectasis, cardiomegaly, consolidation, edema, pleural effusion), while RADiant's SDK v1 campaigns (e.g. [campaign/fixtures/testnet-cxr-001.json](../../campaign/fixtures/testnet-cxr-001.json)) score a per-label hybrid of **AUROC + chance-adjusted F2** (with weights, `fbeta.threshold`, and diminishing-returns knee curves pinned in each campaign's `scoring_rule`) combined under `weighted_quality_speed_cost_v2` as `Q * (w_q + w_s * S + w_c * C)` (default weights `0.70 / 0.15 / 0.15`).
 - **MIMIC-CXR top-5 Macro-F1 (published by Google):**
   - MedGemma 2 4B (E4B): **86.3** *(vs. Gemma 4 E4B base: 74.2, MedGemma 1.5 4B: 89.5)*
   - MedGemma 2 26B MoE: **89.8** *(vs. Gemma 4 26B base: 84.9)*
@@ -29,7 +29,7 @@
 Even before considering platform limits, running an autoregressive 4B VLM with grammar-constrained JSON output (`{"tuberculosis": 0.72, ...}`) has two structural disadvantages under RADiant's v1 scoring rule:
 
 1. **AUROC calibration & ranking:** AUROC depends on fine-grained continuous rankings across all 100 studies in a round. Autoregressively generated JSON floats cluster on coarse values (`0.05`, `0.1`, `0.2`, `0.8`, `0.9`), creating ties and poor ranking compared to continuous sigmoid logits. *(If a VLM is used for binary classification, extracting calibrated softmax logprobs over `Yes`/`No` tokens is substantially better for AUROC than generating JSON digits.)*
-2. **Speed and cost penalty:** A 100-study pass through a compact vision backbone + classification head takes ~2–8 s on a T4 (`~$0.002–$0.005`), whereas autoregressive VLM decoding takes 10–30× longer and costs far more — giving away most of the combined 30% speed + cost weight (`0.15 S + 0.15 C`).
+2. **Speed and cost penalty:** A 100-study pass through a compact vision backbone + classification head takes ~2–8 s on a T4 (`~$0.002–$0.005`), whereas autoregressive VLM decoding takes 10–30× longer and costs far more — forfeiting nearly all of the combined 30% quality-gated speed + cost multiplier (`Q * (0.15 S + 0.15 C)` under `v2`).
 
 ---
 

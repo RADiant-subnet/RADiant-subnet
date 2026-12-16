@@ -105,19 +105,25 @@ Companion operational units handle daily off-Neon `pg_dump` backups (`radiant-db
 
 Every round evaluates queued challengers head-to-head against the current campaign leader on the **exact same fresh DataHive draw** (default `100` studies). Failed or timed-out sandboxes score `0.0` and never distort speed or cost baselines.
 
+Under the default **`weighted_quality_speed_cost_v2`** rule, speed and cost credit are **quality-gated by `Q`**:
+
 ```text
-Final Score = 0.70 × Quality (Q) + 0.15 × Speed (S) + 0.15 × Cost (C)
+Final Score = Q × (0.70 + 0.15 × Speed (S) + 0.15 × Cost (C))
+            = 0.70 × Q + Q × (0.15 × S + 0.15 × C)
 ```
+
+Because `S` and `C` are clamped to `[0, 1]`, `Q` acts as an upper bound (`Final Score <= Q`): the fastest, cheapest qualified entry retains 100% of `Q`, slower/pricier entries are discounted down toward `0.70 × Q`, and a `Q = 0` predictor always scores `0.0`. *(Historical `weighted_quality_speed_cost_v1` rounds used additive `0.70 × Q + 0.15 × S + 0.15 × C` and remain bit-for-bit auditable.)*
 
 | Component | Default Weight | How It Is Computed |
 | :--- | :---: | :--- |
-| **Quality (`Q`)** | **70%** | Two-factor clinical score: **80% AUROC + 20% chance-adjusted F2-beta** (computed from predictions rounded to 3 decimals for bit-for-bit auditing). Each eligible label passes through a diminishing-returns curve `q(m)` before weighted averaging, so rare pathologies count equally and constant/random predictors score `0.0`. |
-| **Speed (`S`)** | **15%** | Relative external sandbox wall time: `S_i = min(t) / t_i`, measured by the validator host outside the container. |
-| **Cost (`C`)** | **15%** | Relative USD compute cost: `C_i = min(c) / c_i`, priced from locked Modal Sandbox GPU/CPU/RAM rates (live at `GET /v1/pricing`) multiplied by external wall time. |
+| **Quality (`Q`)** | **70%** (base) | Two-factor clinical score combining **AUROC + chance-adjusted F2-beta** (per-campaign weights, `fbeta.threshold`, and curve parameters are pinned in the campaign manifest's `scoring_rule`, computed from predictions rounded to 3 decimals for bit-for-bit auditing). Each eligible label passes through a diminishing-returns curve `q(m)` before aggregation across labels, so rare pathologies count equally and constant/random predictors score `0.0`. |
+| **Speed (`S`)** | **15%** (× `Q`) | Relative external sandbox wall time: `S_i = clamp(min(t) / t_i, 0, 1)`, measured by the validator host outside the container. Under `v2`, `min(t)` is anchored only on survivors meeting `min_crown_quality` (falling back to all survivors if none qualify). |
+| **Cost (`C`)** | **15%** (× `Q`) | Relative USD compute cost: `C_i = clamp(min(c) / c_i, 0, 1)`, priced from locked Modal Sandbox GPU/CPU/RAM rates (live at `GET /v1/pricing`) multiplied by external wall time, anchored on the same `min_crown_quality`-qualified pool. |
 
 ### Crown Takeover, Decaying Emissions & Open Reveals
 
-- **Overtake margin:** A challenger takes the crown only by beating the incumbent leader's `Final Score` by at least `overtake_epsilon` (default **`+0.01`**).
+- **Crown quality floor (`min_crown_quality`):** Under `weighted_quality_speed_cost_v2`, a challenger must meet the campaign's manifest-pinned `min_crown_quality` (default **`0.25`**; check each campaign's `scoring_rule`) to claim a vacant crown or overtake an incumbent.
+- **Overtake margin:** A qualifying challenger takes the crown from a seated leader only by beating the incumbent leader's `Final Score` by at least `overtake_epsilon` (default **`+0.01`**).
 - **Linear emission decay:** Each open campaign's crown holder earns a weight share that decays linearly from **`10%`** (`start_weight = 0.10`) down to **`2%`** (`floor_weight = 0.02`) over **`28,800` blocks** (~4 days). Defending the crown does not reset the decay clock, keeping pressure on continual clinical improvement.
 - **Burn residual:** Any unallocated weight (`1.0 - sum(leader_weights)`) — including vacant, seed, or deregistered crowns — is burned to `RADIANT_BURN_UID`.
 - **Delayed open-source reveal:** Every evaluated submission is revealed after its first settled round (default **`48 hours`**, or faster if the round leader sits below the campaign's `fast_reveal_quality_threshold`). Once revealed, its `.env`-stripped zip and validator-pinned HF weights stay public permanently.
