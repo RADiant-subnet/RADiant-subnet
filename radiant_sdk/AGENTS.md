@@ -198,7 +198,7 @@ Before spending any submission fee, replace the reference miner (which outputs `
 Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/RADiant-subnet/blob/main/radiant_sdk/docs/miner-resources.md)** in full for detailed architectures, papers, datasets, and preprocessing patterns. Key levers to outrank the current leader:
 
 - **Optimize for the exact scoring rule:**
-  `0.70 * quality (per-label 80% AUROC + 20% chance-adjusted F2 @ 0.5 knee curves) + 0.15 * speed + 0.15 * cost` (challengers must beat the leader by `overtake_epsilon`). Smooth, **well-calibrated probabilities around `0.5`** are critical for the F2 term.
+  Inspect `scoring_rule` from `GET /v1/campaigns/<campaign_id>`: `0.70 * quality + 0.15 * speed + 0.15 * cost` (challengers must beat the leader by `overtake_epsilon` and meet `min_crown_quality`). On new clinical screening campaigns (e.g. `testnet-cxr-002`), quality is the **geometric** mean across labels of `60%` McClish `pAUROC(max_fpr=0.30)` + `40%` prevalence-adjusted `F₂(target_prevalence=0.05) @ 0.20` with `70/30` healthy-vs-other-disease negative weighting (legacy `testnet-cxr-001` uses `80%` full AUROC + `20%` `F₂ @ 0.50`, arithmetic mean). Calibrate probabilities to the campaign's `fbeta.threshold` and `target_prevalence`.
 - **High-leverage modeling patterns (especially for scarce labels like `tuberculosis` and `silicosis`):**
   - **Multi-Aspect Vision-Language Embedding models (MAVL, MedSigLIP, RAD-DINO, BioViL-T, CheXzero):** Pre-compute text-aspect embeddings and visual prototypes offline, save them alongside your visual encoder in `.safetensors`, and drop the text tower at inference time to stay fast and compact.
   - **Design for co-occurring pathologies:** Preserve spatial patch tokens (per-disease attention/cross-attention or patch pooling) and output **independent per-disease sigmoids** — never cross-class `softmax`.
@@ -226,6 +226,7 @@ Read **[radiant_sdk/docs/miner-resources.md](https://github.com/RADiant-subnet/R
   - Weights in `.safetensors` only (`<= 2048 MB`); pin extra packages with `radiant-sdk lock requirements.in --out requirements.lock` (binary wheels only, `--only-binary=:all:`).
   - Strictly offline sandbox (`block_network=True`, no `socket`/`requests`/`subprocess`/`huggingface_hub`, never `pretrained=True` in `model.py`).
   - `model_load_timeout_s: 60`, `max_batch_size: 5`, keep `T4` FP16 LayerNorm/attention math in `float32` to avoid `NaN`.
+  - **Single-vs-batched invariance (`g8`):** Gate `g8` (and `radiant-sdk validate`) runs per-run randomized synthetic CXRs and checks that a probe image gets the same predictions (within `0.01`, reported as `invariance_max_diff`) across `run_single_evaluation`, dark/bright decoy batches in `run_batched_evaluation`, and a repeat single call. Always call `model.eval()`, keep inference deterministic (no active dropout or running BatchNorm updates), avoid cross-image batch/quantile normalization, and keep FP16/AMP batch jitter well below `0.01`.
   - Verify upstream model licenses permit public redistribution (evaluated submissions and weights become public after the campaign's reveal delay).
 
 After building and pushing weights to Hugging Face (pinned by 40-char commit SHA), re-run `radiant-sdk prepare` and `radiant-sdk validate` so a fresh receipt exists for your competitive zip.

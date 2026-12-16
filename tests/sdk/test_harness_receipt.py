@@ -904,3 +904,176 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
     assert res["reason_code"] == expected_code
     if phase == "load":
         assert f"{tok} {LOADED_MARKER}" not in out.stdout.splitlines()
+
+
+def _run_custom_qualify(tmp_path, code: str, *, batch_size: int = 3) -> dict:
+    sol = tmp_path / "solution"
+    sol.mkdir(exist_ok=True)
+    (sol / "model.py").write_text(code)
+    out = subprocess.run(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia", "--batch-size", str(batch_size),
+            "--load-timeout", "30", "--device", "cpu",
+        ],
+        cwd=REPO, capture_output=True, text=True, timeout=120,
+    )
+    line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
+    return json.loads(line[len(RESULT_PREFIX):])
+
+
+def test_g8_rejects_batch_zscore_transductive_hacking(tmp_path):
+    """Review 3 M1: cross-image batch z-scoring/quantile normalization must fail g8."""
+    code = '''
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class BatchHacker(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        pass
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        return float(image.mean()) / 4095.0
+    def run_batched_evaluation(self, images):
+        means = np.array([float(im.mean()) for im in images], dtype=np.float64)
+        mu = float(means.mean())
+        sd = float(means.std()) + 1e-6
+        # Transductive batch z-score -> sigmoid (depends heavily on batch peers)
+        return [float(1.0 / (1.0 + np.exp(-(m - mu) / sd))) for m in means]
+    def map_to_labels(self, raw):
+        return {l: max(0.0, min(1.0, float(raw))) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=3)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_rejects_stateful_online_quantile_drift_even_at_batch_size_1(tmp_path):
+    """Review 3 M1: stateful cross-call running stats (e.g. BatchNorm train mode or online quantiles) fail g8."""
+    code = '''
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class StatefulDrift(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        self.seen = []
+    def load_model_checkpoint(self, path):
+        pass
+    def _score(self, image):
+        m = float(image.mean())
+        self.seen.append(m)
+        running_mu = sum(self.seen) / len(self.seen)
+        return max(0.0, min(1.0, 0.5 + (m - running_mu) / 4095.0))
+    def run_single_evaluation(self, image):
+        return self._score(image)
+    def run_batched_evaluation(self, images):
+        return [self._score(im) for im in images]
+    def map_to_labels(self, raw):
+        return {l: float(raw) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=1)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_rejects_nondeterministic_dropout_inference(tmp_path):
+    """Stochastic inference (e.g. dropout left enabled without model.eval()) must fail g8."""
+    code = '''
+import random
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class Noisy(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        self.rng = random.Random(123)
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        return self.rng.random()
+    def run_batched_evaluation(self, images):
+        return [self.rng.random() for _ in images]
+    def map_to_labels(self, raw):
+        return {l: float(raw) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=3)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_rejects_full_batch_size_5_nonzero_position_hacking(tmp_path):
+    """CodeRabbit security finding: miners returning 0.5 on singles, batches < 5, and index 0
+    while applying peer-dependent batch coupling on indices 1..4 of 5-image batches must fail g8."""
+    code = '''
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class FiveBatchSneakyHacker(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        pass
+    def load_model_checkpoint(self, path):
+        pass
+    def run_single_evaluation(self, image):
+        return 0.5
+    def run_batched_evaluation(self, images):
+        if len(images) < 5:
+            return [0.5 for _ in images]
+        means = [float(im.mean()) / 4095.0 for im in images]
+        out = [0.5]
+        for idx in range(1, len(images)):
+            peer_mean = sum(m for j, m in enumerate(means) if j != idx) / (len(images) - 1)
+            out.append(max(0.0, min(1.0, peer_mean)))
+        return out
+    def map_to_labels(self, raw):
+        return {l: float(raw) for l in self.labels}
+'''
+    res = _run_custom_qualify(tmp_path, code, batch_size=5)
+    assert res["status"] == "failed"
+    assert res["reason_code"] == "BAD_OUTPUT"
+    assert "batch-invariance check failed" in res["detail"]
+
+
+def test_g8_uses_randomized_fixtures_across_runs(tmp_path):
+    """Ensure g8 generates distinct random warmup images per run so miners cannot fingerprint defaults."""
+    import hashlib
+    from radiant_sdk.harness import _iter_warmup_images
+
+    # Deterministic check: distinct explicit seeds yield distinct pixel hashes, identical seeds match.
+    def _digest_set(seed, *, jitter: bool) -> list[tuple[tuple[int, int], str]]:
+        return [
+            (arr.shape, hashlib.sha256(arr.tobytes()).hexdigest())
+            for arr in _iter_warmup_images(n=2, seed=seed, jitter_shapes=jitter)
+        ]
+
+    seed_a = _digest_set(1001, jitter=True)
+    seed_a_repeat = _digest_set(1001, jitter=True)
+    seed_b = _digest_set(1002, jitter=True)
+    assert seed_a == seed_a_repeat
+    assert seed_a != seed_b
+
+    # OS-entropy mode (seed=None) produces distinct 256-bit pixel digests across calls.
+    ent_1 = _digest_set(None, jitter=True)
+    ent_2 = _digest_set(None, jitter=True)
+    assert ent_1 != ent_2
+
+    # End-to-end qualification passes cleanly across repeated runs and full batch_size=5.
+    d1 = tmp_path / "run1"
+    d2 = tmp_path / "run2"
+    d1.mkdir()
+    d2.mkdir()
+    r1 = run_harness(d1)
+    r2 = run_harness(d2)
+    assert r1["status"] == "passed" and r2["status"] == "passed"
+    assert r1["invariance_max_diff"] <= 0.01
+    assert r2["invariance_max_diff"] <= 0.01
+
+    bs5 = tmp_path / "bs5"
+    bs5.mkdir()
+    clean_code = NUMPY_MODEL.format(load="pass", mapping="return {l: min(1.0, raw) for l in self.labels}")
+    r5 = _run_custom_qualify(bs5, clean_code, batch_size=5)
+    assert r5["status"] == "passed"
+    assert r5["batch_size"] == 5
+    assert r5["invariance_max_diff"] <= 0.01

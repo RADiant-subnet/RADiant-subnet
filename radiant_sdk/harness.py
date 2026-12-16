@@ -4,10 +4,10 @@
         --labels tuberculosis,silicosis --batch-size 5 --load-timeout 60 --decimals 3
 
 Modes:
-    qualify  gate g8 and ``radiant-sdk validate``: no evaluation data. Runs the
-             public warmup set (synthetic, deterministic uint16 X-ray-sized
-             arrays), checks every output, and prints a report. Its whole log
-             is shown to the miner.
+    qualify  gate g8 and ``radiant-sdk validate``: no evaluation data. Runs
+             per-run randomized synthetic uint16 X-ray-sized arrays, enforces
+             5-way single-vs-batched prediction invariance, checks every
+             output, and prints a report. Its whole log is shown to the miner.
     run      a round (R6): reads .npy uint16 images from --inputs and returns
              predictions only. Its log is never shown to the miner.
 
@@ -71,35 +71,68 @@ _FORBIDDEN_ENV = (
 )
 
 # Public warmup set: sizes like real chest X-rays, including non-square and
-# odd sizes, so a miner's resizing is exercised. Contents are deterministic.
+# odd sizes, so a miner's resizing is exercised.
 WARMUP_SHAPES = ((2500, 2048), (2048, 2048), (3000, 2500), (1760, 2140), (1024, 1024), (2836, 2336),
                  (2048, 1662), (2500, 3000))
 
+# Maximum tolerated absolute probability delta for the same probe image across
+# single-image inference, opposite-context batches, and repeat single inference.
+# Accommodates legitimate GPU fp16/bf16 cuDNN jitter (~1e-3) while decisively
+# rejecting batch z-scoring, quantile normalization, or forgotten model.eval().
+BATCH_INVARIANCE_TOL = 0.01
 
-def _iter_warmup_images(n: int = len(WARMUP_SHAPES), seed: int = 20261127):
-    """Yield synthetic chest-X-ray-like uint16 arrays one at a time with minimal peak RAM."""
-    rng = np.random.default_rng(seed)
-    for h, w in (WARMUP_SHAPES * (n // len(WARMUP_SHAPES) + 1))[:n]:
-        yy = np.arange(h, dtype=np.float32)[:, None]
-        xx = np.arange(w, dtype=np.float32)[None, :]
-        cx, cy = np.float32(w / 2.0), np.float32(h / 2.0)
-        dx = (xx - cx) / np.float32(0.45 * w)
-        dy = (yy - cy) / np.float32(0.55 * h)
-        img = np.exp(-(dx * dx + dy * dy))
-        img *= np.float32(2400.0)
-        img += np.float32(900.0)
-        lx = (np.abs(xx - cx) - np.float32(0.2 * w)) / np.float32(0.13 * w)
-        ly = (yy - np.float32(0.45 * h)) / np.float32(0.3 * h)
-        lungs = np.exp(-(lx * lx + ly * ly))
-        lungs *= np.float32(1500.0)
-        img -= lungs
-        del lungs
-        noise = rng.standard_normal((h, w), dtype=np.float32)
-        noise *= np.float32(60.0)
-        img += noise
-        del noise
-        np.clip(img, 0, 4095, out=img)
-        yield img.astype(np.uint16)
+
+def _synth_cxr_image(
+    h: int,
+    w: int,
+    rng: np.random.Generator,
+    *,
+    exposure_scale: float = 1.0,
+    exposure_bias: float = 0.0,
+) -> np.ndarray:
+    """Synthesize one chest-X-ray-like 2-D uint16 array with randomized geometry & intensity."""
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    cx = np.float32(w * rng.uniform(0.47, 0.53))
+    cy = np.float32(h * rng.uniform(0.47, 0.53))
+    dx = (xx - cx) / np.float32(rng.uniform(0.40, 0.50) * w)
+    dy = (yy - cy) / np.float32(rng.uniform(0.50, 0.60) * h)
+    img = np.exp(-(dx * dx + dy * dy))
+    img *= np.float32(rng.uniform(2100.0, 2600.0) * exposure_scale)
+    img += np.float32(rng.uniform(750.0, 1050.0) * exposure_scale + exposure_bias)
+    lx = (np.abs(xx - cx) - np.float32(rng.uniform(0.18, 0.22) * w)) / np.float32(rng.uniform(0.11, 0.15) * w)
+    ly = (yy - np.float32(rng.uniform(0.42, 0.48) * h)) / np.float32(rng.uniform(0.26, 0.34) * h)
+    lungs = np.exp(-(lx * lx + ly * ly))
+    lungs *= np.float32(rng.uniform(1300.0, 1650.0) * exposure_scale)
+    img -= lungs
+    del lungs
+    noise = rng.standard_normal((h, w), dtype=np.float32)
+    noise *= np.float32(rng.uniform(45.0, 85.0))
+    img += noise
+    del noise
+    np.clip(img, 0, 4095, out=img)
+    return img.astype(np.uint16)
+
+
+def _iter_warmup_images(
+    n: int = len(WARMUP_SHAPES),
+    seed: int | None = 20261127,
+    *,
+    jitter_shapes: bool = False,
+):
+    """Yield synthetic chest-X-ray-like uint16 arrays one at a time with minimal peak RAM.
+
+    When ``seed is None``, draws fresh OS entropy via ``secrets`` so miners cannot
+    fingerprint qualification fixtures.
+    """
+    actual_seed = int.from_bytes(secrets.token_bytes(16), "big") if seed is None else seed
+    rng = np.random.default_rng(actual_seed)
+    shapes = (WARMUP_SHAPES * (n // len(WARMUP_SHAPES) + 1))[:n]
+    for h, w in shapes:
+        if jitter_shapes:
+            h = max(256, int(h + rng.integers(-64, 65)))
+            w = max(256, int(w + rng.integers(-64, 65)))
+        yield _synth_cxr_image(h, w, rng)
 
 
 def warmup_images(n: int = len(WARMUP_SHAPES), seed: int = 20261127) -> list[np.ndarray]:
@@ -1080,53 +1113,80 @@ def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcR
         fail(R.SANDBOX_FAILED, f"worker exited with non-zero status {rc}")
 
 
+def _eval_single_via_worker(
+    proc: subprocess.Popen,
+    req_w: int,
+    reader: _IpcReader,
+    path: Path,
+    expected_labels: tuple[str, ...],
+    decimals: int,
+    timeout: float,
+) -> tuple[dict[str, float], float]:
+    t0 = time.monotonic()
+    single_nonce = secrets.token_hex(16)
+    _ipc_send(req_w, {"cmd": "eval_single", "nonce": single_nonce, "path": str(path)})
+    try:
+        msg = reader.recv(t0 + timeout)
+    except TimeoutError:
+        _kill_worker(proc)
+        fail(R.EVAL_TIMEOUT, "run_single_evaluation exceeded the timeout")
+    except Exception as exc:
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, f"malformed worker message during single evaluation: {exc}")
+    if msg is None:
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, "solution process exited unexpectedly during single evaluation")
+    if not isinstance(msg, dict) or msg.get("nonce") != single_nonce:
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, "unsolicited or forged worker IPC message during single evaluation")
+    if msg.get("event") == "error":
+        _kill_worker(proc)
+        fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH), str(msg.get("detail") or ""))
+    if msg.get("event") != "single_done":
+        _kill_worker(proc)
+        fail(R.SANDBOX_FAILED, "unexpected worker event during single evaluation")
+    if reader.has_pending():
+        _kill_worker(proc)
+        fail(R.EVAL_CRASH, "unexpected trailing worker IPC message after single evaluation")
+    try:
+        mapped = _validate_envelope(msg.get("mapped"), expected_labels, decimals)
+    except ValueError as exc:
+        _kill_worker(proc)
+        fail(R.BAD_OUTPUT, f"run_single_evaluation/map_to_labels: {exc}")
+    return mapped, time.monotonic() - t0
+
+
+def _max_pred_diff(a: dict[str, float], b: dict[str, float], labels: tuple[str, ...]) -> tuple[float, str]:
+    worst_diff = 0.0
+    worst_lbl = labels[0] if labels else ""
+    for lbl in labels:
+        d = abs(float(a[lbl]) - float(b[lbl]))
+        if d > worst_diff:
+            worst_diff = d
+            worst_lbl = lbl
+    return worst_diff, worst_lbl
+
+
 def qualify(args) -> None:
     expected_labels = tuple(args.labels.split(","))
     proc, req_w, res_r, reader, timing = _spawn_and_load(args)
     try:
         with tempfile.TemporaryDirectory(prefix="radiant-warmup-") as tmp:
             os.chmod(tmp, 0o755)
-            paths = []
-            for idx, img in enumerate(_iter_warmup_images()):
-                p = Path(tmp) / f"warmup_{idx:02d}.npy"
+            paths: list[Path] = []
+            # Per-run cryptographically random shapes, pixels, and opaque 32-hex filenames
+            # (identical to real round tokens) prevent miners from fingerprinting g8 fixtures.
+            for img in _iter_warmup_images(seed=None, jitter_shapes=True):
+                p = Path(tmp) / f"{secrets.token_hex(16)}.npy"
                 np.save(p, img)
                 del img
                 os.chmod(p, 0o644)
                 paths.append(p)
             num_images = len(paths)
 
-            t0 = time.monotonic()
-            single_nonce = secrets.token_hex(16)
-            _ipc_send(req_w, {"cmd": "eval_single", "nonce": single_nonce, "path": str(paths[0])})
-            try:
-                msg = reader.recv(t0 + args.eval_timeout)
-            except TimeoutError:
-                _kill_worker(proc)
-                fail(R.EVAL_TIMEOUT, "run_single_evaluation exceeded the timeout")
-            except Exception as exc:
-                _kill_worker(proc)
-                fail(R.EVAL_CRASH, f"malformed worker message during single evaluation: {exc}")
-            if msg is None:
-                _kill_worker(proc)
-                fail(R.EVAL_CRASH, "solution process exited unexpectedly during single evaluation")
-            if not isinstance(msg, dict) or msg.get("nonce") != single_nonce:
-                _kill_worker(proc)
-                fail(R.EVAL_CRASH, "unsolicited or forged worker IPC message during single evaluation")
-            if msg.get("event") == "error":
-                _kill_worker(proc)
-                fail(R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH), str(msg.get("detail") or ""))
-            if msg.get("event") != "single_done":
-                _kill_worker(proc)
-                fail(R.SANDBOX_FAILED, "unexpected worker event during single evaluation")
-            if reader.has_pending():
-                _kill_worker(proc)
-                fail(R.EVAL_CRASH, "unexpected trailing worker IPC message after single evaluation")
-            try:
-                single = _validate_envelope(msg.get("mapped"), expected_labels, args.decimals)
-            except ValueError as exc:
-                _kill_worker(proc)
-                fail(R.BAD_OUTPUT, f"run_single_evaluation/map_to_labels: {exc}")
-            single_s = time.monotonic() - t0
+            single, single_s = _eval_single_via_worker(
+                proc, req_w, reader, paths[0], expected_labels, args.decimals, args.eval_timeout,
+            )
 
             preds, errors, batch_s = _eval_batch_via_worker(
                 proc, req_w, reader, paths, expected_labels, args.decimals, args.eval_timeout,
@@ -1134,11 +1194,118 @@ def qualify(args) -> None:
             if errors:
                 _kill_worker(proc)
                 fail(R.BAD_OUTPUT, "; ".join(errors[:5]), **timing)
+
+            # Single-vs-batched & cross-context invariance check (closes Review 3 M1):
+            # Construct two full-sized context batches (len == max(2, args.batch_size)) with the
+            # same random probe image placed at randomized nonzero positions so miners cannot key
+            # on len(images) < batch_size, batch index 0, or a fixed probe slot:
+            #   1. run_single_evaluation(probe_a)
+            #   2. run_batched_evaluation([dark decoys + probe_a at dark_probe_idx])
+            #   3. run_batched_evaluation([bright decoys + probe_b at bright_probe_idx]) (new filename)
+            #   4. run_single_evaluation(probe_b)                                        (stateful/BN drift)
+            inv_rng = np.random.default_rng(int.from_bytes(secrets.token_bytes(16), "big"))
+            ph = int(inv_rng.integers(512, 897))
+            pw = int(inv_rng.integers(512, 897))
+            probe_img = _synth_cxr_image(ph, pw, inv_rng, exposure_scale=1.0, exposure_bias=0.0)
+            probe_path_a = Path(tmp) / f"{secrets.token_hex(16)}.npy"
+            probe_path_b = Path(tmp) / f"{secrets.token_hex(16)}.npy"
+            np.save(probe_path_a, probe_img)
+            np.save(probe_path_b, probe_img)
+            del probe_img
+            os.chmod(probe_path_a, 0o644)
+            os.chmod(probe_path_b, 0o644)
+
+            context_batch_size = max(2, int(args.batch_size))
+            n_decoys = context_batch_size - 1
+            dark_paths: list[Path] = []
+            bright_paths: list[Path] = []
+            for _ in range(n_decoys):
+                dh = int(inv_rng.integers(512, 897))
+                dw = int(inv_rng.integers(512, 897))
+                dark_img = _synth_cxr_image(dh, dw, inv_rng, exposure_scale=0.10, exposure_bias=0.0)
+                dp = Path(tmp) / f"{secrets.token_hex(16)}.npy"
+                np.save(dp, dark_img)
+                del dark_img
+                os.chmod(dp, 0o644)
+                dark_paths.append(dp)
+
+                bh = int(inv_rng.integers(512, 897))
+                bw = int(inv_rng.integers(512, 897))
+                bright_img = _synth_cxr_image(bh, bw, inv_rng, exposure_scale=0.15, exposure_bias=3550.0)
+                bp = Path(tmp) / f"{secrets.token_hex(16)}.npy"
+                np.save(bp, bright_img)
+                del bright_img
+                os.chmod(bp, 0o644)
+                bright_paths.append(bp)
+
+            if context_batch_size >= 3:
+                pos_choices = inv_rng.choice(np.arange(1, context_batch_size), size=2, replace=False)
+                dark_probe_idx = int(pos_choices[0])
+                bright_probe_idx = int(pos_choices[1])
+            else:
+                dark_probe_idx = 1
+                bright_probe_idx = 1
+
+            p_single_1, _ = _eval_single_via_worker(
+                proc, req_w, reader, probe_path_a, expected_labels, args.decimals, args.eval_timeout,
+            )
+            # Batch A: full context_batch_size chunk with probe at nonzero dark_probe_idx surrounded by dark decoys.
+            batch_a_paths = list(dark_paths)
+            batch_a_paths.insert(dark_probe_idx, probe_path_a)
+            preds_a, errs_a, _ = _eval_batch_via_worker(
+                proc, req_w, reader, batch_a_paths, expected_labels, args.decimals, args.eval_timeout,
+            )
+            if errs_a or preds_a[dark_probe_idx] is None:
+                _kill_worker(proc)
+                fail(R.BAD_OUTPUT, f"invariance dark-batch check failed: {'; '.join(errs_a[:3])}", **timing)
+
+            # Batch B: full context_batch_size chunk with probe at nonzero bright_probe_idx under a fresh opaque filename.
+            batch_b_paths = list(bright_paths)
+            batch_b_paths.insert(bright_probe_idx, probe_path_b)
+            preds_b, errs_b, _ = _eval_batch_via_worker(
+                proc, req_w, reader, batch_b_paths, expected_labels, args.decimals, args.eval_timeout,
+            )
+            if errs_b or preds_b[bright_probe_idx] is None:
+                _kill_worker(proc)
+                fail(R.BAD_OUTPUT, f"invariance bright-batch check failed: {'; '.join(errs_b[:3])}", **timing)
+
+            p_single_2, _ = _eval_single_via_worker(
+                proc, req_w, reader, probe_path_b, expected_labels, args.decimals, args.eval_timeout,
+            )
+
+            p_batch_a = preds_a[dark_probe_idx]
+            p_batch_b = preds_b[bright_probe_idx]
+            p_warmup_0 = preds[0]
+            assert p_batch_a is not None and p_batch_b is not None and p_warmup_0 is not None
+
+            checks = (
+                ("warmup_single_vs_batch", single, p_warmup_0),
+                ("single_vs_dark_batch", p_single_1, p_batch_a),
+                ("single_vs_bright_batch", p_single_1, p_batch_b),
+                ("dark_batch_vs_bright_batch", p_batch_a, p_batch_b),
+                ("single_repeat_determinism", p_single_1, p_single_2),
+            )
+            max_diff = 0.0
+            for check_name, ref_pred, cmp_pred in checks:
+                diff, lbl = _max_pred_diff(ref_pred, cmp_pred, expected_labels)
+                if diff > max_diff:
+                    max_diff = diff
+                if diff > BATCH_INVARIANCE_TOL + 1e-9:
+                    _kill_worker(proc)
+                    fail(
+                        R.BAD_OUTPUT,
+                        f"batch-invariance check failed ({check_name}, label={lbl!r}, "
+                        f"diff={diff:.4f} > tol={BATCH_INVARIANCE_TOL:.4f}): predictions must depend "
+                        "only on each individual image (ensure model.eval(), deterministic inference, "
+                        "and no cross-image batch or quantile normalization)",
+                        **timing,
+                    )
         _finish_worker(proc, req_w, res_r, reader)
     finally:
         _close_worker(proc, req_w, res_r)
     emit({"status": "passed", "mode": "qualify", **timing, "single_s": round(single_s, 4),
           "batch_s": round(batch_s, 4), "images": num_images, "batch_size": args.batch_size,
+          "invariance_max_diff": round(max_diff, 6),
           "labels": list(expected_labels), "example_output": single})
 
 
