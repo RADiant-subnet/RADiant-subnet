@@ -27,8 +27,6 @@ from typing import Any, Mapping
 
 from . import reasons as R
 from .models.v1 import REQUIRED_METHODS
-from .models.v2 import REQUIRED_METHODS as V2_REQUIRED_METHODS
-from .models.v2 import is_inference_base_class
 
 MAX_FILES = 200
 ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
@@ -147,8 +145,7 @@ def check_layout(files: Mapping[str, bytes]) -> None:
 # ── descriptor, .env, lockfile ──────────────────────────────────────────────
 
 MIN_MEMORY_MIB = 128  # Modal Sandbox minimum memory allocation (MiB)
-DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib", "batch_size"}
-DESCRIPTOR_KEYS_V2 = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib"}
+DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib"}
 
 
 def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -156,14 +153,12 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
         d = json.loads(text)
     except json.JSONDecodeError as exc:
         raise R.SolutionRejected(R.DESCRIPTOR_INVALID, f"radiant_solution.json: {exc}") from None
-    sol, hw, harness = manifest["solution"], manifest["hardware"], manifest["harness"]
-    v2 = is_inference_base_class(sol["base_class"])
-    expected_keys = DESCRIPTOR_KEYS_V2 if v2 else DESCRIPTOR_KEYS
-    if not isinstance(d, dict) or set(d) != expected_keys:
+    if not isinstance(d, dict) or set(d) != DESCRIPTOR_KEYS:
         raise R.SolutionRejected(
             R.DESCRIPTOR_INVALID,
-            f"radiant_solution.json must have exactly {sorted(expected_keys)}",
+            f"radiant_solution.json must have exactly {sorted(DESCRIPTOR_KEYS)}",
         )
+    sol, hw = manifest["solution"], manifest["hardware"]
     if d["base_class"] != sol["base_class"]:
         raise R.SolutionRejected(R.BASE_CLASS_MISMATCH, f"{d['base_class']!r}, campaign pins {sol['base_class']!r}")
     if d["sdk_version"] != sol["sdk_version"]:
@@ -183,13 +178,6 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
             R.MEMORY_INVALID,
             f"memory_mib must be an integer from {MIN_MEMORY_MIB} to {max_mem} MiB (e.g. 4096 for 4 GiB)",
         )
-    if not v2:
-        bs = d["batch_size"]
-        if isinstance(bs, bool) or not isinstance(bs, int) or not 1 <= bs <= harness["max_batch_size"]:
-            raise R.SolutionRejected(
-                R.BATCH_SIZE_INVALID,
-                f"batch_size must be an integer from 1 to {harness['max_batch_size']}",
-            )
     return d
 
 
@@ -372,9 +360,8 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
     if len(candidates) > 1:
         raise R.SolutionRejected(R.CONTRACT_MULTIPLE_SUBCLASSES, ", ".join(c.name for c in candidates))
     node = candidates[0]
-    required_methods = V2_REQUIRED_METHODS if is_inference_base_class(base_class) else REQUIRED_METHODS
     defined = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
-    missing = [m for m in required_methods if m not in defined]
+    missing = [m for m in REQUIRED_METHODS if m not in defined]
     if missing:
         raise R.SolutionRejected(R.CONTRACT_MISSING_OVERRIDE, f"{node.name} does not override {', '.join(missing)}")
     return node.name

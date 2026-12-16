@@ -53,7 +53,6 @@ from .harness import (
     STARTED_MARKER,
     WORKER_PYTHON,
 )
-from .models.v2 import is_inference_base_class
 
 RECEIPT_SCHEMA = 1
 RECEIPT_MAX_AGE = timedelta(hours=24)
@@ -794,17 +793,11 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     cannot bypass ``model_load_timeout_s`` or forge its own load time.
     """
     limits, harness = manifest["limits"], manifest["harness"]
-    base_class = str((manifest.get("solution") or {}).get("base_class") or "")
-    is_v2 = is_inference_base_class(base_class)
     if eval_timeout_s is None:
         from .harness import WARMUP_SHAPES
 
-        if is_v2:
-            warmup_mp = sum(h * w for h, w in WARMUP_SHAPES) / 1e6
-            invariance_mp = 9 * (896 * 896) / 1e6
-        else:
-            warmup_mp = (WARMUP_SHAPES[0][0] * WARMUP_SHAPES[0][1] + sum(h * w for h, w in WARMUP_SHAPES)) / 1e6
-            invariance_mp = (2 + 2 * max(2, int(descriptor["batch_size"]))) * (896 * 896) / 1e6
+        warmup_mp = sum(h * w for h, w in WARMUP_SHAPES) / 1e6
+        invariance_mp = 9 * (896 * 896) / 1e6
         eval_timeout_s = eval_timeout_for(limits, warmup_mp + invariance_mp)
     prefix = f"{token} " if token else ""
     started_marker = prefix + STARTED_MARKER
@@ -815,10 +808,6 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
            "--labels", ",".join(manifest["labels"]),
            "--decimals", str(harness["prediction_decimals"]),
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
-    if is_v2:
-        cmd += ["--base-class", base_class]
-    elif "batch_size" in descriptor:
-        cmd += ["--batch-size", str(descriptor["batch_size"])]
     if check_isolation:
         cmd += ["--check-isolation"]
     # Omit --device on GPU sandboxes (defaults to 'auto', which probes NVML/nvidia-smi
@@ -987,8 +976,6 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
     result["cpus"] = int(descriptor["cpus"])
     result["memory_mib"] = mem_mib
-    if "batch_size" in descriptor:
-        result["batch_size"] = int(descriptor["batch_size"])
     result["sandbox_wall_s"] = round(wall, 1)
     result["gpu_wait_s"] = round(started - t0, 1)
     if host_load_s is not None:

@@ -16,7 +16,6 @@ from campaign import store as campaign_store
 from data import round_volume
 from data.adapter import sandbox_order_seed
 from data.datahive_client import DataHiveClient
-from radiant_sdk.models.v2 import is_inference_base_class
 from sandbox import submission_app_name
 from sandbox.modal_runner import SandboxEvalOutcome, run_round_entry
 
@@ -58,28 +57,19 @@ def _bounded_positive_int(raw: Any, *, default: int, lo: int = 1, hi: int) -> in
 
 def _descriptor_for_submission(
     sub: dict[str, Any], manifest: dict[str, Any]
-) -> tuple[str | None, int, int, int | None]:
-    """Resolve (gpu, cpus, memory_mib, batch_size) from submission columns, qualification metadata, or campaign defaults."""
+) -> tuple[str | None, int, int]:
+    """Resolve (gpu, cpus, memory_mib) from submission columns, qualification metadata, or campaign defaults."""
     qual = sub.get("qualification") or {}
     hw = manifest["hardware"]
     max_cpus = int(hw["max_cpus"])
     max_mem = int(hw["max_memory_mib"])
-    harness_cfg = manifest.get("harness") or {}
-    base_class = str((manifest.get("solution") or {}).get("base_class") or "")
     raw_gpu = sub.get("gpu")
     gpu = str(raw_gpu) if raw_gpu is not None else None
     raw_cpus = sub.get("cpus") if sub.get("cpus") is not None else qual.get("cpus")
     raw_mem = sub.get("memory_mib") if sub.get("memory_mib") is not None else qual.get("memory_mib")
     cpus = _bounded_positive_int(raw_cpus, default=min(4, max_cpus), lo=1, hi=max_cpus)
-    # Legacy submissions without recorded memory_mib keep the full prior max_memory_mib cap
-    # so pinned memory=(m, m) does not shrink their envelope and cause surprise OOMs.
     memory_mib = _bounded_positive_int(raw_mem, default=max_mem, lo=128, hi=max_mem)
-    if is_inference_base_class(base_class) or "max_batch_size" not in harness_cfg:
-        batch_size: int | None = None
-    else:
-        max_batch = int(harness_cfg["max_batch_size"])
-        batch_size = _bounded_positive_int(qual.get("batch_size"), default=min(32, max_batch), lo=1, hi=max_batch)
-    return gpu, cpus, memory_mib, batch_size
+    return gpu, cpus, memory_mib
 
 
 def _settle_challenger_infra_failure(
@@ -402,7 +392,7 @@ def execute_round(
                 raise RoundFencedError(f"round {created.round_id} is no longer running before entry {sub_id}")
             conn.execute("UPDATE round_entries SET status = 'running' WHERE id = %s", (er["id"],))
 
-            gpu, cpus, memory_mib, batch_size = _descriptor_for_submission(er, manifest)
+            gpu, cpus, memory_mib = _descriptor_for_submission(er, manifest)
             order_seed = sandbox_order_seed(shuffle_secret, prepared.draw_id, sub_id)
 
             eval_kwargs: dict[str, Any] = dict(
@@ -410,7 +400,6 @@ def execute_round(
                 volume_name=prepared.volume_name,
                 gpu=gpu,
                 cpus=cpus,
-                batch_size=batch_size,
                 manifest=manifest,
                 total_megapixels=total_megapixels,
                 order_seed=order_seed,
@@ -465,6 +454,7 @@ def execute_round(
                 continue
 
             if outcome.status != "scored":
+                entry_status = outcome.status if outcome.status in ("failed", "score_drift") else "failed"
                 _write_entry_fenced(
                     conn,
                     round_id=created.round_id,
@@ -472,7 +462,7 @@ def execute_round(
                     invalid_files=prepared.invalid_files,
                     update_sql="""
                     UPDATE round_entries
-                    SET status = 'failed', reason_code = %s, gpu_observed = %s,
+                    SET status = %s, reason_code = %s, gpu_observed = %s,
                         cpus_requested = %s, memory_mib_requested = %s, pricing_version = %s,
                         host_load_s = %s, host_eval_s = %s, sandbox_wall_s = %s, cost_usd = %s,
                         quality_score = 0.0, speed_score = 0.0, cost_score = 0.0, final_score = 0.0,
@@ -480,6 +470,7 @@ def execute_round(
                     WHERE id = %s
                     """,
                     params=(
+                        entry_status,
                         outcome.reason_code,
                         outcome.gpu_observed,
                         cpus,
@@ -496,7 +487,7 @@ def execute_round(
                     EntryMetrics(
                         submission_id=sub_id,
                         role=role,
-                        status="failed",
+                        status=entry_status,
                         quality=0.0,
                         eval_s=outcome.sandbox_wall_s,
                         cost_usd=outcome.cost_usd,

@@ -264,9 +264,8 @@ def cmd_status(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    """Run a v2 ``ChestXRayClassifierInference`` solution as a production HTTP ``/inference`` server."""
+    """Run a ``ChestXRayClassifier`` solution as a production HTTP ``/inference`` server."""
     from .harness import _device_info, import_solution
-    from .models.v2 import INFERENCE_BASE_CLASS
     from .validate import fetch_campaign
 
     labels: tuple[str, ...]
@@ -295,7 +294,7 @@ def cmd_serve(args) -> int:
     if not weights_dir.is_dir():
         raise ValueError(f"weights directory does not exist: {weights_dir}")
 
-    cls = import_solution(solution_dir, base_class=INFERENCE_BASE_CLASS)
+    cls = import_solution(solution_dir)
     cls.labels = labels
     device, _ = _device_info(args.device)
     model = cls()
@@ -376,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--json", action="store_true", help="print raw JSON instead of formatted tables")
     sp.set_defaults(fn=cmd_rounds)
 
-    sp = sub.add_parser("serve", help="serve a v2 ChestXRayClassifierInference solution over HTTP (/health, /inference)")
+    sp = sub.add_parser("serve", help="serve a ChestXRayClassifier solution over HTTP (/health, /inference)")
     sp.add_argument("solution", help="solution directory containing model.py")
     sp.add_argument("--weights", required=True, help="directory containing safetensors weights")
     sp.add_argument("--labels", default=None, help="comma-separated label list (or omit and pass --campaign)")

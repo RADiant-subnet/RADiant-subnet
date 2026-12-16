@@ -1,7 +1,7 @@
 # RADiant reference miner
 
 DenseNet-121 from torchxrayvision (`densenet121-res224-all`), wrapped in the
-v2 single-image HTTP `/inference` contract (`radiant_sdk.models.v2:ChestXRayClassifierInference`).
+single-image HTTP `/inference` contract (`radiant_sdk.models.v1:ChestXRayClassifier`).
 It is a working starting point, not a competitive entry: labels DenseNet has no
 output for, such as tuberculosis and silicosis, always get 0.0.
 

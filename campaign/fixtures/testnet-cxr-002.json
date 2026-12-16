@@ -4,7 +4,7 @@
   "title": "Testnet chest X-ray 002: TB, silicosis, pneumonia, fibrosis",
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
   "solution": {
-    "base_class": "radiant_sdk.models.v2:ChestXRayClassifierInference",
+    "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
     "sdk_version": "1.0.0",
     "format": "r1"
   },

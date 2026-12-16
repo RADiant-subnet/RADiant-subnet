@@ -1,5 +1,5 @@
 {
-  "base_class": "radiant_sdk.models.v2:ChestXRayClassifierInference",
+  "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
   "sdk_version": "1.0.0",
   "gpu": "T4",
   "cpus": 4,

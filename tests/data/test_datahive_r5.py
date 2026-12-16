@@ -116,10 +116,12 @@ def test_opaque_id_and_per_sandbox_shuffle_distinct_and_deterministic():
     s2 = adapter.sandbox_order_seed("shuf-secret", draw_id=7, submission_id=2)
     assert s1 != s2
 
-    tokens = [Path(f"{i:032x}.npy") for i in range(20)]
-    o1 = harness._order_paths(tokens, s1)
-    o1_again = harness._order_paths(tokens, s1)
-    o2 = harness._order_paths(tokens, s2)
+    from radiant_sdk.coordinator import _shuffled_passes
+
+    tokens = [f"{i:032x}" for i in range(20)]
+    o1 = _shuffled_passes(tokens, s1, 1)[0]
+    o1_again = _shuffled_passes(tokens, s1, 1)[0]
+    o2 = _shuffled_passes(tokens, s2, 1)[0]
     assert o1 == o1_again
     assert o1 != o2
     assert set(o1) == set(tokens)
@@ -339,7 +341,9 @@ def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
         assert not prepared.scratch_dir.exists()
         assert list(scratch.iterdir()) == []
 
-        # 2. Volume contains ONLY random 32-hex .npy files — zero labels, zero DataHive IDs, zero PNG metadata.
+        # 2. Volume contains ONLY random 32-hex metadata-free .png files — zero labels, zero DataHive IDs, zero PNG metadata.
+        from radiant_sdk.png_codec import decode_png_uint16
+
         vol_files = backend.list_files(prepared.volume_name)
         assert len(vol_files) == 6
         vol_dir = tmp_path / "volumes" / prepared.volume_name
@@ -348,7 +352,7 @@ def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
             assert "1.2.840" not in fname
             raw = (vol_dir / fname).read_bytes()
             assert b"SECRET_LABEL" not in raw and b"SECRET_PATIENT" not in raw
-            arr = np.load(io.BytesIO(raw), allow_pickle=False)
+            arr = decode_png_uint16(raw)
             assert arr.dtype == np.uint16 and arr.shape == (32, 32)
 
         # 3. True labels live only in Postgres, and draw policy/params/inputs are persisted for exact replay.
@@ -421,9 +425,9 @@ def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
 
 def test_assert_volume_is_label_free_rejects_metadata_files():
     tok = "a" * 32
-    round_volume.assert_volume_is_label_free([f"{tok}.npy"], {tok})
+    round_volume.assert_volume_is_label_free([f"{tok}.png"], {tok})
     with pytest.raises(RuntimeError, match="non-pixel"):
-        round_volume.assert_volume_is_label_free([f"{tok}.npy", "labels.json"], {tok})
+        round_volume.assert_volume_is_label_free([f"{tok}.png", "labels.json"], {tok})
 
 
 def test_checksum_mismatch_rejected(tmp_path: Path):

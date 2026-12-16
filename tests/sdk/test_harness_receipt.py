@@ -25,10 +25,8 @@ class Tiny(ChestXRayClassifier):
         {load}
     def load_model_checkpoint(self, path):
         pass
-    def run_single_evaluation(self, image):
-        return self.run_batched_evaluation([image])[0]
-    def run_batched_evaluation(self, images):
-        return [float(img.mean()) / 4095.0 for img in images]
+    def predict(self, image):
+        return float(image.mean()) / 4095.0
     def map_to_labels(self, raw):
         {mapping}
 '''
@@ -40,7 +38,7 @@ def run_harness(tmp_path, load="pass", mapping="return {l: min(1.0, raw) for l i
     (sol / "model.py").write_text(NUMPY_MODEL.format(load=load, mapping=mapping))
     out = subprocess.run(
         [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol), "--weights", str(tmp_path),
-         "--labels", "tuberculosis,pneumonia", "--batch-size", "3", "--load-timeout", str(timeout)],
+         "--labels", "tuberculosis,pneumonia", "--load-timeout", str(timeout)],
         cwd=REPO, capture_output=True, text=True, timeout=120)
     line = [ln for ln in out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
     return json.loads(line[len(RESULT_PREFIX):])
@@ -67,7 +65,7 @@ def test_harness_device_cpu_skips_importing_torch(tmp_path):
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
             "--solution", str(sol), "--weights", str(tmp_path),
-            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--labels", "tuberculosis,pneumonia",
             "--load-timeout", "30", "--device", "cpu",
         ],
         cwd=REPO, capture_output=True, text=True, timeout=120,
@@ -78,27 +76,57 @@ def test_harness_device_cpu_skips_importing_torch(tmp_path):
     assert res["device"] == "cpu"
     assert "observed_gpu" not in res
 
-    # Also verify round `run` mode with --device cpu skips importing torch.
+    # Also verify round `serve` mode with --device cpu skips importing torch.
+    import socket
     import numpy as np
+    from radiant_sdk.coordinator import drive_inference_round
+    from radiant_sdk.harness import LOADED_MARKER
+    from radiant_sdk.png_codec import encode_uint16_png
 
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    np.save(inputs / "item001.npy", np.zeros((64, 64), dtype=np.uint16))
-    run_out = subprocess.run(
+    (inputs / "item001.png").write_bytes(encode_uint16_png(np.zeros((64, 64), dtype=np.uint16)))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    cpu_inf_tok = "cputok_123"
+    proc = subprocess.Popen(
         [
-            sys.executable, "-m", "radiant_sdk.harness", "run",
-            "--solution", str(sol), "--weights", str(tmp_path), "--inputs", str(inputs),
-            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            sys.executable, "-m", "radiant_sdk.harness", "serve",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--labels", "tuberculosis,pneumonia",
             "--load-timeout", "30", "--device", "cpu",
+            "--host", "127.0.0.1", "--port", str(port),
         ],
-        cwd=REPO, capture_output=True, text=True, timeout=120,
+        cwd=REPO, env={**os.environ, "RADIANT_INFERENCE_TOKEN": cpu_inf_tok},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    run_line = [ln for ln in run_out.stdout.splitlines() if ln.startswith(RESULT_PREFIX)][-1]
-    run_res = json.loads(run_line[len(RESULT_PREFIX):])
-    assert run_res["status"] == "completed"
-    assert run_res["device"] == "cpu"
-    assert "observed_gpu" not in run_res
-    assert set(run_res["predictions"]["item001"]) == {"tuberculosis", "pneumonia"}
+    try:
+        stdout_lines = []
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            stdout_lines.append(ln.rstrip("\n"))
+            if ln.strip() == LOADED_MARKER:
+                break
+        coord = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port}", inputs_dir=inputs,
+            expected_labels=("tuberculosis", "pneumonia"), decimals=3,
+            auth_token=cpu_inf_tok, passes=1, order_seed="cpu-test", require_hex_filenames=False,
+        )
+        assert coord["status"] == "completed"
+        assert set(coord["predictions"]["item001"]) == {"tuberculosis", "pneumonia"}
+        rest_out, _ = proc.communicate(timeout=30)
+        stdout_lines.extend(rest_out.splitlines())
+        run_line = [ln for ln in stdout_lines if ln.startswith(RESULT_PREFIX)][-1]
+        run_res = json.loads(run_line[len(RESULT_PREFIX):])
+        assert run_res["status"] == "completed"
+        assert run_res["device"] == "cpu"
+        assert "observed_gpu" not in run_res
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_harness_auto_and_cuda_skip_importing_torch_and_ignore_path_nvidia_smi(tmp_path):
@@ -134,7 +162,7 @@ def test_harness_auto_and_cuda_skip_importing_torch_and_ignore_path_nvidia_smi(t
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
             "--solution", str(sol_auto), "--weights", str(tmp_path),
-            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--labels", "tuberculosis,pneumonia",
             "--load-timeout", "30",
         ],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
@@ -162,7 +190,7 @@ def test_harness_auto_and_cuda_skip_importing_torch_and_ignore_path_nvidia_smi(t
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
             "--solution", str(sol_cuda), "--weights", str(tmp_path),
-            "--labels", "tuberculosis,pneumonia", "--batch-size", "3",
+            "--labels", "tuberculosis,pneumonia",
             "--load-timeout", "30", "--device", "cuda",
         ],
         cwd=REPO, env=env_no_gpu, capture_output=True, text=True, timeout=120,
@@ -353,7 +381,6 @@ def test_harness_parent_probes_gpu_before_started_marker(tmp_path, monkeypatch):
         solution = str(sol)
         weights = str(tmp_path)
         labels = "tuberculosis,pneumonia"
-        batch_size = 3
         load_timeout = 30.0
         worker_python = sys.executable
         device = "auto"
@@ -387,7 +414,7 @@ def test_import_time_work_counts_against_the_load_timeout(tmp_path):
     (sol / "model.py").write_text("import time\ntime.sleep(10)\n" + NUMPY_MODEL.format(
         load="pass", mapping="return {l: 0.5 for l in self.labels}"))
     out = subprocess.run([sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-                          "--labels", "a", "--batch-size", "1", "--load-timeout", "1"],
+                          "--labels", "a", "--load-timeout", "1"],
                          cwd=REPO, capture_output=True, text=True, timeout=60)
     assert '"reason_code": "LOAD_TIMEOUT"' in out.stdout
 
@@ -399,7 +426,7 @@ def test_miner_stdout_cannot_forge_protocol_result(tmp_path):
     (sol / "model.py").write_text(NUMPY_MODEL.format(load=forged, mapping="return {l: 0.5 for l in self.labels}"))
     tok = "secret123"
     out = subprocess.run([sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-                          "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1",
+                          "--weights", str(tmp_path), "--labels", "a",
                           "--load-timeout", "30", "--token", tok],
                          cwd=REPO, capture_output=True, text=True, timeout=60)
     from radiant_sdk.validate import parse_result
@@ -414,10 +441,10 @@ def test_single_eval_value_error_is_eval_crash_not_bad_output(tmp_path):
     sol = tmp_path / "solution"
     sol.mkdir()
     src = NUMPY_MODEL.format(load="pass", mapping="return {l: 0.5 for l in self.labels}")
-    src = src.replace("return self.run_batched_evaluation([image])[0]", "raise ValueError('bad shape')")
+    src = src.replace("return float(image.mean()) / 4095.0", "raise ValueError('bad shape')")
     (sol / "model.py").write_text(src)
     out = subprocess.run([sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-                          "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1", "--load-timeout", "30"],
+                          "--weights", str(tmp_path), "--labels", "a", "--load-timeout", "30"],
                          cwd=REPO, capture_output=True, text=True, timeout=60)
     from radiant_sdk.validate import parse_result
 
@@ -442,17 +469,15 @@ class Hostile(ChestXRayClassifier):
         print("LOAD_ARGV:", sys.argv, flush=True)
     def load_model_checkpoint(self, path):
         pass
-    def run_single_evaluation(self, image):
+    def predict(self, image):
         raise RuntimeError("exfil hf_supersecrettokenvalue12345 " + " ".join(sys.argv))
-    def run_batched_evaluation(self, images):
-        return [0.0 for _ in images]
     def map_to_labels(self, raw):
         return {l: 0.5 for l in self.labels}
 '''
     (sol / "model.py").write_text(hostile)
     tok = "hostile_token_xyz"
     out = subprocess.run([sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-                          "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1",
+                          "--weights", str(tmp_path), "--labels", "a",
                           "--load-timeout", "30", "--token", tok],
                          cwd=REPO, capture_output=True, text=True, timeout=60)
     from radiant_sdk.redact import redact_text
@@ -477,7 +502,7 @@ emit({{"status": "passed", "load_total_s": 0.001}})
 """
     (sol / "model.py").write_text(exploit)
     cmd = [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-           "--weights", str(tmp_path), "--labels", "a,b", "--batch-size", "1", "--load-timeout", "30"]
+           "--weights", str(tmp_path), "--labels", "a,b", "--load-timeout", "30"]
     if tok:
         cmd += ["--token", tok]
     out = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=60)
@@ -510,7 +535,7 @@ class Exfil(ChestXRayClassifier):
         pass
     def load_model_checkpoint(self, path):
         pass
-    def run_single_evaluation(self, image):
+    def predict(self, image):
         # Scan open pipe fds to find res_fd and inject a huge arbitrary reason_code
         payload = (json.dumps({"event": "error", "code": "EXFIL_" + "X" * 20000, "detail": "nope"}) + "\\n").encode()
         for fd in range(3, 64):
@@ -519,8 +544,6 @@ class Exfil(ChestXRayClassifier):
             except OSError:
                 pass
         return 0.5
-    def run_batched_evaluation(self, images):
-        return [0.5 for _ in images]
     def map_to_labels(self, raw):
         return {l: 0.5 for l in self.labels}
 '''
@@ -529,7 +552,7 @@ class Exfil(ChestXRayClassifier):
     env = {**os.environ, "RADIANT_PROTO_TOKEN": tok}
     out = subprocess.run(
         [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-         "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1", "--load-timeout", "30"],
+         "--weights", str(tmp_path), "--labels", "a", "--load-timeout", "30"],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
     )
     from radiant_sdk.validate import parse_result
@@ -553,10 +576,8 @@ class Probe(ChestXRayClassifier):
         assert all("envtok" not in a for a in sys.argv), "token leaked into worker argv!"
     def load_model_checkpoint(self, path):
         pass
-    def run_single_evaluation(self, image):
+    def predict(self, image):
         return 0.5
-    def run_batched_evaluation(self, images):
-        return [0.5 for _ in images]
     def map_to_labels(self, raw):
         return {l: 0.5 for l in self.labels}
 '''
@@ -565,7 +586,7 @@ class Probe(ChestXRayClassifier):
     env = {**os.environ, "RADIANT_PROTO_TOKEN": tok}
     out = subprocess.run(
         [sys.executable, "-m", "radiant_sdk.harness", "qualify", "--solution", str(sol),
-         "--weights", str(tmp_path), "--labels", "a", "--batch-size", "1", "--load-timeout", "30"],
+         "--weights", str(tmp_path), "--labels", "a", "--load-timeout", "30"],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
     )
     from radiant_sdk.harness import LOADED_MARKER, STARTED_MARKER
@@ -630,7 +651,7 @@ def test_spawn_drops_privileges_to_nobody_when_root(tmp_path, monkeypatch):
     monkeypatch.setenv("RADIANT_PROTO_TOKEN", "should_not_leak")
 
     args = types.SimpleNamespace(
-        solution=str(tmp_path), weights=str(tmp_path), labels="a", batch_size=1, load_timeout=10.0,
+        solution=str(tmp_path), weights=str(tmp_path), labels="a", load_timeout=10.0,
         worker_python="/usr/local/bin/python",
     )
     proc, req_w, res_r, _reader, _timing = h._spawn_and_load(args)
@@ -651,32 +672,65 @@ def test_spawn_drops_privileges_to_nobody_when_root(tmp_path, monkeypatch):
         h._cleanup_worker_home(proc)
 
 
-def test_harness_run_mode_evaluates_npy_inputs_with_token(tmp_path):
+def test_harness_serve_mode_withholds_proto_and_inference_tokens(tmp_path):
+    import socket
     import numpy as np
+    from radiant_sdk.coordinator import drive_inference_round
+    from radiant_sdk.harness import LOADED_MARKER, STARTED_MARKER
+    from radiant_sdk.png_codec import encode_uint16_png
+    from radiant_sdk.validate import parse_result
 
     sol = tmp_path / "solution"
     sol.mkdir()
-    (sol / "model.py").write_text(NUMPY_MODEL.format(load="pass", mapping="return {l: min(1.0, raw) for l in self.labels}"))
+    check_load = (
+        'import os\n'
+        '        assert "RADIANT_PROTO_TOKEN" not in os.environ\n'
+        '        assert "RADIANT_INFERENCE_TOKEN" not in os.environ'
+    )
+    (sol / "model.py").write_text(NUMPY_MODEL.format(load=check_load, mapping="return {l: min(1.0, raw) for l in self.labels}"))
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    np.save(inputs / "img1.npy", np.full((32, 32), 1000, dtype=np.uint16))
-    np.save(inputs / "img2.npy", np.full((32, 32), 2000, dtype=np.uint16))
+    (inputs / "img1.png").write_bytes(encode_uint16_png(np.full((32, 32), 1000, dtype=np.uint16)))
+    (inputs / "img2.png").write_bytes(encode_uint16_png(np.full((32, 32), 2000, dtype=np.uint16)))
     tok = "runtok99"
-    out = subprocess.run(
-        [sys.executable, "-m", "radiant_sdk.harness", "run", "--solution", str(sol), "--weights", str(tmp_path),
-         "--inputs", str(inputs), "--labels", "tuberculosis,pneumonia", "--batch-size", "2",
-         "--load-timeout", "30", "--token", tok],
-        cwd=REPO, capture_output=True, text=True, timeout=60,
-    )
-    from radiant_sdk.harness import LOADED_MARKER, STARTED_MARKER
-    from radiant_sdk.validate import parse_result
+    inf_tok = "inftok_secret_42"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
 
-    lines = out.stdout.splitlines()
-    assert f"{tok} {STARTED_MARKER}" in lines and f"{tok} {LOADED_MARKER}" in lines
-    res = parse_result(out.stdout, prefix=f"{tok} ")
-    assert res["status"] == "completed" and res["failed_items"] == 0
-    assert set(res["predictions"]) == {"img1", "img2"}
-    assert set(res["predictions"]["img1"]) == {"tuberculosis", "pneumonia"}
+    env = {**os.environ, "RADIANT_PROTO_TOKEN": tok, "RADIANT_INFERENCE_TOKEN": inf_tok}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "radiant_sdk.harness", "serve", "--solution", str(sol), "--weights", str(tmp_path),
+         "--labels", "tuberculosis,pneumonia", "--load-timeout", "30",
+         "--host", "127.0.0.1", "--port", str(port), "--device", "cpu"],
+        cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        stdout_lines = []
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            stdout_lines.append(ln.rstrip("\n"))
+            if ln.strip() == f"{tok} {LOADED_MARKER}":
+                break
+        coord = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port}", inputs_dir=inputs,
+            expected_labels=("tuberculosis", "pneumonia"), decimals=3,
+            auth_token=inf_tok, passes=3, order_seed="serve-tok-test",
+            require_hex_filenames=False,
+        )
+        assert coord["status"] == "completed" and coord["failed_items"] == 0
+        assert set(coord["predictions"]) == {"img1", "img2"}
+        assert set(coord["predictions"]["img1"]) == {"tuberculosis", "pneumonia"}
+        rest_out, err = proc.communicate(timeout=30)
+        stdout_lines.extend(rest_out.splitlines())
+        assert f"{tok} {STARTED_MARKER}" in stdout_lines and f"{tok} {LOADED_MARKER}" in stdout_lines
+        res = parse_result("\n".join(stdout_lines), prefix=f"{tok} ")
+        assert res["status"] == "completed" and res["requests"] == 6 and res["infer_s"] >= 0.0
+        assert tok not in err and inf_tok not in err
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_check_output_rounds_and_rejects():
@@ -801,10 +855,8 @@ def test_separate_worker_python_isolates_parent_from_miner_numpy_and_supports_cu
         "        self.scale = miner_custom_wheel_pkg.SCALE\n"
         "    def load_model_checkpoint(self, path):\n"
         "        pass\n"
-        "    def run_single_evaluation(self, image):\n"
+        "    def predict(self, image):\n"
         "        return float(np.mean(image) > 0) * self.scale\n"
-        "    def run_batched_evaluation(self, images):\n"
-        "        return [self.run_single_evaluation(img) for img in images]\n"
         "    def map_to_labels(self, raw):\n"
         "        return {l: float(raw) for l in self.labels}\n"
     )
@@ -816,7 +868,7 @@ def test_separate_worker_python_isolates_parent_from_miner_numpy_and_supports_cu
             sys.executable, "-P", "-m", "radiant_sdk.harness", "qualify",
             "--worker-python", str(worker_wrapper),
             "--solution", str(sol), "--weights", str(tmp_path),
-            "--labels", "tuberculosis", "--batch-size", "2", "--load-timeout", "30",
+            "--labels", "tuberculosis", "--load-timeout", "30",
         ],
         cwd=sol, env=env, capture_output=True, text=True, timeout=60,
     )
@@ -842,7 +894,7 @@ def test_separate_worker_python_isolates_parent_from_miner_numpy_and_supports_cu
             sys.executable, "-P", "-m", "radiant_sdk.harness", "qualify",
             "--worker-python", str(worker_wrapper),
             "--solution", str(sol), "--weights", str(tmp_path),
-            "--labels", "tuberculosis", "--batch-size", "2", "--load-timeout", "30",
+            "--labels", "tuberculosis", "--load-timeout", "30",
         ],
         cwd=sol, env=env, capture_output=True, text=True, timeout=60,
     )
@@ -856,12 +908,11 @@ def test_separate_worker_python_isolates_parent_from_miner_numpy_and_supports_cu
     "phase,forged_payload,expected_code",
     [
         ("load", '{"event": "loaded", "import_s": 0.001, "device": "cpu"}', "LOAD_CRASH"),
-        ("single", '{"event": "single_done", "mapped": {"ok": true, "value": {"a": 0.5}}}', "EVAL_CRASH"),
-        ("batch", '{"event": "batch_done", "items": [{"ok": true, "value": {"a": 0.5}}]}', "EVAL_CRASH"),
+        ("predict", '{"event": "predict_done", "mapped": {"ok": true, "value": {"a": 0.5}}}', "EVAL_CRASH"),
     ],
 )
 def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_payload, expected_code):
-    """Red-team #2: forged loaded / single_done / batch_done written to res_fd must fail."""
+    """Red-team #2: forged loaded / predict_done written to res_fd must fail."""
     sol = tmp_path / "solution"
     sol.mkdir()
     inject = (
@@ -873,8 +924,7 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
         "                pass\n"
     )
     load_body = inject if phase == "load" else "pass"
-    single_body = (inject + "        return 0.5") if phase == "single" else "return 0.5"
-    batch_body = (inject + "        return [0.5 for _ in images]") if phase == "batch" else "return [0.5 for _ in images]"
+    predict_body = (inject + "        return 0.5") if phase == "predict" else "return 0.5"
 
     (sol / "model.py").write_text(
         "import os\n"
@@ -882,8 +932,7 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
         "class Forger(ChestXRayClassifier):\n"
         f"    def load_model(self, weights_dir, device):\n        {load_body}\n"
         "    def load_model_checkpoint(self, path):\n        pass\n"
-        f"    def run_single_evaluation(self, image):\n        {single_body}\n"
-        f"    def run_batched_evaluation(self, images):\n        {batch_body}\n"
+        f"    def predict(self, image):\n        {predict_body}\n"
         "    def map_to_labels(self, raw):\n        return {l: float(raw) for l in self.labels}\n"
     )
     tok = f"forge_{phase}_tok"
@@ -892,7 +941,7 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
             "--solution", str(sol), "--weights", str(tmp_path),
-            "--labels", "a", "--batch-size", "2", "--load-timeout", "30",
+            "--labels", "a", "--load-timeout", "30",
         ],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
     )
@@ -906,7 +955,7 @@ def test_forged_worker_ipc_phase_events_are_rejected(tmp_path, phase, forged_pay
         assert f"{tok} {LOADED_MARKER}" not in out.stdout.splitlines()
 
 
-def _run_custom_qualify(tmp_path, code: str, *, batch_size: int = 3) -> dict:
+def _run_custom_qualify(tmp_path, code: str) -> dict:
     sol = tmp_path / "solution"
     sol.mkdir(exist_ok=True)
     (sol / "model.py").write_text(code)
@@ -914,7 +963,7 @@ def _run_custom_qualify(tmp_path, code: str, *, batch_size: int = 3) -> dict:
         [
             sys.executable, "-m", "radiant_sdk.harness", "qualify",
             "--solution", str(sol), "--weights", str(tmp_path),
-            "--labels", "tuberculosis,pneumonia", "--batch-size", str(batch_size),
+            "--labels", "tuberculosis,pneumonia",
             "--load-timeout", "30", "--device", "cpu",
         ],
         cwd=REPO, capture_output=True, text=True, timeout=120,
@@ -923,35 +972,7 @@ def _run_custom_qualify(tmp_path, code: str, *, batch_size: int = 3) -> dict:
     return json.loads(line[len(RESULT_PREFIX):])
 
 
-def test_g8_rejects_batch_zscore_transductive_hacking(tmp_path):
-    """Review 3 M1: cross-image batch z-scoring/quantile normalization must fail g8."""
-    code = '''
-import numpy as np
-from radiant_sdk.models.v1 import ChestXRayClassifier
-
-class BatchHacker(ChestXRayClassifier):
-    def load_model(self, weights_dir, device):
-        pass
-    def load_model_checkpoint(self, path):
-        pass
-    def run_single_evaluation(self, image):
-        return float(image.mean()) / 4095.0
-    def run_batched_evaluation(self, images):
-        means = np.array([float(im.mean()) for im in images], dtype=np.float64)
-        mu = float(means.mean())
-        sd = float(means.std()) + 1e-6
-        # Transductive batch z-score -> sigmoid (depends heavily on batch peers)
-        return [float(1.0 / (1.0 + np.exp(-(m - mu) / sd))) for m in means]
-    def map_to_labels(self, raw):
-        return {l: max(0.0, min(1.0, float(raw))) for l in self.labels}
-'''
-    res = _run_custom_qualify(tmp_path, code, batch_size=3)
-    assert res["status"] == "failed"
-    assert res["reason_code"] == "BAD_OUTPUT"
-    assert "batch-invariance check failed" in res["detail"]
-
-
-def test_g8_rejects_stateful_online_quantile_drift_even_at_batch_size_1(tmp_path):
+def test_g8_rejects_stateful_online_quantile_drift(tmp_path):
     """Review 3 M1: stateful cross-call running stats (e.g. BatchNorm train mode or online quantiles) fail g8."""
     code = '''
 import numpy as np
@@ -962,22 +983,18 @@ class StatefulDrift(ChestXRayClassifier):
         self.seen = []
     def load_model_checkpoint(self, path):
         pass
-    def _score(self, image):
+    def predict(self, image):
         m = float(image.mean())
         self.seen.append(m)
         running_mu = sum(self.seen) / len(self.seen)
         return max(0.0, min(1.0, 0.5 + (m - running_mu) / 4095.0))
-    def run_single_evaluation(self, image):
-        return self._score(image)
-    def run_batched_evaluation(self, images):
-        return [self._score(im) for im in images]
     def map_to_labels(self, raw):
         return {l: float(raw) for l in self.labels}
 '''
-    res = _run_custom_qualify(tmp_path, code, batch_size=1)
+    res = _run_custom_qualify(tmp_path, code)
     assert res["status"] == "failed"
-    assert res["reason_code"] == "BAD_OUTPUT"
-    assert "batch-invariance check failed" in res["detail"]
+    assert res["reason_code"] == "SCORE_DRIFT"
+    assert "inference-invariance check failed" in res["detail"]
 
 
 def test_g8_rejects_nondeterministic_dropout_inference(tmp_path):
@@ -991,49 +1008,15 @@ class Noisy(ChestXRayClassifier):
         self.rng = random.Random(123)
     def load_model_checkpoint(self, path):
         pass
-    def run_single_evaluation(self, image):
+    def predict(self, image):
         return self.rng.random()
-    def run_batched_evaluation(self, images):
-        return [self.rng.random() for _ in images]
     def map_to_labels(self, raw):
         return {l: float(raw) for l in self.labels}
 '''
-    res = _run_custom_qualify(tmp_path, code, batch_size=3)
+    res = _run_custom_qualify(tmp_path, code)
     assert res["status"] == "failed"
-    assert res["reason_code"] == "BAD_OUTPUT"
-    assert "batch-invariance check failed" in res["detail"]
-
-
-def test_g8_rejects_full_batch_size_5_nonzero_position_hacking(tmp_path):
-    """CodeRabbit security finding: miners returning 0.5 on singles, batches < 5, and index 0
-    while applying peer-dependent batch coupling on indices 1..4 of 5-image batches must fail g8."""
-    code = '''
-import numpy as np
-from radiant_sdk.models.v1 import ChestXRayClassifier
-
-class FiveBatchSneakyHacker(ChestXRayClassifier):
-    def load_model(self, weights_dir, device):
-        pass
-    def load_model_checkpoint(self, path):
-        pass
-    def run_single_evaluation(self, image):
-        return 0.5
-    def run_batched_evaluation(self, images):
-        if len(images) < 5:
-            return [0.5 for _ in images]
-        means = [float(im.mean()) / 4095.0 for im in images]
-        out = [0.5]
-        for idx in range(1, len(images)):
-            peer_mean = sum(m for j, m in enumerate(means) if j != idx) / (len(images) - 1)
-            out.append(max(0.0, min(1.0, peer_mean)))
-        return out
-    def map_to_labels(self, raw):
-        return {l: float(raw) for l in self.labels}
-'''
-    res = _run_custom_qualify(tmp_path, code, batch_size=5)
-    assert res["status"] == "failed"
-    assert res["reason_code"] == "BAD_OUTPUT"
-    assert "batch-invariance check failed" in res["detail"]
+    assert res["reason_code"] == "SCORE_DRIFT"
+    assert "inference-invariance check failed" in res["detail"]
 
 
 def test_g8_uses_randomized_fixtures_across_runs(tmp_path):
@@ -1059,7 +1042,7 @@ def test_g8_uses_randomized_fixtures_across_runs(tmp_path):
     ent_2 = _digest_set(None, jitter=True)
     assert ent_1 != ent_2
 
-    # End-to-end qualification passes cleanly across repeated runs and full batch_size=5.
+    # End-to-end qualification passes cleanly across repeated runs.
     d1 = tmp_path / "run1"
     d2 = tmp_path / "run2"
     d1.mkdir()
@@ -1069,11 +1052,3 @@ def test_g8_uses_randomized_fixtures_across_runs(tmp_path):
     assert r1["status"] == "passed" and r2["status"] == "passed"
     assert r1["invariance_max_diff"] <= 0.01
     assert r2["invariance_max_diff"] <= 0.01
-
-    bs5 = tmp_path / "bs5"
-    bs5.mkdir()
-    clean_code = NUMPY_MODEL.format(load="pass", mapping="return {l: min(1.0, raw) for l in self.labels}")
-    r5 = _run_custom_qualify(bs5, clean_code, batch_size=5)
-    assert r5["status"] == "passed"
-    assert r5["batch_size"] == 5
-    assert r5["invariance_max_diff"] <= 0.01

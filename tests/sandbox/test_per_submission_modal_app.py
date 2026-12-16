@@ -345,7 +345,6 @@ def test_inspect_zip_in_modal_uses_submission_unzip_app_and_tags_with_fallback()
                     "gpu": "T4",
                     "cpus": 2,
                     "memory_mib": 4096,
-                    "batch_size": 5,
                 },
                 "env": {},
                 "stripped_sha256": None,
@@ -483,29 +482,47 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
     seen_tags: list[dict[str, str]] = []
 
     class _FakeRoundSandbox:
-        def __init__(self, token: str) -> None:
+        def __init__(self, token: str, *, is_miner: bool) -> None:
             self._token = token
+            self._is_miner = is_miner
             self.returncode = 0
 
         @property
         def stdout(self):
+            if self._is_miner:
+                payload = json.dumps({"status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.3})
+                return iter([
+                    f"{self._token} {STARTED_MARKER}\n",
+                    f"{self._token} {LOADED_MARKER}\n",
+                    f"{self._token} {RESULT_PREFIX}{payload}\n",
+                ])
             payload = json.dumps({
                 "status": "completed",
-                "observed_gpu": "T4",
+                "mode": "coordinator",
+                "passes": 3,
                 "predictions": {"tok1": {"tuberculosis": 0.5}},
                 "failed_items": 0,
             })
             return iter([
                 f"{self._token} {STARTED_MARKER}\n",
-                f"{self._token} {LOADED_MARKER}\n",
                 f"{self._token} {RESULT_PREFIX}{payload}\n",
             ])
+
+        def tunnels(self, timeout: float = 30.0):
+            return {8000: SimpleNamespace(url="https://miner-app.modal.host")}
 
         def wait(self, raise_on_termination: bool = False) -> None:
             pass
 
         def terminate(self) -> None:
             pass
+
+    class _FakeImage:
+        def pip_install(self, *_a, **_kw):
+            return self
+
+        def add_local_python_source(self, *_a, **_kw):
+            return self
 
     class _FakeVolume:
         def read_only(self):
@@ -515,13 +532,15 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
         seen_lookups.append(name)
         return f"app:{name}"
 
-    def _create(*_args, **kw):
-        seen_tags.append(dict(kw["tags"]))
-        return _FakeRoundSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
+    def _create(*args, **kw):
+        is_miner = "serve" in args
+        if is_miner:
+            seen_tags.append(dict(kw["tags"]))
+        return _FakeRoundSandbox(kw["env"]["RADIANT_PROTO_TOKEN"], is_miner=is_miner)
 
     fake_modal = types.ModuleType("modal")
     fake_modal.App = SimpleNamespace(lookup=_lookup)
-    fake_modal.Image = SimpleNamespace(from_id=lambda image_id: f"img:{image_id}")
+    fake_modal.Image = SimpleNamespace(from_id=lambda image_id: f"img:{image_id}", debian_slim=lambda **_kw: _FakeImage())
     fake_modal.Volume = SimpleNamespace(from_name=lambda *a, **kw: _FakeVolume())
     fake_modal.Sandbox = SimpleNamespace(create=_create)
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
@@ -532,7 +551,6 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
         volume_name="vol-1",
         gpu="T4",
         cpus=2,
-        batch_size=5,
         manifest=manifest,
         total_megapixels=1.0,
         order_seed="seed-1",

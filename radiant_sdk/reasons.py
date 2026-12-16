@@ -105,6 +105,7 @@ LOAD_CRASH = "LOAD_CRASH"
 EVAL_CRASH = "EVAL_CRASH"
 EVAL_TIMEOUT = "EVAL_TIMEOUT"
 BAD_OUTPUT = "BAD_OUTPUT"
+SCORE_DRIFT = "SCORE_DRIFT"
 SANDBOX_FAILED = "SANDBOX_FAILED"
 
 # Only these fixed reason codes may ever be accepted from a sandbox harness.
@@ -118,6 +119,7 @@ SANDBOX_REASON_CODES = frozenset({
     EVAL_CRASH,
     EVAL_TIMEOUT,
     BAD_OUTPUT,
+    SCORE_DRIFT,
     SANDBOX_FAILED,
 })
 

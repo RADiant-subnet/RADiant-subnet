@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from radiant_sdk.models.v2 import ChestXRayClassifierInference
+from radiant_sdk.models.v1 import ChestXRayClassifier
 
 # Campaign label (DataHive condition, lower case) -> DenseNet output.
 LABEL_TO_HEAD = {
@@ -45,7 +45,7 @@ LABEL_TO_HEAD = {
 INPUT_SIZE = 224
 
 
-class DenseNetReference(ChestXRayClassifierInference):
+class DenseNetReference(ChestXRayClassifier):
     def __init__(self) -> None:
         self.model = None
         self.device = "cpu"

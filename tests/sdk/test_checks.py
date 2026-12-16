@@ -68,40 +68,17 @@ def test_contract_rejections(miner_dir, manifest, model_src, code):
 def test_two_subclasses_and_module_alias(miner_dir, manifest):
     methods = "".join(f"    def {m}(self, *a): pass\n" for m in
                       ("load_model", "load_model_checkpoint", "predict", "map_to_labels"))
-    two = ("import radiant_sdk.models.v2 as v2\n"
-           f"class A(v2.ChestXRayClassifierInference):\n{methods}"
-           f"class B(v2.ChestXRayClassifierInference):\n{methods}")
+    two = ("import radiant_sdk.models.v1 as v1\n"
+           f"class A(v1.ChestXRayClassifier):\n{methods}"
+           f"class B(v1.ChestXRayClassifier):\n{methods}")
     files = {**reference_files(miner_dir), "model.py": two.encode()}
     assert code_of(run_static_checks, zip_of(files), manifest) == R.CONTRACT_MULTIPLE_SUBCLASSES
     for valid_src in (
-        f"import radiant_sdk.models.v2 as v2\nclass A(v2.ChestXRayClassifierInference):\n{methods}",
-        f"import radiant_sdk.models.v2\nclass A(radiant_sdk.models.v2.ChestXRayClassifierInference):\n{methods}",
-        f"from radiant_sdk.models import v2\nclass A(v2.ChestXRayClassifierInference):\n{methods}",
+        f"import radiant_sdk.models.v1 as v1\nclass A(v1.ChestXRayClassifier):\n{methods}",
+        f"import radiant_sdk.models.v1\nclass A(radiant_sdk.models.v1.ChestXRayClassifier):\n{methods}",
+        f"from radiant_sdk.models import v1\nclass A(v1.ChestXRayClassifier):\n{methods}",
     ):
         run_static_checks(zip_of({**files, "model.py": valid_src.encode()}), manifest)
-
-
-def test_legacy_v1_contract_and_batch_size_backward_compatibility(miner_dir, v1_manifest):
-    methods = "".join(f"    def {m}(self, *a): pass\n" for m in
-                      ("load_model", "load_model_checkpoint", "run_single_evaluation", "run_batched_evaluation",
-                       "map_to_labels"))
-    files = reference_files(miner_dir)
-    v1_desc = {
-        "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
-        "sdk_version": "1.0.0",
-        "gpu": "T4",
-        "cpus": 4,
-        "memory_mib": 4096,
-        "batch_size": 5,
-    }
-    files["radiant_solution.json"] = json.dumps(v1_desc).encode()
-    files["model.py"] = f"from radiant_sdk.models.v1 import ChestXRayClassifier\nclass A(ChestXRayClassifier):\n{methods}".encode()
-    rep = run_static_checks(zip_of(files), v1_manifest)
-    assert rep.descriptor["batch_size"] == 5
-
-    for bad_bs in (0, 6):
-        bad_files = {**files, "radiant_solution.json": json.dumps({**v1_desc, "batch_size": bad_bs}).encode()}
-        assert code_of(run_static_checks, zip_of(bad_files), v1_manifest) == R.BATCH_SIZE_INVALID
 
 
 def test_banned_import_in_src_module(miner_dir, manifest):
@@ -115,7 +92,7 @@ def test_banned_import_in_src_module(miner_dir, manifest):
     ({"gpu": ""}, R.GPU_NOT_ALLOWED),
     ({"gpu": 0}, R.GPU_NOT_ALLOWED),
     ({"sdk_version": "2.0.0"}, R.SDK_VERSION_MISMATCH),
-    ({"base_class": "radiant_sdk.models.v1:ChestXRayClassifier"}, R.BASE_CLASS_MISMATCH),
+    ({"base_class": "radiant_sdk.models.v2:ChestXRayClassifier"}, R.BASE_CLASS_MISMATCH),
     ({"cpus": 0}, R.CPUS_OVER_LIMIT),
     ({"cpus": -1}, R.CPUS_OVER_LIMIT),
     ({"cpus": 64}, R.CPUS_OVER_LIMIT),

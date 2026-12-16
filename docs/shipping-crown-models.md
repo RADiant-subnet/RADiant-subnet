@@ -24,7 +24,7 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
      - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
      - Using the evidence payload's `items[].labels` and the crown entry's `predictions` (the API publishes per-item ground-truth labels and predictions rather than precomputed ROC arrays or confusion matrices), compute per-label ROC curves and the confusion matrix at the pinned `manifest.scoring_rule.fbeta.threshold` to verify sensitivity, specificity, pAUROC (`auroc.max_fpr`), and chance-adjusted $F_2$ across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average. **Retain items whose prediction is `null`/missing** and assign each a maximally wrong score per label (`0.0` if positive, `1.0` if negative), matching [`round/quality.py`](../round/quality.py) — dropping nulls will not match validator scores.
      - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices computed from the evidence payload.
-     - Audit the revealed `model.py` to confirm stateless single-image `predict()` (`model.eval()`, no cross-request running statistics). On v2 `ChestXRayClassifierInference` campaigns (`testnet-cxr-002` and newer), miner sandboxes have **no `/inputs` volume** and receive **one base64 PNG at a time over HTTP `/inference`** from the CPU Coordinator Sandbox (with hidden in-round duplicate probes), making batch-coupled or `/inputs` lookahead gaming architecturally impossible.
+     - Audit the revealed `model.py` to confirm stateless single-image `predict()` (`model.eval()`, no cross-request running statistics). Miner sandboxes have **no `/inputs` volume** and are queried across **3 independently shuffled passes** one base64 PNG at a time over HTTP `/inference` by the CPU Coordinator Sandbox (any drift `> 0.01` yields `status = "score_drift"` and score `0.0`), making batch-coupled, `/inputs` lookahead, and online stateful drift gaming architecturally impossible.
 3. **Download the pinned code & weights:**
    - Download the revealed `.code.zip` (`model.py`, `requirements.lock`, `radiant_solution.json`) via `GET /v1/campaigns/$CAMPAIGN/submissions/<sha256>/solution?raw=1` (without `?raw=1`, `/solution` returns JSON metadata containing `download_url`; or use `radiant-sdk prepare --from <sha256> --campaign $CAMPAIGN`) and verify its `sha256` matches `leader.json`.
    - Download the exact pinned `safetensors` weights from the Hugging Face `(weights_repo, weights_revision)` recorded on the submission (never a floating `main` ref, and never pickle `.pt`/`.bin` checkpoints).
@@ -34,7 +34,7 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
 
 ## 2. What the Model's Output Scores Actually Mean
 
-Every v2 chest X-ray solution subclasses `ChestXRayClassifierInference` ([`radiant_sdk/models/v2.py`](../radiant_sdk/models/v2.py)) — which exposes a production-ready single-image HTTP `/inference` API (and `/health` probe) directly out of the box — and returns `{label: score}` with `score ∈ [0, 1]`. *(Legacy `testnet-cxr-001` solutions subclassed `v1:ChestXRayClassifier` in [`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py).)* In both versions, the harness rounds each output to `prediction_decimals` (default `3`) before scoring.
+Every chest X-ray solution subclasses `ChestXRayClassifier` ([`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py)) — which exposes a production-ready single-image HTTP `/inference` API (and `/health` probe) directly out of the box — and returns `{label: score}` with `score ∈ [0, 1]`. The harness rounds each output to `prediction_decimals` (default `3`) before scoring.
 
 How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.threshold`:
 
@@ -56,7 +56,7 @@ How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.t
 
 ## 3. Deploying the Crown Model as a Production `/inference` API
 
-Because v2 campaigns (`testnet-cxr-002` and newer) evaluate every miner through the **exact same single-image HTTP `/inference` contract** (`radiant_sdk.models.v2:ChestXRayClassifierInference`) used in clinical production, you do **not** need to write custom batching wrappers, rewrite preprocessing, or bridge a batch-eval interface into an HTTP server. Production clinics send **one X-ray at a time** — and the Crown model was already qualified, timed, and scored serving one X-ray at a time.
+Because RADiant evaluates every miner through the **exact same single-image HTTP `/inference` contract** (`radiant_sdk.models.v1:ChestXRayClassifier`) used in clinical production, you do **not** need to write custom batching wrappers, rewrite preprocessing, or bridge a batch-eval interface into an HTTP server. Production clinics send **one X-ray at a time** — and the Crown model was already qualified, timed, and scored serving one X-ray at a time.
 
 ### 3.1 One-Command Production Server (`radiant-sdk serve`)
 
@@ -75,7 +75,7 @@ radiant-sdk serve /solution \
 
 *(You can also pass `--labels tuberculosis,silicosis,pneumonia,fibrosis --decimals 3` explicitly instead of `--campaign` / `--manifest`.)*
 
-The built-in single-concurrency HTTP/1.1 server (owned by `ChestXRayClassifierInference`, not miner code) exposes:
+The built-in single-concurrency HTTP/1.1 Keep-Alive server (owned by `ChestXRayClassifier`, not miner code) exposes:
 
 - **`GET /health`** → `200 {"labels": [...], "ready": true, "status": "ok"}` (unauthenticated readiness probe for Kubernetes / Modal / reverse proxies).
 - **`POST /inference`** (authenticated with `Authorization: Bearer $RADIANT_INFERENCE_TOKEN` when configured):
@@ -85,7 +85,7 @@ The built-in single-concurrency HTTP/1.1 server (owned by `ChestXRayClassifierIn
 
 ### 3.2 Calling `/inference` from a PACS / DICOM Ingestion Service
 
-A leading cause of silent accuracy collapse when shipping CXR models is preprocessing drift between evaluation and clinical DICOM ingestion. Match [`radiant_sdk/models/v2.py`](../radiant_sdk/models/v2.py) and [`radiant_sdk/png_codec.py`](../radiant_sdk/png_codec.py) bit-for-bit:
+A leading cause of silent accuracy collapse when shipping CXR models is preprocessing drift between evaluation and clinical DICOM ingestion. Match [`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py) and [`radiant_sdk/png_codec.py`](../radiant_sdk/png_codec.py) bit-for-bit:
 
 - **Array shape & dtype:** 2-D `numpy.uint16` grayscale array `(H, W)` encoded as a metadata-free 16-bit grayscale PNG (`radiant_sdk.png_codec.encode_uint16_png_b64(pixels)` strips all DICOM/EXIF/text chunks and emits only `IHDR` + `IDAT` + `IEND`).
 - **Photometric polarity (`MONOCHROME2`):** Higher pixel values must mean **brighter / denser tissue** (bones white, air black). If a DICOM has `PhotometricInterpretation == "MONOCHROME1"`, invert it (`max_val - pixels`, using `(1 << BitsStored) - 1` or `65535`) *before* encoding.

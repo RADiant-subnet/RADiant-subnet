@@ -127,7 +127,7 @@ def decode_strip_uint16(raw_png: bytes) -> tuple[np.ndarray, bytes]:
 def decode_strip_uint16_png(raw_png: bytes) -> tuple[np.ndarray, bytes]:
     """Decode a PNG and re-encode ONLY bare 2-D uint16 pixel values as a metadata-free 16-bit PNG.
 
-    Used by v2 ``ChestXRayClassifierInference`` campaigns where the Coordinator CPU Sandbox
+    Used by ``ChestXRayClassifier`` single-image ``/inference`` rounds where the Coordinator CPU Sandbox
     relays base64-encoded PNGs one at a time to each miner's ``/inference`` endpoint.
     Because the image is decoded to raw uint16 pixels and re-encoded with ONLY ``IHDR``,
     ``IDAT``, and ``IEND`` chunks, all ancillary chunks (``tEXt``, ``iTXt``, ``zTXt``,

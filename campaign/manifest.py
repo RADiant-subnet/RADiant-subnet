@@ -68,7 +68,7 @@ def normalise_pins(raw: Mapping[str, Any]) -> dict[str, Any]:
         "data_pool": m.validate_data_pool(raw.get("data_pool")),
         "hardware": m.validate_hardware(raw.get("hardware")),
         "limits": m.validate_limits(raw.get("limits")),
-        "harness": m.validate_harness(raw.get("harness"), base_class=solution["base_class"]),
+        "harness": m.validate_harness(raw.get("harness")),
         "rounds": m.validate_rounds(raw.get("rounds")),
         "scoring_rule": m.validate_scoring_rule(raw.get("scoring_rule"), labels),
         "gates": m.validate_gates(raw.get("gates")),
