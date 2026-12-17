@@ -41,7 +41,7 @@ from typing import Any
 import numpy as np
 
 from . import reasons as R
-from .models.v1 import DEFAULT_INFERENCE_PORT, ChestXRayClassifier, create_inference_http_server
+from .models.v1 import DEFAULT_INFERENCE_PORT, ChestXRayClassifier, create_inference_http_server, verify_reserved_methods
 from .png_codec import decode_png_b64_uint16, encode_uint16_png_b64
 
 RESULT_PREFIX = "RADIANT_RESULT "
@@ -218,6 +218,7 @@ def import_solution(solution_dir: Path) -> type[ChestXRayClassifier]:
     ]
     if len(found) != 1:
         raise LookupError(f"model.py must define exactly one ChestXRayClassifier subclass, found {len(found)}")
+    verify_reserved_methods(found[0])
     return found[0]
 
 

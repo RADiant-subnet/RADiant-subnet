@@ -26,7 +26,7 @@ from pathlib import PurePosixPath
 from typing import Any, Mapping
 
 from . import reasons as R
-from .models.v1 import REQUIRED_METHODS
+from .models.v1 import REQUIRED_METHODS, RESERVED_METHODS
 
 MAX_FILES = 200
 ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
@@ -361,6 +361,22 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
         raise R.SolutionRejected(R.CONTRACT_MULTIPLE_SUBCLASSES, ", ".join(c.name for c in candidates))
     node = candidates[0]
     defined = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
+    assigned: set[str] = set()
+    for stmt in node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            assigned.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    assigned.add(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            assigned.add(stmt.target.id)
+    forbidden = sorted(assigned & RESERVED_METHODS)
+    if forbidden:
+        raise R.SolutionRejected(
+            R.CONTRACT_FORBIDDEN_OVERRIDE,
+            f"{node.name} must not override reserved SDK methods: {', '.join(forbidden)}",
+        )
     missing = [m for m in REQUIRED_METHODS if m not in defined]
     if missing:
         raise R.SolutionRejected(R.CONTRACT_MISSING_OVERRIDE, f"{node.name} does not override {', '.join(missing)}")

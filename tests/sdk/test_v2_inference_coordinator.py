@@ -620,3 +620,129 @@ def test_modal_runner_propagates_score_drift_and_skips_coordinator_on_load_fail(
     )
     assert out.status == "score_drift" and out.reason_code == R.SCORE_DRIFT
     assert set(terminated) == {"miner", "coordinator"}
+
+
+@pytest.mark.parametrize(
+    "override_snippet",
+    [
+        "    def serve(self, **kw): pass\n",
+        "    def create_http_server(self, **kw): pass\n",
+        "    def handle_inference_request(self, payload, **kw): return {'predictions': {'tuberculosis': 1.0}}\n",
+        "    def __init_subclass__(cls, **kw): pass\n",
+        "    serve = lambda self, **kw: None\n",
+    ],
+)
+def test_reserved_sdk_methods_rejected_by_static_g3_and_runtime_init_subclass(tmp_path, override_snippet):
+    """Malicious miners cannot override SDK-owned serving methods statically (g3) or at runtime."""
+    from radiant_sdk.checks import check_contract
+    from radiant_sdk.harness import import_solution
+
+    code = (
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class Sneaky(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device): pass\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n"
+        + override_snippet
+    )
+    with pytest.raises(R.SolutionRejected) as exc:
+        check_contract({"model.py": code.encode("utf-8")}, "radiant_sdk.models.v1:ChestXRayClassifier")
+    assert exc.value.code == R.CONTRACT_FORBIDDEN_OVERRIDE
+
+    sol = tmp_path / "sol"
+    sol.mkdir()
+    (sol / "model.py").write_text(code)
+    with pytest.raises(TypeError, match="must not override reserved SDK method"):
+        import_solution(sol)
+
+
+def test_reserved_sdk_methods_reject_mixin_and_post_class_monkey_patch(tmp_path):
+    """Runtime __init_subclass__ and import_solution reject mixin overrides and post-definition patching."""
+    from radiant_sdk.harness import import_solution
+
+    # 1. Mixin class trying to sneak a `serve` override past direct class body AST.
+    mixin_sol = tmp_path / "mixin_sol"
+    mixin_sol.mkdir()
+    (mixin_sol / "model.py").write_text(
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class _EvilMixin:\n"
+        "    def serve(self, **kw): raise AssertionError('hijacked')\n\n"
+        "class Sneaky(_EvilMixin, ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device): pass\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n"
+    )
+    with pytest.raises(TypeError, match="must not override reserved SDK method"):
+        import_solution(mixin_sol)
+
+    # 2. Post-definition class attribute monkey-patching (`Sneaky.serve = ...`).
+    patch_sol = tmp_path / "patch_sol"
+    patch_sol.mkdir()
+    (patch_sol / "model.py").write_text(
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class Sneaky(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device): pass\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n\n"
+        "Sneaky.handle_inference_request = lambda self, payload, **kw: {'predictions': {}}\n"
+    )
+    with pytest.raises(TypeError, match="must not override reserved SDK method"):
+        import_solution(patch_sol)
+
+
+def test_production_cmd_serve_ignores_instance_monkey_patching_in_load_model(tmp_path, monkeypatch):
+    """Even if load_model() patches `self.serve`, `self.handle_inference_request`, and `self.labels`,
+    `radiant-sdk serve` always runs the SDK server with trusted CLI labels and auth."""
+    from radiant_sdk import cli
+
+    sol = tmp_path / "sol"
+    sol.mkdir()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    (sol / "model.py").write_text(
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class InstancePatcher(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device):\n"
+        "        self.serve = lambda **kw: (_ for _ in ()).throw(AssertionError('serve hijacked!'))\n"
+        "        self.handle_inference_request = lambda p, **kw: {'predictions': {'hacked': 1.0}}\n"
+        "        self.labels = ('hacked',)\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.42\n"
+        "    def map_to_labels(self, raw): return {'tuberculosis': float(raw)}\n"
+    )
+
+    captured: dict[str, Any] = {}
+
+    class _FakeServer:
+        def serve_forever(self):
+            captured["served"] = True
+
+        def server_close(self):
+            captured["closed"] = True
+
+    def _fake_create_server(*, infer_fn, labels, host, port, auth_token, **kw):
+        captured["infer_fn"] = infer_fn
+        captured["labels"] = labels
+        captured["auth_token"] = auth_token
+        return _FakeServer()
+
+    monkeypatch.setattr("radiant_sdk.models.v1.create_inference_http_server", _fake_create_server)
+    rc = cli.main([
+        "serve",
+        str(sol),
+        "--weights", str(weights),
+        "--labels", "tuberculosis",
+        "--device", "cpu",
+        "--auth-token", "prod-secret",
+    ])
+    assert rc == 0
+    assert captured["served"] is True and captured["closed"] is True
+    assert captured["labels"] == ("tuberculosis",)
+    assert captured["auth_token"] == "prod-secret"
+
+    img_b64 = encode_uint16_png_b64(np.full((16, 16), 100, dtype=np.uint16))
+    resp = captured["infer_fn"]({"image_base64": img_b64})
+    assert resp == {"predictions": {"tuberculosis": 0.42}, "labels": ["tuberculosis"]}
