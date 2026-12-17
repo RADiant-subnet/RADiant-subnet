@@ -3,6 +3,5 @@
   "sdk_version": "1.0.0",
   "gpu": "T4",
   "cpus": 4,
-  "memory_mib": 4096,
-  "batch_size": 5
+  "memory_mib": 4096
 }

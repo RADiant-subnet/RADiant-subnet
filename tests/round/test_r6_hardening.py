@@ -66,11 +66,12 @@ class _FakeCur:
 
 
 class _FakeModalFactory:
-    """Install a fake `modal` module whose Sandbox produces scripted stdout & wait behavior."""
+    """Install a fake `modal` module whose Miner + Coordinator Sandboxes produce scripted stdout & wait behavior."""
 
-    def __init__(self, stdout_factory, wait_fn=None) -> None:
+    def __init__(self, stdout_factory, wait_fn=None, *, miner_observed_gpu: str | None = None) -> None:
         self.stdout_factory = stdout_factory
         self.wait_fn = wait_fn or (lambda raise_on_termination=False: None)
+        self.miner_observed_gpu = miner_observed_gpu
         self.terminated = 0
         self.last_cmd: tuple[Any, ...] | None = None
         self.last_kwargs: dict[str, Any] | None = None
@@ -79,14 +80,30 @@ class _FakeModalFactory:
         factory = self
 
         class _FakeSb:
-            def __init__(self, token: str) -> None:
+            def __init__(self, token: str, *, is_miner: bool) -> None:
                 self._token = token
+                self._is_miner = is_miner
+                self.returncode = 0
 
             @property
             def stdout(self):
+                if self._is_miner:
+                    res: dict[str, Any] = {"status": "completed", "mode": "serve", "infer_s": 0.3}
+                    if factory.miner_observed_gpu is not None:
+                        res["observed_gpu"] = factory.miner_observed_gpu
+                    return iter([
+                        f"{self._token} {STARTED_MARKER}\n",
+                        f"{self._token} {LOADED_MARKER}\n",
+                        f"{self._token} {RESULT_PREFIX}{json.dumps(res)}\n",
+                    ])
                 return factory.stdout_factory(self._token)
 
+            def tunnels(self, timeout: float = 30.0):
+                return {8000: types.SimpleNamespace(url="https://miner-test.modal.host")}
+
             def wait(self, raise_on_termination: bool = False):
+                if self._is_miner:
+                    return None
                 return factory.wait_fn(raise_on_termination=raise_on_termination)
 
             def terminate(self):
@@ -96,10 +113,19 @@ class _FakeModalFactory:
             @staticmethod
             def create(*cmd, **kwargs):
                 assert "--token" not in cmd, "protocol token must not be passed in argv"
-                factory.last_cmd = cmd
-                factory.last_kwargs = kwargs
+                is_miner = "serve" in cmd
+                if is_miner:
+                    factory.last_cmd = cmd
+                    factory.last_kwargs = kwargs
                 tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
-                return _FakeSb(tok)
+                return _FakeSb(tok, is_miner=is_miner)
+
+        class _FakeImage:
+            def pip_install(self, *a, **k):
+                return self
+
+            def add_local_python_source(self, *a, **k):
+                return self
 
         class _FakeVol:
             def read_only(self):
@@ -107,7 +133,7 @@ class _FakeModalFactory:
 
         mod = types.ModuleType("modal")
         mod.App = types.SimpleNamespace(lookup=lambda *a, **k: object())  # type: ignore[attr-defined]
-        mod.Image = types.SimpleNamespace(from_id=lambda *a, **k: object())  # type: ignore[attr-defined]
+        mod.Image = types.SimpleNamespace(from_id=lambda *a, **k: object(), debian_slim=lambda **k: _FakeImage())  # type: ignore[attr-defined]
         mod.Volume = types.SimpleNamespace(from_name=lambda *a, **k: _FakeVol())  # type: ignore[attr-defined]
         mod.Sandbox = _FakeSandbox  # type: ignore[attr-defined]
         return mod
@@ -127,7 +153,7 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
         })
         yield f"{tok} {RESULT_PREFIX}{payload}\n"
 
-    fac = _FakeModalFactory(_stdout)
+    fac = _FakeModalFactory(_stdout, miner_observed_gpu="T4")
     monkeypatch.setitem(sys.modules, "modal", fac.build_module())
 
     outcome = run_round_entry(
@@ -136,7 +162,6 @@ def test_modal_runner_prices_from_requested_gpu_not_observed(monkeypatch: pytest
         gpu="L40S",
         cpus=4,
         memory_mib=8192,
-        batch_size=16,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -179,7 +204,6 @@ def test_modal_runner_sanitizes_forged_reason_code_exfiltration(monkeypatch: pyt
         volume_name="vol-test",
         gpu="T4",
         cpus=2,
-        batch_size=8,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -214,7 +238,6 @@ def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(mo
         volume_name="vol-test",
         gpu="T4",
         cpus=2,
-        batch_size=8,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -243,7 +266,6 @@ def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(mo
         volume_name="vol-test",
         gpu="T4",
         cpus=2,
-        batch_size=8,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -260,7 +282,6 @@ def test_modal_runner_strips_extra_prediction_keys_and_rejects_oversized_maps(mo
         volume_name="vol-test",
         gpu="T4",
         cpus=2,
-        batch_size=8,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -285,7 +306,6 @@ def test_modal_runner_stream_read_error_is_infra_failed(monkeypatch: pytest.Monk
         volume_name="vol-test",
         gpu="T4",
         cpus=4,
-        batch_size=16,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -307,7 +327,7 @@ def test_modal_runner_wait_exception_and_timeout_return_infra_failed(monkeypatch
     fac_err = _FakeModalFactory(_stdout, wait_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("modal wait rpc failed")))
     monkeypatch.setitem(sys.modules, "modal", fac_err.build_module())
     out_err = run_round_entry(
-        image_id="im-test", volume_name="vol-test", gpu="T4", cpus=4, batch_size=16,
+        image_id="im-test", volume_name="vol-test", gpu="T4", cpus=4,
         manifest=TEST_MANIFEST, total_megapixels=4.0, order_seed="seed", gpu_wait_s=5.0,
     )
     assert out_err.status == "infra_failed"
@@ -319,7 +339,7 @@ def test_modal_runner_wait_exception_and_timeout_return_infra_failed(monkeypatch
     monkeypatch.setitem(sys.modules, "modal", fac_hang.build_module())
     t0 = time.monotonic()
     out_hang = run_round_entry(
-        image_id="im-test", volume_name="vol-test", gpu="T4", cpus=4, batch_size=16,
+        image_id="im-test", volume_name="vol-test", gpu="T4", cpus=4,
         manifest=TEST_MANIFEST, total_megapixels=4.0, order_seed="seed", gpu_wait_s=5.0,
     )
     elapsed = time.monotonic() - t0
@@ -1045,7 +1065,7 @@ def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypa
 
         def _create_with_rc(*cmd, _orig=orig_create, _rc=rc, **kw):
             sb = _orig(*cmd, **kw)
-            sb.returncode = _rc
+            sb.returncode = _rc if "serve" in cmd else 0
             return sb
 
         mod.Sandbox.create = staticmethod(_create_with_rc)  # type: ignore[attr-defined]
@@ -1055,7 +1075,6 @@ def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypa
             volume_name="vol-test",
             gpu="T4",
             cpus=4,
-            batch_size=16,
             manifest=TEST_MANIFEST,
             total_megapixels=4.0,
             order_seed="seed",
@@ -1205,20 +1224,18 @@ def test_descriptor_for_submission_respects_cpus_and_bounds_invalid_values() -> 
 
     m = copy.deepcopy(TEST_MANIFEST)
     m["hardware"] = {"allowed_gpus": ["L40S", "H100"], "max_cpus": 8, "max_memory_mib": 32768}
-    m["harness"] = {"prediction_decimals": 3, "max_batch_size": 5}
+    m["harness"] = {"prediction_decimals": 3}
 
-    assert _descriptor_for_submission({"gpu": "H100", "cpus": 2, "memory_mib": 8192, "qualification": {"cpus": 1, "memory_mib": 4096, "batch_size": 2}}, m) == ("H100", 2, 8192, 2)
-    assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "memory_mib": 2048, "batch_size": 2}}, m) == ("H100", 1, 2048, 2)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "memory_mib": 32768, "batch_size": 5}}, m) == ("L40S", 8, 32768, 5)
-    # Clamps over-limit values, preserves gpu=None (CPU-only), and rejects bools/non-positive/below-128 values
-    # with safe defaults (missing/invalid memory_mib falls back to campaign max_memory_mib to preserve legacy burst cap).
-    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072, "batch_size": 100}}, m) == (None, 8, 32768, 5)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True, "batch_size": False}}, m) == ("L40S", 4, 32768, 5)
-    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64, "batch_size": -3}}, m) == ("L40S", 4, 32768, 5)
+    assert _descriptor_for_submission({"gpu": "H100", "cpus": 2, "memory_mib": 8192, "qualification": {"cpus": 1, "memory_mib": 4096}}, m) == ("H100", 2, 8192)
+    assert _descriptor_for_submission({"gpu": "H100", "qualification": {"cpus": 1, "memory_mib": 2048}}, m) == ("H100", 1, 2048)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 8, "memory_mib": 32768}}, m) == ("L40S", 8, 32768)
+    assert _descriptor_for_submission({"gpu": None, "qualification": {"cpus": 64, "memory_mib": 131072}}, m) == (None, 8, 32768)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": True, "memory_mib": True}}, m) == ("L40S", 4, 32768)
+    assert _descriptor_for_submission({"gpu": "L40S", "qualification": {"cpus": 0, "memory_mib": 64}}, m) == ("L40S", 4, 32768)
 
     m_cpu = copy.deepcopy(m)
     m_cpu["hardware"]["allowed_gpus"] = None
-    assert _descriptor_for_submission({"gpu": None, "cpus": 2, "memory_mib": 2048, "qualification": {"batch_size": 3}}, m_cpu) == (None, 2, 2048, 3)
+    assert _descriptor_for_submission({"gpu": None, "cpus": 2, "memory_mib": 2048, "qualification": {}}, m_cpu) == (None, 2, 2048)
 
 
 def test_trigger_round_preserves_null_gpu_for_cpu_only_submissions() -> None:
@@ -1281,7 +1298,6 @@ def test_modal_runner_supports_cpu_only_null_gpu(monkeypatch: pytest.MonkeyPatch
         gpu=None,
         cpus=2,
         memory_mib=2048,
-        batch_size=4,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",
@@ -1320,7 +1336,6 @@ def test_modal_runner_reassembles_chunk_split_markers_and_large_result(monkeypat
         volume_name="vol-test",
         gpu="T4",
         cpus=1,
-        batch_size=4,
         manifest=TEST_MANIFEST,
         total_megapixels=4.0,
         order_seed="seed",

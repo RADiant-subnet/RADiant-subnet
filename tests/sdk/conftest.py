@@ -14,13 +14,19 @@ REFERENCE = REPO / "radiant_sdk" / "reference_miner"
 
 @pytest.fixture
 def manifest():
-    """The testnet fixture's normalised pin set, as /v1/campaigns/{id} serves it."""
+    """The current v2 testnet-cxr-002 fixture's normalised pin set, as /v1/campaigns/{id} serves it."""
+    return load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-002.json").pinned
+
+
+@pytest.fixture
+def v1_manifest():
+    """The frozen legacy v1 testnet-cxr-001 fixture's normalised pin set."""
     return load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-001.json").pinned
 
 
 @pytest.fixture
-def campaign_file(tmp_path, manifest):
-    m = load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-001.json")
+def campaign_file(tmp_path):
+    m = load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-002.json")
     body = {"campaign_id": m.campaign_id, "status": "open", "manifest": m.pinned, "manifest_hash": m.manifest_hash}
     path = tmp_path / "campaign.json"
     path.write_text(json.dumps(body))

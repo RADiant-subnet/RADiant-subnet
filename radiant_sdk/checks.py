@@ -26,7 +26,7 @@ from pathlib import PurePosixPath
 from typing import Any, Mapping
 
 from . import reasons as R
-from .models.v1 import REQUIRED_METHODS
+from .models.v1 import REQUIRED_METHODS, RESERVED_METHODS
 
 MAX_FILES = 200
 ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
@@ -145,7 +145,7 @@ def check_layout(files: Mapping[str, bytes]) -> None:
 # ── descriptor, .env, lockfile ──────────────────────────────────────────────
 
 MIN_MEMORY_MIB = 128  # Modal Sandbox minimum memory allocation (MiB)
-DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib", "batch_size"}
+DESCRIPTOR_KEYS = {"base_class", "sdk_version", "gpu", "cpus", "memory_mib"}
 
 
 def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -154,8 +154,11 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise R.SolutionRejected(R.DESCRIPTOR_INVALID, f"radiant_solution.json: {exc}") from None
     if not isinstance(d, dict) or set(d) != DESCRIPTOR_KEYS:
-        raise R.SolutionRejected(R.DESCRIPTOR_INVALID, f"radiant_solution.json must have exactly {sorted(DESCRIPTOR_KEYS)}")
-    sol, hw, harness = manifest["solution"], manifest["hardware"], manifest["harness"]
+        raise R.SolutionRejected(
+            R.DESCRIPTOR_INVALID,
+            f"radiant_solution.json must have exactly {sorted(DESCRIPTOR_KEYS)}",
+        )
+    sol, hw = manifest["solution"], manifest["hardware"]
     if d["base_class"] != sol["base_class"]:
         raise R.SolutionRejected(R.BASE_CLASS_MISMATCH, f"{d['base_class']!r}, campaign pins {sol['base_class']!r}")
     if d["sdk_version"] != sol["sdk_version"]:
@@ -175,9 +178,6 @@ def check_descriptor(text: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
             R.MEMORY_INVALID,
             f"memory_mib must be an integer from {MIN_MEMORY_MIB} to {max_mem} MiB (e.g. 4096 for 4 GiB)",
         )
-    bs = d["batch_size"]
-    if isinstance(bs, bool) or not isinstance(bs, int) or not 1 <= bs <= harness["max_batch_size"]:
-        raise R.SolutionRejected(R.BATCH_SIZE_INVALID, f"batch_size must be an integer from 1 to {harness['max_batch_size']}")
     return d
 
 
@@ -361,6 +361,22 @@ def check_contract(files: Mapping[str, bytes], base_class: str) -> str:
         raise R.SolutionRejected(R.CONTRACT_MULTIPLE_SUBCLASSES, ", ".join(c.name for c in candidates))
     node = candidates[0]
     defined = {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
+    assigned: set[str] = set()
+    for stmt in node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            assigned.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    assigned.add(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            assigned.add(stmt.target.id)
+    forbidden = sorted(assigned & RESERVED_METHODS)
+    if forbidden:
+        raise R.SolutionRejected(
+            R.CONTRACT_FORBIDDEN_OVERRIDE,
+            f"{node.name} must not override reserved SDK methods: {', '.join(forbidden)}",
+        )
     missing = [m for m in REQUIRED_METHODS if m not in defined]
     if missing:
         raise R.SolutionRejected(R.CONTRACT_MISSING_OVERRIDE, f"{node.name} does not override {', '.join(missing)}")

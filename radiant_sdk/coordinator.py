@@ -1,0 +1,593 @@
+"""Lightweight CPU round coordinator for single-image HTTP ``/inference`` evaluation.
+
+Security & performance architecture:
+  1. Runs ONLY in the validator-owned lightweight CPU coordinator Modal Sandbox —
+     the **only** sandbox in a round with read-only access to ``/inputs``
+     (metadata-stripped 16-bit grayscale ``<32hex>.png`` files).
+  2. Miner sandboxes mount **no** ``/inputs`` volume at all, run with deny-all
+     outbound network (``outbound_cidr_allowlist=[]`` + worker ``CLONE_NEWUSER|CLONE_NEWNET``
+     empty Linux network namespace), and expose only a per-sandbox Bearer-authenticated
+     ``POST /inference`` endpoint.
+  3. Runs **three independently shuffled passes** (``DEFAULT_SHUFFLED_PASSES = 3``)
+     against **three fresh, independent Miner Sandboxes** in parallel (one fresh
+     sandbox per pass, zero shared RAM between passes), sharing a single read-only
+     bounded RAM payload cache in the Coordinator. Because each pass starts with empty
+     RAM, neither pixel-hash caching nor causal online running-stat adaptation can
+     survive across passes: any pairwise drift > ``BATCH_INVARIANCE_TOL`` (0.01) or
+     valid/error mismatch immediately halts all sandboxes and returns
+     ``status="score_drift"`` / ``reason_code="SCORE_DRIFT"`` (scored ``0.0``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import random
+import re
+import socket
+import ssl
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from . import reasons as R
+from .harness import (
+    BATCH_INVARIANCE_TOL,
+    RESULT_PREFIX,
+    STARTED_MARKER,
+    _proto_write,
+    _setup_protocol_channel,
+    check_output,
+)
+
+PNG_VOLUME_FILE_RE = re.compile(r"^[0-9a-f]{32}\.png$")
+_INFERENCE_TOKEN_ENV = "RADIANT_INFERENCE_TOKEN"
+_INFERENCE_TOKENS_ENV = "RADIANT_INFERENCE_TOKENS"
+_PROTO_TOKEN_ENV = "RADIANT_PROTO_TOKEN"
+DEFAULT_SHUFFLED_PASSES = 3
+DEFAULT_PER_REQUEST_TIMEOUT_S = 60.0
+# Hard cap on any HTTP response body read from a miner sandbox (prevents response-bomb OOM).
+MAX_RESPONSE_BYTES = 65_536
+# Cap on Coordinator RAM payload cache inside the 4 GiB CPU sandbox.
+MAX_PAYLOAD_CACHE_BYTES = 1536 * 1024 * 1024
+
+
+class _KeepAliveClient:
+    """Persistent HTTP/1.1 Keep-Alive client with bounded response reads."""
+
+    def __init__(self, base_url: str, *, auth_token: str = "", timeout: float = 30.0) -> None:
+        parsed = urlparse(base_url.rstrip("/"))
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"invalid target URL: {base_url!r}")
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._base_path = parsed.path.rstrip("/")
+        self._auth_header = f"Bearer {auth_token}" if auth_token else ""
+        self._timeout = float(timeout)
+        self._conn: http.client.HTTPConnection | None = None
+        self._ssl_ctx = ssl.create_default_context() if parsed.scheme == "https" else None
+
+    def _connect(self, timeout: float) -> http.client.HTTPConnection:
+        self.close()
+        if self._scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                self._host, self._port, timeout=timeout, context=self._ssl_ctx,
+            )
+        else:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        self._conn = conn
+        return conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        timeout: float | None = None,
+        retry_once: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        req_timeout = float(timeout if timeout is not None else self._timeout)
+        full_path = self._base_path + path
+        headers = {
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(body))
+        if self._auth_header:
+            headers["Authorization"] = self._auth_header
+
+        attempts = 2 if retry_once else 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            conn = self._conn
+            reused = conn is not None
+            try:
+                if conn is None:
+                    conn = self._connect(req_timeout)
+                elif conn.sock is not None:
+                    conn.sock.settimeout(req_timeout)
+                conn.request(method, full_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    self.close()
+                    raise ValueError(f"miner HTTP response exceeded {MAX_RESPONSE_BYTES} byte cap")
+                status = int(resp.status)
+                if (resp.getheader("Connection") or "").lower() == "close":
+                    self.close()
+                try:
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    parsed = {"error": raw.decode("utf-8", "replace")[:500]}
+                if not isinstance(parsed, dict):
+                    parsed = {"error": f"non-object JSON response ({type(parsed).__name__})"}
+                return status, parsed
+            except (http.client.RemoteDisconnected, http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as exc:
+                self.close()
+                last_exc = exc
+                if reused and attempt + 1 < attempts:
+                    continue
+                raise
+            except Exception:
+                self.close()
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+
+def wait_for_health(
+    client: _KeepAliveClient,
+    *,
+    timeout_s: float,
+    poll_interval_s: float = 0.2,
+    abort_event: threading.Event | None = None,
+) -> None:
+    """Wait until ``GET /health`` returns HTTP 200."""
+    deadline = time.monotonic() + max(1.0, timeout_s)
+    last_err = "health endpoint not yet reachable"
+    while time.monotonic() < deadline:
+        if abort_event is not None and abort_event.is_set():
+            return
+        left = max(0.5, min(5.0, deadline - time.monotonic()))
+        try:
+            status, payload = client.request_raw("GET", "/health", timeout=left, retry_once=False)
+            if status == 200 and payload.get("status") == "ok":
+                return
+            last_err = f"HTTP {status}: {payload}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(min(poll_interval_s, max(0.05, deadline - time.monotonic())))
+    raise TimeoutError(f"miner inference server did not become healthy within {timeout_s:.1f}s ({last_err})")
+
+
+def _shuffled_passes(tokens: list[str], order_seed: str, passes: int) -> list[list[str]]:
+    """Build ``passes`` distinct deterministic permutations of ``tokens`` from ``order_seed``."""
+    base = sorted(tokens)
+    n_passes = max(1, int(passes))
+    seen: list[tuple[str, ...]] = []
+    out: list[list[str]] = []
+    for p_idx in range(n_passes):
+        attempt = 0
+        while True:
+            digest = hashlib.sha256(f"{order_seed}:pass:{p_idx}:{attempt}".encode("utf-8")).digest()
+            rng = random.Random(int.from_bytes(digest, "big"))
+            perm = list(base)
+            rng.shuffle(perm)
+            key = tuple(perm)
+            if len(base) <= 1 or key not in seen or attempt >= 32:
+                seen.append(key)
+                out.append(perm)
+                break
+            attempt += 1
+    return out
+
+
+def drive_inference_round(
+    *,
+    target_url: str = "",
+    targets: list[tuple[str, str]] | None = None,
+    inputs_dir: Path,
+    expected_labels: tuple[str, ...],
+    decimals: int,
+    order_seed: str = "",
+    auth_token: str = "",
+    eval_timeout_s: float = 600.0,
+    health_timeout_s: float = 30.0,
+    passes: int = DEFAULT_SHUFFLED_PASSES,
+    per_request_timeout_s: float = DEFAULT_PER_REQUEST_TIMEOUT_S,
+    require_hex_filenames: bool = True,
+    shutdown_after: bool = True,
+) -> dict[str, Any]:
+    """Stream ``passes`` distinct shuffled passes to fresh miner sandbox(es) over HTTP/1.1 Keep-Alive.
+
+    When ``targets`` has one ``(url, auth_token)`` per pass (the production 3-fresh-sandbox path),
+    all passes execute concurrently against their dedicated fresh Miner Sandboxes while sharing a
+    single read-only bounded RAM payload cache. When a single ``target_url`` is given, passes run
+    sequentially against that endpoint.
+    """
+    paths = sorted(inputs_dir.glob("*.png"))
+    if not paths:
+        return {
+            "status": "failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "detail": f"no .png input files found in {inputs_dir}",
+        }
+    if require_hex_filenames:
+        bad = [p.name for p in paths if not PNG_VOLUME_FILE_RE.fullmatch(p.name)]
+        if bad:
+            return {
+                "status": "failed",
+                "reason_code": R.SANDBOX_FAILED,
+                "detail": f"unexpected non-token input files on round volume: {bad[:5]}",
+            }
+
+    resolved_targets: list[tuple[str, str]]
+    if targets is not None:
+        resolved_targets = [(str(u).strip(), str(t)) for u, t in targets]
+    else:
+        if not target_url.strip():
+            return {
+                "status": "failed",
+                "reason_code": R.SANDBOX_FAILED,
+                "detail": "no miner target_url provided",
+            }
+        resolved_targets = [(target_url.strip(), auth_token)]
+
+    pass_orders = _shuffled_passes([p.stem for p in paths], order_seed, passes)
+    if len(resolved_targets) not in (1, len(pass_orders)):
+        return {
+            "status": "failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "detail": f"expected 1 or {len(pass_orders)} targets, got {len(resolved_targets)}",
+        }
+
+    # Pre-encode PNG JSON payloads into RAM up to a safe memory cap (1.5 GiB inside the 4 GiB
+    # Coordinator) so normal 100-study CXR rounds stream all passes with zero disk/encode delay
+    # while pathological oversized rounds fall back to on-demand encoding without OOMing.
+    path_by_token: dict[str, Path] = {p.stem: p for p in paths}
+    payload_cache: dict[str, bytes] = {}
+    cached_bytes = 0
+    for p in paths:
+        est_size = ((p.stat().st_size + 2) // 3) * 4 + 32
+        if cached_bytes + est_size <= MAX_PAYLOAD_CACHE_BYTES:
+            b64 = base64.b64encode(p.read_bytes())
+            body = b'{"image_base64":"' + b64 + b'"}'
+            payload_cache[p.stem] = body
+            cached_bytes += len(body)
+
+    def _payload_for(token: str) -> bytes:
+        cached = payload_cache.get(token)
+        if cached is not None:
+            return cached
+        b64 = base64.b64encode(path_by_token[token].read_bytes())
+        return b'{"image_base64":"' + b64 + b'"}'
+
+    state_lock = threading.RLock()
+    abort_event = threading.Event()
+    terminal_error: list[dict[str, Any]] = []
+    shutdown_failures: list[str] = []
+
+    pass0_preds: dict[str, dict[str, float] | None] = {}
+    seen_validity: dict[str, bool] = {}  # token -> True if valid dict, False if None
+    min_preds: dict[str, dict[str, float]] = {}
+    max_preds: dict[str, dict[str, float]] = {}
+    drift_box = {"max_drift": 0.0}
+
+    def _set_terminal(res: dict[str, Any]) -> None:
+        with state_lock:
+            # Always prioritize score_drift over secondary connection/abort errors.
+            if not terminal_error or (
+                res.get("status") == "score_drift" and terminal_error[0].get("status") != "score_drift"
+            ):
+                terminal_error[:] = [res]
+        abort_event.set()
+
+    def _record_prediction(pass_idx: int, token: str, parsed_pred: dict[str, float] | None) -> bool:
+        """Record one study's prediction from pass `pass_idx` and check pairwise drift across all passes."""
+        with state_lock:
+            if abort_event.is_set():
+                return False
+            if pass_idx == 0:
+                pass0_preds[token] = parsed_pred
+
+            is_valid = parsed_pred is not None
+            prev_valid = seen_validity.get(token)
+            if prev_valid is None:
+                seen_validity[token] = is_valid
+                if parsed_pred is not None:
+                    min_preds[token] = dict(parsed_pred)
+                    max_preds[token] = dict(parsed_pred)
+                return True
+
+            if prev_valid != is_valid:
+                _set_terminal({
+                    "status": "score_drift",
+                    "reason_code": R.SCORE_DRIFT,
+                    "detail": (
+                        f"score drift across fresh shuffled passes (pass {pass_idx + 1}): "
+                        "identical study alternated between valid output and error"
+                    ),
+                    "passes": len(pass_orders),
+                })
+                return False
+
+            if parsed_pred is not None:
+                mins = min_preds[token]
+                maxs = max_preds[token]
+                diff = 0.0
+                lbl = expected_labels[0] if expected_labels else ""
+                for label in expected_labels:
+                    v = float(parsed_pred[label])
+                    if v < mins[label]:
+                        mins[label] = v
+                    if v > maxs[label]:
+                        maxs[label] = v
+                    span = maxs[label] - mins[label]
+                    if span > diff:
+                        diff = span
+                        lbl = label
+                if diff > drift_box["max_drift"]:
+                    drift_box["max_drift"] = diff
+                if diff > BATCH_INVARIANCE_TOL + 1e-9:
+                    _set_terminal({
+                        "status": "score_drift",
+                        "reason_code": R.SCORE_DRIFT,
+                        "detail": (
+                            f"score drift across fresh shuffled passes (pass {pass_idx + 1}, "
+                            f"label={lbl!r}, diff={diff:.4f} > tol={BATCH_INVARIANCE_TOL:.4f}): "
+                            "predictions must be deterministic and independent of study order"
+                        ),
+                        "passes": len(pass_orders),
+                        "invariance_max_diff": round(diff, 6),
+                    })
+                    return False
+            return True
+
+    def _run_client_passes(
+        target_url_item: str,
+        target_token: str,
+        assigned_passes: list[tuple[int, list[str]]],
+        deadline_box: dict[str, float],
+    ) -> None:
+        client = _KeepAliveClient(target_url_item, auth_token=target_token, timeout=per_request_timeout_s)
+        try:
+            try:
+                wait_for_health(client, timeout_s=health_timeout_s, abort_event=abort_event)
+            except TimeoutError as exc:
+                _set_terminal({
+                    "status": "failed",
+                    "reason_code": R.LOAD_TIMEOUT,
+                    "detail": str(exc),
+                })
+                return
+            if abort_event.is_set():
+                return
+
+            with state_lock:
+                if "t0" not in deadline_box:
+                    t_start = time.monotonic()
+                    deadline_box["t0"] = t_start
+                    deadline_box["deadline"] = t_start + max(1.0, float(eval_timeout_s))
+                deadline = deadline_box["deadline"]
+
+            for pass_idx, order in assigned_passes:
+                for token in order:
+                    if abort_event.is_set():
+                        return
+                    body = _payload_for(token)
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        _set_terminal({
+                            "status": "failed",
+                            "reason_code": R.EVAL_TIMEOUT,
+                            "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
+                        })
+                        return
+                    req_timeout = min(float(per_request_timeout_s), max(0.1, left))
+                    try:
+                        status, payload = client.request_raw(
+                            "POST",
+                            "/inference",
+                            body=body,
+                            timeout=req_timeout,
+                        )
+                    except (TimeoutError, socket.timeout):
+                        _set_terminal({
+                            "status": "failed",
+                            "reason_code": R.EVAL_TIMEOUT,
+                            "detail": f"inference request timed out for {token} (pass {pass_idx + 1})",
+                        })
+                        return
+                    except Exception as exc:
+                        _set_terminal({
+                            "status": "failed",
+                            "reason_code": R.EVAL_CRASH,
+                            "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
+                        })
+                        return
+                    if time.monotonic() > deadline:
+                        _set_terminal({
+                            "status": "failed",
+                            "reason_code": R.EVAL_TIMEOUT,
+                            "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
+                        })
+                        return
+                    if status == 401:
+                        _set_terminal({
+                            "status": "failed",
+                            "reason_code": R.SANDBOX_FAILED,
+                            "detail": "miner inference server rejected coordinator bearer token",
+                        })
+                        return
+                    if status in (500, 502, 503, 504):
+                        _set_terminal({
+                            "status": "failed",
+                            "reason_code": R.EVAL_CRASH,
+                            "detail": str(payload.get("error") or f"miner inference server returned HTTP {status}")[:1000],
+                        })
+                        return
+
+                    parsed_pred: dict[str, float] | None = None
+                    if status == 200:
+                        try:
+                            parsed_pred = check_output(payload.get("predictions"), expected_labels, decimals)
+                        except ValueError:
+                            parsed_pred = None
+
+                    if not _record_prediction(pass_idx, token, parsed_pred):
+                        return
+        finally:
+            if shutdown_after:
+                last_shutdown_err: str | None = None
+                shutdown_ok = False
+                for attempt in range(3):
+                    try:
+                        s_status, _ = client.request_raw(
+                            "POST", "/shutdown", body=b"{}", timeout=5.0, retry_once=True
+                        )
+                        if s_status == 200:
+                            shutdown_ok = True
+                            break
+                        last_shutdown_err = f"HTTP {s_status}"
+                    except Exception as exc:
+                        last_shutdown_err = f"{type(exc).__name__}: {exc}"
+                    if attempt < 2:
+                        time.sleep(0.25 * (attempt + 1))
+                if not shutdown_ok and not abort_event.is_set():
+                    with state_lock:
+                        shutdown_failures.append(last_shutdown_err or "shutdown request failed")
+            client.close()
+
+    deadline_box: dict[str, float] = {}
+    if len(resolved_targets) == 1:
+        url0, tok0 = resolved_targets[0]
+        _run_client_passes(url0, tok0, list(enumerate(pass_orders)), deadline_box)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(resolved_targets)) as pool:
+            futs = [
+                pool.submit(
+                    _run_client_passes,
+                    resolved_targets[p_idx][0],
+                    resolved_targets[p_idx][1],
+                    [(p_idx, pass_orders[p_idx])],
+                    deadline_box,
+                )
+                for p_idx in range(len(pass_orders))
+            ]
+            for fut in futs:
+                fut.result()
+
+    if terminal_error:
+        return terminal_error[0]
+
+    if shutdown_failures:
+        return {
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
+        }
+
+    eval_s = round(time.monotonic() - deadline_box.get("t0", time.monotonic()), 4)
+    failed_items = sum(1 for v in pass0_preds.values() if v is None)
+    return {
+        "status": "completed",
+        "mode": "coordinator",
+        "eval_s": eval_s,
+        "items": len(paths),
+        "passes": len(pass_orders),
+        "fresh_sandboxes": len(resolved_targets),
+        "invariance_max_diff": round(drift_box["max_drift"], 6),
+        "failed_items": failed_items,
+        "predictions": pass0_preds,
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="python -m radiant_sdk.coordinator")
+    p.add_argument("--target-url", default="", help="Single miner sandbox base URL (legacy/local tests)")
+    p.add_argument("--target-urls", default="", help="Comma-separated fresh miner sandbox URLs (1 per pass)")
+    p.add_argument("--inputs", default="/inputs", help="Read-only directory containing <32hex>.png round images")
+    p.add_argument("--labels", required=True, help="Comma-separated campaign labels")
+    p.add_argument("--decimals", type=int, default=3)
+    p.add_argument("--order-seed", default="")
+    p.add_argument("--passes", type=int, default=DEFAULT_SHUFFLED_PASSES)
+    p.add_argument("--eval-timeout", type=float, default=600.0)
+    p.add_argument("--health-timeout", type=float, default=30.0)
+    p.add_argument("--per-request-timeout", type=float, default=DEFAULT_PER_REQUEST_TIMEOUT_S)
+    p.add_argument("--no-shutdown", action="store_true")
+    args = p.parse_args(argv)
+
+    proto_token = os.environ.pop(_PROTO_TOKEN_ENV, "")
+    single_token = os.environ.pop(_INFERENCE_TOKEN_ENV, "")
+    raw_tokens = os.environ.pop(_INFERENCE_TOKENS_ENV, "")
+    _setup_protocol_channel(proto_token)
+    _proto_write(STARTED_MARKER)
+
+    urls = [u.strip() for u in (args.target_urls or "").split(",") if u.strip()]
+    if not urls and args.target_url.strip():
+        urls = [args.target_url.strip()]
+
+    tokens: list[str] = []
+    if raw_tokens.strip():
+        try:
+            parsed_toks = json.loads(raw_tokens)
+            if isinstance(parsed_toks, list):
+                tokens = [str(t) for t in parsed_toks]
+        except json.JSONDecodeError:
+            tokens = [t.strip() for t in raw_tokens.split(",") if t.strip()]
+    if not tokens:
+        tokens = [single_token] * len(urls)
+    if len(tokens) != len(urls):
+        result: dict[str, Any] = {
+            "status": "failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "detail": f"target_urls ({len(urls)}) and auth tokens ({len(tokens)}) length mismatch",
+        }
+    else:
+        expected_labels = tuple(lbl.strip() for lbl in args.labels.split(",") if lbl.strip())
+        result = drive_inference_round(
+            targets=list(zip(urls, tokens)),
+            inputs_dir=Path(args.inputs),
+            expected_labels=expected_labels,
+            decimals=args.decimals,
+            order_seed=args.order_seed,
+            eval_timeout_s=args.eval_timeout,
+            health_timeout_s=args.health_timeout,
+            passes=args.passes,
+            per_request_timeout_s=args.per_request_timeout,
+            shutdown_after=not args.no_shutdown,
+        )
+    sys.stdout.flush()
+    sys.stderr.flush()
+    _proto_write(RESULT_PREFIX + json.dumps(result, sort_keys=True))
+    os._exit(0 if result.get("status") == "completed" else 1)
+
+
+if __name__ == "__main__":
+    main()

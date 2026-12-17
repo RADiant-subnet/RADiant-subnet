@@ -211,18 +211,22 @@ def validate_limits(value: Any) -> dict[str, Any]:
     return out
 
 
-HARNESS_KEYS = {"input_dtype", "max_batch_size", "prediction_decimals"}
+HARNESS_KEYS = {"input_dtype", "prediction_decimals", "max_batch_size"}
 
 
 def validate_harness(value: Any) -> dict[str, Any]:
     v = _section(value, "harness", HARNESS_KEYS)
     if v.get("input_dtype", "uint16") != "uint16":
         raise ManifestError("harness.input_dtype must be 'uint16' (raw pixels; miners own preprocessing)")
-    return {
+    out: dict[str, Any] = {
         "input_dtype": "uint16",
-        "max_batch_size": _int(v.get("max_batch_size", 5), "harness.max_batch_size", lo=1, hi=1024),
         "prediction_decimals": _int(v.get("prediction_decimals", 3), "harness.prediction_decimals", lo=1, hi=6),
     }
+    # Preserve historical `max_batch_size` on frozen legacy manifests (e.g. testnet-cxr-001)
+    # so canonical hashes and admin commands like update_emission_rule remain compatible.
+    if "max_batch_size" in v and v["max_batch_size"] is not None:
+        out["max_batch_size"] = _int(v["max_batch_size"], "harness.max_batch_size", lo=1, hi=64)
+    return out
 
 
 ROUND_DEFAULTS = {
