@@ -24,7 +24,7 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
      - All target labels were in `eligible_labels` (none skipped due to unmet quotas).
      - Using the evidence payload's `items[].labels` and the crown entry's `predictions` (the API publishes per-item ground-truth labels and predictions rather than precomputed ROC arrays or confusion matrices), compute per-label ROC curves and the confusion matrix at the pinned `manifest.scoring_rule.fbeta.threshold` to verify sensitivity, specificity, pAUROC (`auroc.max_fpr`), and chance-adjusted $F_2$ across **every** pathology (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`), not just on average. **Retain items whose prediction is `null`/missing** and assign each a maximally wrong score per label (`0.0` if positive, `1.0` if negative), matching [`round/quality.py`](../round/quality.py) — dropping nulls will not match validator scores.
      - Under `label_aggregation: "geometric"`, a zero score on any eligible label already forces `Q = 0.0`, but you should still inspect per-label ROC/confusion matrices computed from the evidence payload.
-     - Audit the revealed `model.py` to confirm single-image invariance (`model.eval()`, no cross-image batch normalization or `/inputs` transductive scaling).
+     - Audit the revealed `model.py` to confirm stateless single-image `predict()` (`model.eval()`, no cross-request running statistics). Miner sandboxes have **no `/inputs` volume** and are queried across **3 independently shuffled passes** one base64 PNG at a time over HTTP `/inference` by the CPU Coordinator Sandbox (any drift `> 0.01` yields `status = "score_drift"` and score `0.0`), making batch-coupled, `/inputs` lookahead, and online stateful drift gaming architecturally impossible.
 3. **Download the pinned code & weights:**
    - Download the revealed `.code.zip` (`model.py`, `requirements.lock`, `radiant_solution.json`) via `GET /v1/campaigns/$CAMPAIGN/submissions/<sha256>/solution?raw=1` (without `?raw=1`, `/solution` returns JSON metadata containing `download_url`; or use `radiant-sdk prepare --from <sha256> --campaign $CAMPAIGN`) and verify its `sha256` matches `leader.json`.
    - Download the exact pinned `safetensors` weights from the Hugging Face `(weights_repo, weights_revision)` recorded on the submission (never a floating `main` ref, and never pickle `.pt`/`.bin` checkpoints).
@@ -34,13 +34,13 @@ Never deploy a model from an unverified branch or miner-supplied ZIP. Always pul
 
 ## 2. What the Model's Output Scores Actually Mean
 
-Every v1 chest X-ray solution subclasses `ChestXRayClassifier` ([`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py)) and returns `{label: score}` with `score ∈ [0, 1]`; the validator harness rounds each output to `prediction_decimals` (default `3`) before scoring.
+Every chest X-ray solution subclasses `ChestXRayClassifier` ([`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py)) — which exposes a production-ready single-image HTTP `/inference` API (and `/health` probe) directly out of the box — and returns `{label: score}` with `score ∈ [0, 1]`. The harness rounds each output to `prediction_decimals` (default `3`) before scoring.
 
 How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.threshold`:
 
 | Campaign profile | `fbeta.threshold` | Meaning of `score ∈ [0, 1]` | Built-in pre-screen cutoff |
 | --- | :---: | --- | :---: |
-| **New clinical screening campaigns** (`testnet-cxr-002`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.70`, leaving `30% == max_fpr` on other-disease negatives)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, `0.20` avoids the upward logit warping forced by `0.50` — however, campaign scoring rewards ranking and threshold crossing rather than enforcing probability calibration, so independent local calibration evidence is still required before interpreting scores as probabilities. | **`>= 0.20`** |
+| **New clinical screening campaigns** (`testnet-cxr-002`) | **`0.20`** | Scored with **prevalence-adjusted $F_2(\pi^* = 0.05)$** and **healthy-stratified negative weighting (`healthy_negative_weight = 0.55`, leaving `45% = 1.5× max_fpr` on other-disease negatives)** alongside `pAUROC(max_fpr=0.30)` and a hard `min_normal_studies = 35` floor. Because the Bayes-optimal cutoff for $F_2(\pi^*=0.05)$ on 5%-calibrated probabilities is $t^* = F_2^*/5 \approx 0.15\text{–}0.18$, `0.20` avoids the upward logit warping forced by `0.50` — however, campaign scoring rewards ranking and threshold crossing rather than enforcing probability calibration, so independent local calibration evidence is still required before interpreting scores as probabilities. | **`>= 0.20`** |
 | **Legacy campaigns** (`0.50` threshold, no `target_prevalence`) | **`0.50`** | Triage decision score shifted upward toward `0.50` to satisfy $F_2$'s 4:1 recall-vs-precision cost ratio at `0.50` under empirical round prevalence. **Not** a literal disease probability — scores are systematically inflated relative to true posterior risk. | **`>= 0.50`** |
 
 ### Key caveats even under prevalence-adjusted `F₂(π*=0.05) @ 0.20`
@@ -54,14 +54,70 @@ How you interpret `score` depends on the campaign's pinned `scoring_rule.fbeta.t
 
 ---
 
-## 3. Production Input Contract (Matching Evaluation Bit-for-Bit)
+## 3. Deploying the Crown Model as a Production `/inference` API
 
-A leading cause of silent accuracy collapse when shipping CXR models is preprocessing drift between evaluation and clinical DICOM ingestion. Match [`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py) exactly:
+Because RADiant evaluates every miner through the **exact same single-image HTTP `/inference` contract** (`radiant_sdk.models.v1:ChestXRayClassifier`) used in clinical production, you do **not** need to write custom batching wrappers, rewrite preprocessing, or bridge a batch-eval interface into an HTTP server. Production clinics send **one X-ray at a time** — and the Crown model was already qualified, timed, and scored serving one X-ray at a time.
 
-- **Array shape & dtype:** 2-D `numpy.uint16` grayscale array `(H, W)`.
-- **Photometric polarity (`MONOCHROME2`):** Higher pixel values must mean **brighter / denser tissue** (bones white, air black). If a DICOM has `PhotometricInterpretation == "MONOCHROME1"`, invert it (`max_val - pixels`, using `(1 << BitsStored) - 1` or `65535`) *before* passing to the model.
+### 3.1 One-Command Production Server (`radiant-sdk serve`)
+
+Inside an isolated, network-egress-blocked container (non-root user, read-only weights mount, dependencies installed from the pinned `requirements.lock` with `--require-hashes`):
+
+```bash
+export RADIANT_INFERENCE_TOKEN="$(openssl rand -hex 32)"
+
+radiant-sdk serve /solution \
+  --weights /weights \
+  --campaign testnet-cxr-002 \
+  --manifest /etc/radiant/campaign.json \
+  --host 0.0.0.0 \
+  --port 8000
+```
+
+*(You can also pass `--labels tuberculosis,silicosis,pneumonia,fibrosis --decimals 3` explicitly instead of `--campaign` / `--manifest`.)*
+
+The built-in single-concurrency HTTP/1.1 Keep-Alive server (owned by `ChestXRayClassifier`, not miner code) exposes:
+
+- **`GET /health`** → `200 {"labels": [...], "ready": true, "status": "ok"}` (unauthenticated readiness probe for Kubernetes / Modal / reverse proxies).
+- **`POST /inference`** (authenticated with `Authorization: Bearer $RADIANT_INFERENCE_TOKEN` when configured):
+  - **Request JSON:** `{"image_base64": "<base64-encoded 16-bit grayscale PNG>"}`
+  - **Response JSON (`200`):** `{"labels": [...], "predictions": {"fibrosis": 0.041, "pneumonia": 0.112, "silicosis": 0.018, "tuberculosis": 0.742}}`
+  - **Error codes:** `401` (unauthorized), `400`/`413` (malformed or oversized JSON), `422` (invalid PNG or bad model output — fail closed to `MANUAL_REVIEW`), `500` (fatal inference error — fail closed to `MANUAL_REVIEW`).
+
+### 3.2 Calling `/inference` from a PACS / DICOM Ingestion Service
+
+A leading cause of silent accuracy collapse when shipping CXR models is preprocessing drift between evaluation and clinical DICOM ingestion. Match [`radiant_sdk/models/v1.py`](../radiant_sdk/models/v1.py) and [`radiant_sdk/png_codec.py`](../radiant_sdk/png_codec.py) bit-for-bit:
+
+- **Array shape & dtype:** 2-D `numpy.uint16` grayscale array `(H, W)` encoded as a metadata-free 16-bit grayscale PNG (`radiant_sdk.png_codec.encode_uint16_png_b64(pixels)` strips all DICOM/EXIF/text chunks and emits only `IHDR` + `IDAT` + `IEND`).
+- **Photometric polarity (`MONOCHROME2`):** Higher pixel values must mean **brighter / denser tissue** (bones white, air black). If a DICOM has `PhotometricInterpretation == "MONOCHROME1"`, invert it (`max_val - pixels`, using `(1 << BitsStored) - 1` or `65535`) *before* encoding.
 - **Orientation:** Upright PA/AP chest view (apply DICOM orientation/flip tags if present).
-- **No external windowing, CLAHE, 8-bit quantization, or resizing:** Pass raw `uint16` pixels directly — the miner's `model.py` owns all resizing, normalization, and windowing.
+- **No external windowing, CLAHE, 8-bit quantization, or resizing:** Send raw `uint16` PNG pixels directly — the miner's `model.py` owns all resizing, normalization, and windowing.
+
+```python
+import os
+import requests
+from radiant_sdk.png_codec import encode_uint16_png_b64
+
+# pixels: 2-D numpy.uint16 array in MONOCHROME2 orientation from your DICOM reader.
+# Always terminate TLS on the network boundary (HTTPS with certificate verification);
+# if a reverse proxy terminates TLS, bind `radiant-sdk serve` to 127.0.0.1 on the same host.
+try:
+    resp = requests.post(
+        "https://crown-model.internal/inference",
+        headers={"Authorization": f"Bearer {os.environ['RADIANT_INFERENCE_TOKEN']}"},
+        json={"image_base64": encode_uint16_png_b64(pixels)},
+        timeout=30.0,
+        verify=True,
+    )
+except requests.RequestException:
+    triage = "MANUAL_REVIEW"  # fail closed on network/timeout errors
+else:
+    if resp.status_code in (422, 500) or not resp.ok:
+        triage = "MANUAL_REVIEW"  # fail closed per error table above
+    else:
+        scores = resp.json()["predictions"]  # -> pass directly to triage_xray_scores(...) below
+```
+
+*(Note: For a quick smoke test from the shell with any stripped 16-bit PNG file: `printf '{"image_base64":"%s"}' "$(base64 < scan.png | tr -d '\n')" | curl -fsS -H "Authorization: Bearer $RADIANT_INFERENCE_TOKEN" -H "Content-Type: application/json" -d @- http://127.0.0.1:8000/inference`.)*
 
 ---
 

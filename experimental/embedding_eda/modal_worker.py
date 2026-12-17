@@ -203,7 +203,7 @@ def run_modal_embedding_extraction(
             raise FileNotFoundError(f"missing staged pixel file: {local_path}")
         staged_files[f"{tok}.npy"] = local_path
     expected_tokens = set(token_list)
-    assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
+    assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens, suffix="npy")
 
     backend = volume_backend or ModalVolumeBackend(environment_name=modal_environment)
     volume_name = make_run_volume_name()
@@ -214,7 +214,7 @@ def run_modal_embedding_extraction(
     )
     try:
         remote_listing = backend.upload_files(volume_name, staged_files)
-        assert_volume_is_label_free(remote_listing, expected_tokens)
+        assert_volume_is_label_free(remote_listing, expected_tokens, suffix="npy")
 
         vol = _modal.Volume.from_name(
             volume_name,

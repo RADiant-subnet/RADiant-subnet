@@ -357,12 +357,12 @@ def test_load_timeout_allows_small_marker_skew_but_rejects_overruns_and_lies(man
     assert e.value.code == R.LOAD_TIMEOUT
 
 
-def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(manifest):
+def test_run_qualification_records_host_descriptor_cpus_and_memory(manifest):
     from sandbox.pricing import compute_cost_usd
 
-    desc = {"gpu": "L40S", "cpus": 7, "memory_mib": 8192, "batch_size": 3}
-    # Even if sandbox omits cpus/memory_mib and tries to report a bogus batch_size, host descriptor wins.
-    payload = {**PASSED, "batch_size": 999}
+    desc = {"gpu": "L40S", "cpus": 7, "memory_mib": 8192}
+    # Even if sandbox omits cpus/memory_mib and tries to spoof them, host descriptor wins.
+    payload = {**PASSED, "cpus": 999, "memory_mib": 1}
     out = f"tok1 {STARTED_MARKER}\ntok1 {LOADED_MARKER}\ntok1 {RESULT_PREFIX}{json.dumps(payload)}\n"
     fm = FakeModal(FakeSandbox([out]))
     res = run_qualification(fm, None, None, desc, manifest,
@@ -370,7 +370,6 @@ def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(ma
     assert res["status"] == "passed"
     assert res["cpus"] == 7
     assert res["memory_mib"] == 8192
-    assert res["batch_size"] == 3
     assert fm.last_kwargs is not None
     assert fm.last_kwargs["cpu"] == (7.0, 7.0)
     assert fm.last_kwargs["memory"] == (8192, 8192)
@@ -385,7 +384,7 @@ def test_run_qualification_records_host_descriptor_cpus_memory_and_batch_size(ma
 def test_run_qualification_supports_null_gpu_cpu_only(manifest):
     from sandbox.pricing import compute_cost_usd
 
-    desc = {"gpu": None, "cpus": 2, "memory_mib": 2048, "batch_size": 4}
+    desc = {"gpu": None, "cpus": 2, "memory_mib": 2048}
     payload = {**PASSED, "device": "cpu"}
     out = f"tokcpu {STARTED_MARKER}\ntokcpu {LOADED_MARKER}\ntokcpu {RESULT_PREFIX}{json.dumps(payload)}\n"
     fm = FakeModal(FakeSandbox([out]))
@@ -419,7 +418,7 @@ def test_run_qualification_reassembles_chunk_split_markers_and_result(manifest):
                             gpu_wait_s=5, sink=sink, echo=False, token=tok)
     assert res["status"] == "passed"
     assert res["cpus"] == DESCRIPTOR["cpus"]
-    assert res["batch_size"] == DESCRIPTOR["batch_size"]
+    assert res["memory_mib"] == DESCRIPTOR["memory_mib"]
     assert "log line 1" in sink
     assert all(tok not in line for line in sink)
 

@@ -27,7 +27,7 @@ from typing import Mapping, Sequence
 class EntryMetrics:
     submission_id: int
     role: str  # 'leader' | 'challenger'
-    status: str  # 'scored' | 'failed' | 'infra_failed'
+    status: str  # 'scored' | 'failed' | 'score_drift' | 'infra_failed'
     quality: float
     eval_s: float  # validator-measured total external sandbox wall time (started -> exit)
     cost_usd: float

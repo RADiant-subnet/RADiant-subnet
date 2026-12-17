@@ -1048,6 +1048,32 @@ def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
 
     created_box: list[_FloodRoundSandbox] = []
 
+    class _FakeImg:
+        def pip_install(self, *_a, **_kw):
+            return self
+
+        def add_local_python_source(self, *_a, **_kw):
+            return self
+
+    class _MinerOkSandbox:
+        def __init__(self, token: str) -> None:
+            self.returncode = 0
+            self.terminated = False
+            self.stdout = [
+                f"{token} {STARTED_MARKER}\n",
+                f"{token} {LOADED_MARKER}\n",
+                f"{token} {RESULT_PREFIX}" + '{"status":"completed","mode":"serve"}\n',
+            ]
+
+        def tunnels(self, timeout: float = 30.0):
+            return {8000: __import__("types").SimpleNamespace(url="https://miner-flood.modal.host")}
+
+        def wait(self, raise_on_termination: bool = False) -> None:
+            pass
+
+        def terminate(self) -> None:
+            self.terminated = True
+
     class _FakeModalModule:
         class App:
             @staticmethod
@@ -1059,6 +1085,10 @@ def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
             def from_id(_id):
                 return object()
 
+            @staticmethod
+            def debian_slim(**_kw):
+                return _FakeImg()
+
         class Volume:
             @staticmethod
             def from_name(*_a, **_kw):
@@ -1066,7 +1096,9 @@ def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
 
         class Sandbox:
             @staticmethod
-            def create(*_cmd, **kwargs):
+            def create(*cmd, **kwargs):
+                if "serve" in cmd:
+                    return _MinerOkSandbox(kwargs["env"]["RADIANT_PROTO_TOKEN"])
                 sb = _FloodRoundSandbox(kwargs["env"]["RADIANT_PROTO_TOKEN"])
                 created_box.append(sb)
                 return sb
@@ -1078,7 +1110,6 @@ def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
         volume_name="vol-test",
         gpu="T4",
         cpus=2,
-        batch_size=4,
         manifest=manifest,
         total_megapixels=1.0,
         order_seed="abc",

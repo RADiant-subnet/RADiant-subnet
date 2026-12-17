@@ -1,12 +1,13 @@
-"""radiant-sdk: lock | prepare | validate | submit | status | rounds.
+"""radiant-sdk: lock | prepare | validate | submit | status | rounds | serve.
 
     radiant-sdk lock requirements.in --out requirements.lock
     radiant-sdk prepare ./my-miner --out build
-    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-001 --out my-fork
-    radiant-sdk validate build/solution.zip --campaign testnet-cxr-001 [--api-url URL | --manifest FILE]
-    radiant-sdk submit build/solution.zip --campaign testnet-cxr-001
+    radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-002 --out my-fork
+    radiant-sdk validate build/solution.zip --campaign testnet-cxr-002 [--api-url URL | --manifest FILE]
+    radiant-sdk submit build/solution.zip --campaign testnet-cxr-002
     radiant-sdk status <sha256>
-    radiant-sdk rounds --campaign testnet-cxr-001 [--round latest|<id>]
+    radiant-sdk rounds --campaign testnet-cxr-002 [--round latest|<id>]
+    radiant-sdk serve ./my-miner --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis
 
 ``submit`` checks the validation receipt before it does anything else: it
 refuses to presign, upload or pay unless a passing receipt for this exact
@@ -262,6 +263,91 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_serve(args) -> int:
+    """Run a ``ChestXRayClassifier`` solution as a production HTTP ``/inference`` server."""
+    from .harness import _device_info, import_solution
+    from .models.v1 import create_inference_http_server, validate_predictions, verify_reserved_methods
+    from .png_codec import decode_png_b64_uint16
+    from .validate import fetch_campaign
+
+    labels: tuple[str, ...]
+    decimals = int(args.decimals)
+    if args.labels:
+        labels = tuple(lbl.strip().lower() for lbl in args.labels.split(",") if lbl.strip())
+    elif args.manifest or args.campaign:
+        if not args.campaign:
+            raise ValueError("serve with --manifest requires --campaign <campaign_id>")
+        camp = fetch_campaign(
+            args.campaign,
+            api_url=args.api_url,
+            manifest_file=Path(args.manifest) if args.manifest else None,
+        )
+        labels = tuple(camp["manifest"]["labels"])
+        decimals = int((camp["manifest"].get("harness") or {}).get("prediction_decimals", decimals))
+    else:
+        raise ValueError("serve requires --labels <l1,l2,...> or --campaign <campaign_id>")
+    if not labels:
+        raise ValueError("labels must not be empty")
+
+    solution_dir = Path(args.solution).resolve()
+    weights_dir = Path(args.weights).resolve()
+    if not (solution_dir / "model.py").is_file():
+        raise ValueError(f"no model.py found in {solution_dir}")
+    if not weights_dir.is_dir():
+        raise ValueError(f"weights directory does not exist: {weights_dir}")
+
+    cls = import_solution(solution_dir)
+    verify_reserved_methods(cls)
+    cls.labels = labels
+    device, _ = _device_info(args.device)
+    model = cls()
+    model.load_model(weights_dir, device)
+
+    auth_token = args.auth_token if args.auth_token is not None else os.environ.get("RADIANT_INFERENCE_TOKEN", "")
+    bind_host = str(args.host).strip()
+    is_loopback = bind_host.lower() in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and not auth_token:
+        raise ValueError(
+            f"refusing to bind {bind_host!r} without authentication; "
+            "set RADIANT_INFERENCE_TOKEN / --auth-token or bind to 127.0.0.1 for local testing"
+        )
+    print(
+        f"[radiant-sdk:serve] serving {cls.__name__} on http://{bind_host}:{args.port} "
+        f"(device={device}, labels={list(labels)}, auth={'bearer' if auth_token else 'none'})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    # Dispatch through the SDK's own server and trusted `labels` tuple directly so even
+    # instance-attribute monkey-patching inside load_model() (e.g. `self.serve = ...` or
+    # `self.labels = ...`) cannot alter production /inference behavior.
+    def _prod_infer(payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("request body must be a JSON object")
+        image_b64 = payload.get("image_base64")
+        if not isinstance(image_b64, str) or not image_b64.strip():
+            raise ValueError("request body must contain a non-empty 'image_base64' string")
+        pixels = decode_png_b64_uint16(image_b64)
+        raw = model.predict(pixels)
+        preds = validate_predictions(model.map_to_labels(raw), labels, decimals=decimals)
+        return {"predictions": preds, "labels": list(labels)}
+
+    server = create_inference_http_server(
+        infer_fn=_prod_infer,
+        labels=labels,
+        host=args.host,
+        port=int(args.port),
+        auth_token=auth_token,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="radiant-sdk", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -322,6 +408,20 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
     sp.add_argument("--json", action="store_true", help="print raw JSON instead of formatted tables")
     sp.set_defaults(fn=cmd_rounds)
+
+    sp = sub.add_parser("serve", help="serve a ChestXRayClassifier solution over HTTP (/health, /inference)")
+    sp.add_argument("solution", help="solution directory containing model.py")
+    sp.add_argument("--weights", required=True, help="directory containing safetensors weights")
+    sp.add_argument("--labels", default=None, help="comma-separated label list (or omit and pass --campaign)")
+    sp.add_argument("--campaign", default=None, help="campaign id to load labels and prediction_decimals from")
+    sp.add_argument("--manifest", default=None, help="saved GET /v1/campaigns/{id} response (used with --campaign)")
+    sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
+    sp.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1; non-loopback requires --auth-token or RADIANT_INFERENCE_TOKEN)")
+    sp.add_argument("--port", type=int, default=8000, help="bind port (default 8000)")
+    sp.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="device passed to load_model")
+    sp.add_argument("--decimals", type=int, default=3, help="prediction rounding decimals (default 3)")
+    sp.add_argument("--auth-token", default=None, help="optional Bearer token (default: RADIANT_INFERENCE_TOKEN env)")
+    sp.set_defaults(fn=cmd_serve)
 
     args = p.parse_args(argv)
     _miner_env(args.miner_env)

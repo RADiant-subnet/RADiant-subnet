@@ -128,7 +128,7 @@ def reveal_eligibility(
         WHERE re.submission_id = %s
           AND r.status = 'completed'
           AND r.settled_at IS NOT NULL
-          AND re.status IN ('scored', 'failed')
+          AND re.status IN ('scored', 'failed', 'score_drift')
         ORDER BY r.settled_at ASC, r.id ASC
         LIMIT 1
         """,
@@ -602,7 +602,7 @@ def sweep_reveals(
         WHERE s.revealed_at IS NULL
           AND r.status = 'completed'
           AND r.settled_at IS NOT NULL
-          AND re.status IN ('scored', 'failed')
+          AND re.status IN ('scored', 'failed', 'score_drift')
         ORDER BY s.id ASC
         """
     ).fetchall()

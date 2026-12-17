@@ -67,10 +67,10 @@ def test_contract_rejections(miner_dir, manifest, model_src, code):
 
 def test_two_subclasses_and_module_alias(miner_dir, manifest):
     methods = "".join(f"    def {m}(self, *a): pass\n" for m in
-                      ("load_model", "load_model_checkpoint", "run_single_evaluation", "run_batched_evaluation",
-                       "map_to_labels"))
+                      ("load_model", "load_model_checkpoint", "predict", "map_to_labels"))
     two = ("import radiant_sdk.models.v1 as v1\n"
-           f"class A(v1.ChestXRayClassifier):\n{methods}class B(v1.ChestXRayClassifier):\n{methods}")
+           f"class A(v1.ChestXRayClassifier):\n{methods}"
+           f"class B(v1.ChestXRayClassifier):\n{methods}")
     files = {**reference_files(miner_dir), "model.py": two.encode()}
     assert code_of(run_static_checks, zip_of(files), manifest) == R.CONTRACT_MULTIPLE_SUBCLASSES
     for valid_src in (
@@ -107,8 +107,7 @@ def test_banned_import_in_src_module(miner_dir, manifest):
     ({"memory_mib": True}, R.MEMORY_INVALID),
     ({"memory_mib": 4096.5}, R.MEMORY_INVALID),
     ({"memory_mib": "4096"}, R.MEMORY_INVALID),
-    ({"batch_size": 0}, R.BATCH_SIZE_INVALID),
-    ({"batch_size": 6}, R.BATCH_SIZE_INVALID),
+    ({"batch_size": 5}, R.DESCRIPTOR_INVALID),
     ({"extra": 1}, R.DESCRIPTOR_INVALID),
 ])
 def test_descriptor_rejections(miner_dir, manifest, change, code):
