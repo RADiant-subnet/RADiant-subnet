@@ -408,17 +408,19 @@ def run_round_entry(
     if isinstance(submission_id, int) and not isinstance(submission_id, bool):
         tags["submission_id"] = str(submission_id)
 
-    # Miner Sandbox: ZERO volumes mounted (/inputs does not exist), block_network=True,
-    # encrypted_ports=[8000] authenticated by per-entry 256-bit Bearer token.
+    # Miner Sandbox: ZERO volumes mounted (/inputs does not exist), deny-all outbound network
+    # (`outbound_cidr_allowlist=[]` -> Modal ALLOWLIST with empty CIDRs & domains; Modal 1.6.4
+    # forbids `block_network=True` alongside `encrypted_ports`), encrypted_ports=[8000]
+    # authenticated by per-entry 256-bit Bearer token.
     miner_kwargs = dict(
         app=app,
         image=image,
         gpu=gpu,
         cpu=(float(cpus), float(cpus)),
         memory=(resolved_mem_mib, resolved_mem_mib),
-        block_network=True,
+        outbound_cidr_allowlist=[],
         encrypted_ports=[DEFAULT_INFERENCE_PORT],
-        timeout=int(load_limit + eval_timeout_s + 180),
+        timeout=int(load_limit + eval_timeout_s + 300),
         env={
             "RADIANT_PROTO_TOKEN": miner_proto_token,
             "RADIANT_INFERENCE_TOKEN": infer_auth_token,
@@ -445,7 +447,9 @@ def run_round_entry(
     coord_sb: Any = None
     max_result_bytes = _max_round_result_bytes(manifest, expected_item_count)
     miner_lines: list[str] = []
-    miner_exit_code: int | None = 0
+    miner_exit_code: int | None = None
+    miner_wait_error: str | None = None
+    coord_exit_code: int | None = None
     miner_drain_done = threading.Event()
     miner_drain_state: dict[str, Any] = {"lines": [], "finished_at": None, "stream_error": None}
 
@@ -533,25 +537,9 @@ def run_round_entry(
             logger.warning("failed to resolve miner encrypted tunnel (gpu=%s): %s", gpu, exc)
             return _infra_fail(R.SANDBOX_START_FAILED)
 
-        eval_deadline = loaded_at + eval_timeout_s + 30.0
-
-        def _bg_drain_miner() -> None:
-            try:
-                res = _drain_protocol_queue(
-                    sb,
-                    miner_q,
-                    started_marker=miner_started_marker,
-                    result_prefix=miner_result_prefix,
-                    deadline=eval_deadline + 15.0,
-                    max_result_bytes=65_536,
-                )
-                miner_drain_state.update(res)
-            finally:
-                miner_drain_done.set()
-
-        threading.Thread(target=_bg_drain_miner, daemon=True).start()
-
         # Phase 3: start lightweight CPU Coordinator Sandbox — the ONLY sandbox with /inputs.
+        # Coordinator startup runs before the inference deadline starts so Modal cold-start
+        # latency on the CPU Coordinator never eats into the miner's inference budget.
         coord_cmd = [
             "python", "-P", "-m", "radiant_sdk.coordinator",
             "--target-url", tunnel_url,
@@ -584,7 +572,7 @@ def run_round_entry(
         )
 
         try:
-            coord_sb, coord_q, _coord_started = start_sandbox(
+            coord_sb, coord_q, coord_started = start_sandbox(
                 _TrackedModal(modal),
                 coord_cmd,
                 coord_kwargs,
@@ -595,6 +583,24 @@ def run_round_entry(
             )
         except R.InfraUnavailable as exc:
             return _infra_fail(exc.code)
+
+        eval_deadline = coord_started + eval_timeout_s + 30.0
+
+        def _bg_drain_miner() -> None:
+            try:
+                res = _drain_protocol_queue(
+                    sb,
+                    miner_q,
+                    started_marker=miner_started_marker,
+                    result_prefix=miner_result_prefix,
+                    deadline=eval_deadline + 15.0,
+                    max_result_bytes=65_536,
+                )
+                miner_drain_state.update(res)
+            finally:
+                miner_drain_done.set()
+
+        threading.Thread(target=_bg_drain_miner, daemon=True).start()
 
         # Phase 4: read Coordinator's authenticated RADIANT_RESULT across all shuffled passes.
         coord_phase = _drain_protocol_queue(
@@ -612,13 +618,18 @@ def run_round_entry(
                 coord_wait_error = "coordinator sandbox wait timed out after stdout EOF"
             elif wait_exc is not None:
                 coord_wait_error = f"{type(wait_exc).__name__}: {wait_exc}"
+            elif hasattr(coord_sb, "returncode"):
+                coord_exit_code = coord_sb.returncode
 
         miner_drain_done.wait(timeout=min(POST_EOF_WAIT_S, 15.0))
         miner_lines.extend(miner_drain_state.get("lines") or [])
         m_done, m_wait_exc = _bounded_wait(sb, min(POST_EOF_WAIT_S, 15.0))
-        if m_done and m_wait_exc is None and hasattr(sb, "returncode"):
-            miner_exit_code = sb.returncode
-        elif not m_done:
+        if m_done and m_wait_exc is None:
+            miner_exit_code = getattr(sb, "returncode", 0)
+        elif m_wait_exc is not None:
+            miner_wait_error = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
+            miner_exit_code = None
+        else:
             miner_exit_code = None
 
         finished_at = coord_phase["finished_at"] or miner_drain_state.get("finished_at") or time.monotonic()
@@ -633,11 +644,11 @@ def run_round_entry(
         except Exception:
             pass
 
-    if coord_phase["stream_error"] is not None or coord_wait_error is not None:
+    if coord_phase["stream_error"] is not None or coord_wait_error is not None or miner_wait_error is not None:
         logger.warning(
-            "coordinator sandbox infra interruption (gpu=%s): %s",
+            "round sandbox infra interruption (gpu=%s): %s",
             gpu,
-            coord_phase["stream_error"] if coord_phase["stream_error"] is not None else coord_wait_error,
+            coord_phase["stream_error"] or coord_wait_error or miner_wait_error,
         )
         return _infra_fail(R.SANDBOX_FAILED)
 
@@ -747,6 +758,14 @@ def run_round_entry(
             memory_mib_requested=resolved_mem_mib,
             pricing_version=pricing_version,
         )
+
+    if coord_exit_code is not None and coord_exit_code != 0:
+        logger.warning(
+            "coordinator sandbox exited with non-zero returncode=%r despite completed result (gpu=%s)",
+            coord_exit_code,
+            gpu,
+        )
+        return _infra_fail(R.SANDBOX_FAILED)
 
     if miner_exit_code != 0:
         logger.warning(

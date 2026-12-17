@@ -97,15 +97,24 @@ import os
 import requests
 from radiant_sdk.png_codec import encode_uint16_png_b64
 
-# pixels: 2-D numpy.uint16 array in MONOCHROME2 orientation from your DICOM reader
-resp = requests.post(
-    "http://crown-model.internal:8000/inference",
-    headers={"Authorization": f"Bearer {os.environ['RADIANT_INFERENCE_TOKEN']}"},
-    json={"image_base64": encode_uint16_png_b64(pixels)},
-    timeout=30.0,
-)
-resp.raise_for_status()
-scores = resp.json()["predictions"]  # -> pass directly to triage_xray_scores(...) below
+# pixels: 2-D numpy.uint16 array in MONOCHROME2 orientation from your DICOM reader.
+# Always terminate TLS on the network boundary (HTTPS with certificate verification);
+# if a reverse proxy terminates TLS, bind `radiant-sdk serve` to 127.0.0.1 on the same host.
+try:
+    resp = requests.post(
+        "https://crown-model.internal/inference",
+        headers={"Authorization": f"Bearer {os.environ['RADIANT_INFERENCE_TOKEN']}"},
+        json={"image_base64": encode_uint16_png_b64(pixels)},
+        timeout=30.0,
+        verify=True,
+    )
+except requests.RequestException:
+    triage = "MANUAL_REVIEW"  # fail closed on network/timeout errors
+else:
+    if resp.status_code in (422, 500) or not resp.ok:
+        triage = "MANUAL_REVIEW"  # fail closed per error table above
+    else:
+        scores = resp.json()["predictions"]  # -> pass directly to triage_xray_scores(...) below
 ```
 
 *(Note: For a quick smoke test from the shell with any stripped 16-bit PNG file: `printf '{"image_base64":"%s"}' "$(base64 < scan.png | tr -d '\n')" | curl -fsS -H "Authorization: Bearer $RADIANT_INFERENCE_TOKEN" -H "Content-Type: application/json" -d @- http://127.0.0.1:8000/inference`.)*

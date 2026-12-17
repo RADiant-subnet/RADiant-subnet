@@ -156,7 +156,7 @@ def main() -> int:
             assert not prepared.scratch_dir.exists(), "round scratch dir was not deleted after upload!"
             assert list(scratch_root.iterdir()) == [], "leftover files in scratch_root!"
             print(
-                f"[r5_gate]     OK: uploaded {prepared.item_count} bare uint16 .npy files to Modal Volume "
+                f"[r5_gate]     OK: uploaded {prepared.item_count} metadata-free uint16 .png files to Modal Volume "
                 f"{prepared.volume_name!r}; local scratch cleaned immediately",
                 flush=True,
             )
@@ -170,15 +170,16 @@ def main() -> int:
 
             # Read back one file directly from Modal Volume to verify 2-D uint16 & zero labels.
             import modal
+            from radiant_sdk.png_codec import decode_png_uint16
 
             vol = modal.Volume.from_name(prepared.volume_name, create_if_missing=False, version=2, environment_name=modal_env or None)
             sample_remote = remote_files[0]
-            raw_npy = b"".join(vol.read_file(f"/{sample_remote}"))
-            arr = np.load(io.BytesIO(raw_npy), allow_pickle=False)
+            raw_png = b"".join(vol.read_file(f"/{sample_remote}"))
+            arr = decode_png_uint16(raw_png)
             assert arr.dtype == np.uint16 and arr.ndim == 2 and arr.shape[0] > 0 and arr.shape[1] > 0
-            assert b"findings" not in raw_npy and b"tuberculosis" not in raw_npy and b"silicosis" not in raw_npy
+            assert b"findings" not in raw_png and b"tuberculosis" not in raw_png and b"silicosis" not in raw_png
             print(
-                f"[r5_gate]     OK: Modal Volume {prepared.volume_name!r} has ONLY {len(remote_files)} opaque .npy files "
+                f"[r5_gate]     OK: Modal Volume {prepared.volume_name!r} has ONLY {len(remote_files)} opaque .png files "
                 f"(sample {sample_remote}: shape={arr.shape}, dtype={arr.dtype}, zero labels/metadata)",
                 flush=True,
             )

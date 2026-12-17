@@ -113,16 +113,16 @@ def test_assert_volume_is_label_free_png_only():
 # ── 2. Manifest & descriptor rules (no batch_size / max_batch_size) ─────────
 
 
-def test_manifest_rejects_max_batch_size_and_descriptor_omits_batch_size():
+def test_manifest_preserves_optional_legacy_max_batch_size_and_descriptor_omits_batch_size():
     raw_002 = json.loads(FIXTURE_002.read_text())
     raw_002["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     built = build_manifest(raw_002)
     assert built.pinned["solution"]["base_class"] == BASE_CLASS
     assert "max_batch_size" not in built.pinned["harness"]
 
-    bad = {**raw_002, "harness": {**raw_002["harness"], "max_batch_size": 5}}
-    with pytest.raises(ManifestError, match="unknown"):
-        build_manifest(bad)
+    # Historical manifests containing max_batch_size remain parseable (e.g. update_emission_rule / testnet-cxr-001).
+    legacy = {**raw_002, "harness": {**raw_002["harness"], "max_batch_size": 5}}
+    assert build_manifest(legacy).pinned["harness"]["max_batch_size"] == 5
 
     m2 = load_manifest_file(FIXTURE_002).pinned
     assert _descriptor_for_submission({"gpu": "T4", "cpus": 4, "memory_mib": 4096, "qualification": {}}, m2) == ("T4", 4, 4096)
@@ -153,6 +153,8 @@ def test_http_server_keep_alive_auth_and_chunked_encoding():
     port = int(srv.server_address[1])
     th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     th.start()
+    ka_conn = None
+    conn2 = None
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as r:
             assert r.status == 200
@@ -160,9 +162,11 @@ def test_http_server_keep_alive_auth_and_chunked_encoding():
 
         # Unauthorized -> 401
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("POST", "/inference", body=b"{}", headers={"Content-Type": "application/json"})
-        assert conn.getresponse().status == 401
-        conn.close()
+        try:
+            conn.request("POST", "/inference", body=b"{}", headers={"Content-Type": "application/json"})
+            assert conn.getresponse().status == 401
+        finally:
+            conn.close()
 
         # Multiple requests over ONE persistent HTTP/1.1 Keep-Alive connection
         img = np.full((32, 32), 32768, dtype=np.uint16)
@@ -179,6 +183,7 @@ def test_http_server_keep_alive_auth_and_chunked_encoding():
             assert resp.getheader("Connection") == "keep-alive"
             assert body["predictions"] == {"pneumonia": 0.5, "tuberculosis": 0.5}
         ka_conn.close()
+        ka_conn = None
 
         # Chunked Transfer-Encoding request -> 200
         part1, part2 = payload[:40], payload[40:]
@@ -197,8 +202,12 @@ def test_http_server_keep_alive_auth_and_chunked_encoding():
         resp2 = conn2.getresponse()
         body2 = json.loads(resp2.read())
         conn2.close()
+        conn2 = None
         assert resp2.status == 200 and body2["predictions"] == {"pneumonia": 0.5, "tuberculosis": 0.5}
     finally:
+        for client in (ka_conn, conn2):
+            if client is not None:
+                client.close()
         srv.shutdown()
         srv.server_close()
         th.join(timeout=2)
@@ -552,8 +561,28 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
     coord_cmd, coord_kwargs, _ = created_calls[1]
 
     assert "volumes" not in miner_kwargs or not miner_kwargs["volumes"]
-    assert miner_kwargs["block_network"] is True
+    assert miner_kwargs.get("block_network") is not True
+    assert miner_kwargs["outbound_cidr_allowlist"] == []
     assert miner_kwargs["encrypted_ports"] == [DEFAULT_INFERENCE_PORT]
+
+    # Verify against the REAL installed Modal SandboxCreateCommon validator that miner_kwargs
+    # passes client-side validation with deny-all ALLOWLIST + encrypted_ports=[8000].
+    monkeypatch.undo()
+    from modal.sandbox._common import SandboxCreateArgs, SandboxCreateCommon
+
+    common = SandboxCreateCommon(
+        SandboxCreateArgs(
+            args=tuple(miner_cmd),
+            timeout=miner_kwargs["timeout"],
+            encrypted_ports=miner_kwargs["encrypted_ports"],
+            outbound_cidr_allowlist=miner_kwargs["outbound_cidr_allowlist"],
+        ),
+        secrets=(),
+    )
+    assert common.network_access.network_access_type == common.network_access.NetworkAccessType.ALLOWLIST
+    assert list(common.network_access.allowed_cidrs) == []
+    assert list(common.network_access.allowed_domains) == []
+    assert [p.port for p in common.open_ports] == [DEFAULT_INFERENCE_PORT]
     assert miner_kwargs["secrets"] == []
     assert miner_kwargs["include_oidc_identity_token"] is False
     assert "serve" in miner_cmd and "--check-isolation" in miner_cmd
@@ -746,3 +775,84 @@ def test_production_cmd_serve_ignores_instance_monkey_patching_in_load_model(tmp
     img_b64 = encode_uint16_png_b64(np.full((16, 16), 100, dtype=np.uint16))
     resp = captured["infer_fn"]({"image_base64": img_b64})
     assert resp == {"predictions": {"tuberculosis": 0.42}, "labels": ["tuberculosis"]}
+
+
+def test_coderabbit_hardening_regressions(tmp_path, monkeypatch, capsys):
+    """Regressions for CodeRabbit review findings: overflow->ValueError, non-loopback auth,
+    pairwise pass-2-vs-pass-3 drift, npy suffix opt-in, and MAX_PNG_BYTES enforcement."""
+    from radiant_sdk import cli
+    from radiant_sdk.harness import check_output
+    from radiant_sdk.models.v1 import create_inference_http_server, validate_predictions
+    from radiant_sdk.png_codec import encode_uint16_png
+
+    # 1. 401-digit integer overflows float() -> ValueError (HTTP 422), never OverflowError (HTTP 500).
+    huge = 10**400
+    with pytest.raises(ValueError, match="overflows"):
+        validate_predictions({"a": huge}, ("a",), 3)
+    with pytest.raises(ValueError, match="overflows"):
+        check_output({"a": huge}, ("a",), 3)
+
+    # 2. assert_volume_is_label_free allows suffix='npy' only when explicitly requested.
+    tok = "a" * 32
+    assert_volume_is_label_free([f"{tok}.npy"], {tok}, suffix="npy")
+    with pytest.raises(RuntimeError):
+        assert_volume_is_label_free([f"{tok}.npy"], {tok})
+
+    # 3. encode_uint16_png enforces MAX_PNG_BYTES.
+    monkeypatch.setattr("radiant_sdk.png_codec.MAX_PNG_BYTES", 32)
+    with pytest.raises(ValueError, match="MAX_PNG_BYTES"):
+        encode_uint16_png(np.zeros((16, 16), dtype=np.uint16))
+    monkeypatch.undo()
+
+    # 4. Pairwise drift across Pass 2 vs Pass 3 (0.500 -> 0.508 -> 0.492; |p2 - p3| = 0.016 > 0.01).
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / f"{'b' * 32}.png").write_bytes(encode_uint16_png(np.full((16, 16), 500, dtype=np.uint16)))
+    (inputs / f"{'c' * 32}.png").write_bytes(encode_uint16_png(np.full((16, 16), 1500, dtype=np.uint16)))
+    per_image_seq = [0.500, 0.508, 0.492]
+    seen_counts: dict[str, int] = {}
+
+    def _pairwise_drift_infer(payload: dict[str, Any]) -> dict[str, Any]:
+        key = payload["image_base64"]
+        idx = seen_counts.get(key, 0)
+        seen_counts[key] = idx + 1
+        val = per_image_seq[min(idx, len(per_image_seq) - 1)]
+        return {"predictions": {"tuberculosis": val}, "labels": ["tuberculosis"]}
+
+    srv = create_inference_http_server(infer_fn=_pairwise_drift_infer, labels=("tuberculosis",), host="127.0.0.1", port=0)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    th.start()
+    try:
+        res = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port}",
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=3,
+            passes=3,
+            order_seed="pairwise-test",
+            shutdown_after=False,
+        )
+        assert res["status"] == "score_drift" and res["reason_code"] == R.SCORE_DRIFT
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+    # 5. radiant-sdk serve refuses non-loopback bind without Bearer auth token.
+    sol = tmp_path / "sol"
+    sol.mkdir()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    (sol / "model.py").write_text(
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n"
+        "class M(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device): pass\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n"
+    )
+    monkeypatch.delenv("RADIANT_INFERENCE_TOKEN", raising=False)
+    rc = cli.main(["serve", str(sol), "--weights", str(weights), "--labels", "tuberculosis", "--host", "0.0.0.0", "--device", "cpu"])
+    assert rc == 2
+    assert "without authentication" in capsys.readouterr().err

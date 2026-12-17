@@ -227,11 +227,27 @@ def drive_inference_round(
                 "detail": f"unexpected non-token input files on round volume: {bad[:5]}",
             }
 
-    # Pre-encode all PNG JSON payloads once into RAM so passes 1..N stream with zero disk/encode delay.
-    payloads: dict[str, bytes] = {}
+    # Pre-encode PNG JSON payloads into RAM up to a safe memory cap (1.5 GiB inside the 4 GiB
+    # Coordinator) so normal 100-study CXR rounds stream all 3 passes with zero disk/encode delay
+    # while pathological oversized rounds fall back to on-demand encoding without OOMing.
+    max_cache_bytes = 1536 * 1024 * 1024
+    path_by_token: dict[str, Path] = {p.stem: p for p in paths}
+    payload_cache: dict[str, bytes] = {}
+    cached_bytes = 0
     for p in paths:
-        b64 = base64.b64encode(p.read_bytes())
-        payloads[p.stem] = b'{"image_base64":"' + b64 + b'"}'
+        est_size = ((p.stat().st_size + 2) // 3) * 4 + 32
+        if cached_bytes + est_size <= max_cache_bytes:
+            b64 = base64.b64encode(p.read_bytes())
+            body = b'{"image_base64":"' + b64 + b'"}'
+            payload_cache[p.stem] = body
+            cached_bytes += len(body)
+
+    def _payload_for(token: str) -> bytes:
+        cached = payload_cache.get(token)
+        if cached is not None:
+            return cached
+        b64 = base64.b64encode(path_by_token[token].read_bytes())
+        return b'{"image_base64":"' + b64 + b'"}'
 
     client = _KeepAliveClient(target_url, auth_token=auth_token, timeout=per_request_timeout_s)
     try:
@@ -244,16 +260,19 @@ def drive_inference_round(
                 "detail": str(exc),
             }
 
-        pass_orders = _shuffled_passes(list(payloads.keys()), order_seed, passes)
+        pass_orders = _shuffled_passes(list(path_by_token.keys()), order_seed, passes)
         t0 = time.monotonic()
         deadline = t0 + max(1.0, float(eval_timeout_s))
 
         baseline_preds: dict[str, dict[str, float] | None] = {}
+        min_preds: dict[str, dict[str, float]] = {}
+        max_preds: dict[str, dict[str, float]] = {}
         failed_items = 0
         max_drift = 0.0
 
         for pass_idx, order in enumerate(pass_orders):
             for token in order:
+                body = _payload_for(token)
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return {
@@ -261,12 +280,12 @@ def drive_inference_round(
                         "reason_code": R.EVAL_TIMEOUT,
                         "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
                     }
-                req_timeout = min(float(per_request_timeout_s), max(1.0, left))
+                req_timeout = min(float(per_request_timeout_s), max(0.1, left))
                 try:
                     status, payload = client.request_raw(
                         "POST",
                         "/inference",
-                        body=payloads[token],
+                        body=body,
                         timeout=req_timeout,
                     )
                 except (TimeoutError, socket.timeout):
@@ -280,6 +299,12 @@ def drive_inference_round(
                         "status": "failed",
                         "reason_code": R.EVAL_CRASH,
                         "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
+                    }
+                if time.monotonic() > deadline:
+                    return {
+                        "status": "failed",
+                        "reason_code": R.EVAL_TIMEOUT,
+                        "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
                     }
 
                 if status == 401:
@@ -306,6 +331,9 @@ def drive_inference_round(
                     baseline_preds[token] = parsed_pred
                     if parsed_pred is None:
                         failed_items += 1
+                    else:
+                        min_preds[token] = dict(parsed_pred)
+                        max_preds[token] = dict(parsed_pred)
                 else:
                     ref_pred = baseline_preds[token]
                     if (ref_pred is None) != (parsed_pred is None):
@@ -320,7 +348,21 @@ def drive_inference_round(
                             "passes_completed": pass_idx + 1,
                         }
                     if ref_pred is not None and parsed_pred is not None:
-                        diff, lbl = _max_pred_diff(ref_pred, parsed_pred, expected_labels)
+                        # Check pairwise drift across ALL passes (tracking min/max per study+label).
+                        mins = min_preds[token]
+                        maxs = max_preds[token]
+                        diff = 0.0
+                        lbl = expected_labels[0] if expected_labels else ""
+                        for label in expected_labels:
+                            v = float(parsed_pred[label])
+                            if v < mins[label]:
+                                mins[label] = v
+                            if v > maxs[label]:
+                                maxs[label] = v
+                            span = maxs[label] - mins[label]
+                            if span > diff:
+                                diff = span
+                                lbl = label
                         if diff > max_drift:
                             max_drift = diff
                         if diff > BATCH_INVARIANCE_TOL + 1e-9:
@@ -328,7 +370,7 @@ def drive_inference_round(
                                 "status": "score_drift",
                                 "reason_code": R.SCORE_DRIFT,
                                 "detail": (
-                                    f"score drift across shuffled passes (pass 1 vs pass {pass_idx + 1}, "
+                                    f"score drift across shuffled passes (by pass {pass_idx + 1}, "
                                     f"label={lbl!r}, diff={diff:.4f} > tol={BATCH_INVARIANCE_TOL:.4f}): "
                                     "predictions must be deterministic and independent of study order"
                                 ),

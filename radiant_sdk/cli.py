@@ -304,8 +304,15 @@ def cmd_serve(args) -> int:
     model.load_model(weights_dir, device)
 
     auth_token = args.auth_token if args.auth_token is not None else os.environ.get("RADIANT_INFERENCE_TOKEN", "")
+    bind_host = str(args.host).strip()
+    is_loopback = bind_host.lower() in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and not auth_token:
+        raise ValueError(
+            f"refusing to bind {bind_host!r} without authentication; "
+            "set RADIANT_INFERENCE_TOKEN / --auth-token or bind to 127.0.0.1 for local testing"
+        )
     print(
-        f"[radiant-sdk:serve] serving {cls.__name__} on http://{args.host}:{args.port} "
+        f"[radiant-sdk:serve] serving {cls.__name__} on http://{bind_host}:{args.port} "
         f"(device={device}, labels={list(labels)}, auth={'bearer' if auth_token else 'none'})",
         file=sys.stderr,
         flush=True,
@@ -409,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--campaign", default=None, help="campaign id to load labels and prediction_decimals from")
     sp.add_argument("--manifest", default=None, help="saved GET /v1/campaigns/{id} response (used with --campaign)")
     sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
-    sp.add_argument("--host", default="0.0.0.0", help="bind host (default 0.0.0.0)")
+    sp.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1; non-loopback requires --auth-token or RADIANT_INFERENCE_TOKEN)")
     sp.add_argument("--port", type=int, default=8000, help="bind port (default 8000)")
     sp.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="device passed to load_model")
     sp.add_argument("--decimals", type=int, default=3, help="prediction rounding decimals (default 3)")

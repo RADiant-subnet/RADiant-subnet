@@ -55,7 +55,12 @@ def encode_uint16_png(pixels: np.ndarray, *, compress_level: int = 1) -> bytes:
 
     ihdr = struct.pack(">IIBBBBB", w, h, 16, 0, 0, 0, 0)
     idat = zlib.compress(raw.tobytes(), level=compress_level)
-    return PNG_SIGNATURE + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    png_bytes = PNG_SIGNATURE + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+    if len(png_bytes) > MAX_PNG_BYTES:
+        raise ValueError(
+            f"encoded PNG exceeds MAX_PNG_BYTES ({len(png_bytes)} > {MAX_PNG_BYTES})"
+        )
+    return png_bytes
 
 
 def _unfilter_scanlines(raw: bytes, height: int, row_bytes: int, bpp: int) -> np.ndarray:

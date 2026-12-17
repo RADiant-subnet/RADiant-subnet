@@ -31,6 +31,7 @@ def test_migrations_apply_once_and_detect_edits(db_url, tmp_path):
         "0004_round_entry_hardware",
         "0005_nullable_round_entry_gpu",
         "0006_campaign_submissions_closed",
+        "0007_score_drift_status",
     ]
     assert mig.migrate(db_url) == []
     edited = tmp_path / "m"

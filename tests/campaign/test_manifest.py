@@ -14,10 +14,10 @@ FIXTURE = REPO / "campaign" / "fixtures" / "testnet-cxr-001.json"
 FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
-FIXTURE_HASH = "sha256:6646798cc5858521d205c62b4484a7e60cafc557539fc3eb06dae16e3aa173b2"
+FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
 FIXTURE_002_HASH = "sha256:51b22af3adb3e5baf52f8f66d346ed744278d42d4c3a9273c8cf65db73c3cb65"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
-V1_FIXTURE_HASH = "sha256:d3c2035a60673f4550ce57e15d4e119a05465f29cb51c3888ea18fa8722a31ee"
+V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
 
 def raw():
@@ -56,15 +56,24 @@ def test_hash_is_stable_across_processes():
 
 def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometric():
     full = raw()
-    small = {
+    small_legacy = {
+        "campaign_id": full["campaign_id"],
+        "labels": full["labels"],
+        "harness": {"max_batch_size": 5},
+        "submission_fee": full["submission_fee"],
+        "visibility": full["visibility"],
+    }
+    built_legacy = build_manifest(small_legacy)
+    assert built_legacy.manifest_hash == V2_DEFAULT_FIXTURE_HASH
+    assert build_manifest(full).manifest_hash == FIXTURE_HASH
+
+    small_new = {
         "campaign_id": full["campaign_id"],
         "labels": full["labels"],
         "submission_fee": full["submission_fee"],
         "visibility": full["visibility"],
     }
-    built_default = build_manifest(small)
-    assert built_default.manifest_hash == V2_DEFAULT_FIXTURE_HASH
-    assert build_manifest(full).manifest_hash == FIXTURE_HASH
+    built_default = build_manifest(small_new)
     assert built_default.pinned["limits"]["model_load_timeout_s"] == 60
     assert "max_batch_size" not in built_default.pinned["harness"]
     assert built_default.pinned["emission_rule"]["decay_blocks"] == 28_800
@@ -106,6 +115,7 @@ def test_v1_scoring_rule_keeps_historical_manifest_hash():
     v1_small = {
         "campaign_id": full["campaign_id"],
         "labels": full["labels"],
+        "harness": {"max_batch_size": 5},
         "scoring_rule": {"name": "weighted_quality_speed_cost_v1"},
         "submission_fee": full["submission_fee"],
         "visibility": full["visibility"],

@@ -134,7 +134,11 @@ def decode_strip_uint16_png(raw_png: bytes) -> tuple[np.ndarray, bytes]:
     ``eXIf``, ``iCCP``, ``pHYs``, DICOM tags, report text) are completely discarded.
     """
     pixels, _ = decode_strip_uint16(raw_png)
-    return pixels, encode_uint16_png(pixels)
+    try:
+        png_bytes = encode_uint16_png(pixels)
+    except ValueError as exc:
+        raise InvalidImageError(f"cannot encode stripped uint16 PNG: {exc}") from None
+    return pixels, png_bytes
 
 
 def random_volume_token() -> str:

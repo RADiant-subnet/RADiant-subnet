@@ -1053,7 +1053,7 @@ def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypa
 
         def _create_with_rc(*cmd, _orig=orig_create, _rc=rc, **kw):
             sb = _orig(*cmd, **kw)
-            sb.returncode = _rc
+            sb.returncode = _rc if "serve" in cmd else 0
             return sb
 
         mod.Sandbox.create = staticmethod(_create_with_rc)  # type: ignore[attr-defined]

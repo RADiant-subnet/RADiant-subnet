@@ -234,7 +234,10 @@ def check_output(mapped: Any, labels: tuple[str, ...], decimals: int) -> dict[st
         v = mapped[k]
         if isinstance(v, bool) or not isinstance(v, (int, float, np.floating, np.integer)):
             raise ValueError(f"{k}: {type(v).__name__} is not a number")
-        f = float(v)
+        try:
+            f = float(v)
+        except OverflowError:
+            raise ValueError(f"{k}: numeric value overflows float") from None
         if not math.isfinite(f) or not 0.0 <= f <= 1.0:
             raise ValueError(f"{k}: {f} is not a probability in [0, 1]")
         out[k] = round(f, decimals)
@@ -1039,8 +1042,10 @@ def _eval_predict_via_worker(
     expected_labels: tuple[str, ...],
     decimals: int,
     timeout: float,
+    *,
+    on_infer_s: Any = None,
 ) -> tuple[dict[str, float], float]:
-    """Run one v2 ``predict(image) -> map_to_labels(raw)`` roundtrip over IPC.
+    """Run one ``predict(image) -> map_to_labels(raw)`` roundtrip over IPC.
 
     Raises ``ValueError`` for per-item bad output (HTTP 422; item scores maximally wrong)
     and ``_WorkerFatalError`` for crashes, timeouts, or IPC violations (HTTP 500; entry fails).
@@ -1067,8 +1072,13 @@ def _eval_predict_via_worker(
         raise _WorkerFatalError(R.SANDBOX_FAILED, "unexpected worker event during predict")
     if reader.has_pending():
         raise _WorkerFatalError(R.EVAL_CRASH, "unexpected trailing worker IPC message after predict")
+    # Record worker compute duration BEFORE validating the returned mapping so invalid
+    # per-item predictions (HTTP 422) still count their compute work toward infer_s.
+    infer_dt = time.monotonic() - t0
+    if on_infer_s is not None:
+        on_infer_s(infer_dt)
     mapped = _validate_envelope(msg.get("mapped"), expected_labels, decimals)
-    return mapped, time.monotonic() - t0
+    return mapped, infer_dt
 
 
 def _stage_tmp_root() -> str | None:
@@ -1101,11 +1111,10 @@ def _make_worker_infer_fn(
             np.save(tmp_path, pixels, allow_pickle=False)
             os.chmod(tmp_path, 0o644)
             del pixels
-            preds, infer_dt = _eval_predict_via_worker(
+            preds, _ = _eval_predict_via_worker(
                 proc, req_w, reader, tmp_path, expected_labels, decimals, per_request_timeout,
+                on_infer_s=on_infer_s,
             )
-            if on_infer_s is not None:
-                on_infer_s(infer_dt)
             return {"predictions": preds, "labels": list(expected_labels)}
         finally:
             try:
@@ -1325,10 +1334,26 @@ def serve(args) -> None:
                 on_infer_s=_accum_infer,
             )
 
+            watchdog_lock = threading.Lock()
+            watchdog_ref: list[threading.Timer | None] = [None]
+
+            def _arm_watchdog(delay_s: float) -> None:
+                with watchdog_lock:
+                    prev = watchdog_ref[0]
+                    if prev is not None:
+                        prev.cancel()
+                    t = threading.Timer(max(1.0, float(delay_s)), _on_timeout)
+                    t.daemon = True
+                    watchdog_ref[0] = t
+                    t.start()
+
             def _counting_infer(payload: dict[str, Any]) -> dict[str, Any]:
                 nonlocal req_count, t_first_req
                 if t_first_req is None:
                     t_first_req = time.monotonic()
+                    # Start the full inference budget on the first /inference request so
+                    # CPU Coordinator cold-start time never eats into the miner's eval_timeout.
+                    _arm_watchdog(float(args.eval_timeout))
                 req_count += 1
                 return base_infer_fn(payload)
 
@@ -1355,20 +1380,25 @@ def serve(args) -> None:
                 auth_token=auth_token,
                 shutdown_fn=_trigger_shutdown,
                 fatal_error_fn=_on_fatal,
+                socket_timeout_s=min(120.0, max(30.0, float(args.eval_timeout))),
             )
             server_ref.append(server)
 
             def _on_timeout() -> None:
                 timed_out.set()
+                abort_fn = getattr(server, "abort_active_connection", None)
+                if callable(abort_fn):
+                    abort_fn()
                 threading.Thread(target=server.shutdown, daemon=True).start()
 
-            watchdog = threading.Timer(float(args.eval_timeout), _on_timeout)
-            watchdog.daemon = True
-            watchdog.start()
+            # Pre-first-request startup guard (allows Coordinator cold-start without charging eval_timeout).
+            _arm_watchdog(max(180.0, float(args.eval_timeout)))
             try:
                 server.serve_forever(poll_interval=0.05)
             finally:
-                watchdog.cancel()
+                with watchdog_lock:
+                    if watchdog_ref[0] is not None:
+                        watchdog_ref[0].cancel()
                 server.server_close()
 
         if fatal_box:

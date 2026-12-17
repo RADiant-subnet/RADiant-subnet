@@ -73,7 +73,10 @@ def validate_predictions(
         v = out[k]
         if isinstance(v, bool) or not isinstance(v, (int, float, np.floating, np.integer)):
             raise ValueError(f"{k}: expected float, got {type(v).__name__}")
-        fv = float(v)
+        try:
+            fv = float(v)
+        except OverflowError:
+            raise ValueError(f"{k}: numeric value overflows float") from None
         if not math.isfinite(fv) or not 0.0 <= fv <= 1.0:
             raise ValueError(f"{k}: probability {fv!r} outside [0, 1]")
         clean[k] = round(fv, decimals)
@@ -196,6 +199,60 @@ def verify_reserved_methods(cls: type) -> None:
         )
 
 
+MAX_TRAILER_BYTES = 16 * 1024
+DEFAULT_SOCKET_TIMEOUT_S = 30.0
+
+
+class _InferenceHTTPServer(HTTPServer):
+    """Single-concurrency HTTP/1.1 server with bounded per-connection timeouts and watchdog abort."""
+
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        socket_timeout_s: float = DEFAULT_SOCKET_TIMEOUT_S,
+    ) -> None:
+        import threading
+
+        self.socket_timeout_s = max(1.0, float(socket_timeout_s))
+        self._active_lock = threading.Lock()
+        self._active_conn: Any = None
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        try:
+            request.settimeout(self.socket_timeout_s)
+        except OSError:
+            pass
+        with self._active_lock:
+            self._active_conn = request
+        try:
+            super().process_request(request, client_address)
+        finally:
+            with self._active_lock:
+                if self._active_conn is request:
+                    self._active_conn = None
+
+    def abort_active_connection(self) -> None:
+        """Interrupt any idle Keep-Alive or stalled upload socket so shutdown completes immediately."""
+        import socket
+
+        with self._active_lock:
+            conn = self._active_conn
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
 def create_inference_http_server(
     *,
     infer_fn: Callable[[dict[str, Any]], dict[str, Any]],
@@ -205,6 +262,7 @@ def create_inference_http_server(
     auth_token: str = "",
     shutdown_fn: Callable[[], None] | None = None,
     fatal_error_fn: Callable[[BaseException], None] | None = None,
+    socket_timeout_s: float = DEFAULT_SOCKET_TIMEOUT_S,
 ) -> HTTPServer:
     """Build a hardened, single-request-at-a-time HTTP/1.1 Keep-Alive server for ``/health`` and ``/inference``.
 
@@ -214,6 +272,7 @@ def create_inference_http_server(
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = max(1.0, float(socket_timeout_s))
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -248,8 +307,12 @@ def create_inference_http_server(
                     if chunk_size < 0 or len(buf) + chunk_size > MAX_INFERENCE_BODY_BYTES:
                         return None, 413, "payload_too_large"
                     if chunk_size == 0:
+                        trailer_bytes = 0
                         while True:
                             trailer = self.rfile.readline(1024)
+                            trailer_bytes += len(trailer)
+                            if trailer_bytes > MAX_TRAILER_BYTES:
+                                return None, 413, "chunked_trailers_too_large"
                             if not trailer or trailer in (b"\r\n", b"\n"):
                                 break
                         return bytes(buf), 200, ""
@@ -300,12 +363,13 @@ def create_inference_http_server(
                 if shutdown_fn is None:
                     self._send_json(404, {"error": "not_found"}, keep_alive=False)
                     return
-                # Drain any small body cleanly before closing.
-                raw_len = self.headers.get("Content-Length")
-                if raw_len and raw_len.isdigit() and 0 < int(raw_len) <= 4096:
-                    self.rfile.read(int(raw_len))
-                self._send_json(200, {"status": "shutting_down"}, keep_alive=False)
-                shutdown_fn()
+                try:
+                    raw_len = self.headers.get("Content-Length")
+                    if raw_len and raw_len.isdigit() and 0 < int(raw_len) <= 4096:
+                        self.rfile.read(int(raw_len))
+                    self._send_json(200, {"status": "shutting_down"}, keep_alive=False)
+                finally:
+                    shutdown_fn()
                 return
 
             body, body_status, body_err = self._read_request_body()
@@ -327,11 +391,13 @@ def create_inference_http_server(
                 return
             except Exception as exc:
                 if fatal_error_fn is not None:
-                    self._send_json(500, {"error": f"inference_failed: {type(exc).__name__}"}, keep_alive=False)
+                    # Record the fatal worker error BEFORE writing HTTP 500 so callers never observe
+                    # a 500 response while fatal_box is still empty (and failed writes still record it).
                     fatal_error_fn(exc)
+                    self._send_json(500, {"error": f"inference_failed: {type(exc).__name__}"}, keep_alive=False)
                     return
                 self._send_json(500, {"error": f"inference_failed: {type(exc).__name__}: {exc}"}, keep_alive=False)
                 return
             self._send_json(200, result, keep_alive=True)
 
-    return HTTPServer((host, port), _Handler)
+    return _InferenceHTTPServer((host, port), _Handler, socket_timeout_s=socket_timeout_s)

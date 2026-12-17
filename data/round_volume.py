@@ -190,10 +190,18 @@ class PreparedRoundData:
     scratch_dir: Path
 
 
-def assert_volume_is_label_free(remote_files: list[str], expected_tokens: set[str]) -> None:
-    """Hard invariant check: the per-round Volume must hold ONLY metadata-free `<32hex>.png` pixel files."""
-    expected_names = {f"{t}.png" for t in expected_tokens}
-    bad = [f for f in remote_files if not VOLUME_FILE_RE.fullmatch(f)]
+def assert_volume_is_label_free(
+    remote_files: list[str],
+    expected_tokens: set[str],
+    *,
+    suffix: str = "png",
+) -> None:
+    """Hard invariant check: the per-round Volume must hold ONLY metadata-free `<32hex>.<suffix>` pixel files."""
+    if suffix not in ("png", "npy"):
+        raise ValueError(f"unsupported volume suffix {suffix!r}")
+    pattern = VOLUME_FILE_RE if suffix == "png" else re.compile(r"^[0-9a-f]{32}\.npy$")
+    expected_names = {f"{t}.{suffix}" for t in expected_tokens}
+    bad = [f for f in remote_files if not pattern.fullmatch(f)]
     if bad:
         raise RuntimeError(f"refusing non-pixel files on round Modal Volume: {bad}")
     if set(remote_files) != expected_names:
