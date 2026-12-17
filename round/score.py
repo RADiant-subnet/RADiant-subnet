@@ -49,6 +49,14 @@ SUPPORTED_SCORING_RULES: frozenset[str] = frozenset({
     "weighted_quality_speed_cost_v1",
     "weighted_quality_speed_cost_v2",
 })
+SUPPORTED_METRIC_AGGREGATIONS: frozenset[str] = frozenset({
+    "arithmetic",
+    "geometric",
+})
+SUPPORTED_LABEL_AGGREGATIONS: frozenset[str] = frozenset({
+    "arithmetic",
+    "geometric",
+})
 
 
 def ensure_supported_scoring_rule(scoring_rule: Mapping[str, object]) -> str:
@@ -56,6 +64,12 @@ def ensure_supported_scoring_rule(scoring_rule: Mapping[str, object]) -> str:
     rule_name = str(scoring_rule.get("name") or "weighted_quality_speed_cost_v1")
     if rule_name not in SUPPORTED_SCORING_RULES:
         raise ValueError(f"unsupported scoring rule: {rule_name!r}")
+    metric_agg = str(scoring_rule.get("metric_aggregation") or "arithmetic")
+    if metric_agg not in SUPPORTED_METRIC_AGGREGATIONS:
+        raise ValueError(f"unsupported metric_aggregation: {metric_agg!r}")
+    label_agg = str(scoring_rule.get("label_aggregation") or "arithmetic")
+    if label_agg not in SUPPORTED_LABEL_AGGREGATIONS:
+        raise ValueError(f"unsupported label_aggregation: {label_agg!r}")
     return rule_name
 
 

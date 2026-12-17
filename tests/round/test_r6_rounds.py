@@ -653,6 +653,15 @@ def test_geometric_metric_aggregation_blocks_zero_sensitivity_and_uncalibrated_c
         assert 0.0 < d["q_fbeta"] < 1.0
         assert d["q"] == pytest.approx((d["q_auroc"] ** 0.6) * (d["q_fbeta"] ** 0.4), abs=1e-5)
 
+    # 5. Round admission guard rejects unsupported metric_aggregation / label_aggregation fail-closed.
+    from round.score import ensure_supported_scoring_rule
+
+    assert ensure_supported_scoring_rule(manifest_geom["scoring_rule"]) == "weighted_quality_speed_cost_v2"
+    with pytest.raises(ValueError, match="unsupported metric_aggregation"):
+        ensure_supported_scoring_rule({**manifest_geom["scoring_rule"], "metric_aggregation": "harmonic"})
+    with pytest.raises(ValueError, match="unsupported label_aggregation"):
+        ensure_supported_scoring_rule({**manifest_geom["scoring_rule"], "label_aggregation": "harmonic"})
+
 
 def test_failed_items_scored_maximally_wrong_never_skipped():
     manifest = {

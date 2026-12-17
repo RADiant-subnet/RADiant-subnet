@@ -1271,3 +1271,95 @@ def test_recovery_defers_round_worker_when_probe_fails(tmp_path):
     assert pers["last_step"] == "recovery-draining"
     assert pers["restore_services"] == ["radiant-round-worker"]
     assert pers["recovery_commit"] == v1_commit
+
+
+def test_rollback_defers_round_worker_when_open_campaign_uses_geometric_metric_aggregation(tmp_path):
+    """Rolling back to a v2 commit that lacks metric_aggregation='geometric' must keep
+    radiant-round-worker stopped when an active campaign pins geometric metric_aggregation."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    # Commit 1: v2 rule + label_aggregation='geometric', but NO metric_aggregation support.
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
+        encoding="utf-8",
+    )
+    (pusher / "round" / "quality.py").write_text(
+        'def compute_entry_quality():\n'
+        '    if label_aggregation not in ("arithmetic", "geometric"):\n'
+        '        raise ValueError("bad")\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py", "round/quality.py")
+    _git(pusher, "commit", "-m", "v2 without metric_aggregation")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    pre_geom_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    # Commit 2: adds metric_aggregation='geometric' support.
+    (pusher / "round" / "quality.py").write_text(
+        'def compute_entry_quality():\n'
+        '    if metric_aggregation not in ("arithmetic", "geometric"):\n'
+        '        raise ValueError("bad")\n'
+        '    if label_aggregation not in ("arithmetic", "geometric"):\n'
+        '        raise ValueError("bad")\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/quality.py")
+    _git(pusher, "commit", "-m", "add geometric metric_aggregation")
+    _git(pusher, "push", "origin", "main")
+    geom_commit = _git(pusher, "rev-parse", "HEAD")
+
+    # Verify _parse_probe_json parses open_scoring_features cleanly.
+    parsed = deploy._parse_probe_json(
+        '{"ok": true, "open_scoring_rules": ["weighted_quality_speed_cost_v2"], '
+        '"open_scoring_features": ["metric_aggregation=geometric", "label_aggregation=geometric"]}'
+    )
+    assert parsed.ok
+    assert parsed.open_scoring_features == ("label_aggregation=geometric", "metric_aggregation=geometric")
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+    orig_probe = ops.probe_db
+    probe_calls = 0
+
+    def _dynamic_probe(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        nonlocal probe_calls
+        probe_calls += 1
+        res = orig_probe(c)
+        res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+        res.open_scoring_features = ("label_aggregation=geometric", "metric_aggregation=geometric")
+        return res
+
+    ops.probe_db = _dynamic_probe
+
+    # Pre-geometric v2 commit rejects metric_aggregation=geometric even though rule name is v2!
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, pre_geom_commit, ("weighted_quality_speed_cost_v2",),
+        ("label_aggregation=geometric", "metric_aggregation=geometric"),
+    ) == ["metric_aggregation=geometric"]
+
+    # Rollback on failed health check must leave radiant-round-worker stopped on pre_geom_commit!
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, geom_commit, ("weighted_quality_speed_cost_v2",),
+        ("label_aggregation=geometric", "metric_aggregation=geometric"),
+    ) == []
+    # Unknown future feature is also rejected fail-closed.
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, geom_commit, ("weighted_quality_speed_cost_v2",),
+        ("metric_aggregation=harmonic",),
+    ) == ["metric_aggregation=harmonic"]
+    assert _git(host_repo, "rev-parse", "HEAD") == pre_geom_commit
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == ["radiant-round-worker"]
+
+    # Fixed healthy geometric commit restores radiant-round-worker automatically.
+    (pusher / "app.py").write_text("FIXED_GEOM = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "healthy geometric commit")
+    _git(pusher, "push", "origin", "main")
+    log["health_ok"] = True
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["states"]["radiant-round-worker"] == "active"
+    assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == []
