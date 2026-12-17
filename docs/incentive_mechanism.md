@@ -49,7 +49,8 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 | `scoring_rule.name` | `weighted_quality_speed_cost_v2` | `weighted_quality_speed_cost_v2` | `weighted_quality_speed_cost_v1` |
 | Composite formula | `Q * (0.70 + 0.15*S + 0.15*C)` | `Q * (0.70 + 0.15*S + 0.15*C)` | `0.70*Q + 0.15*S + 0.15*C` |
 | `min_crown_quality` | **`0.40`** | `0.25` | `0.00` (none) |
-| Quality blend (`auroc_fbeta`) | **`60%` `pAUROC(0.30)` + `40%` `F2 @ 0.20`** | `80%` full AUROC + `20%` `F2 @ 0.50` | `80%` full AUROC + `20%` `F2 @ 0.50` |
+| Quality blend (`auroc_fbeta`) | **`60/40` geometric: `q_pAUROC(0.30)^0.60 × q_F2@0.20^0.40`** | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` |
+| `metric_aggregation` | **`geometric`** | `arithmetic` | `arithmetic` |
 | `auroc.max_fpr` | **`0.30`** (`Spec >= 70%`) | `1.00` (full ROC) | `1.00` (full ROC) |
 | `fbeta.target_prevalence` | **`0.05`** (`5%` clinic prior) | Empirical round prevalence | Empirical round prevalence |
 | `healthy_negative_weight` | **`0.55`** (`55%` healthy / `45%` other-disease) | Unweighted | Unweighted |
@@ -153,14 +154,21 @@ Diagnostic quality `Q` is computed outside the sandbox in [`round/quality.py`](.
    - Applied consistently to **both** `pAUROC` and `F2` via `sample_weight`, this ensures screening specificity on healthy lungs retains majority negative weight even on compact 100-study rounds.
    - **Anti-plateau & differential margin invariant (`healthy_negative_weight + max_fpr <= 0.85` recommended, `<= 1.0` hard bound):** On `testnet-cxr-002`, `1 - 0.55 = 0.45 = 1.5 * max_fpr`. Because other-disease negatives occupy `45%` of the FPR axis (with a `+15%` safety margin above `max_fpr = 0.30`), both single-head "normal vs abnormal" / cardinality-severity detectors and weak-differential shortcuts are blocked from clearing `min_crown_quality = 0.40` without real differential diagnosis (see [Review 3](security/blueteam-2026-12-16.md) and [Review 4](security/blueteam-2026-12-17.md)).
    - Paired with `rounds.sampling.min_normal_studies = 35` (`normal_reserve_share = 0.40`, `fill_mode = "normal_first"`), rounds that cannot draw at least 35 all-zero healthy studies void cleanly rather than settling on disease-only draws.
-4. **Per-label two-factor blend (`auroc_fbeta`):**
+4. **Per-label two-factor blend (`auroc_fbeta`, controlled by `metric_aggregation`):**
    For each eligible label `l` (meeting `min_positives_per_label` and `min_negatives_per_label`):
-   ```text
-   q_l = w_auroc * q_AUROC(m_auroc,l) + w_fbeta * q_F2(m_adj_f2,l)
-   ```
-   - `testnet-cxr-002`: `w_auroc = 0.60`, `w_fbeta = 0.40`
-   - `testnet-cxr-001` (frozen): `w_auroc = 0.80`, `w_fbeta = 0.20`
-5. **Cross-label aggregation (`label_aggregation`):** Combines per-label `q_l` into overall `Q` (geometric mean on `testnet-cxr-002`; arithmetic mean on legacy campaigns — see [Section 3.5](#35-geometric-vs-arithmetic-label-aggregation)).
+   - **Geometric intra-label blend (`metric_aggregation = "geometric"`, enabled on `testnet-cxr-002` with `w_auroc = 0.60`, `w_fbeta = 0.40`):**
+     ```text
+     if q_AUROC <= 0 or q_F2 <= 0:
+         q_l = 0.0
+     else:
+         q_l = (q_AUROC ^ w_auroc) * (q_F2 ^ w_fbeta)
+     ```
+     Combining `q_AUROC` and `q_F2` geometrically guarantees that an uncalibrated model with **`0%` sensitivity** (e.g., every probability in `[0.001, 0.199]`, `F2 = 0.0`) or **`100%` FPR** (e.g., every probability in `[0.201, 0.999]`, `raw F2 = c_0`, `m_adj = 0.0`) scores **`q_l = 0.0` (`Q = 0.0`)** rather than clearing `min_crown_quality = 0.40` on ranking alone (under additive blending, a `0.95`–`1.00` pAUROC ranker with `F2 = 0.0` scored `Q = 0.58–0.60`, enabling unusable Tier-1 crowns and solo-miner threshold drip-feed resets). Genuine calibrated clinical models are nearly unaffected (`-0.003` to `-0.046` for solid-to-strong operating points).
+   - **Arithmetic intra-label blend (`metric_aggregation = "arithmetic"`, legacy default on `testnet-cxr-001` with `w_auroc = 0.80`, `w_fbeta = 0.20`):**
+     ```text
+     q_l = w_auroc * q_AUROC(m_auroc,l) + w_fbeta * q_F2(m_adj_f2,l)
+     ```
+5. **Cross-label aggregation (`label_aggregation`):** Combines per-label `q_l` into overall `Q` (geometric mean on `testnet-cxr-002`; arithmetic mean on legacy campaigns — see [Section 3.5](#35-geometric-vs-arithmetic-aggregation)).
 
 ---
 
@@ -275,29 +283,56 @@ Every constant predictor (all-`0.0`, all-`1.0`, all-`0.20`) and every blind rand
 
 ---
 
-### 3.5 Geometric vs arithmetic label aggregation
+### 3.5 Geometric vs arithmetic aggregation
 
-Once per-label quality `q_l` is computed for every eligible label `l`, overall `Q` aggregates across labels using `scoring_rule.label_aggregation` ([`round/quality.py:529-537`](../round/quality.py)):
+`testnet-cxr-002` applies **weighted geometric aggregation at both levels** ([`round/quality.py:502-555`](../round/quality.py)):
 
-- **Geometric aggregation (`label_aggregation = "geometric"`, enabled on `testnet-cxr-002`):**
-  ```text
-  if any q_l <= 0:
-      Q = 0.0
-  else:
-      Q = exp( sum(w_l * ln(q_l)) / sum(w_l) )
-  ```
-- **Arithmetic aggregation (`label_aggregation = "arithmetic"`, legacy default):**
-  ```text
-  Q = sum(w_l * q_l) / sum(w_l)
-  ```
+1. **Intra-label metric aggregation (`scoring_rule.metric_aggregation`):**
+   - **Geometric (`metric_aggregation = "geometric"`, enabled on `testnet-cxr-002`):**
+     ```text
+     if q_AUROC <= 0 or q_F2 <= 0:
+         q_l = 0.0
+     else:
+         q_l = exp( (w_auroc * ln(q_AUROC) + w_fbeta * ln(q_F2)) / (w_auroc + w_fbeta) )
+     ```
+   - **Arithmetic (`metric_aggregation = "arithmetic"`, legacy default):**
+     ```text
+     q_l = w_auroc * q_AUROC + w_fbeta * q_F2
+     ```
 
-**Why geometric aggregation matters under convex lower curves:** By Jensen's inequality, arithmetic averaging under a convex lower curve can reward a partial-label specialist (e.g., acing common Western labels like `pneumonia` and `fibrosis` while ignoring scarce `tuberculosis` and `silicosis`). Geometric aggregation eliminates this loophole:
+   | Per-label operating point (`threshold = 0.20`, `pi* = 0.05`) | `pAUROC(0.30)` | `q_AUROC` | `q_F2` | Arithmetic `q_l` | Geometric `q_l` (`002`) | Clears `0.40`? |
+   | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+   | Dead threshold (`0%` sens, all `< 0.20`) | `1.00` | `1.0000` | `0.0000` | `0.6000` | **`0.0000`** | **No** (`Q = 0`) |
+   | All-positive overflagger (`100%` FPR, all `>= 0.20`) | `0.95` | `0.9667` | `0.0000` | `0.5800` | **`0.0000`** | **No** (`Q = 0`) |
+   | Very under-sensitive (`40%` sens / `99%` spec) | `0.90` | `0.8667` | `0.1031` | `0.5613` | **`0.3699`** | **No** (`< 0.40`) |
+   | Baseline clinic (`80%` sens / `85%` spec) | `0.85` | `0.7000` | `0.1973` | `0.4989` | **`0.4218`** | Yes |
+   | Solid clinic (`85%` sens / `90%` spec) | `0.88` | `0.8080` | `0.3540` | `0.6264` | **`0.5808`** | Yes |
+   | Strong clinic (`90%` sens / `95%` spec) | `0.93` | `0.9347` | `0.6275` | `0.8118` | **`0.7969`** | Yes |
+   | Very strong clinic (`93%` sens / `97%` spec) | `0.95` | `0.9667` | `0.8095` | `0.9038` | **`0.9004`** | Yes |
+
+2. **Cross-label aggregation (`scoring_rule.label_aggregation`):**
+   Once per-label quality `q_l` is computed for every eligible label `l`, overall `Q` aggregates across labels:
+
+   - **Geometric aggregation (`label_aggregation = "geometric"`, enabled on `testnet-cxr-002`):**
+     ```text
+     if any q_l <= 0:
+         Q = 0.0
+     else:
+         Q = exp( sum(w_l * ln(q_l)) / sum(w_l) )
+     ```
+   - **Arithmetic aggregation (`label_aggregation = "arithmetic"`, legacy default):**
+     ```text
+     Q = sum(w_l * q_l) / sum(w_l)
+     ```
+
+**Why dual geometric aggregation matters:** By Jensen's inequality, arithmetic cross-label averaging under convex lower curves rewards a partial-label specialist (acing Western labels like `pneumonia`/`fibrosis` while ignoring `tuberculosis`/`silicosis`), and arithmetic intra-label averaging lets an uncalibrated model (`0%` sensitivity or `100%` FPR on one or all labels) win the crown on ranking alone. Pairing `metric_aggregation = "geometric"` with `label_aggregation = "geometric"` requires **every eligible label** to demonstrate both high-specificity ranking (`pAUROC(0.30) > 0.50`) and an above-chance clinical operating point at `0.20` (`raw F2(0.05) > c_0 = 0.2083`):
 
 | Model profile (`[TB, Silicosis, Pneumonia, Fibrosis]` per-label `q_l`) | Arithmetic `Q` | Geometric `Q` (`testnet-cxr-002`) | Clears `min_crown_quality = 0.40`? |
 | :--- | :---: | :---: | :---: |
 | Balanced 4-label clinical model `[0.65, 0.65, 0.65, 0.65]` | `0.6500` | **`0.6500`** | Yes |
 | 2-label specialist `[0.15, 0.15, 0.95, 0.95]` | `0.5500` | **`0.3775`** | **No** (`< 0.40`) |
 | 2-label reference-like model `[0.00, 0.00, 0.90, 0.90]` | `0.4500` | **`0.0000`** | **No** (`Q = 0`) |
+| 3 calibrated labels + 1 dead-threshold (`< 0.20`) head | `0.7825` *(arith intra)* | **`0.0000`** *(geom intra + label)* | **No** (`Q = 0`) |
 
 ---
 

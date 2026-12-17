@@ -2111,21 +2111,32 @@ def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evide
         it["opaque_item_id"]: {l: 0.9 for l in labels}
         for it in items_db
     }
+    uncal_preds = {
+        it["opaque_item_id"]: {l: (0.199 if it["labels_json"][l] else 0.001) for l in labels}
+        for it in items_db
+    }
     q_leader = compute_entry_quality(items=items_db, predictions_by_key=leader_preds, key_field="opaque_item_id", manifest=manifest)
     q_overflag = compute_entry_quality(items=items_db, predictions_by_key=overflag_preds, key_field="opaque_item_id", manifest=manifest)
+    q_uncal = compute_entry_quality(items=items_db, predictions_by_key=uncal_preds, key_field="opaque_item_id", manifest=manifest)
+    assert manifest["scoring_rule"]["metric_aggregation"] == "geometric"
     assert q_leader.quality == 1.0
     assert q_overflag.quality == 0.0
+    assert q_uncal.quality == 0.0
     for l in labels:
         assert q_leader.per_label[l]["target_prevalence"] == 0.05
         assert q_leader.per_label[l]["healthy_negative_weight"] == 0.55
         assert q_leader.per_label[l]["healthy_negatives"] == 50
         assert q_leader.per_label[l]["other_disease_negatives"] == 35
+        assert q_uncal.per_label[l]["q_auroc"] == 1.0
+        assert q_uncal.per_label[l]["q_fbeta"] == 0.0
+        assert q_uncal.per_label[l]["q"] == 0.0
 
     leader_cost = compute_cost_usd("T4", 20.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
     overflag_cost = compute_cost_usd("T4", 10.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
     metrics_list = [
         EntryMetrics(201, "leader", "scored", q_leader.quality, 20.0, leader_cost, 9500),
         EntryMetrics(202, "challenger", "scored", q_overflag.quality, 10.0, overflag_cost, 9510),
+        EntryMetrics(203, "challenger", "scored", q_uncal.quality, 10.0, overflag_cost, 9520),
     ]
     scored = score_round_entries(metrics_list, manifest["scoring_rule"])
     decision = rank_round(
@@ -2199,6 +2210,28 @@ def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evide
                 "failed_items": q_overflag.failed_items,
                 "predictions": overflag_preds,
             },
+            {
+                "entry_id": 3,
+                "round_id": 88,
+                "submission_id": 203,
+                "hotkey": "5UncalibratedRanker",
+                "commit_block": 9520,
+                "role": "challenger",
+                "status": "scored",
+                "gpu_requested": "T4",
+                "cpus_requested": 4,
+                "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION,
+                "sandbox_wall_s": 10.0,
+                "cost_usd": overflag_cost,
+                "quality_score": scored[203].quality,
+                "speed_score": scored[203].speed,
+                "cost_score": scored[203].cost,
+                "final_score": scored[203].final_score,
+                "per_label_metrics": q_uncal.per_label,
+                "failed_items": q_uncal.failed_items,
+                "predictions": uncal_preds,
+            },
         ],
     }
 
@@ -2209,3 +2242,8 @@ def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evide
     tampered["entries"][0]["per_label_metrics"]["tuberculosis"]["healthy_negatives"] = 10
     with pytest.raises(auditor.AuditMismatchError, match="healthy_negatives"):
         auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)
+
+    tampered_additive = copy.deepcopy(evidence)
+    tampered_additive["entries"][2]["quality_score"] = 0.6
+    with pytest.raises(auditor.AuditMismatchError, match="quality_score"):
+        auditor.verify_round_evidence(tampered_additive, manifest, expected_manifest_hash=mhash)

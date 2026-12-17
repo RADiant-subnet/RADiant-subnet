@@ -838,6 +838,8 @@ def _quality_breakdown(
         "auroc": auroc_out,
         "fbeta": fbeta_out,
     }
+    if scoring_rule and scoring_rule.get("metric_aggregation") not in (None, "arithmetic"):
+        out["metric_aggregation"] = scoring_rule["metric_aggregation"]
     if scoring_rule and scoring_rule.get("label_aggregation") not in (None, "arithmetic"):
         out["label_aggregation"] = scoring_rule["label_aggregation"]
     if scoring_rule and scoring_rule.get("healthy_negative_weight") is not None:

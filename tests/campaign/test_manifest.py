@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 17 Dec 2026 (campaign_id='testnet-cxr-002', single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.55) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:631ccb9ee3e14acbc28fcc996bb924f111e27f08ef821639100784764a468c19"
+# Pinned on 17 Dec 2026 (campaign_id='testnet-cxr-002', single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:f234475f6b4703caaeab30df08b45930ff7ea4f1d2e213999767795d695d951b"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -80,12 +80,14 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
     assert built_default.pinned["emission_rule"]["decay_blocks"] == 28_800
     assert built_default.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
     assert built_default.pinned["scoring_rule"]["min_crown_quality"] == 0.25
+    assert "metric_aggregation" not in built_default.pinned["scoring_rule"]
     assert "label_aggregation" not in built_default.pinned["scoring_rule"]
     assert "lower_curvature" not in built_default.pinned["scoring_rule"]["auroc"]["curve"]
 
     built_002 = build_manifest(raw_002())
     assert built_002.manifest_hash == FIXTURE_002_HASH
     sr = built_002.pinned["scoring_rule"]
+    assert sr["metric_aggregation"] == "geometric"
     assert sr["label_aggregation"] == "geometric"
     assert sr["healthy_negative_weight"] == 0.55
     assert sr["min_crown_quality"] == 0.4
@@ -307,7 +309,7 @@ def test_default_curve_slopes():
 
 
 def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
-    # Explicit default lower_curvature=1.0, max_fpr=1.0, label_aggregation='arithmetic', and default sampling normalize identically to omitted.
+    # Explicit default lower_curvature=1.0, max_fpr=1.0, metric_aggregation='arithmetic', label_aggregation='arithmetic', and default sampling normalize identically to omitted.
     base = build_manifest(minimal())
     explicit_defaults = minimal()
     explicit_defaults["rounds"] = {
@@ -321,6 +323,7 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
         }
     }
     explicit_defaults["scoring_rule"] = {
+        "metric_aggregation": "arithmetic",
         "label_aggregation": "arithmetic",
         "healthy_negative_weight": None,
         "auroc": {"max_fpr": 1.0, "curve": {"lower_curvature": 1.0}},
@@ -335,6 +338,17 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
         bad_agg["scoring_rule"] = {"label_aggregation": bad_val}
         with pytest.raises(ManifestError, match="label_aggregation"):
             build_manifest(bad_agg)
+
+        bad_magg = minimal()
+        bad_magg["scoring_rule"] = {"metric_aggregation": bad_val}
+        with pytest.raises(ManifestError, match="metric_aggregation"):
+            build_manifest(bad_magg)
+
+    for standalone_metric in ("auroc", "fbeta"):
+        bad_standalone = minimal()
+        bad_standalone["scoring_rule"] = {"metric": standalone_metric, "metric_aggregation": "geometric"}
+        with pytest.raises(ManifestError, match="metric_aggregation"):
+            build_manifest(bad_standalone)
 
     for bad_hnw in (0.0, 1.0, -0.1, 1.2, True, "0.85"):
         bad = minimal()

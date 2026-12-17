@@ -40,6 +40,7 @@
   "scoring_rule": {
     "name": "weighted_quality_speed_cost_v2",
     "metric": "auroc_fbeta",
+    "metric_aggregation": "geometric",
     "label_aggregation": "geometric",
     "healthy_negative_weight": 0.55,
     "pricing_version": "modal-sandbox-v2",

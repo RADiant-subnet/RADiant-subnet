@@ -559,6 +559,110 @@ def test_auroc_fbeta_hybrid_penalizes_uncalibrated_and_zeroes_trivial_miners():
     assert lbl_rep["adjusted_fbeta"] > 0.6
 
 
+def test_geometric_metric_aggregation_blocks_zero_sensitivity_and_uncalibrated_crowns():
+    """Review 4 H6: geometric intra-label blending (metric_aggregation='geometric') zeroes out
+    0%-sensitivity (< threshold), 100%-FPR (>= threshold), and single-dead-label models while
+    matching q_auroc**w_auroc * q_fbeta**w_fbeta on calibrated clinical models."""
+    import json
+    from pathlib import Path
+    from campaign.manifest import build_manifest
+
+    raw = json.loads((Path(__file__).resolve().parents[2] / "campaign" / "fixtures" / "testnet-cxr-002.json").read_text())
+    raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
+    manifest_geom = build_manifest(raw).pinned
+    assert manifest_geom["scoring_rule"]["metric_aggregation"] == "geometric"
+
+    raw_arith = json.loads(json.dumps(raw))
+    raw_arith["scoring_rule"]["metric_aggregation"] = "arithmetic"
+    manifest_arith = build_manifest(raw_arith).pinned
+    assert "metric_aggregation" not in manifest_arith["scoring_rule"]
+
+    labels = tuple(manifest_geom["labels"])
+    items = []
+    idx = 0
+    for _ in range(50):
+        items.append({"opaque_item_id": f"g{idx}", "labels_json": {l: 0 for l in labels}})
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            items.append({"opaque_item_id": f"g{idx}", "labels_json": {l: int(l == lbl) for l in labels}})
+            idx += 1
+    for pair in (("tuberculosis", "silicosis"), ("pneumonia", "fibrosis")):
+        for _ in range(5):
+            items.append({"opaque_item_id": f"g{idx}", "labels_json": {l: int(l in pair) for l in labels}})
+            idx += 1
+
+    # 1. Rank-perfect but 0%-sensitivity at threshold 0.20 (all probs in [0.001, 0.199]):
+    #    arithmetic scores 0.60 (> 0.40 crown floor!), geometric scores 0.0.
+    dead_below = {
+        it["opaque_item_id"]: {l: (0.199 if it["labels_json"][l] else 0.001) for l in labels}
+        for it in items
+    }
+    rep_dead_arith = compute_entry_quality(items=items, predictions_by_key=dead_below, key_field="opaque_item_id", manifest=manifest_arith)
+    rep_dead_geom = compute_entry_quality(items=items, predictions_by_key=dead_below, key_field="opaque_item_id", manifest=manifest_geom)
+    assert rep_dead_arith.quality == pytest.approx(0.6)
+    assert rep_dead_geom.quality == 0.0
+    for l in labels:
+        assert rep_dead_geom.per_label[l]["q_auroc"] == 1.0
+        assert rep_dead_geom.per_label[l]["q_fbeta"] == 0.0
+        assert rep_dead_geom.per_label[l]["q"] == 0.0
+
+    # 2. Symmetric 100%-FPR overflagger (all probs in [0.201, 0.999]): F2 = c0 -> q_fbeta = 0 -> Q = 0.0.
+    all_above = {
+        it["opaque_item_id"]: {l: (0.999 if it["labels_json"][l] else 0.201) for l in labels}
+        for it in items
+    }
+    rep_above_geom = compute_entry_quality(items=items, predictions_by_key=all_above, key_field="opaque_item_id", manifest=manifest_geom)
+    assert rep_above_geom.quality == 0.0
+
+    # 3. Single dead head (3 calibrated perfect labels + 1 uncalibrated < 0.20 label):
+    #    arithmetic allows Q = 0.6^(1/4) ~ 0.88; geometric zeroes overall Q = 0.0.
+    one_dead = {
+        it["opaque_item_id"]: {
+            l: ((0.199 if it["labels_json"][l] else 0.001) if l == "tuberculosis" else (0.9 if it["labels_json"][l] else 0.05))
+            for l in labels
+        }
+        for it in items
+    }
+    rep_one_arith = compute_entry_quality(items=items, predictions_by_key=one_dead, key_field="opaque_item_id", manifest=manifest_arith)
+    rep_one_geom = compute_entry_quality(items=items, predictions_by_key=one_dead, key_field="opaque_item_id", manifest=manifest_geom)
+    assert rep_one_arith.quality > 0.85
+    assert rep_one_geom.quality == 0.0
+
+    # 4. Realistic calibrated model (93.3% sensitivity, ~94% specificity on each label):
+    #    exact match to q_auroc**0.6 * q_fbeta**0.4 and clears min_crown_quality = 0.40 cleanly.
+    pos_seen = {l: 0 for l in labels}
+    neg_seen = {l: 0 for l in labels}
+    calibrated: dict[str, dict[str, float]] = {}
+    for it in items:
+        row: dict[str, float] = {}
+        for l in labels:
+            if it["labels_json"][l]:
+                pos_seen[l] += 1
+                row[l] = 0.10 if pos_seen[l] == 1 else 0.85
+            else:
+                neg_seen[l] += 1
+                row[l] = 0.35 if neg_seen[l] <= 4 else 0.04
+        calibrated[it["opaque_item_id"]] = row
+
+    rep_cal = compute_entry_quality(items=items, predictions_by_key=calibrated, key_field="opaque_item_id", manifest=manifest_geom)
+    assert rep_cal.quality > manifest_geom["scoring_rule"]["min_crown_quality"]
+    for l in labels:
+        d = rep_cal.per_label[l]
+        assert 0.0 < d["q_auroc"] < 1.0
+        assert 0.0 < d["q_fbeta"] < 1.0
+        assert d["q"] == pytest.approx((d["q_auroc"] ** 0.6) * (d["q_fbeta"] ** 0.4), abs=1e-5)
+
+    # 5. Round admission guard rejects unsupported metric_aggregation / label_aggregation fail-closed.
+    from round.score import ensure_supported_scoring_rule
+
+    assert ensure_supported_scoring_rule(manifest_geom["scoring_rule"]) == "weighted_quality_speed_cost_v2"
+    with pytest.raises(ValueError, match="unsupported metric_aggregation"):
+        ensure_supported_scoring_rule({**manifest_geom["scoring_rule"], "metric_aggregation": "harmonic"})
+    with pytest.raises(ValueError, match="unsupported label_aggregation"):
+        ensure_supported_scoring_rule({**manifest_geom["scoring_rule"], "label_aggregation": "harmonic"})
+
+
 def test_failed_items_scored_maximally_wrong_never_skipped():
     manifest = {
         "labels": ["tuberculosis"],

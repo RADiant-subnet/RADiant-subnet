@@ -229,6 +229,7 @@ class DbProbeResult:
     running_rounds: list[dict[str, Any]] = field(default_factory=list)
     gating_submissions: list[dict[str, Any]] = field(default_factory=list)
     open_scoring_rules: tuple[str, ...] = ()
+    open_scoring_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -386,9 +387,17 @@ try:
             "ORDER BY id"
         ).fetchall()
         rule_rows = conn.execute(
-            "SELECT DISTINCT COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1') AS rule_name "
-            "FROM campaigns WHERE status = 'open' ORDER BY rule_name"
+            "SELECT DISTINCT COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1') AS rule_name, "
+            "COALESCE(manifest->'scoring_rule'->>'metric_aggregation', 'arithmetic') AS metric_agg, "
+            "COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') AS label_agg "
+            "FROM campaigns WHERE status IN ('open', 'submissions_closed') ORDER BY rule_name, metric_agg, label_agg"
         ).fetchall()
+    open_features = sorted({
+        f"{k}={r[col]}"
+        for r in rule_rows
+        for k, col in (("metric_aggregation", "metric_agg"), ("label_aggregation", "label_agg"))
+        if r.get(col) and str(r[col]) != "arithmetic"
+    })
     print(json.dumps({
         "ok": True,
         "applied_migrations": {str(r["version"]): str(r["sha256"]) for r in mig_rows},
@@ -411,7 +420,8 @@ try:
             }
             for r in sub_rows
         ],
-        "open_scoring_rules": [str(r["rule_name"]) for r in rule_rows if r.get("rule_name")],
+        "open_scoring_rules": sorted({str(r["rule_name"]) for r in rule_rows if r.get("rule_name")}),
+        "open_scoring_features": open_features,
     }))
 except Exception as exc:
     print(json.dumps({"ok": False, "error": f"{exc.__class__.__name__}: {exc}"}))
@@ -431,7 +441,16 @@ _PSQL_PROBE_SQL = (
     "FROM submissions WHERE state = 'gating' AND (lease_until IS NULL OR lease_until > now())), '[]'::json), "
     "'open_scoring_rules', COALESCE((SELECT json_agg(DISTINCT "
     "COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1')) "
-    "FROM campaigns WHERE status = 'open'), '[]'::json)"
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed')), '[]'::json), "
+    "'open_scoring_features', COALESCE((SELECT json_agg(DISTINCT feat) FROM ("
+    "SELECT 'metric_aggregation=' || (manifest->'scoring_rule'->>'metric_aggregation') AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND COALESCE(manifest->'scoring_rule'->>'metric_aggregation', 'arithmetic') <> 'arithmetic' "
+    "UNION "
+    "SELECT 'label_aggregation=' || (manifest->'scoring_rule'->>'label_aggregation') AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') <> 'arithmetic'"
+    ") AS f), '[]'::json)"
     ")::text;"
 )
 
@@ -481,10 +500,20 @@ def _parse_probe_json(raw: str) -> DbProbeResult:
         running_rounds=list(data.get("running_rounds") or []),
         gating_submissions=list(data.get("gating_submissions") or []),
         open_scoring_rules=tuple(sorted({str(r) for r in (data.get("open_scoring_rules") or []) if r})),
+        open_scoring_features=tuple(sorted({str(f) for f in (data.get("open_scoring_features") or []) if f})),
     )
 
 
 _SCORING_RULE_RE = re.compile(r"\bweighted_quality_speed_cost_v\d+\b")
+_QUOTED_STR_RE = re.compile(r"""['"]([^'"]+)['"]""")
+
+
+def _supported_quality_modes(quality_src: str, key: str) -> set[str]:
+    """Extract supported values for ``key`` (e.g. ``metric_aggregation``) from ``round/quality.py``."""
+    m = re.search(rf"""if\s+{re.escape(key)}\s+not\s+in\s*\(([^)]*)\)""", quality_src)
+    if not m:
+        return {"arithmetic"}
+    return set(_QUOTED_STR_RE.findall(m.group(1))) or {"arithmetic"}
 
 
 def _incompatible_open_scoring_rules(
@@ -492,22 +521,39 @@ def _incompatible_open_scoring_rules(
     ops: SystemOps,
     commit: str,
     open_scoring_rules: tuple[str, ...],
+    open_scoring_features: tuple[str, ...] = (),
 ) -> list[str]:
-    """Return open campaign scoring rules not supported by ``commit:round/score.py``.
+    """Return active-campaign scoring rules or quality features not supported by ``commit``.
 
     Pre-v2 commits contain no explicit rule name in ``round/score.py`` and only
     implement ``weighted_quality_speed_cost_v1``; v2+ commits list every
-    supported rule name verbatim. Fails closed if ``round/score.py`` cannot be
-    inspected when open campaigns exist.
+    supported rule name verbatim. Non-default quality features (such as
+    ``metric_aggregation=geometric`` or ``label_aggregation=geometric``) are
+    verified against ``commit:round/quality.py``. Fails closed if either file
+    cannot be inspected when active campaigns require them.
     """
-    if not open_scoring_rules:
-        return []
-    proc = ops.run_git(cfg, "show", f"{commit}:round/score.py")
-    if proc.returncode != 0:
-        return sorted(open_scoring_rules)
-    found = set(_SCORING_RULE_RE.findall(proc.stdout))
-    supported = found if found else {"weighted_quality_speed_cost_v1"}
-    return sorted(rule for rule in open_scoring_rules if rule not in supported)
+    incompatible: list[str] = []
+    if open_scoring_rules:
+        proc = ops.run_git(cfg, "show", f"{commit}:round/score.py")
+        if proc.returncode != 0:
+            incompatible.extend(open_scoring_rules)
+        else:
+            found = set(_SCORING_RULE_RE.findall(proc.stdout))
+            supported = found if found else {"weighted_quality_speed_cost_v1"}
+            incompatible.extend(rule for rule in open_scoring_rules if rule not in supported)
+    if open_scoring_features:
+        q_proc = ops.run_git(cfg, "show", f"{commit}:round/quality.py")
+        if q_proc.returncode != 0:
+            incompatible.extend(open_scoring_features)
+        else:
+            for feat in open_scoring_features:
+                if "=" not in feat:
+                    incompatible.append(feat)
+                    continue
+                key, val = feat.split("=", 1)
+                if val not in _supported_quality_modes(q_proc.stdout, key):
+                    incompatible.append(feat)
+    return sorted(set(incompatible))
 
 
 def _probe_db_via_psql(psql_bin: str, db_url: str) -> DbProbeResult:
@@ -1144,7 +1190,7 @@ def _complete_pending_recovery(
                         f"DB probe failed before restoring radiant-round-worker ({rec_probe.error})",
                     )
                 bad_rec_rules = _incompatible_open_scoring_rules(
-                    cfg, ops, effective_commit, rec_probe.open_scoring_rules
+                    cfg, ops, effective_commit, rec_probe.open_scoring_rules, rec_probe.open_scoring_features
                 )
                 if bad_rec_rules:
                     pending = [u for u in pending if u != "radiant-round-worker"]
@@ -1431,7 +1477,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             return 0
 
         unsupported_target_rules = _incompatible_open_scoring_rules(
-            cfg, ops, target, probe.open_scoring_rules
+            cfg, ops, target, probe.open_scoring_rules, probe.open_scoring_features
         )
         if unsupported_target_rules:
             _set_runtime_phase(cfg, "idle", target_commit=head)
@@ -1654,7 +1700,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
                         rb_blocked_reason = f"fresh DB probe failed before rollback restore ({rb_probe.error})"
                     else:
                         rb_blocked_rules = _incompatible_open_scoring_rules(
-                            cfg, ops, rollback_commit, rb_probe.open_scoring_rules
+                            cfg, ops, rollback_commit, rb_probe.open_scoring_rules, rb_probe.open_scoring_features
                         )
                         if rb_blocked_rules:
                             rb_blocked_reason = f"unsupported open scoring rule(s) {rb_blocked_rules}"

@@ -23,6 +23,7 @@ A standard 4-label chest X-ray round (`tuberculosis`, `silicosis`, `pneumonia`, 
 | `rounds.sampling.fill_mode` | `"normal_first"` | Fills negative shortfalls and residual slots with explicitly `normal` scans before diseased scans |
 | `scoring_rule.healthy_negative_weight` | `0.55` | Weights campaign-negative (healthy) scans at `55%` and other-disease negatives at `45%` (`1.5× max_fpr`) in both `pAUROC(0.30)` and `F₂` |
 | `scoring_rule.fbeta.target_prevalence` | `0.05` | Evaluates `F₂ @ 0.20` at true `5%` clinic prevalence without inflating `round_sample_size` above `100` |
+| `scoring_rule.metric_aggregation` / `label_aggregation` | `"geometric"` / `"geometric"` | Requires every eligible label to beat chance on **both** `pAUROC(0.30)` and `F₂(0.05) @ 0.20` (`Q = 0.0` if any label or metric factor is `0.0`) |
 
 > **Why `100` studies works at `5%` clinical screening fidelity:** Shrinking positives to `5/100` breaks statistical reliability (`±16%` recall SE), while growing rounds to `300` studies triples data spend. Instead, RADiant draws `100` studies (`~50` healthy + `15` positives per label), enforces a hard `>= 35` normal floor, and applies importance weighting (`healthy_negative_weight = 0.55`, `target_prevalence = 0.05`) in [`round/quality.py`](../round/quality.py).
 
