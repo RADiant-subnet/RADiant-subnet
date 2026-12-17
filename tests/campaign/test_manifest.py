@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-002', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.70) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:656ce373f92ba3a9e3872767d3d2d002b6113bee786cee5edef1f0a2c7c0560e"
+# Pinned on 17 Dec 2026 (campaign_id='testnet-cxr-002', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.55) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:d3ac9c361c86b6fbd3e9ddde2ff18814a83078e532db914833cf64f4f71b8306"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -78,7 +78,7 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
     assert built_002.manifest_hash == FIXTURE_002_HASH
     sr = built_002.pinned["scoring_rule"]
     assert sr["label_aggregation"] == "geometric"
-    assert sr["healthy_negative_weight"] == 0.7
+    assert sr["healthy_negative_weight"] == 0.55
     assert sr["min_crown_quality"] == 0.4
     assert sr["auroc"]["weight"] == 0.6
     assert sr["auroc"]["max_fpr"] == 0.3
@@ -384,11 +384,15 @@ def test_parabolic_lower_curvature_and_geometric_aggregation_validation():
     with pytest.raises(ManifestError, match="min_normal_studies"):
         build_manifest(bad_norm_type)
 
-    # M10 guard: scoring_warnings stays clean at healthy_negative_weight <= 1 - max_fpr (testnet-cxr-002: 0.70 + 0.30)
-    # and warns when healthy_negative_weight + max_fpr > 1.0 (abnormal-only single-head plateau exploit).
+    # M10 / Review 4 H5 warnings: scoring_warnings stays clean at healthy_negative_weight + max_fpr <= 0.85
+    # (testnet-cxr-002: 0.55 + 0.30), warns on tight margin (> 0.85), and warns on plateau (> 1.0).
     from campaign.models import scoring_warnings
 
     assert scoring_warnings(build_manifest(raw_002()).pinned["scoring_rule"]) == []
+    knife_edge = raw_002()
+    knife_edge["scoring_rule"]["healthy_negative_weight"] = 0.70
+    edge_warns = scoring_warnings(build_manifest(knife_edge).pinned["scoring_rule"])
+    assert len(edge_warns) == 1 and "0.85" in edge_warns[0] and "0.55" in edge_warns[0]
     risky = raw_002()
     risky["scoring_rule"]["healthy_negative_weight"] = 0.85
     warns = scoring_warnings(build_manifest(risky).pinned["scoring_rule"])

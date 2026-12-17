@@ -21,10 +21,10 @@ A standard 4-label chest X-ray round (`tuberculosis`, `silicosis`, `pneumonia`, 
 | `rounds.sampling.single_label_share` | `0.50` | Isolated single-condition floor (`floor(0.50 × 15) = 7` per label) |
 | `rounds.sampling.multi_label_share` | `0.20` | Bounded co-occurrence slice (`floor(0.20 × 15) = 3` per label) |
 | `rounds.sampling.fill_mode` | `"normal_first"` | Fills negative shortfalls and residual slots with explicitly `normal` scans before diseased scans |
-| `scoring_rule.healthy_negative_weight` | `0.70` | Weights campaign-negative (healthy) scans at `70%` and other-disease negatives at `30%` (`== max_fpr`) in both `pAUROC(0.30)` and `F₂` |
+| `scoring_rule.healthy_negative_weight` | `0.55` | Weights campaign-negative (healthy) scans at `55%` and other-disease negatives at `45%` (`1.5× max_fpr`) in both `pAUROC(0.30)` and `F₂` |
 | `scoring_rule.fbeta.target_prevalence` | `0.05` | Evaluates `F₂ @ 0.20` at true `5%` clinic prevalence without inflating `round_sample_size` above `100` |
 
-> **Why `100` studies works at `5%` clinical screening fidelity:** Shrinking positives to `5/100` breaks statistical reliability (`±16%` recall SE), while growing rounds to `300` studies triples data spend. Instead, RADiant draws `100` studies (`~50` healthy + `15` positives per label), enforces a hard `>= 35` normal floor, and applies importance weighting (`healthy_negative_weight = 0.70`, `target_prevalence = 0.05`) in [`round/quality.py`](../round/quality.py).
+> **Why `100` studies works at `5%` clinical screening fidelity:** Shrinking positives to `5/100` breaks statistical reliability (`±16%` recall SE), while growing rounds to `300` studies triples data spend. Instead, RADiant draws `100` studies (`~50` healthy + `15` positives per label), enforces a hard `>= 35` normal floor, and applies importance weighting (`healthy_negative_weight = 0.55`, `target_prevalence = 0.05`) in [`round/quality.py`](../round/quality.py).
 
 ---
 
@@ -34,14 +34,14 @@ On a healthy DataHive pool, `select_round_studies` draws **100 unique studies** 
 
 | Study Bucket in Drawn Round | Expected Count (of 100) | Share of Round | Purpose |
 | --- | :---: | :---: | --- |
-| **(i) Explicitly `normal` / all-zero campaign-negative** | **`48 – 52`** *(pool-dependent)* | `~50%` | Anchors screening specificity (`70%` of negative weight in `pAUROC(0.30)` & `F₂` and the `>= 35` hard floor apply to the **all-zero campaign-negative** group, which can include non-campaign-pathology fallback scans if explicitly `normal` scans run short; UAC `C4` enforces `>= 40` explicitly `normal` scans before launch) |
+| **(i) Explicitly `normal` / all-zero campaign-negative** | **`48 – 52`** *(pool-dependent)* | `~50%` | Anchors screening specificity (`55%` of negative weight in `pAUROC(0.30)` & `F₂` and the `>= 35` hard floor apply to the **all-zero campaign-negative** group, which can include non-campaign-pathology fallback scans if explicitly `normal` scans run short; UAC `C4` enforces `>= 40` explicitly `normal` scans before launch) |
 | **(ii) Single-condition (`cardinality == 1`)** | **`32 – 38`** | `~35%` | Enforces isolated disease detection & cross-pathology specificity (`>= 7` isolated studies per condition) |
 | **(iii) Multi-condition (`cardinality >= 2`)** | **`10 – 16`** | `~15%` | Prevents single-label-only shortcuts & reflects clinical co-occurrence (`>= 3` multi-label studies per condition when available) |
 
 For each individual pathology (e.g. `tuberculosis`) inside that drawn 100-study round:
 - **Positives:** `15 – 17` studies (`~15–17%` empirical rate; reweighted to `5%` target prevalence in `F₂`)
-- **Campaign-negative (all-zero) negatives:** `48 – 52` studies (`70%` of negative weight when both negative strata are present)
-- **Other-disease negatives:** `32 – 36` studies (`30%` of negative weight — equal to `max_fpr = 0.30` so abnormal-only single-head models cannot earn a `pAUROC` plateau when other-disease negatives exist. *Note:* runtime quotas alone do not guarantee other-disease negatives — e.g., `85` normals + `15` all-4-positive studies satisfies runtime quotas and falls back to unweighted scoring; pre-launch UAC gate `C4` rejects such pools by requiring `>= 7` isolated single-condition scans per label.)
+- **Campaign-negative (all-zero) negatives:** `48 – 52` studies (`55%` of negative weight when both negative strata are present)
+- **Other-disease negatives:** `32 – 36` studies (`45%` of negative weight — `1.5× max_fpr = 0.30` so abnormal-only, single-head cardinality/severity, and weak-differential shortcuts cannot clear `min_crown_quality = 0.40` when other-disease negatives exist. *Note:* runtime quotas alone do not guarantee other-disease negatives — e.g., `85` normals + `15` all-4-positive studies satisfies runtime quotas and falls back to unweighted scoring; pre-launch UAC gate `C4` rejects such pools by requiring `>= 7` isolated single-condition scans per label.)
 
 ---
 

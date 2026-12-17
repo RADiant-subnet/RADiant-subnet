@@ -312,8 +312,10 @@ def test_prevalence_adjusted_fbeta_and_healthy_stratified_negative_weighting():
 
 
 def test_abnormal_only_single_head_exploit_blocked_below_crown_floor_on_testnet_manifest():
-    """Review 3 M10: an oracle normal-vs-abnormal binary detector copied identically to all 4 labels
-    (zero differential diagnosis) must stay far below min_crown_quality=0.40 on testnet-cxr-001."""
+    """Review 3 M10 & Review 4 H1/H5: on testnet-cxr-002 (healthy_negative_weight=0.55),
+    an oracle normal-vs-abnormal binary detector, an oracle Hybrid A (2/4 specialist + abnormal-only),
+    and an oracle single-head cardinality/severity detector on a multi-label-heavy 35N/25S/40M round
+    must all stay strictly below min_crown_quality=0.40."""
     import json
     from pathlib import Path
     from campaign.manifest import build_manifest
@@ -322,6 +324,7 @@ def test_abnormal_only_single_head_exploit_blocked_below_crown_floor_on_testnet_
     raw["submission_fee"]["recipient"] = "5GYfPfFRQPaLytjCyT78X769ZU9xm5tL43dN11sknTiZx34a"
     manifest = build_manifest(raw).pinned
     labels = tuple(manifest["labels"])
+    crown_floor = manifest["scoring_rule"]["min_crown_quality"]
 
     items = []
     idx = 0
@@ -342,7 +345,51 @@ def test_abnormal_only_single_head_exploit_blocked_below_crown_floor_on_testnet_
         for it in items
     }
     rep = compute_entry_quality(items=items, predictions_by_key=oracle_abn_only, key_field="opaque_item_id", manifest=manifest)
-    assert rep.quality < 0.25 < manifest["scoring_rule"]["min_crown_quality"]
+    assert rep.quality < 0.10 < crown_floor
+
+    # Review 4 H1: even an oracle 2/4 specialist + oracle abnormal-only on the other 2 stays far below 0.40
+    oracle_hybrid_a = {
+        it["opaque_item_id"]: {
+            l: ((0.9 if it["labels_json"][l] else 0.05) if l in ("pneumonia", "fibrosis")
+                else (0.9 if any(it["labels_json"].values()) else 0.05))
+            for l in labels
+        }
+        for it in items
+    }
+    rep_ha = compute_entry_quality(items=items, predictions_by_key=oracle_hybrid_a, key_field="opaque_item_id", manifest=manifest)
+    assert rep_ha.quality < 0.30 < crown_floor
+
+    # Review 4 H5: pure single-head cardinality/severity detector on a multi-label-heavy 35N/25S/40M round
+    items_40m = []
+    idx = 0
+    for _ in range(35):
+        items_40m.append({"opaque_item_id": f"m{idx}", "labels_json": {l: 0 for l in labels}})
+        idx += 1
+    for lbl, cnt in zip(labels, (7, 6, 6, 6)):
+        for _ in range(cnt):
+            items_40m.append({"opaque_item_id": f"m{idx}", "labels_json": {l: int(l == lbl) for l in labels}})
+            idx += 1
+    pairs6 = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+    triples4 = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)]
+    for k in range(28):
+        a, b = pairs6[k % 6]
+        items_40m.append({"opaque_item_id": f"m{idx}", "labels_json": {l: int(j in (a, b)) for j, l in enumerate(labels)}})
+        idx += 1
+    for k in range(12):
+        t = triples4[k % 4]
+        items_40m.append({"opaque_item_id": f"m{idx}", "labels_json": {l: int(j in t) for j, l in enumerate(labels)}})
+        idx += 1
+
+    for mapping in (
+        {0: 0.05, 1: 0.50, 2: 0.75, 3: 0.90, 4: 0.98},
+        {0: 0.05, 1: 0.15, 2: 0.75, 3: 0.90, 4: 0.98},
+    ):
+        card_preds = {
+            it["opaque_item_id"]: {l: mapping[sum(it["labels_json"].values())] for l in labels}
+            for it in items_40m
+        }
+        rep_card = compute_entry_quality(items=items_40m, predictions_by_key=card_preds, key_field="opaque_item_id", manifest=manifest)
+        assert rep_card.quality < 0.30 < crown_floor
 
 
 # ── 2. AUROC, ties, F-beta, and maximally-wrong failed items ─────────────────

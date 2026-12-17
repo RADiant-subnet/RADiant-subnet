@@ -626,6 +626,14 @@ def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
                 "other-disease negatives occupy less than max_fpr of the FPR axis, allowing an abnormal-only "
                 f"single-head model to clear pAUROC without differential diagnosis; keep healthy_negative_weight <= {1.0 - au_max_fpr:.2f}"
             )
+        elif au_max_fpr < 1.0 and float(hnw) + au_max_fpr > 0.85 + 1e-9:
+            rec_max = max(0.0, 0.85 - au_max_fpr)
+            warnings.append(
+                f"scoring_rule.healthy_negative_weight ({float(hnw):.2f}) + max_fpr ({au_max_fpr:.2f}) > 0.85: "
+                "other-disease negative margin above max_fpr is narrow, allowing single-head cardinality/severity "
+                "or weak-differential shortcuts on multi-label-heavy rounds; consider keeping "
+                f"healthy_negative_weight <= {rec_max:.2f}"
+            )
     if rule.get("name") == SCORING_RULE_V2:
         return warnings
     w = rule["weights"]
