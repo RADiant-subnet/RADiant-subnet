@@ -310,6 +310,51 @@ def prepare_and_upload_round_volume(
     if not selection.candidates:
         raise RuntimeError(f"no eligible DataHive studies available for {campaign_id} round {round_ordinal}")
 
+    # Fast-path pre-download void: if zero labels met quota at draw time (e.g., normal floor
+    # unmet), record the auditable draw row directly in volume_state='deleted' without
+    # downloading from DataHive, uploading a Modal Volume, or blacklisting seen_eval_images.
+    if not selection.eligible_labels:
+        row = conn.execute(
+            """
+            INSERT INTO round_data_draws
+              (campaign_id, round_ordinal, seed_block, seed_block_hash, draw_seed, api_mode,
+               listing_json, listing_sha256, volume_name, volume_state, eligible_labels, skipped_labels,
+               draw_policy, draw_policy_params, draw_inputs_json, torn_down_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'deleted', %s, %s, %s, %s, %s, now())
+            RETURNING id
+            """,
+            (
+                campaign_id,
+                round_ordinal,
+                seed_block,
+                seed_block_hash,
+                selection.draw_seed,
+                client.mode,
+                Jsonb(sorted(listing, key=lambda e: str(e["filename"]))),
+                selection.listing_sha256,
+                None,
+                Jsonb([]),
+                Jsonb(list(selection.skipped_labels)),
+                selection.policy,
+                Jsonb(selection.policy_params),
+                Jsonb(draw_inputs),
+            ),
+        ).fetchone()
+        return PreparedRoundData(
+            draw_id=int(row["id"]),
+            campaign_id=campaign_id,
+            round_ordinal=round_ordinal,
+            draw_seed=selection.draw_seed,
+            listing_sha256=selection.listing_sha256,
+            volume_name="",
+            volume_files=(),
+            item_count=0,
+            invalid_files=(),
+            eligible_labels=(),
+            skipped_labels=tuple(selection.skipped_labels),
+            scratch_dir=Path(scratch_root),
+        )
+
     volume_name = f"radiant-round-{campaign_id}-r{round_ordinal}-{secrets.token_hex(4)}"
     row = conn.execute(
         """
@@ -349,6 +394,7 @@ def prepare_and_upload_round_volume(
     invalid_files: list[dict[str, str]] = []
     seen_in_round: set[str] = set()
     used_tokens: set[str] = set()
+    upload_attempted = False
 
     try:
         # 4. Log fetch intents before starting downloads so concurrent or post-abort
@@ -476,16 +522,23 @@ def prepare_and_upload_round_volume(
                 else:
                     skipped_labels.append(lbl)
 
-        # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
-        expected_tokens = {it["volume_token"] for it in valid_items}
-        assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
-        remote_listing = backend.upload_files(volume_name, staged_files)
-        assert_volume_is_label_free(remote_listing, expected_tokens)
+        remote_listing: list[str] = []
+        if eligible_labels:
+            # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
+            expected_tokens = {it["volume_token"] for it in valid_items}
+            assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
+            upload_attempted = True
+            remote_listing = backend.upload_files(volume_name, staged_files)
+            assert_volume_is_label_free(remote_listing, expected_tokens)
 
         # 6. Persist true labels, findings, opaque IDs, and hashes ONLY in Postgres.
-        # Wrap all item inserts + the volume_state -> 'uploaded' transition in one atomic
-        # transaction fenced on volume_state = 'pending' so a concurrent reaper never sees
-        # a partial item subset and a stale preparer never resurrects a torn-down draw.
+        # Wrap all item inserts + the volume_state transition in one atomic transaction
+        # fenced on volume_state = 'pending' so a concurrent reaper never sees a partial
+        # item subset and a stale preparer never resurrects a torn-down draw.
+        # When eligible_labels is empty (post-decode void), skip seen_eval_images (zero
+        # sandboxes ever saw these pixels) and commit directly to volume_state='deleted'
+        # with volume_name=NULL while keeping round_data_items so DataHive /feedback
+        # returns every downloaded valid study to the unserved pool as 'unused'.
         tx_ctx = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
         with tx_ctx:
             for idx, it in enumerate(valid_items):
@@ -513,25 +566,40 @@ def prepare_and_upload_round_volume(
                         Jsonb(it["labels"]),
                     ),
                 )
-                conn.execute(
-                    """
-                    INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (image_sha256) DO NOTHING
-                    """,
-                    (it["image_sha256"], it["filename"], draw_id),
-                )
+                if eligible_labels:
+                    conn.execute(
+                        """
+                        INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (image_sha256) DO NOTHING
+                        """,
+                        (it["image_sha256"], it["filename"], draw_id),
+                    )
 
-            cur = conn.execute(
-                """
-                UPDATE round_data_draws
-                SET volume_state = 'uploaded',
-                    eligible_labels = %s,
-                    skipped_labels = %s
-                WHERE id = %s AND volume_state = 'pending'
-                """,
-                (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
-            )
+            if eligible_labels:
+                cur = conn.execute(
+                    """
+                    UPDATE round_data_draws
+                    SET volume_state = 'uploaded',
+                        eligible_labels = %s,
+                        skipped_labels = %s
+                    WHERE id = %s AND volume_state = 'pending'
+                    """,
+                    (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE round_data_draws
+                    SET volume_state = 'deleted',
+                        volume_name = NULL,
+                        torn_down_at = now(),
+                        eligible_labels = %s,
+                        skipped_labels = %s
+                    WHERE id = %s AND volume_state = 'pending'
+                    """,
+                    (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
+                )
             if getattr(cur, "rowcount", 1) == 0:
                 raise _DrawTornDownError(f"draw {draw_id} was torn down before volume upload committed")
 
@@ -541,7 +609,7 @@ def prepare_and_upload_round_volume(
             round_ordinal=round_ordinal,
             draw_seed=selection.draw_seed,
             listing_sha256=selection.listing_sha256,
-            volume_name=volume_name,
+            volume_name=volume_name if eligible_labels else "",
             volume_files=tuple(remote_listing),
             item_count=len(valid_items),
             invalid_files=tuple(invalid_files),
@@ -550,10 +618,11 @@ def prepare_and_upload_round_volume(
             scratch_dir=round_scratch,
         )
     except Exception as exc:
-        try:
-            backend.delete_volume(volume_name)
-        except Exception:
-            logger.exception("failed to delete round volume %s", volume_name)
+        if upload_attempted:
+            try:
+                backend.delete_volume(volume_name)
+            except Exception:
+                logger.exception("failed to delete round volume %s", volume_name)
         recovery_feedback = [{"filename": it["filename"], "status": "unused"} for it in valid_items]
         recovery_feedback.extend(dict(item) for item in invalid_files)
         try:
@@ -600,11 +669,17 @@ def teardown_round_volume(
     volume_backend: VolumeBackend | None = None,
 ) -> str:
     """Delete the ephemeral per-round Modal Volume and record teardown in Postgres."""
-    backend = volume_backend or ModalVolumeBackend(environment_name=modal_environment)
     row = conn.execute("SELECT volume_name FROM round_data_draws WHERE id = %s", (draw_id,)).fetchone()
-    if not row or not row["volume_name"]:
-        raise LookupError(f"round_data_draws id={draw_id} has no volume_name")
-    vol_name = str(row["volume_name"])
+    if not row:
+        raise LookupError(f"round_data_draws id={draw_id} not found")
+    vol_name = str(row["volume_name"] or "")
+    if not vol_name:
+        conn.execute(
+            "UPDATE round_data_draws SET volume_state = 'deleted', torn_down_at = COALESCE(torn_down_at, now()) WHERE id = %s",
+            (draw_id,),
+        )
+        return ""
+    backend = volume_backend or ModalVolumeBackend(environment_name=modal_environment)
     backend.delete_volume(vol_name)
     conn.execute(
         "UPDATE round_data_draws SET volume_state = 'deleted', torn_down_at = now() WHERE id = %s",

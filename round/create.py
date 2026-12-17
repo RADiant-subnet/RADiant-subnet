@@ -161,7 +161,14 @@ def reap_stale_rounds(
                     """
                     UPDATE round_data_draws
                     SET feedback_status = 'unused'
-                    WHERE id = %s AND feedback_status IS NULL AND feedback_sent_at IS NULL
+                    WHERE id = %s
+                      AND feedback_status IS NULL
+                      AND feedback_sent_at IS NULL
+                      AND (
+                        volume_state <> 'deleted'
+                        OR EXISTS (SELECT 1 FROM round_data_items i WHERE i.draw_id = round_data_draws.id)
+                        OR jsonb_array_length(feedback_invalid_json) > 0
+                      )
                     """,
                     (draw_id,),
                 )

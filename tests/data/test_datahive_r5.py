@@ -224,12 +224,15 @@ class _FakeDB:
             self._next_draw_id += 1
             def _unwrap(v):
                 return v.obj if hasattr(v, "obj") else v
+            is_deleted = "'deleted'" in q
             self.draws[did] = {
                 "id": did,
                 "draw_seed": params[4],
                 "listing_json": _unwrap(params[6]),
                 "volume_name": params[8],
-                "volume_state": "pending",
+                "volume_state": "deleted" if is_deleted else "pending",
+                "eligible_labels": _unwrap(params[9]) if len(params) > 9 else [],
+                "skipped_labels": _unwrap(params[10]) if len(params) > 10 else [],
                 "draw_policy": params[11] if len(params) > 11 else None,
                 "draw_policy_params": _unwrap(params[12]) if len(params) > 12 else None,
                 "draw_inputs_json": _unwrap(params[13]) if len(params) > 13 else None,
@@ -259,7 +262,15 @@ class _FakeDB:
                 self.draws[params[0]]["volume_state"] = "uploaded"
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'deleted'"):
-            self.draws[params[0]]["volume_state"] = "deleted"
+            if len(params) == 3:
+                did = params[2]
+                self.draws[did]["volume_state"] = "deleted"
+                if "volume_name = NULL" in q:
+                    self.draws[did]["volume_name"] = None
+                self.draws[did]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[did]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+            else:
+                self.draws[params[0]]["volume_state"] = "deleted"
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'failed'"):
             did = params[-1]
@@ -1452,8 +1463,16 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
         )
         assert prepared.eligible_labels == ()
         assert prepared.skipped_labels == ("tuberculosis",)
+        assert prepared.volume_name == ""
+        assert prepared.volume_files == ()
         assert db.draws[prepared.draw_id]["eligible_labels"] == []
         assert db.draws[prepared.draw_id]["skipped_labels"] == ["tuberculosis"]
+        assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
+        assert db.draws[prepared.draw_id]["volume_name"] is None
+        # Post-decode void must neither upload a Modal Volume nor blacklist unseen valid images.
+        assert list((tmp_path / "vols1").iterdir()) == []
+        assert db.seen == set()
+        assert len(db.items) == 3
 
         # When ALL images fail download/decode, invalid_files are persisted on round_data_draws for retry!
         store.reset()
@@ -1715,3 +1734,152 @@ def test_min_normal_studies_hard_floor_reserves_slots_and_voids_zero_normal_pool
         assert prepared.item_count == 2
         assert prepared.eligible_labels == ()
         assert prepared.skipped_labels == ("tuberculosis",)
+        assert prepared.volume_name == ""
+        assert prepared.volume_files == ()
+        assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
+        assert db.draws[prepared.draw_id]["volume_name"] is None
+        assert db.seen == set()
+        assert list((tmp_path / "vols-norm-floor").iterdir()) == []
+
+
+def test_void_round_preserves_unseen_pool_pre_download_and_post_decode(tmp_path: Path):
+    """H-1 regression: pre-download and post-decode no-eligible-labels voids must not
+    download unnecessarily, upload Modal Volumes, or permanently blacklist images in
+    seen_eval_images — allowing the same valid studies to be drawn once the pool recovers."""
+    pos_rec = standin.StandInRecord(
+        filename="pos_tb.png",
+        png_bytes=_make_16bit_png(np.full((8, 8), 10, dtype=np.uint16)),
+        findings=[{"condition": "tuberculosis", "certainty": "definite", "status": "active"}],
+    )
+    norm1_rec = standin.StandInRecord(
+        filename="norm_1.png",
+        png_bytes=_make_16bit_png(np.full((8, 8), 20, dtype=np.uint16)),
+        findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+    )
+    norm2_rec = standin.StandInRecord(
+        filename="norm_2.png",
+        png_bytes=_make_16bit_png(np.full((8, 8), 30, dtype=np.uint16)),
+        findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+    )
+    corrupt_norm_rec = standin.StandInRecord(
+        filename="norm_corrupt.png",
+        png_bytes=b"not-a-valid-png",
+        findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+    )
+    mf = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {
+            "round_sample_size": 3,
+            "min_positives_per_label": 1,
+            "min_negatives_per_label": 1,
+            "sampling": {"policy": "balanced-v2", "fill_mode": "normal_first", "min_normal_studies": 2},
+        },
+    }
+
+    # 1) Pre-download void: only 1 normal available (< min_normal_studies=2).
+    #    Must perform 0 image downloads, 0 Modal uploads, 0 seen_eval_images inserts, 0 round_data_items.
+    db = _FakeDB()
+    backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols-pre")
+    store_short = standin.StandInStore([pos_rec, norm1_rec], api_key="k")
+    download_calls = 0
+
+    class _CountingClient(DataHiveClient):
+        def clone(self):
+            return _CountingClient(self.base_url, self.api_key, mode=self.mode, max_retries=0)
+
+        def download_image(self, filename: str, *, expected_sha256: str | None = None):
+            nonlocal download_calls
+            download_calls += 1
+            return super().download_image(filename, expected_sha256=expected_sha256)
+
+    with standin.running_standin(store_short) as base_url:
+        prep_pre = round_volume.prepare_and_upload_round_volume(
+            db,
+            _CountingClient(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=1,
+            seed_block=10,
+            seed_block_hash="0x1111",
+            scratch_root=tmp_path / "scratch-pre",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert download_calls == 0
+        assert prep_pre.eligible_labels == ()
+        assert prep_pre.skipped_labels == ("tuberculosis",)
+        assert prep_pre.item_count == 0
+        assert prep_pre.invalid_files == ()
+        assert prep_pre.volume_name == ""
+        assert prep_pre.volume_files == ()
+        assert db.items == []
+        assert db.seen == set()
+        assert db.draws[prep_pre.draw_id]["volume_state"] == "deleted"
+        assert db.draws[prep_pre.draw_id]["volume_name"] is None
+        assert list((tmp_path / "vols-pre").iterdir()) == []
+        assert [e["event_type"] for e in db.fetch_log] == ["listed"]
+        # teardown_round_volume is a clean no-op when volume_name is NULL.
+        assert round_volume.teardown_round_volume(db, prep_pre.draw_id, volume_backend=backend) == ""
+
+    # 2) Post-decode void: 2 normals listed, 1 corrupt -> drops below min_normal_studies=2.
+    #    Valid downloaded items stay out of seen_eval_images and are returned via /feedback unused.
+    store_corrupt = standin.StandInStore([pos_rec, norm1_rec, corrupt_norm_rec], api_key="k")
+    with standin.running_standin(store_corrupt) as base_url:
+        client_corrupt = DataHiveClient(base_url, "k", mode="spec", max_retries=0)
+        prep_post = round_volume.prepare_and_upload_round_volume(
+            db,
+            client_corrupt,
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=2,
+            seed_block=11,
+            seed_block_hash="0x2222",
+            scratch_root=tmp_path / "scratch-post",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prep_post.eligible_labels == ()
+        assert prep_post.item_count == 2
+        assert len(prep_post.invalid_files) == 1
+        assert prep_post.invalid_files[0]["filename"] == "norm_corrupt.png"
+        assert prep_post.volume_name == ""
+        assert prep_post.volume_files == ()
+        assert db.draws[prep_post.draw_id]["volume_state"] == "deleted"
+        assert db.draws[prep_post.draw_id]["volume_name"] is None
+        assert db.seen == set()
+        assert list((tmp_path / "vols-pre").iterdir()) == []
+
+        fb = round_volume.report_round_feedback(
+            db, client_corrupt, prep_post.draw_id, status="unused", invalid_files=prep_post.invalid_files
+        )
+        assert fb["accepted"] == 3
+        # Valid studies reported 'unused' so DataHive returns them; corrupt study reported 'invalid'.
+        assert {f["filename"]: f["status"] for f in store_corrupt.feedback} == {
+            "pos_tb.png": "unused",
+            "norm_1.png": "unused",
+            "norm_corrupt.png": "invalid",
+        }
+
+    # 3) Once a 2nd clean normal arrives, round 3 reuses pos_tb.png and norm_1.png cleanly!
+    store_ready = standin.StandInStore([pos_rec, norm1_rec, norm2_rec], api_key="k")
+    with standin.running_standin(store_ready) as base_url:
+        prep_ok = round_volume.prepare_and_upload_round_volume(
+            db,
+            DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=3,
+            seed_block=12,
+            seed_block_hash="0x3333",
+            scratch_root=tmp_path / "scratch-ok",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prep_ok.eligible_labels == ("tuberculosis",)
+        assert prep_ok.item_count == 3
+        assert prep_ok.volume_name != ""
+        assert backend.volume_exists(prep_ok.volume_name)
+        assert len(db.seen) == 3
+        r3_filenames = {it["filename"] for it in db.items if it["draw_id"] == prep_ok.draw_id}
+        assert r3_filenames == {"pos_tb.png", "norm_1.png", "norm_2.png"}
