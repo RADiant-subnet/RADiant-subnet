@@ -24,6 +24,7 @@ Create or review the campaign manifest (see [`campaign/fixtures/testnet-cxr-002.
   - `source: "datahive"`, `api_version: "v1"`
   - `countries`: `[]` for any country, or ISO 3166-1 alpha-2 codes (e.g. `["ZA"]`).
   - `positive_certainty`: Default `["definite", "probable"]` — both count as positive (`1.0`) for pre-screening, while `possible` and `normal` / `no finding` count as negative (`0.0`).
+- **`solution` & `harness`**: Campaigns pin `"base_class": "radiant_sdk.models.v1:ChestXRayClassifier"` (single-image HTTP `/inference` evaluation without `max_batch_size`, driven across 3 independently shuffled passes by a separate CPU Coordinator Sandbox — miner sandboxes never mount `/inputs`).
 - **`hardware`**:
   - `allowed_gpus`: Subset of Modal GPU tiers (default `["L40S", "T4"]`), or `null` for a CPU-only campaign. Miners can always submit `"gpu": null` (CPU-only) on any campaign; setting `allowed_gpus: null` disallows GPUs completely.
   - `max_cpus` / `max_memory_mib`: Upper bounds per submission (defaults `8` physical cores / `32768` MiB).

@@ -796,8 +796,8 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     if eval_timeout_s is None:
         from .harness import WARMUP_SHAPES
 
-        warmup_mp = (WARMUP_SHAPES[0][0] * WARMUP_SHAPES[0][1] + sum(h * w for h, w in WARMUP_SHAPES)) / 1e6
-        invariance_mp = (2 + 2 * max(2, int(descriptor["batch_size"]))) * (896 * 896) / 1e6
+        warmup_mp = sum(h * w for h, w in WARMUP_SHAPES) / 1e6
+        invariance_mp = 9 * (896 * 896) / 1e6
         eval_timeout_s = eval_timeout_for(limits, warmup_mp + invariance_mp)
     prefix = f"{token} " if token else ""
     started_marker = prefix + STARTED_MARKER
@@ -805,7 +805,7 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     result_prefix = prefix + RESULT_PREFIX
     cmd = [HARNESS_PYTHON, "-P", "-m", "radiant_sdk.harness", "qualify",
            "--worker-python", WORKER_PYTHON,
-           "--labels", ",".join(manifest["labels"]), "--batch-size", str(descriptor["batch_size"]),
+           "--labels", ",".join(manifest["labels"]),
            "--decimals", str(harness["prediction_decimals"]),
            "--load-timeout", str(limits["model_load_timeout_s"]), "--eval-timeout", str(eval_timeout_s)]
     if check_isolation:
@@ -976,7 +976,6 @@ def run_qualification(modal, app, image, descriptor: dict, manifest: dict, *, ev
     host_load_s = round(loaded_at - started, 3) if loaded_at is not None else None
     result["cpus"] = int(descriptor["cpus"])
     result["memory_mib"] = mem_mib
-    result["batch_size"] = int(descriptor["batch_size"])
     result["sandbox_wall_s"] = round(wall, 1)
     result["gpu_wait_s"] = round(started - t0, 1)
     if host_load_s is not None:
@@ -1328,8 +1327,9 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
         if isinstance(qual.get("invariance_max_diff"), (int, float))
         else ""
     )
+    eval_time = qual.get("eval_s", qual.get("batch_s"))
     log("qualify", f"passed: load {qual['load_total_s']}s (limit {manifest['limits']['model_load_timeout_s']}s), "
-                   f"single {qual['single_s']}s, {qual['images']} images in {qual['batch_s']}s{inv_msg}; "
+                   f"single {qual['single_s']}s, {qual['images']} images in {eval_time}s{inv_msg}; "
                    f"about ${qual['approx_cost_usd']}")
     path = write_receipt(zip_path, report, campaign, weights, qual)
     log("receipt", f"wrote {path} (valid 24 h for this exact zip and campaign)")

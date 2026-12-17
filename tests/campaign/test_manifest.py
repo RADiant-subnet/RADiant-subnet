@@ -15,8 +15,7 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 16 Dec 2026 (campaign_id='testnet-cxr-002', scoring_rule='weighted_quality_speed_cost_v2', 60/40 healthy-stratified(0.70) pAUROC(max_fpr=0.3)/prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:656ce373f92ba3a9e3872767d3d2d002b6113bee786cee5edef1f0a2c7c0560e"
+FIXTURE_002_HASH = "sha256:51b22af3adb3e5baf52f8f66d346ed744278d42d4c3a9273c8cf65db73c3cb65"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -57,17 +56,26 @@ def test_hash_is_stable_across_processes():
 
 def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometric():
     full = raw()
-    small = {
+    small_legacy = {
+        "campaign_id": full["campaign_id"],
+        "labels": full["labels"],
+        "harness": {"max_batch_size": 5},
+        "submission_fee": full["submission_fee"],
+        "visibility": full["visibility"],
+    }
+    built_legacy = build_manifest(small_legacy)
+    assert built_legacy.manifest_hash == V2_DEFAULT_FIXTURE_HASH
+    assert build_manifest(full).manifest_hash == FIXTURE_HASH
+
+    small_new = {
         "campaign_id": full["campaign_id"],
         "labels": full["labels"],
         "submission_fee": full["submission_fee"],
         "visibility": full["visibility"],
     }
-    built_default = build_manifest(small)
-    assert built_default.manifest_hash == V2_DEFAULT_FIXTURE_HASH
-    assert build_manifest(full).manifest_hash == FIXTURE_HASH
+    built_default = build_manifest(small_new)
     assert built_default.pinned["limits"]["model_load_timeout_s"] == 60
-    assert built_default.pinned["harness"]["max_batch_size"] == 5
+    assert "max_batch_size" not in built_default.pinned["harness"]
     assert built_default.pinned["emission_rule"]["decay_blocks"] == 28_800
     assert built_default.pinned["scoring_rule"]["name"] == "weighted_quality_speed_cost_v2"
     assert built_default.pinned["scoring_rule"]["min_crown_quality"] == 0.25
@@ -107,6 +115,7 @@ def test_v1_scoring_rule_keeps_historical_manifest_hash():
     v1_small = {
         "campaign_id": full["campaign_id"],
         "labels": full["labels"],
+        "harness": {"max_batch_size": 5},
         "scoring_rule": {"name": "weighted_quality_speed_cost_v1"},
         "submission_fee": full["submission_fee"],
         "visibility": full["visibility"],
@@ -161,7 +170,7 @@ def test_operational_fields_stay_outside_the_hash():
 @pytest.mark.parametrize("path,value", [
     (("labels",), ["tuberculosis"]),
     (("limits", "model_load_timeout_s"), 120),
-    (("harness", "max_batch_size"), 16),
+    (("harness", "prediction_decimals"), 4),
     (("hardware", "allowed_gpus"), ["L4"]),
     (("hardware", "allowed_gpus"), None),
     (("scoring_rule", "weights"), {"quality": 0.8, "speed": 0.1, "cost": 0.1}),

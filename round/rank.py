@@ -54,7 +54,7 @@ def rank_round(
         )
 
     # 2. If no challenger even ran past infra startup, void the round.
-    evaluated_challengers = [e for e in challengers if e.status in ("scored", "failed")]
+    evaluated_challengers = [e for e in challengers if e.status in ("scored", "failed", "score_drift")]
     if not evaluated_challengers:
         return RankDecision(
             status="void",

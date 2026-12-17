@@ -59,11 +59,12 @@ def normalise_pins(raw: Mapping[str, Any]) -> dict[str, Any]:
     if version != m.MANIFEST_VERSION:
         raise m.ManifestError(f"manifest_version must be {m.MANIFEST_VERSION}")
     labels = m.validate_labels(raw.get("labels"))
+    solution = m.validate_solution(raw.get("solution"))
     return {
         "manifest_version": m.MANIFEST_VERSION,
         "campaign_id": m.validate_campaign_id(raw.get("campaign_id")),
         "labels": labels,
-        "solution": m.validate_solution(raw.get("solution")),
+        "solution": solution,
         "data_pool": m.validate_data_pool(raw.get("data_pool")),
         "hardware": m.validate_hardware(raw.get("hardware")),
         "limits": m.validate_limits(raw.get("limits")),
