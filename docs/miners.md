@@ -30,13 +30,15 @@ modal setup
 
 ## Start from the reference miner
 
+Check the active campaign ID on your target API first (`curl -s "https://api.joinradiant.app/v1/campaigns?include_drafts=false"` — the examples below use `testnet-cxr-002`):
+
 ```bash
 cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.__file__).parent / "reference_miner")')" my-miner
 cd my-miner
 cp .env.template .env
 cp miner.env.template miner.env      # API URL, network, wallet; never goes in the zip
 radiant-sdk prepare . --out build
-radiant-sdk validate build/solution.zip --campaign testnet-cxr-001
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
 ```
 
 `validate` prints every gate as it runs and ends with a receipt next to the
@@ -49,8 +51,8 @@ old, for that exact zip and campaign.
 `RADIANT_NETUID=706`, `WALLET_NAME` and `WALLET_HOTKEY`.
 
 ```bash
-radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --dry-run   # checks only
-radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --wait 300  # upload, pay, commit, follow intake
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-002 --dry-run   # checks only
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-002 --wait 300  # upload, pay, commit, follow intake
 radiant-sdk status sha256:<zip hash>
 ```
 
@@ -83,12 +85,12 @@ radiant-sdk prepare my-miner --out my-miner/build
 
 # 3. Validate against the live campaign manifest (downloads HF weights + builds & qualifies on Modal)
 radiant-sdk validate my-miner/build/solution.zip \
-  --campaign testnet-cxr-001 \
+  --campaign testnet-cxr-002 \
   --api-url https://api.joinradiant.app
 
 # 4. Dry-run submission checks (receipt, chain/netuid, trusted fee recipient, hotkey registration)
 radiant-sdk submit my-miner/build/solution.zip \
-  --campaign testnet-cxr-001 \
+  --campaign testnet-cxr-002 \
   --api-url https://api.joinradiant.app \
   --network test --netuid 706 \
   --wallet-name <your-coldkey> \
@@ -97,7 +99,7 @@ radiant-sdk submit my-miner/build/solution.zip \
 
 # 5. Upload, pay the campaign fee (testTAO), commit on-chain, and wait for watcher intake
 radiant-sdk submit my-miner/build/solution.zip \
-  --campaign testnet-cxr-001 \
+  --campaign testnet-cxr-002 \
   --api-url https://api.joinradiant.app \
   --network test --netuid 706 \
   --wallet-name <your-coldkey> \
@@ -193,25 +195,25 @@ Inspect rounds, check your submission's scores, or fork any revealed solution:
 
 ```bash
 # Monitor recent rounds + queued challenger count
-radiant-sdk rounds --campaign testnet-cxr-001
+radiant-sdk rounds --campaign testnet-cxr-002
 
 # Full per-round scorecard (Quality / Speed / Cost / Final / per-label AUROC & F-beta)
-radiant-sdk rounds --campaign testnet-cxr-001 --round latest
-radiant-sdk rounds --campaign testnet-cxr-001 --round <round_id>
+radiant-sdk rounds --campaign testnet-cxr-002 --round latest
+radiant-sdk rounds --campaign testnet-cxr-002 --round <round_id>
 
 # Submission status, gating events, and round scores
 radiant-sdk status sha256:<hash>
 
 # Raw JSON endpoints (also usable with curl)
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/rounds"
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/rounds/latest"
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/leader"
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/leader-history"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-002/rounds"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-002/rounds/latest"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-002/leader"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-002/leader-history"
 curl -s "$RADIANT_API_URL/v1/weights"
 
 # Check reveal status & presigned download URL for a submission
-curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-001/submissions/sha256:<hash>/solution"
+curl -s "$RADIANT_API_URL/v1/campaigns/testnet-cxr-002/submissions/sha256:<hash>/solution"
 
 # Fork a revealed solution into a clean directory with a pre-filled .env.template
-radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-001 --api-url "$RADIANT_API_URL" --out my-fork
+radiant-sdk prepare --from sha256:<hash> --campaign testnet-cxr-002 --api-url "$RADIANT_API_URL" --out my-fork
 ```

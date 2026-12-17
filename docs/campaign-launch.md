@@ -144,7 +144,7 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
      --status open
    ```
 
-   *(To seed privately for a dry-run before miners submit, omit `--status open` or pause immediately via `python -m campaign.set_status <campaign-id> paused`.)*
+   *(To seed privately for a dry-run before miners submit, omit `--status open`. If upgrading an existing deployment off legacy `testnet-cxr-001`, close the legacy campaign via `uv run --extra validator python -m campaign.set_status testnet-cxr-001 closed` so it stops accruing emissions.)*
 
 2. **Verify API & manifest hash:**
    - Check `GET /v1/campaigns/<campaign-id>` matches the `manifest_hash` printed by `scripts/campaign_draw_uac.py`.

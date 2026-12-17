@@ -175,17 +175,18 @@ cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.
 cp my-miner/.env.template my-miner/.env
 radiant-sdk prepare my-miner --out build
 
-# 3. Validate locally + on Modal against the live campaign manifest
+# 3. Check open campaigns and validate locally + on Modal against the live campaign manifest
+curl -s "https://api.joinradiant.app/v1/campaigns?include_drafts=false"
 radiant-sdk validate build/solution.zip \
-  --campaign testnet-cxr-001 \
+  --campaign testnet-cxr-002 \
   --api-url https://api.joinradiant.app
 
 # 4. Upload, pay campaign fee, commit on-chain, and follow intake
-radiant-sdk submit build/solution.zip --campaign testnet-cxr-001 --wait 300
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-002 --wait 300
 
 # 5. Fork any revealed submission into a clean workspace
 radiant-sdk prepare --from sha256:<hash> \
-  --campaign testnet-cxr-001 \
+  --campaign testnet-cxr-002 \
   --api-url https://api.joinradiant.app \
   --out my-fork
 ```
