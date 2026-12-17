@@ -162,7 +162,33 @@ def _setup_protocol_channel(token: str) -> None:
         _PROTO_OUT = sys.stdout
 
 
-def _check_isolation() -> None:
+def _isolate_worker_netns() -> None:
+    """Move the untrusted worker subprocess into a fresh, interface-less Linux network namespace.
+
+    In Modal ``serve`` mode, the parent harness uses ``outbound_cidr_allowlist=[]`` +
+    ``encrypted_ports=[8000]`` to receive single-image HTTP requests from the Coordinator.
+    Modal's ALLOWLIST mode leaves the container's DNS resolver reachable on ``172.21.0.1:53``.
+    Calling ``unshare(CLONE_NEWUSER | CLONE_NEWNET)`` inside the unprivileged worker places
+    all miner code into an empty network namespace with ZERO interfaces — blocking IPv4,
+    IPv6, cloud metadata, DNS tunneling, and even loopback access to the parent HTTP server
+    while preserving full CUDA GPU access.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    CLONE_NEWUSER = 0x10000000
+    CLONE_NEWNET = 0x40000000
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0:
+        err = ctypes.get_errno()
+        print(
+            f"isolation probe failed: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed (errno={err})",
+            file=sys.stderr,
+            flush=True,
+        )
+        os._exit(2)
+
+
+def _check_isolation(*, check_dns: bool = True) -> None:
     """Active isolation probe: verify offline sandbox has no secrets and no network egress."""
     import socket
 
@@ -182,12 +208,13 @@ def _check_isolation() -> None:
             os._exit(2)
         except OSError:
             pass
-    try:
-        socket.getaddrinfo("huggingface.co", 443)
-        print("isolation probe failed: DNS egress reachable", file=sys.stderr, flush=True)
-        os._exit(2)
-    except OSError:
-        pass
+    if check_dns:
+        try:
+            socket.getaddrinfo("huggingface.co", 443)
+            print("isolation probe failed: DNS egress reachable", file=sys.stderr, flush=True)
+            os._exit(2)
+        except OSError:
+            pass
 
 
 def emit(result: dict[str, Any]) -> None:
@@ -696,10 +723,13 @@ def _worker_main(argv: list[str]) -> int:
     p.add_argument("--weights", required=True)
     p.add_argument("--labels", required=True)
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p.add_argument("--check-worker-isolation", action="store_true")
     args = p.parse_args(argv)
 
     # Clear sys.argv so model.py never sees internal IPC fd numbers either.
     sys.argv[:] = ["radiant_solution_worker"]
+    if args.check_worker_isolation:
+        _check_isolation(check_dns=True)
     req_fd, res_fd = args.req_fd, args.res_fd
     expected_labels = tuple(args.labels.split(","))
     reader = _IpcReader(req_fd)
@@ -850,9 +880,16 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "--labels", str(args.labels),
         "--device", device,
     ]
+    isolate_worker_net = (
+        sys.platform.startswith("linux")
+        and getattr(args, "check_isolation", False)
+        and getattr(args, "mode", "qualify") == "serve"
+    )
+    if isolate_worker_net:
+        cmd.append("--check-worker-isolation")
     child_env = {
         k: v for k, v in os.environ.items()
-        if k != _PROTO_TOKEN_ENV and k not in _FORBIDDEN_ENV
+        if k not in (_PROTO_TOKEN_ENV, _INFERENCE_TOKEN_ENV) and k not in _FORBIDDEN_ENV
     }
     sdk_root = str(Path(__file__).resolve().parents[1])
     existing_pp = [p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p]
@@ -869,6 +906,10 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "start_new_session": True,
         "env": child_env,
     }
+    if isolate_worker_net:
+        # Must run in preexec_fn (single-threaded post-fork, pre-exec) because Linux
+        # unshare(CLONE_NEWUSER) returns EINVAL once OpenBLAS/NumPy spawn threads.
+        popen_kwargs["preexec_fn"] = _isolate_worker_netns
     worker_home: str | None = None
     unpriv = _unprivileged_worker_ids()
     if unpriv is not None:
@@ -1466,7 +1507,10 @@ def main(argv: list[str] | None = None) -> None:
         sys.argv[:] = cleaned
     _setup_protocol_channel(token)
     if args.check_isolation:
-        _check_isolation()
+        # In serve mode, Modal uses outbound_cidr_allowlist=[] + encrypted_ports=[8000] so the
+        # trusted parent can receive Coordinator HTTP traffic; DNS/network egress for untrusted
+        # miner code is strictly blocked inside the worker via CLONE_NEWUSER|CLONE_NEWNET.
+        _check_isolation(check_dns=(args.mode != "serve"))
         if args.mode == "serve" and os.path.exists("/inputs"):
             print("isolation probe failed: /inputs must not be mounted in serve mode", file=sys.stderr, flush=True)
             os._exit(2)
