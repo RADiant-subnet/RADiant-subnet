@@ -526,6 +526,11 @@ class _FakeRoundDB:
         if q.startswith("UPDATE round_data_draws SET feedback_status = 'unused' WHERE id = %s"):
             d = self.draws.get(int(params[0]))
             if d and d.get("feedback_status") is None and d.get("feedback_sent_at") is None:
+                if "volume_state <> 'deleted'" in q:
+                    has_items = any(it["draw_id"] == d["id"] for it in self.items)
+                    has_invalid = bool(d.get("feedback_invalid_json"))
+                    if d.get("volume_state") == "deleted" and not has_items and not has_invalid:
+                        return _FakeCur([], rowcount=0)
                 d["feedback_status"] = "unused"
                 return _FakeCur([], rowcount=1)
             return _FakeCur([], rowcount=0)
@@ -580,6 +585,13 @@ class _FakeRoundDB:
         if q.startswith("UPDATE rounds SET heartbeat_at = now() WHERE id = %s AND status = 'running'"):
             r = self.rounds.get(int(params[0]))
             if r and r["status"] == "running":
+                return _FakeCur([], rowcount=1)
+            return _FakeCur([], rowcount=0)
+        if q.startswith("UPDATE rounds SET status = 'void', void_reason = 'void_no_eligible_labels'"):
+            r = self.rounds.get(int(params[0]))
+            if r and r["status"] == "running":
+                r["status"] = "void"
+                r["void_reason"] = "void_no_eligible_labels"
                 return _FakeCur([], rowcount=1)
             return _FakeCur([], rowcount=0)
         if q.startswith("UPDATE rounds SET status = %s, void_reason = %s"):
@@ -1372,3 +1384,116 @@ def test_execute_round_passes_distinct_per_submission_modal_app_names(
     )
     assert res.status == "completed"
     assert seen_entries == [(10, "radiant-cxr-01-s10-eval")]
+
+
+def test_execute_round_pre_download_void_skips_feedback_and_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, created, _ = _setup_round_db_and_prep(tmp_path)
+    db.draws[50] = {
+        "id": 50, "campaign_id": "cxr-01", "round_ordinal": 1, "volume_name": None,
+        "volume_state": "deleted", "feedback_status": None, "feedback_invalid_json": [], "feedback_sent_at": None,
+    }
+    db.items = []
+    prepared = PreparedRoundData(
+        draw_id=50, campaign_id="cxr-01", round_ordinal=1, draw_seed="d" * 64,
+        listing_sha256="sha256:" + "e" * 64, volume_name="", volume_files=(),
+        item_count=0, invalid_files=(), eligible_labels=(), skipped_labels=("tuberculosis",),
+        scratch_dir=tmp_path / "scratch",
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    posted: list[Any] = []
+    deleted_vols: list[str] = []
+
+    class _NoFeedbackClient:
+        def post_feedback(self, payload):
+            posted.append(payload)
+            return {"accepted": len(payload)}
+
+    class _NoDeleteBackend(LocalDirVolumeBackend):
+        def delete_volume(self, volume_name: str) -> None:
+            deleted_vols.append(volume_name)
+            super().delete_volume(volume_name)
+
+    res = execute_round(
+        db, created, client=_NoFeedbackClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=_NoDeleteBackend(tmp_path / "vols-empty"),
+    )
+    assert res.status == "void"
+    assert res.void_reason == "void_no_eligible_labels"
+    assert res.feedback_accepted == 0
+    assert db.submissions[10]["state"] == "queued"
+    assert posted == []
+    assert deleted_vols == []
+    # Must NOT leave feedback_status='unused' stuck in retry_pending_feedback forever!
+    assert db.draws[50]["feedback_status"] is None
+    assert retry_pending_feedback(db, _NoFeedbackClient()) == 0  # type: ignore[arg-type]
+    assert posted == []
+
+
+def test_execute_round_post_decode_void_delivers_unused_feedback_without_volume_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _, created, _ = _setup_round_db_and_prep(tmp_path)
+    db.draws[50] = {
+        "id": 50, "campaign_id": "cxr-01", "round_ordinal": 1, "volume_name": None,
+        "volume_state": "deleted", "feedback_status": None, "feedback_invalid_json": [], "feedback_sent_at": None,
+    }
+    prepared = PreparedRoundData(
+        draw_id=50, campaign_id="cxr-01", round_ordinal=1, draw_seed="d" * 64,
+        listing_sha256="sha256:" + "e" * 64, volume_name="", volume_files=(),
+        item_count=2, invalid_files=({"filename": "bad.png", "status": "invalid", "reason": "corrupt"},),
+        eligible_labels=(), skipped_labels=("tuberculosis",), scratch_dir=tmp_path / "scratch",
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    posted: list[list[dict[str, Any]]] = []
+    deleted_vols: list[str] = []
+
+    class _TrackClient:
+        def post_feedback(self, payload):
+            posted.append(list(payload))
+            return {"accepted": len(payload)}
+
+    class _NoDeleteBackend(LocalDirVolumeBackend):
+        def delete_volume(self, volume_name: str) -> None:
+            deleted_vols.append(volume_name)
+            super().delete_volume(volume_name)
+
+    res = execute_round(
+        db, created, client=_TrackClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=_NoDeleteBackend(tmp_path / "vols-post"),
+    )
+    assert res.status == "void"
+    assert res.void_reason == "void_no_eligible_labels"
+    assert res.feedback_status == "unused"
+    assert res.feedback_accepted == 3
+    assert db.submissions[10]["state"] == "queued"
+    assert db.draws[50]["feedback_status"] == "unused"
+    assert db.draws[50]["feedback_sent_at"] is not None
+    assert deleted_vols == []
+    assert len(posted) == 1
+    assert {p["filename"]: p["status"] for p in posted[0]} == {
+        "f0.png": "unused",
+        "f1.png": "unused",
+        "bad.png": "invalid",
+    }
+
+
+def test_reap_stale_rounds_skips_feedback_for_empty_pre_download_void_draw() -> None:
+    db = _FakeRoundDB()
+    db.rounds[1] = {
+        "id": 1, "campaign_id": "cxr-01", "round_ordinal": 1,
+        "draw_id": 88, "status": "running", "heartbeat_at": db.t0,
+    }
+    db.draws[88] = {
+        "id": 88, "campaign_id": "cxr-01", "round_ordinal": 1,
+        "volume_name": None, "volume_state": "deleted",
+        "feedback_status": None, "feedback_invalid_json": [], "feedback_sent_at": None,
+        "torn_down_at": db.t0,
+    }
+    voided = reap_stale_rounds(db, now=db.t0 + timedelta(hours=2), teardown_draw_fn=None)
+    assert voided == [1]
+    assert db.rounds[1]["status"] == "void"
+    assert db.draws[88]["feedback_status"] is None

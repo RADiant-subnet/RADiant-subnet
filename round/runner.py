@@ -276,6 +276,8 @@ def execute_round(
         volume_backend=volume_backend,
     )
 
+    has_served_items = prepared.item_count > 0 or bool(prepared.invalid_files)
+
     try:
         attached = conn.execute(
             """
@@ -286,11 +288,12 @@ def execute_round(
             (prepared.draw_id, Jsonb(list(prepared.eligible_labels)), Jsonb(list(prepared.skipped_labels)), created.round_id),
         ).rowcount
         if attached != 1:
-            with conn.transaction():
-                _record_pending_feedback(conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files)
+            if has_served_items:
+                with conn.transaction():
+                    _record_pending_feedback(conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files)
             raise RoundFencedError(f"round {created.round_id} is no longer running before draw attach")
 
-        # 2. If zero labels met quota, void without penalising challengers and report images unused.
+        # 2. If zero labels met quota, void without penalising challengers and report any downloaded images unused.
         if not prepared.eligible_labels:
             fenced = False
             with conn.transaction():
@@ -310,25 +313,28 @@ def execute_round(
                             "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
                             (sid,),
                         )
-                    _record_pending_feedback(
-                        conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
-                    )
+                    if has_served_items:
+                        _record_pending_feedback(
+                            conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
+                        )
             if fenced:
-                with conn.transaction():
-                    _record_pending_feedback(
-                        conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
-                    )
+                if has_served_items:
+                    with conn.transaction():
+                        _record_pending_feedback(
+                            conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files
+                        )
                 raise RoundFencedError(f"round {created.round_id} is no longer running during no-label void")
 
             fb_accepted = 0
-            try:
-                fb_accepted = _deliver_pending_feedback(conn, client, prepared.draw_id)
-            except Exception:
-                logger.warning(
-                    "DataHive feedback delivery failed for draw_id=%d (status=unused); persisted for retry",
-                    prepared.draw_id,
-                    exc_info=True,
-                )
+            if has_served_items:
+                try:
+                    fb_accepted = _deliver_pending_feedback(conn, client, prepared.draw_id)
+                except Exception:
+                    logger.warning(
+                        "DataHive feedback delivery failed for draw_id=%d (status=unused); persisted for retry",
+                        prepared.draw_id,
+                        exc_info=True,
+                    )
             return RoundSettlement(
                 round_id=created.round_id,
                 campaign_id=created.campaign_id,
@@ -754,18 +760,19 @@ def execute_round(
             feedback_accepted=fb_accepted,
         )
     finally:
-        # Always tear down the ephemeral per-round Modal Volume when the round ends.
-        try:
-            round_volume.teardown_round_volume(
-                conn, prepared.draw_id, modal_environment=modal_environment, volume_backend=volume_backend
-            )
-        except Exception:
-            logger.exception(
-                "failed to tear down Modal Volume via DB for draw_id=%d; attempting direct delete",
-                prepared.draw_id,
-            )
+        # Always tear down the ephemeral per-round Modal Volume when one was created.
+        if prepared.volume_name:
             try:
-                backend = volume_backend or round_volume.ModalVolumeBackend(environment_name=modal_environment)
-                backend.delete_volume(prepared.volume_name)
+                round_volume.teardown_round_volume(
+                    conn, prepared.draw_id, modal_environment=modal_environment, volume_backend=volume_backend
+                )
             except Exception:
-                logger.exception("failed direct Modal Volume delete for volume=%s", prepared.volume_name)
+                logger.exception(
+                    "failed to tear down Modal Volume via DB for draw_id=%d; attempting direct delete",
+                    prepared.draw_id,
+                )
+                try:
+                    backend = volume_backend or round_volume.ModalVolumeBackend(environment_name=modal_environment)
+                    backend.delete_volume(prepared.volume_name)
+                except Exception:
+                    logger.exception("failed direct Modal Volume delete for volume=%s", prepared.volume_name)
