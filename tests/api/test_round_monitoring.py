@@ -427,6 +427,8 @@ def test_entry_report_returns_two_factor_auroc_fbeta_quality_breakdown(monkeypat
     rep = client.get("/v1/rounds/12/entries/201/report").json()
     qb = rep["quality_breakdown"]
     assert qb["metric"] == "auroc_fbeta"
+    assert "metric_aggregation" not in qb
+    assert "label_aggregation" not in qb
     assert qb["auroc"] == {"weight": 0.8, "mean_raw": 0.85, "quality_score": 0.875}
     assert qb["fbeta"] == {
         "weight": 0.2,
@@ -440,14 +442,16 @@ def test_entry_report_returns_two_factor_auroc_fbeta_quality_breakdown(monkeypat
     # When clinical screening extensions are configured, quality_breakdown surfaces them cleanly.
     fake_conn.entries[0]["entry_id"] = 205
     fake_conn.campaign["manifest"]["scoring_rule"].update({
+        "metric_aggregation": "geometric",
         "label_aggregation": "geometric",
-        "healthy_negative_weight": 0.85,
+        "healthy_negative_weight": 0.55,
         "auroc": {"weight": 0.6, "max_fpr": 0.3, "curve": {"chance": 0.5, "knee": 0.85, "knee_value": 0.7, "lower_curvature": 2.0, "curvature": 2.0}},
         "fbeta": {"weight": 0.4, "beta": 2.0, "threshold": 0.2, "target_prevalence": 0.05, "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}},
     })
     rep2 = client.get("/v1/rounds/12/entries/205/report").json()
     qb2 = rep2["quality_breakdown"]
+    assert qb2["metric_aggregation"] == "geometric"
     assert qb2["label_aggregation"] == "geometric"
-    assert qb2["healthy_negative_weight"] == 0.85
+    assert qb2["healthy_negative_weight"] == 0.55
     assert qb2["auroc"]["max_fpr"] == 0.3
     assert qb2["fbeta"]["target_prevalence"] == 0.05

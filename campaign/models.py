@@ -357,9 +357,10 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 # ── scoring ─────────────────────────────────────────────────────────────────
 
 SCORING_KEYS = {
-    "name", "metric", "label_aggregation", "healthy_negative_weight", "max_fpr", "auroc", "fbeta", "curve", "weights",
-    "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
+    "name", "metric", "metric_aggregation", "label_aggregation", "healthy_negative_weight", "max_fpr", "auroc",
+    "fbeta", "curve", "weights", "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
 }
+METRIC_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 CURVE_KEYS = {"chance", "knee", "knee_value", "lower_curvature", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
@@ -425,6 +426,16 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     metric = v.get("metric", "auroc_fbeta")
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
+    if metric == "auroc_fbeta":
+        metric_aggregation = v.get("metric_aggregation", "arithmetic")
+        if not isinstance(metric_aggregation, str) or metric_aggregation not in METRIC_AGGREGATIONS:
+            raise ManifestError(
+                f"scoring_rule.metric_aggregation must be one of {sorted(METRIC_AGGREGATIONS)}"
+            )
+    else:
+        if "metric_aggregation" in v:
+            raise ManifestError("scoring_rule.metric_aggregation applies only when metric is 'auroc_fbeta'")
+        metric_aggregation = "arithmetic"
     label_aggregation = v.get("label_aggregation", "arithmetic")
     if not isinstance(label_aggregation, str) or label_aggregation not in LABEL_AGGREGATIONS:
         raise ManifestError(
@@ -556,7 +567,9 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),
     }
-    # Omit default label_aggregation='arithmetic' so historical manifests keep identical hashes.
+    # Omit default metric_aggregation/label_aggregation='arithmetic' so historical manifests keep identical hashes.
+    if metric_aggregation != "arithmetic":
+        out["metric_aggregation"] = metric_aggregation
     if label_aggregation != "arithmetic":
         out["label_aggregation"] = label_aggregation
     if healthy_negative_weight is not None:
@@ -643,7 +656,12 @@ def scoring_warnings(rule: Mapping[str, Any]) -> list[str]:
     w = rule["weights"]
     if rule.get("metric") == "auroc_fbeta":
         au, fb = rule["auroc"], rule["fbeta"]
-        knee_q = float(au["weight"]) * float(au["curve"]["knee_value"]) + float(fb["weight"]) * float(fb["curve"]["knee_value"])
+        au_w, fb_w = float(au["weight"]), float(fb["weight"])
+        au_kv, fb_kv = float(au["curve"]["knee_value"]), float(fb["curve"]["knee_value"])
+        if rule.get("metric_aggregation", "arithmetic") == "geometric":
+            knee_q = (au_kv ** au_w) * (fb_kv ** fb_w) if (au_kv > 0.0 and fb_kv > 0.0) else 0.0
+        else:
+            knee_q = au_w * au_kv + fb_w * fb_kv
     else:
         knee_q = float(rule["curve"]["knee_value"])
     if w["speed"] + w["cost"] >= w["quality"] * knee_q:

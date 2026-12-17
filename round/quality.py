@@ -20,7 +20,12 @@ Design guarantees:
     before applying the quality curve, so zero-intelligence constant (all-positive
     or all-negative) and blind random predictors score 0.0 regardless of prevalence.
   - Quality curve ``q(m)`` is applied per eligible label BEFORE aggregation,
-    so a rare label moves Q just as much as a common one.
+    so a rare label moves Q just as much as a common one. Optional
+    ``metric_aggregation="geometric"`` combines ``q_auroc`` and ``q_fbeta``
+    geometrically per label (so a 0%-sensitivity / 100%-FPR uncalibrated head
+    scores 0.0 instead of clearing the crown floor on AUROC alone), and optional
+    ``label_aggregation="geometric"`` aggregates across eligible labels
+    geometrically.
 """
 
 from __future__ import annotations
@@ -356,6 +361,9 @@ def compute_entry_quality(
     all_labels = tuple(manifest["labels"])
     decimals = int(manifest["harness"]["prediction_decimals"])
     metric_name = rule["metric"]
+    metric_aggregation = str(rule.get("metric_aggregation", "arithmetic"))
+    if metric_aggregation not in ("arithmetic", "geometric"):
+        raise ValueError(f"unsupported metric_aggregation: {metric_aggregation!r}")
     label_aggregation = str(rule.get("label_aggregation", "arithmetic"))
     if label_aggregation not in ("arithmetic", "geometric"):
         raise ValueError(f"unsupported label_aggregation: {label_aggregation!r}")
@@ -493,7 +501,20 @@ def compute_entry_quality(
             assert c0 is not None and adj is not None
             q_auroc = quality_curve(m_val, auroc_cfg["curve"])
             q_fbeta = quality_curve(adj, fbeta_cfg["curve"])
-            q_val = au_weight * q_auroc + fb_weight * q_fbeta
+            if metric_aggregation == "geometric":
+                w_pair = au_weight + fb_weight
+                if q_auroc <= 0.0 or q_fbeta <= 0.0 or w_pair <= 0.0:
+                    q_val = 0.0
+                else:
+                    q_val = max(
+                        0.0,
+                        min(
+                            1.0,
+                            math.exp((au_weight * math.log(q_auroc) + fb_weight * math.log(q_fbeta)) / w_pair),
+                        ),
+                    )
+            else:
+                q_val = au_weight * q_auroc + fb_weight * q_fbeta
             entry.update({
                 "auroc": round(m_val, 6),
                 "q_auroc": round(q_auroc, 6),
