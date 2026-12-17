@@ -1817,6 +1817,7 @@ def test_void_round_preserves_unseen_pool_pre_download_and_post_decode(tmp_path:
         assert prep_pre.invalid_files == ()
         assert prep_pre.volume_name == ""
         assert prep_pre.volume_files == ()
+        assert not prep_pre.scratch_dir.exists()
         assert db.items == []
         assert db.seen == set()
         assert db.draws[prep_pre.draw_id]["volume_state"] == "deleted"

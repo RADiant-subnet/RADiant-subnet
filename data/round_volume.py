@@ -353,8 +353,9 @@ def prepare_and_upload_round_volume(
                 Jsonb(draw_inputs),
             ),
         ).fetchone()
+        draw_id = int(row["id"])
         return PreparedRoundData(
-            draw_id=int(row["id"]),
+            draw_id=draw_id,
             campaign_id=campaign_id,
             round_ordinal=round_ordinal,
             draw_seed=selection.draw_seed,
@@ -365,7 +366,7 @@ def prepare_and_upload_round_volume(
             invalid_files=(),
             eligible_labels=(),
             skipped_labels=tuple(selection.skipped_labels),
-            scratch_dir=Path(scratch_root),
+            scratch_dir=Path(scratch_root) / f"round-{draw_id}-void",
         )
 
     volume_name = f"radiant-round-{campaign_id}-r{round_ordinal}-{secrets.token_hex(4)}"

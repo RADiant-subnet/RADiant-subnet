@@ -46,6 +46,9 @@ def main() -> int:
         print("r5_gate: DATAHIVE_DEMO_API_KEY is not set", file=sys.stderr)
         return 2
     sample_n = int(os.environ.get("R5_SAMPLE_SIZE", "6"))
+    if sample_n < 2:
+        print("r5_gate: R5_SAMPLE_SIZE must be >= 2 (requires >=1 positive and >=1 negative)", file=sys.stderr)
+        return 2
     demo_limit = int(os.environ.get("R5_DEMO_LIMIT", "10"))
     modal_env = os.environ.get("RADIANT_MODAL_ENVIRONMENT", "").strip()
     hmac_secret = os.environ.get("RADIANT_AUDIT_HMAC_SECRET", "") or secrets.token_hex(32)
@@ -155,6 +158,10 @@ def main() -> int:
                 )
             assert not prepared.scratch_dir.exists(), "round scratch dir was not deleted after upload!"
             assert list(scratch_root.iterdir()) == [], "leftover files in scratch_root!"
+            assert prepared.eligible_labels and prepared.volume_name, (
+                f"expected an eligible round volume for R5 gate, got void draw "
+                f"(eligible={prepared.eligible_labels}, skipped={prepared.skipped_labels})"
+            )
             print(
                 f"[r5_gate]     OK: uploaded {prepared.item_count} metadata-free uint16 .png files to Modal Volume "
                 f"{prepared.volume_name!r}; local scratch cleaned immediately",
@@ -227,7 +234,7 @@ def main() -> int:
             print(f"[r5_gate]     OK: clean audit=0 findings; planted rogue download alerted with codes={codes}", flush=True)
         finally:
             scratch_root.rmdir() if scratch_root.exists() and not any(scratch_root.iterdir()) else None
-            if backend.volume_exists(prepared.volume_name) if "prepared" in locals() else False:
+            if "prepared" in locals() and prepared.volume_name and backend.volume_exists(prepared.volume_name):
                 backend.delete_volume(prepared.volume_name)
 
     print("r5_gate: PASSED")
