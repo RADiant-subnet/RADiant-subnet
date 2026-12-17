@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -468,15 +469,26 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
             self.url = url
 
     class _FakeSandbox:
-        def __init__(self, name: str, stdout_lines: list[str], *, returncode: int = 0, tunnel_url: str = "") -> None:
+        def __init__(
+            self,
+            name: str,
+            stdout_lines: list[str],
+            *,
+            returncode: int = 0,
+            tunnel_url: str = "",
+            delay_before_result_s: float = 0.0,
+        ) -> None:
             self.name = name
             self._stdout_lines = stdout_lines
             self.returncode = returncode
             self._tunnel_url = tunnel_url
+            self._delay_before_result_s = delay_before_result_s
 
         @property
         def stdout(self):
-            for ln in self._stdout_lines:
+            for idx, ln in enumerate(self._stdout_lines):
+                if self._delay_before_result_s > 0 and idx == len(self._stdout_lines) - 1:
+                    time.sleep(self._delay_before_result_s)
                 yield ln
 
         def tunnels(self, timeout: float = 30.0):
@@ -488,22 +500,27 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
         def terminate(self):
             terminated.append(self.name)
 
+    pass_infer_times = {"1": 0.005, "2": 0.001, "3": 0.002}
+
     def _fake_create(*cmd, **kwargs):
         env = kwargs.get("env") or {}
         proto = env.get("RADIANT_PROTO_TOKEN", "")
         pfx = f"{proto} " if proto else ""
         if "serve" in cmd:
-            # Pure miner compute across 3 passes was 0.003s (0.001s/pass), even if transport takes longer.
+            pass_num = str((kwargs.get("tags") or {}).get("pass", "1"))
             sb = _FakeSandbox(
-                "miner",
+                f"miner-{pass_num}",
                 [
                     pfx + STARTED_MARKER + "\n",
                     pfx + LOADED_MARKER + "\n",
                     pfx + RESULT_PREFIX + json.dumps({
-                        "status": "completed", "mode": "serve", "observed_gpu": "Tesla T4", "infer_s": 0.003,
+                        "status": "completed",
+                        "mode": "serve",
+                        "observed_gpu": "Tesla T4",
+                        "infer_s": pass_infer_times.get(pass_num, 0.001),
                     }) + "\n",
                 ],
-                tunnel_url="https://miner-abc123.modal.host",
+                tunnel_url=f"https://miner-p{pass_num}.modal.host",
             )
         else:
             preds = {f"{1:032x}": {"fibrosis": 0.1, "pneumonia": 0.2, "silicosis": 0.3, "tuberculosis": 0.4}}
@@ -515,6 +532,7 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
                         "status": "completed", "mode": "coordinator", "passes": 3, "failed_items": 0, "predictions": preds,
                     }) + "\n",
                 ],
+                delay_before_result_s=0.025,
             )
         created_calls.append((cmd, kwargs, sb))
         return sb
@@ -553,17 +571,26 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
 
     assert outcome.status == "scored"
     assert outcome.gpu_observed == "T4"
-    assert outcome.host_eval_s == 0.001  # 0.003 / 3 passes (pure single-pass miner inference)
+    # Scored eval time MUST be max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s) = max(0.005, 0.001, 0.002) = 0.005!
+    assert outcome.host_eval_s == 0.005
     assert outcome.predictions[f"{1:032x}"]["tuberculosis"] == 0.4
-    assert len(created_calls) == 2
+    # 3 fresh Miner Sandboxes + 1 Coordinator Sandbox
+    assert len(created_calls) == 4
 
-    miner_cmd, miner_kwargs, _ = created_calls[0]
-    coord_cmd, coord_kwargs, _ = created_calls[1]
+    miner_calls = [(c, kw) for c, kw, _ in created_calls if "serve" in c]
+    coord_calls = [(c, kw) for c, kw, _ in created_calls if "serve" not in c]
+    assert len(miner_calls) == 3 and len(coord_calls) == 1
+    miner_cmd, miner_kwargs = miner_calls[0]
+    coord_cmd, coord_kwargs = coord_calls[0]
 
-    assert "volumes" not in miner_kwargs or not miner_kwargs["volumes"]
-    assert miner_kwargs.get("block_network") is not True
-    assert miner_kwargs["outbound_cidr_allowlist"] == []
-    assert miner_kwargs["encrypted_ports"] == [DEFAULT_INFERENCE_PORT]
+    for m_cmd, m_kw in miner_calls:
+        assert "volumes" not in m_kw or not m_kw["volumes"]
+        assert m_kw.get("block_network") is not True
+        assert m_kw["outbound_cidr_allowlist"] == []
+        assert m_kw["encrypted_ports"] == [DEFAULT_INFERENCE_PORT]
+        assert m_kw["secrets"] == []
+        assert m_kw["include_oidc_identity_token"] is False
+        assert "serve" in m_cmd and "--check-isolation" in m_cmd
 
     # Verify against the REAL installed Modal SandboxCreateCommon validator that miner_kwargs
     # passes client-side validation with deny-all ALLOWLIST + encrypted_ports=[8000].
@@ -583,16 +610,17 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
     assert list(common.network_access.allowed_cidrs) == []
     assert list(common.network_access.allowed_domains) == []
     assert [p.port for p in common.open_ports] == [DEFAULT_INFERENCE_PORT]
-    assert miner_kwargs["secrets"] == []
-    assert miner_kwargs["include_oidc_identity_token"] is False
-    assert "serve" in miner_cmd and "--check-isolation" in miner_cmd
 
     assert coord_kwargs["gpu"] is None
     assert coord_kwargs["volumes"] == {"/inputs": "RO_VOL"}
-    assert coord_kwargs["outbound_domain_allowlist"] == ["miner-abc123.modal.host"]
-    assert "--passes" in coord_cmd and "3" in coord_cmd
-    assert miner_kwargs["env"]["RADIANT_INFERENCE_TOKEN"] == coord_kwargs["env"]["RADIANT_INFERENCE_TOKEN"]
-    assert set(terminated) == {"miner", "coordinator"}
+    assert set(coord_kwargs["outbound_domain_allowlist"]) == {
+        "miner-p1.modal.host", "miner-p2.modal.host", "miner-p3.modal.host",
+    }
+    assert "--passes" in coord_cmd and "3" in coord_cmd and "--target-urls" in coord_cmd
+    miner_tokens = {m_kw["env"]["RADIANT_INFERENCE_TOKEN"] for _, m_kw in miner_calls}
+    assert len(miner_tokens) == 3  # 3 distinct per-sandbox Bearer tokens
+    assert set(json.loads(coord_kwargs["env"]["RADIANT_INFERENCE_TOKENS"])) == miner_tokens
+    assert set(terminated) == {"miner-1", "miner-2", "miner-3", "coordinator"}
 
 
 def test_modal_runner_propagates_score_drift_and_skips_coordinator_on_load_fail(monkeypatch):
@@ -856,3 +884,120 @@ def test_coderabbit_hardening_regressions(tmp_path, monkeypatch, capsys):
     rc = cli.main(["serve", str(sol), "--weights", str(weights), "--labels", "tuberculosis", "--host", "0.0.0.0", "--device", "cpu"])
     assert rc == 2
     assert "without authentication" in capsys.readouterr().err
+
+
+def test_three_fresh_sandboxes_catch_pixel_hash_cached_stateful_drift_and_response_bomb(tmp_path):
+    """Adversarial regression:
+    1. A pixel-hash-caching causal stateful model (which fools same-sandbox multi-pass checks)
+       MUST be caught with `score_drift` (`SCORE_DRIFT`) when driven across 3 fresh sandboxes.
+    2. A rogue HTTP response > MAX_RESPONSE_BYTES (64 KiB) MUST fail cleanly as `EVAL_CRASH` without OOM.
+    """
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from radiant_sdk.models.v1 import create_inference_http_server
+    from radiant_sdk.png_codec import decode_png_b64_uint16, encode_uint16_png
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for i in range(8):
+        val = 300 + i * 500
+        (inputs / f"{i:032x}.png").write_bytes(encode_uint16_png(np.full((16, 16), val, dtype=np.uint16)))
+
+    # 1. Three independent servers with separate RAM (simulating 3 fresh Miner Sandboxes),
+    # each running a pixel-hash-caching causal online-mean adapter.
+    servers = []
+    threads = []
+    targets: list[tuple[str, str]] = []
+    for k in range(3):
+        cache: dict[bytes, float] = {}
+        seen_means: list[float] = []
+        tok = f"fresh-tok-{k}"
+
+        def _make_infer(c=cache, sm=seen_means):
+            def _infer(payload: dict[str, Any]) -> dict[str, Any]:
+                arr = decode_png_b64_uint16(payload["image_base64"])
+                key = hashlib.blake2b(arr.tobytes(), digest_size=16).digest()
+                if key in c:
+                    prob = c[key]
+                else:
+                    m = float(arr.mean())
+                    sm.append(m)
+                    mu = sum(sm) / len(sm)
+                    prob = max(0.0, min(1.0, 0.5 + (m - mu) / 2000.0))
+                    c[key] = prob
+                return {"predictions": {"tuberculosis": round(prob, 3)}, "labels": ["tuberculosis"]}
+
+            return _infer
+
+        srv = create_inference_http_server(
+            infer_fn=_make_infer(), labels=("tuberculosis",), host="127.0.0.1", port=0, auth_token=tok,
+        )
+        port = int(srv.server_address[1])
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        th.start()
+        servers.append(srv)
+        threads.append(th)
+        targets.append((f"http://127.0.0.1:{port}", tok))
+
+    try:
+        res = drive_inference_round(
+            targets=targets,
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=3,
+            passes=3,
+            order_seed="fresh-sandbox-pixel-cache-test",
+            shutdown_after=False,
+        )
+        assert res["status"] == "score_drift"
+        assert res["reason_code"] == R.SCORE_DRIFT
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+        for th in threads:
+            th.join(timeout=2)
+
+    # 2. Rogue HTTP response bomb (> 64 KiB) fails cleanly as EVAL_CRASH without OOM.
+    class _BombHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            return
+
+        def do_GET(self):
+            body = b'{"status":"ok","ready":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or "0")
+            if n:
+                self.rfile.read(n)
+            bomb = b'{"predictions":{"tuberculosis":0.5},"pad":"' + (b"A" * 100_000) + b'"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(bomb)))
+            self.end_headers()
+            self.wfile.write(bomb)
+
+    bomb_srv = HTTPServer(("127.0.0.1", 0), _BombHandler)
+    bomb_port = int(bomb_srv.server_address[1])
+    bomb_th = threading.Thread(target=bomb_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    bomb_th.start()
+    try:
+        res_bomb = drive_inference_round(
+            target_url=f"http://127.0.0.1:{bomb_port}",
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=3,
+            passes=1,
+            order_seed="bomb-test",
+            shutdown_after=False,
+        )
+        assert res_bomb["status"] == "failed"
+        assert res_bomb["reason_code"] == R.EVAL_CRASH
+        assert "exceeded" in res_bomb["detail"]
+    finally:
+        bomb_srv.shutdown()
+        bomb_srv.server_close()
+        bomb_th.join(timeout=2)

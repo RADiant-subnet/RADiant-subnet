@@ -1,28 +1,35 @@
 """Isolated offline Modal Sandbox runner for round evaluation entries (R6).
 
-Every round entry runs as a paired two-sandbox isolation boundary:
-  1. **Miner Sandbox** (``radiant_sdk.harness serve``):
-     - ``block_network=True``, ``secrets=[]``, ``include_oidc_identity_token=False``
-     - Mounts **NO ``/inputs`` volume** — evaluation images never exist on disk or in RAM before request time
-     - Exposes only ``encrypted_ports=[8000]`` guarded by a per-entry random 256-bit Bearer token
-     - Trusted parent harness (``/opt/radiant-venv``) measures exact worker ``predict()+map_to_labels()``
-       duration (``infer_s``) across all passes so Coordinator/HTTP/PNG transport never bottlenecks benchmarks
-  2. **Coordinator CPU Sandbox** (``radiant_sdk.coordinator``):
+Every round entry runs as a paired multi-sandbox isolation boundary:
+  1. **``passes`` Fresh Miner Sandboxes (default 3, parallel)** (``radiant_sdk.harness serve``):
+     - ``outbound_cidr_allowlist=[]`` + worker ``CLONE_NEWUSER|CLONE_NEWNET`` empty Linux netns,
+       ``secrets=[]``, ``include_oidc_identity_token=False``
+     - Mount **NO ``/inputs`` volume** — evaluation images never exist on disk or in RAM before request time
+     - Each pass runs in its own **fresh** Miner Sandbox (zero shared RAM between passes, defeating
+       both pixel-hash caching and causal online running-stat adaptation!)
+     - Each exposes only ``encrypted_ports=[8000]`` guarded by a unique per-sandbox 256-bit Bearer token
+     - Trusted parent harness (``/opt/radiant-venv``) measures exact per-pass worker ``predict()+map_to_labels()``
+       duration (``infer_s``); the host scores ``max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s)``
+       so Coordinator/HTTP/PNG transport never bottlenecks benchmarks AND caching can never fake a speedup.
+  2. **1 Lightweight Coordinator CPU Sandbox** (``radiant_sdk.coordinator``):
      - Lightweight CPU-only sandbox — the **only** sandbox with read-only ``/inputs`` access (metadata-free
        16-bit grayscale ``<32hex>.png`` files)
-     - ``outbound_domain_allowlist=[miner_tunnel_host]``, ``secrets=[]``, ``include_oidc_identity_token=False``
-     - Pre-loads & pre-encodes all round PNGs into RAM once, then streams **3 independently shuffled passes**
-       over persistent HTTP/1.1 Keep-Alive to ``POST /inference``; any drift > 0.01 yields ``status='score_drift'``
-       (``reason_code='SCORE_DRIFT'``, scored ``0.0``).
+     - ``outbound_domain_allowlist=[tunnel_host_0, tunnel_host_1, tunnel_host_2]``, ``secrets=[]``
+     - Pre-encodes round PNGs once into a bounded 1.5 GiB RAM cache and concurrently streams **3 independently
+       shuffled passes** over HTTP/1.1 Keep-Alive to the 3 fresh Miner Sandboxes; any pairwise drift > 0.01
+       immediately halts all sandboxes and yields ``status='score_drift'`` (``SCORE_DRIFT``, scored ``0.0``).
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
 import logging
 import math
 import queue
 import re
 import secrets
+import statistics
 import threading
 import time
 from dataclasses import dataclass
@@ -338,21 +345,13 @@ def run_round_entry(
     pricing_version = str((manifest.get("scoring_rule") or {}).get("pricing_version") or CURRENT_PRICING_VERSION)
     n_passes = max(1, int(passes))
     load_limit = float(limits["model_load_timeout_s"])
-    # Scale the hard wall-clock eval deadline across all shuffled passes + HTTP transport margin.
-    eval_timeout_s = eval_timeout_for(limits, total_megapixels * n_passes)
-
-    miner_proto_token = secrets.token_hex(16)
-    miner_prefix = f"{miner_proto_token} "
-    miner_started_marker = miner_prefix + STARTED_MARKER
-    miner_loaded_marker = miner_prefix + LOADED_MARKER
-    miner_result_prefix = miner_prefix + RESULT_PREFIX
+    # Each fresh Miner Sandbox runs 1 shuffled pass concurrently, with transport margin.
+    eval_timeout_s = eval_timeout_for(limits, total_megapixels)
 
     coord_proto_token = secrets.token_hex(16)
     coord_prefix = f"{coord_proto_token} "
     coord_started_marker = coord_prefix + STARTED_MARKER
     coord_result_prefix = coord_prefix + RESULT_PREFIX
-
-    infer_auth_token = secrets.token_hex(32)
 
     miner_cmd = [
         HARNESS_PYTHON, "-P", "-m", "radiant_sdk.harness", "serve",
@@ -408,141 +407,181 @@ def run_round_entry(
     if isinstance(submission_id, int) and not isinstance(submission_id, bool):
         tags["submission_id"] = str(submission_id)
 
-    # Miner Sandbox: ZERO volumes mounted (/inputs does not exist), deny-all outbound network
-    # (`outbound_cidr_allowlist=[]` -> Modal ALLOWLIST with empty CIDRs & domains; Modal 1.6.4
-    # forbids `block_network=True` alongside `encrypted_ports`), encrypted_ports=[8000]
-    # authenticated by per-entry 256-bit Bearer token.
-    miner_kwargs = dict(
-        app=app,
-        image=image,
-        gpu=gpu,
-        cpu=(float(cpus), float(cpus)),
-        memory=(resolved_mem_mib, resolved_mem_mib),
-        outbound_cidr_allowlist=[],
-        encrypted_ports=[DEFAULT_INFERENCE_PORT],
-        timeout=int(load_limit + eval_timeout_s + 300),
-        env={
-            "RADIANT_PROTO_TOKEN": miner_proto_token,
-            "RADIANT_INFERENCE_TOKEN": infer_auth_token,
-        },
-        secrets=[],
-        include_oidc_identity_token=False,
-        workdir="/solution",
-        tags=tags,
-    )
+    # Launch `n_passes` independent fresh Miner Sandboxes in parallel (zero shared RAM between passes).
+    # Each mounts NO `/inputs` volume, enforces deny-all outbound network (`outbound_cidr_allowlist=[]`
+    # + worker `CLONE_NEWUSER|CLONE_NEWNET` empty netns), and exposes `encrypted_ports=[8000]`
+    # guarded by its own unique 256-bit Bearer token.
+    miner_slots: list[dict[str, Any]] = []
+    for pass_idx in range(n_passes):
+        p_tok = secrets.token_hex(16)
+        pfx = f"{p_tok} "
+        miner_slots.append({
+            "pass_idx": pass_idx,
+            "proto_token": p_tok,
+            "prefix": pfx,
+            "started_marker": pfx + STARTED_MARKER,
+            "loaded_marker": pfx + LOADED_MARKER,
+            "result_prefix": pfx + RESULT_PREFIX,
+            "infer_auth_token": secrets.token_hex(32),
+            "sb": None,
+            "q": None,
+            "started": None,
+            "loaded_at": None,
+            "load_s": None,
+            "tunnel_url": "",
+            "tunnel_host": "",
+            "lines": [],
+            "drain_done": threading.Event(),
+            "drain_state": {"lines": [], "finished_at": None, "stream_error": None},
+            "exit_code": None,
+            "wait_error": None,
+            "load_failure": None,
+            "infra_error": None,
+        })
 
-    try:
-        sb, miner_q, started = start_sandbox(
-            _TrackedModal(modal),
-            miner_cmd,
-            miner_kwargs,
+    def _boot_and_load_miner(slot: dict[str, Any]) -> None:
+        miner_kwargs = dict(
+            app=app,
+            image=image,
             gpu=gpu,
-            wait_s=gpu_wait_s,
-            restart_after_s=restart_after_s,
-            started_marker=miner_started_marker,
+            cpu=(float(cpus), float(cpus)),
+            memory=(resolved_mem_mib, resolved_mem_mib),
+            outbound_cidr_allowlist=[],
+            encrypted_ports=[DEFAULT_INFERENCE_PORT],
+            timeout=int(load_limit + eval_timeout_s + 300),
+            env={
+                "RADIANT_PROTO_TOKEN": slot["proto_token"],
+                "RADIANT_INFERENCE_TOKEN": slot["infer_auth_token"],
+            },
+            secrets=[],
+            include_oidc_identity_token=False,
+            workdir="/solution",
+            tags={**tags, "pass": str(slot["pass_idx"] + 1)},
         )
-    except R.InfraUnavailable as exc:
-        return _infra_fail(exc.code)
+        try:
+            sb_k, q_k, started_k = start_sandbox(
+                _TrackedModal(modal),
+                miner_cmd,
+                miner_kwargs,
+                gpu=gpu,
+                wait_s=gpu_wait_s,
+                restart_after_s=restart_after_s,
+                started_marker=slot["started_marker"],
+            )
+        except R.InfraUnavailable as exc:
+            slot["infra_error"] = exc.code
+            return
+        slot["sb"] = sb_k
+        slot["q"] = q_k
+        slot["started"] = started_k
 
-    coord_sb: Any = None
-    max_result_bytes = _max_round_result_bytes(manifest, expected_item_count)
-    miner_lines: list[str] = []
-    miner_exit_code: int | None = None
-    miner_wait_error: str | None = None
-    coord_exit_code: int | None = None
-    miner_drain_done = threading.Event()
-    miner_drain_state: dict[str, Any] = {"lines": [], "finished_at": None, "stream_error": None}
-
-    try:
-        # Phase 1: wait for Miner Sandbox load_model() -> LOADED_MARKER within load_limit.
+        # Phase 1: wait for load_model() -> LOADED_MARKER within load_limit.
         load_phase = _drain_protocol_queue(
-            sb,
-            miner_q,
-            started_marker=miner_started_marker,
-            result_prefix=miner_result_prefix,
-            deadline=started + load_limit + 2.0,
+            sb_k,
+            q_k,
+            started_marker=slot["started_marker"],
+            result_prefix=slot["result_prefix"],
+            deadline=started_k + load_limit + 2.0,
             max_result_bytes=65_536,
-            loaded_marker=miner_loaded_marker,
+            loaded_marker=slot["loaded_marker"],
             stop_on_loaded=True,
         )
-        miner_lines.extend(load_phase["lines"])
-        loaded_at: float | None = load_phase["loaded_at"]
-
+        slot["lines"].extend(load_phase["lines"])
+        loaded_at_k: float | None = load_phase["loaded_at"]
         if load_phase["stream_error"] is not None:
-            logger.warning("miner sandbox stream error during load (gpu=%s): %s", gpu, load_phase["stream_error"])
-            return _infra_fail(R.SANDBOX_FAILED)
+            logger.warning("miner sandbox pass %d stream error during load (gpu=%s): %s", slot["pass_idx"] + 1, gpu, load_phase["stream_error"])
+            slot["infra_error"] = R.SANDBOX_FAILED
+            return
 
-        if loaded_at is None:
-            finished_at = load_phase["finished_at"] or time.monotonic()
-            wall_s = round(max(0.001, finished_at - started), 4)
-            cost_usd = compute_cost_usd(
-                gpu, wall_s, cpus=cpus, memory_mib=resolved_mem_mib, pricing_version=pricing_version,
-            )
+        if loaded_at_k is None:
+            finished_at_k = load_phase["finished_at"] or time.monotonic()
+            wall_s = round(max(0.001, finished_at_k - started_k), 4)
             reason = R.LOAD_TIMEOUT if load_phase["timed_out"] else R.LOAD_CRASH
-            observed_gpu = gpu
-            if miner_lines:
+            obs_gpu = gpu
+            if slot["lines"]:
                 try:
-                    mres = parse_result("".join(miner_lines), prefix=miner_prefix)
-                    observed_gpu = normalize_observed_gpu(mres.get("observed_gpu"), gpu)
+                    mres = parse_result("".join(slot["lines"]), prefix=slot["prefix"])
+                    obs_gpu = normalize_observed_gpu(mres.get("observed_gpu"), gpu)
                     reason = R.sanitize_sandbox_reason(mres.get("reason_code"), default=reason)
                 except R.SolutionRejected as exc:
                     reason = exc.code
-            return SandboxEvalOutcome(
-                status="failed",
-                reason_code=reason,
-                gpu_requested=gpu,
-                gpu_observed=observed_gpu,
-                host_load_s=wall_s,
-                host_eval_s=0.0,
-                sandbox_wall_s=wall_s,
-                cost_usd=cost_usd,
-                predictions={},
-                failed_items=0,
-                cpus_requested=cpus,
-                memory_mib_requested=resolved_mem_mib,
-                pricing_version=pricing_version,
-            )
+            slot["load_failure"] = (reason, obs_gpu, wall_s, wall_s)
+            return
 
-        host_load_s = round(loaded_at - started, 4)
-        if host_load_s > load_limit:
-            wall_s = round(max(0.001, time.monotonic() - started), 4)
-            cost_usd = compute_cost_usd(
-                gpu, wall_s, cpus=cpus, memory_mib=resolved_mem_mib, pricing_version=pricing_version,
-            )
-            return SandboxEvalOutcome(
-                status="failed",
-                reason_code=R.LOAD_TIMEOUT,
-                gpu_requested=gpu,
-                gpu_observed=gpu,
-                host_load_s=host_load_s,
-                host_eval_s=0.0,
-                sandbox_wall_s=wall_s,
-                cost_usd=cost_usd,
-                predictions={},
-                failed_items=0,
-                cpus_requested=cpus,
-                memory_mib_requested=resolved_mem_mib,
-                pricing_version=pricing_version,
-            )
+        load_s_k = round(loaded_at_k - started_k, 4)
+        if load_s_k > load_limit:
+            wall_s = round(max(0.001, time.monotonic() - started_k), 4)
+            slot["load_failure"] = (R.LOAD_TIMEOUT, gpu, load_s_k, wall_s)
+            return
 
-        # Phase 2: resolve encrypted TLS tunnel URL for Miner's /inference HTTP server.
+        slot["loaded_at"] = loaded_at_k
+        slot["load_s"] = load_s_k
+
+        # Phase 2: resolve encrypted TLS tunnel URL for this fresh Miner Sandbox.
         try:
-            tunnels = sb.tunnels(timeout=COORDINATOR_TUNNEL_TIMEOUT_S)
+            tunnels = sb_k.tunnels(timeout=COORDINATOR_TUNNEL_TIMEOUT_S)
             tunnel = tunnels[DEFAULT_INFERENCE_PORT]
-            tunnel_url = str(getattr(tunnel, "url", "") or "").strip()
-            tunnel_host = (urlparse(tunnel_url).hostname or "").strip()
-            if not tunnel_url or not tunnel_host:
+            t_url = str(getattr(tunnel, "url", "") or "").strip()
+            t_host = (urlparse(t_url).hostname or "").strip()
+            if not t_url or not t_host:
                 raise RuntimeError("empty miner tunnel url or hostname")
         except Exception as exc:
-            logger.warning("failed to resolve miner encrypted tunnel (gpu=%s): %s", gpu, exc)
-            return _infra_fail(R.SANDBOX_START_FAILED)
+            logger.warning("failed to resolve miner encrypted tunnel pass %d (gpu=%s): %s", slot["pass_idx"] + 1, gpu, exc)
+            slot["infra_error"] = R.SANDBOX_START_FAILED
+            return
+        slot["tunnel_url"] = t_url
+        slot["tunnel_host"] = t_host
 
-        # Phase 3: start lightweight CPU Coordinator Sandbox — the ONLY sandbox with /inputs.
+    coord_sb: Any = None
+    max_result_bytes = _max_round_result_bytes(manifest, expected_item_count)
+    coord_exit_code: int | None = None
+
+    try:
+        if n_passes == 1:
+            _boot_and_load_miner(miner_slots[0])
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_passes) as boot_pool:
+                futs = [boot_pool.submit(_boot_and_load_miner, s) for s in miner_slots]
+                for fut in futs:
+                    fut.result()
+
+        # Check for miner load failures first, then infra failures.
+        for s in miner_slots:
+            if s["load_failure"] is not None:
+                reason, obs_gpu, l_s, w_s = s["load_failure"]
+                cost_usd = compute_cost_usd(
+                    gpu, w_s, cpus=cpus, memory_mib=resolved_mem_mib, pricing_version=pricing_version,
+                )
+                return SandboxEvalOutcome(
+                    status="failed",
+                    reason_code=reason,
+                    gpu_requested=gpu,
+                    gpu_observed=obs_gpu,
+                    host_load_s=l_s,
+                    host_eval_s=0.0,
+                    sandbox_wall_s=w_s,
+                    cost_usd=cost_usd,
+                    predictions={},
+                    failed_items=0,
+                    cpus_requested=cpus,
+                    memory_mib_requested=resolved_mem_mib,
+                    pricing_version=pricing_version,
+                )
+        for s in miner_slots:
+            if s["infra_error"] is not None:
+                return _infra_fail(s["infra_error"])
+
+        host_load_s = round(statistics.median(float(s["load_s"]) for s in miner_slots), 4)
+        tunnel_urls = [str(s["tunnel_url"]) for s in miner_slots]
+        tunnel_hosts = list(dict.fromkeys(str(s["tunnel_host"]) for s in miner_slots))
+        infer_auth_tokens = [str(s["infer_auth_token"]) for s in miner_slots]
+
+        # Phase 3: start 1 lightweight CPU Coordinator Sandbox — the ONLY sandbox with /inputs.
         # Coordinator startup runs before the inference deadline starts so Modal cold-start
         # latency on the CPU Coordinator never eats into the miner's inference budget.
         coord_cmd = [
             "python", "-P", "-m", "radiant_sdk.coordinator",
-            "--target-url", tunnel_url,
+            "--target-urls", ",".join(tunnel_urls),
             "--inputs", "/inputs",
             "--labels", ",".join(manifest["labels"]),
             "--decimals", str(harness_cfg["prediction_decimals"]),
@@ -560,11 +599,11 @@ def run_round_entry(
             cpu=(COORDINATOR_CPUS, COORDINATOR_CPUS),
             memory=(COORDINATOR_MEMORY_MIB, COORDINATOR_MEMORY_MIB),
             volumes={"/inputs": vol.read_only()},
-            outbound_domain_allowlist=[tunnel_host],
+            outbound_domain_allowlist=tunnel_hosts,
             timeout=int(eval_timeout_s + 120),
             env={
                 "RADIANT_PROTO_TOKEN": coord_proto_token,
-                "RADIANT_INFERENCE_TOKEN": infer_auth_token,
+                "RADIANT_INFERENCE_TOKENS": json.dumps(infer_auth_tokens),
             },
             secrets=[],
             include_oidc_identity_token=False,
@@ -586,23 +625,24 @@ def run_round_entry(
 
         eval_deadline = coord_started + eval_timeout_s + 30.0
 
-        def _bg_drain_miner() -> None:
-            try:
-                res = _drain_protocol_queue(
-                    sb,
-                    miner_q,
-                    started_marker=miner_started_marker,
-                    result_prefix=miner_result_prefix,
-                    deadline=eval_deadline + 15.0,
-                    max_result_bytes=65_536,
-                )
-                miner_drain_state.update(res)
-            finally:
-                miner_drain_done.set()
+        for s in miner_slots:
+            def _bg_drain(slot: dict[str, Any] = s) -> None:
+                try:
+                    res = _drain_protocol_queue(
+                        slot["sb"],
+                        slot["q"],
+                        started_marker=slot["started_marker"],
+                        result_prefix=slot["result_prefix"],
+                        deadline=eval_deadline + 15.0,
+                        max_result_bytes=65_536,
+                    )
+                    slot["drain_state"].update(res)
+                finally:
+                    slot["drain_done"].set()
 
-        threading.Thread(target=_bg_drain_miner, daemon=True).start()
+            threading.Thread(target=_bg_drain, daemon=True).start()
 
-        # Phase 4: read Coordinator's authenticated RADIANT_RESULT across all shuffled passes.
+        # Phase 4: read Coordinator's authenticated RADIANT_RESULT across all fresh shuffled passes.
         coord_phase = _drain_protocol_queue(
             coord_sb,
             coord_q,
@@ -621,29 +661,33 @@ def run_round_entry(
             elif hasattr(coord_sb, "returncode"):
                 coord_exit_code = coord_sb.returncode
 
-        miner_drain_done.wait(timeout=min(POST_EOF_WAIT_S, 15.0))
-        miner_lines.extend(miner_drain_state.get("lines") or [])
-        m_done, m_wait_exc = _bounded_wait(sb, min(POST_EOF_WAIT_S, 15.0))
-        if m_done and m_wait_exc is None:
-            miner_exit_code = getattr(sb, "returncode", 0)
-        elif m_wait_exc is not None:
-            miner_wait_error = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
-            miner_exit_code = None
-        else:
-            miner_exit_code = None
+        for s in miner_slots:
+            s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 15.0))
+            s["lines"].extend(s["drain_state"].get("lines") or [])
+            m_done, m_wait_exc = _bounded_wait(s["sb"], min(POST_EOF_WAIT_S, 15.0))
+            if m_done and m_wait_exc is None:
+                s["exit_code"] = getattr(s["sb"], "returncode", 0)
+            elif m_wait_exc is not None:
+                s["wait_error"] = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
+                s["exit_code"] = None
+            else:
+                s["exit_code"] = None
 
-        finished_at = coord_phase["finished_at"] or miner_drain_state.get("finished_at") or time.monotonic()
+        finished_at = coord_phase["finished_at"] or time.monotonic()
     finally:
         if coord_sb is not None:
             try:
                 coord_sb.terminate()
             except Exception:
                 pass
-        try:
-            sb.terminate()
-        except Exception:
-            pass
+        for s in miner_slots:
+            if s["sb"] is not None:
+                try:
+                    s["sb"].terminate()
+                except Exception:
+                    pass
 
+    miner_wait_error = next((s["wait_error"] for s in miner_slots if s["wait_error"] is not None), None)
     if coord_phase["stream_error"] is not None or coord_wait_error is not None or miner_wait_error is not None:
         logger.warning(
             "round sandbox infra interruption (gpu=%s): %s",
@@ -652,29 +696,39 @@ def run_round_entry(
         )
         return _infra_fail(R.SANDBOX_FAILED)
 
-    # Best-effort parse of Miner's trusted parent RADIANT_RESULT (observed_gpu + exact pure-miner infer_s).
-    miner_result: dict[str, Any] = {}
-    if miner_lines:
-        try:
-            miner_result = parse_result("".join(miner_lines), prefix=miner_prefix)
-        except R.SolutionRejected:
-            miner_result = {}
-    observed_gpu = normalize_observed_gpu(miner_result.get("observed_gpu"), gpu)
+    # Best-effort parse of each fresh Miner Sandbox's trusted parent RADIANT_RESULT.
+    miner_results: list[dict[str, Any]] = []
+    per_pass_infer_s: list[float] = []
+    observed_gpu = gpu
+    for s in miner_slots:
+        mres: dict[str, Any] = {}
+        if s["lines"]:
+            try:
+                mres = parse_result("".join(s["lines"]), prefix=s["prefix"])
+            except R.SolutionRejected:
+                mres = {}
+        miner_results.append(mres)
+        if mres.get("observed_gpu"):
+            observed_gpu = normalize_observed_gpu(mres.get("observed_gpu"), gpu)
+        raw_inf = mres.get("infer_s")
+        if (
+            isinstance(raw_inf, (int, float))
+            and not isinstance(raw_inf, bool)
+            and math.isfinite(raw_inf)
+            and float(raw_inf) > 0.0
+        ):
+            per_pass_infer_s.append(float(raw_inf))
+    miner_result = next((m for m in miner_results if m.get("status") == "failed"), miner_results[0] if miner_results else {})
 
-    # Pure single-pass miner benchmark timing: host_load_s (external) + trusted parent infer_s / passes.
-    # Excludes Modal HTTP tunnel RTT, JSON/base64 transport, PNG decode, and 3-pass anti-drift overhead
-    # so Coordinator I/O never bottlenecks fast miners' speed (S_i) or cost (C_i) benchmarks.
-    raw_host_eval_s = max(0.001, finished_at - loaded_at)
-    raw_infer_s = miner_result.get("infer_s")
-    if (
-        isinstance(raw_infer_s, (int, float))
-        and not isinstance(raw_infer_s, bool)
-        and math.isfinite(raw_infer_s)
-        and float(raw_infer_s) > 0.0
-    ):
-        single_pass_eval_s = min(raw_host_eval_s, max(0.001, float(raw_infer_s) / n_passes))
+    # Pure single-pass miner benchmark timing:
+    #   host_eval_s = max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s)
+    # Using max() across independent fresh sandboxes excludes Modal HTTP/TLS/PNG transport overhead
+    # while making caching speed cheats impossible (cannot discount Pass 1 via fast Passes 2-3).
+    raw_host_eval_s = max(0.001, finished_at - coord_started)
+    if per_pass_infer_s:
+        single_pass_eval_s = min(raw_host_eval_s, max(0.001, max(per_pass_infer_s)))
     else:
-        single_pass_eval_s = max(0.001, raw_host_eval_s / n_passes)
+        single_pass_eval_s = raw_host_eval_s
 
     host_eval_s = round(single_pass_eval_s, 4)
     rounded_wall_s = round(max(0.001, host_load_s + host_eval_s), 4)
@@ -685,6 +739,8 @@ def run_round_entry(
         memory_mib=resolved_mem_mib,
         pricing_version=pricing_version,
     )
+
+    miner_exit_code = next((s["exit_code"] for s in miner_slots if s["exit_code"] != 0), 0)
 
     if coord_phase["timed_out"] or coord_phase["result_overflow"]:
         return SandboxEvalOutcome(

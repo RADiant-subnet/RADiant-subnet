@@ -559,12 +559,15 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
     out_sub = run_round_entry(**common, submission_id=42)
     assert out_sub.status == "scored"
     assert seen_lookups[-1] == "radiant-testnet-cxr-001-s42-eval"
-    assert seen_tags[-1] == {
-        "purpose": "radiant-round",
-        "campaign_id": "testnet-cxr-001",
-        "submission_id": "42",
-    }
-    check_tag_dict(seen_tags[-1])
+    assert len(seen_tags) == 3
+    assert {t["pass"] for t in seen_tags} == {"1", "2", "3"}
+    for t in seen_tags:
+        assert {k: v for k, v in t.items() if k != "pass"} == {
+            "purpose": "radiant-round",
+            "campaign_id": "testnet-cxr-001",
+            "submission_id": "42",
+        }
+        check_tag_dict(t)
 
     out_explicit = run_round_entry(**common, submission_id=42, app_name="radiant-custom-s42-eval")
     assert out_explicit.status == "scored"
@@ -573,4 +576,11 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
     out_fallback = run_round_entry(**common)
     assert out_fallback.status == "scored"
     assert seen_lookups[-1] == "radiant-round-eval"
-    assert seen_tags[-1] == {"purpose": "radiant-round", "campaign_id": "testnet-cxr-001"}
+    fallback_tags = seen_tags[-3:]
+    assert {t["pass"] for t in fallback_tags} == {"1", "2", "3"}
+    for t in fallback_tags:
+        assert {k: v for k, v in t.items() if k != "pass"} == {
+            "purpose": "radiant-round",
+            "campaign_id": "testnet-cxr-001",
+        }
+        check_tag_dict(t)
