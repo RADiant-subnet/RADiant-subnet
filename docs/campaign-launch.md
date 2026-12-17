@@ -140,7 +140,7 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 
    ```bash
    uv run --extra validator python -m campaign.seed \
-     campaign/fixtures/testnet-cxr-001.json \
+     --manifest campaign/fixtures/testnet-cxr-002.json \
      --status open
    ```
 
