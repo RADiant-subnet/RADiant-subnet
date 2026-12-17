@@ -2117,7 +2117,7 @@ def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evide
     assert q_overflag.quality == 0.0
     for l in labels:
         assert q_leader.per_label[l]["target_prevalence"] == 0.05
-        assert q_leader.per_label[l]["healthy_negative_weight"] == 0.7
+        assert q_leader.per_label[l]["healthy_negative_weight"] == 0.55
         assert q_leader.per_label[l]["healthy_negatives"] == 50
         assert q_leader.per_label[l]["other_disease_negatives"] == 35
 
