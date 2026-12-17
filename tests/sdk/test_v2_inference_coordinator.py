@@ -1001,3 +1001,148 @@ def test_three_fresh_sandboxes_catch_pixel_hash_cached_stateful_drift_and_respon
         bomb_srv.shutdown()
         bomb_srv.server_close()
         bomb_th.join(timeout=2)
+
+
+def test_review_6388461123_miner_stream_error_and_shutdown_failure_are_infra_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression test for PR #63 review 6388461123 Major findings:
+    1. Persistent POST /shutdown failure after clean inference yields status='infra_failed' (not miner failed 0.0).
+    2. Miner stdout stream_error during eval yields status='infra_failed' (never scores with missing miner timing).
+    3. Coordinator non-zero returncode despite completed result yields status='infra_failed'.
+    """
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from sandbox.modal_runner import run_round_entry
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / f"{1:032x}.png").write_bytes(encode_uint16_png(np.full((16, 16), 500, dtype=np.uint16)))
+
+    shutdown_attempts = 0
+
+    class _BadShutdownHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            return
+
+        def do_GET(self):
+            body = b'{"status":"ok","ready":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            nonlocal shutdown_attempts
+            n = int(self.headers.get("Content-Length") or "0")
+            if n:
+                self.rfile.read(n)
+            if self.path == "/shutdown":
+                shutdown_attempts += 1
+                body = b'{"error":"transient shutdown error"}'
+                self.send_response(503)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = b'{"predictions":{"tuberculosis":0.42}}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _BadShutdownHandler)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    th.start()
+    try:
+        res = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port}",
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=3,
+            passes=1,
+            order_seed="shutdown-test",
+            shutdown_after=True,
+        )
+        assert shutdown_attempts == 3
+        assert res["status"] == "infra_failed"
+        assert res["reason_code"] == R.SANDBOX_FAILED
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+    # 2 & 3. Modal runner gates: miner stream_error, coordinator infra_failed, and coordinator nonzero rc.
+    manifest = load_manifest_file(FIXTURE_002).pinned
+
+    def _run_with_scenario(scenario: str):
+        class _FakeTunnel:
+            url = "https://miner-x.modal.host"
+
+        class _FakeSandbox:
+            def __init__(self, *, is_miner: bool, proto: str) -> None:
+                self._is_miner = is_miner
+                self._proto = proto
+                self.returncode = 1 if (not is_miner and scenario == "coord_rc") else 0
+
+            @property
+            def stdout(self):
+                pfx = f"{self._proto} "
+                if self._is_miner:
+                    yield pfx + STARTED_MARKER + "\n"
+                    yield pfx + LOADED_MARKER + "\n"
+                    if scenario == "miner_stream_err":
+                        raise RuntimeError("simulated modal transport drop")
+                    yield pfx + RESULT_PREFIX + json.dumps({
+                        "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
+                    }) + "\n"
+                else:
+                    yield pfx + STARTED_MARKER + "\n"
+                    if scenario == "coord_infra_failed":
+                        payload = {"status": "infra_failed", "reason_code": R.SANDBOX_FAILED, "detail": "shutdown failed"}
+                    else:
+                        preds = {f"{1:032x}": {"fibrosis": 0.1, "pneumonia": 0.2, "silicosis": 0.3, "tuberculosis": 0.4}}
+                        payload = {"status": "completed", "mode": "coordinator", "passes": 1, "failed_items": 0, "predictions": preds}
+                    yield pfx + RESULT_PREFIX + json.dumps(payload) + "\n"
+
+            def tunnels(self, timeout: float = 30.0):
+                return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+            def wait(self, raise_on_termination: bool = False):
+                return None
+
+            def terminate(self):
+                return None
+
+        class _FakeImage:
+            def pip_install(self, *a, **k):
+                return self
+
+            def add_local_python_source(self, *a, **k):
+                return self
+
+        fake_modal = SimpleNamespace(
+            App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+            Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+            Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+            Sandbox=SimpleNamespace(
+                create=lambda *cmd, **kw: _FakeSandbox(is_miner="serve" in cmd, proto=kw["env"]["RADIANT_PROTO_TOKEN"])
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+        return run_round_entry(
+            image_id="im-1",
+            volume_name="vol-1",
+            gpu="T4",
+            cpus=2,
+            manifest=manifest,
+            total_megapixels=1.0,
+            order_seed="seed-1",
+            expected_item_count=1,
+            passes=1,
+        )
+
+    for scen in ("miner_stream_err", "coord_infra_failed", "coord_rc"):
+        out = _run_with_scenario(scen)
+        assert out.status == "infra_failed", f"scenario={scen} expected infra_failed, got {out}"
+        assert out.reason_code == R.SANDBOX_FAILED

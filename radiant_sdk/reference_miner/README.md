@@ -18,9 +18,10 @@ radiant-sdk prepare . --out build
 radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
 ```
 
-To test or deploy the same solution locally as a production HTTP `/inference` service:
+To test or deploy the same solution locally as a production HTTP `/inference` service, first download the pinned weights from `.env` into `./weights` (or pass `--weights` pointing at your local weights directory):
 
 ```bash
+python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/densenet121-res224-all-safetensors", revision="22f17963d9f9f3dc48045cadce33f4a4f41f237b", local_dir="./weights")'
 radiant-sdk serve . --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis --port 8000
 ```
 

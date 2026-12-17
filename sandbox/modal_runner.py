@@ -660,6 +660,8 @@ def run_round_entry(
                 coord_wait_error = f"{type(wait_exc).__name__}: {wait_exc}"
             elif hasattr(coord_sb, "returncode"):
                 coord_exit_code = coord_sb.returncode
+            else:
+                coord_exit_code = 0
 
         for s in miner_slots:
             s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 15.0))
@@ -688,11 +690,20 @@ def run_round_entry(
                     pass
 
     miner_wait_error = next((s["wait_error"] for s in miner_slots if s["wait_error"] is not None), None)
-    if coord_phase["stream_error"] is not None or coord_wait_error is not None or miner_wait_error is not None:
+    miner_stream_error = next(
+        (s["drain_state"].get("stream_error") for s in miner_slots if s["drain_state"].get("stream_error") is not None),
+        None,
+    )
+    if (
+        coord_phase["stream_error"] is not None
+        or coord_wait_error is not None
+        or miner_wait_error is not None
+        or miner_stream_error is not None
+    ):
         logger.warning(
             "round sandbox infra interruption (gpu=%s): %s",
             gpu,
-            coord_phase["stream_error"] or coord_wait_error or miner_wait_error,
+            coord_phase["stream_error"] or coord_wait_error or miner_wait_error or miner_stream_error,
         )
         return _infra_fail(R.SANDBOX_FAILED)
 
@@ -795,6 +806,14 @@ def run_round_entry(
             pricing_version=pricing_version,
         )
 
+    if coord_result.get("status") == "infra_failed":
+        logger.warning(
+            "coordinator reported infrastructure failure (gpu=%s): %s",
+            gpu,
+            coord_result.get("detail") or coord_result.get("reason_code"),
+        )
+        return _infra_fail(R.SANDBOX_FAILED)
+
     if coord_result.get("status") != "completed":
         coord_reason = R.sanitize_sandbox_reason(coord_result.get("reason_code"), default=R.EVAL_CRASH)
         if coord_reason == R.EVAL_CRASH and miner_result.get("status") == "failed":
@@ -815,9 +834,9 @@ def run_round_entry(
             pricing_version=pricing_version,
         )
 
-    if coord_exit_code is not None and coord_exit_code != 0:
+    if coord_exit_code != 0:
         logger.warning(
-            "coordinator sandbox exited with non-zero returncode=%r despite completed result (gpu=%s)",
+            "coordinator sandbox exited with non-zero/missing returncode=%r despite completed result (gpu=%s)",
             coord_exit_code,
             gpu,
         )

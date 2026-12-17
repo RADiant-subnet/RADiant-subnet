@@ -291,6 +291,7 @@ def drive_inference_round(
     state_lock = threading.RLock()
     abort_event = threading.Event()
     terminal_error: list[dict[str, Any]] = []
+    shutdown_failures: list[str] = []
 
     pass0_preds: dict[str, dict[str, float] | None] = {}
     seen_validity: dict[str, bool] = {}  # token -> True if valid dict, False if None
@@ -463,10 +464,24 @@ def drive_inference_round(
                         return
         finally:
             if shutdown_after:
-                try:
-                    client.request_raw("POST", "/shutdown", body=b"{}", timeout=5.0, retry_once=False)
-                except Exception:
-                    pass
+                last_shutdown_err: str | None = None
+                shutdown_ok = False
+                for attempt in range(3):
+                    try:
+                        s_status, _ = client.request_raw(
+                            "POST", "/shutdown", body=b"{}", timeout=5.0, retry_once=True
+                        )
+                        if s_status == 200:
+                            shutdown_ok = True
+                            break
+                        last_shutdown_err = f"HTTP {s_status}"
+                    except Exception as exc:
+                        last_shutdown_err = f"{type(exc).__name__}: {exc}"
+                    if attempt < 2:
+                        time.sleep(0.25 * (attempt + 1))
+                if not shutdown_ok and not abort_event.is_set():
+                    with state_lock:
+                        shutdown_failures.append(last_shutdown_err or "shutdown request failed")
             client.close()
 
     deadline_box: dict[str, float] = {}
@@ -490,6 +505,13 @@ def drive_inference_round(
 
     if terminal_error:
         return terminal_error[0]
+
+    if shutdown_failures:
+        return {
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
+        }
 
     eval_s = round(time.monotonic() - deadline_box.get("t0", time.monotonic()), 4)
     failed_items = sum(1 for v in pass0_preds.values() if v is None)
