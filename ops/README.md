@@ -110,6 +110,7 @@ Seed and open a campaign when ready:
 
 ```bash
 sudo bash -c '
+  set -euo pipefail
   set -a; source /etc/radiant/admin.env; set +a
   cd /opt/radiant
   .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-002.json

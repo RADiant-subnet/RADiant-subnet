@@ -1600,6 +1600,30 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
             _save_persistent(cfg, persistent)
             return 0
 
+        unsupported_after_drain = _incompatible_open_scoring_rules(
+            cfg, ops, target, probe_after.open_scoring_rules, probe_after.open_scoring_features
+        )
+        if unsupported_after_drain:
+            _set_runtime_phase(cfg, "idle", target_commit=head)
+            detail = (
+                f"target commit {target[:12]} does not support open campaign scoring rule(s) "
+                f"{unsupported_after_drain} (opened during drain); deferring deploy to keep "
+                "radiant-round-worker compatible"
+            )
+            print(f"radiant-deploy: {detail}", file=sys.stderr)
+            _maybe_alert(
+                cfg,
+                ops,
+                persistent,
+                dedup_key=f"unsupported-scoring-rules:{target}:{unsupported_after_drain}",
+                severity="critical",
+                title=f"Deploy {target[:12]} blocked (unsupported scoring rule)",
+                detail=detail,
+            )
+            persistent["last_step"] = "unsupported-scoring-rules"
+            _save_persistent(cfg, persistent)
+            return 0
+
         # ── Apply phase (exclusive deploy_lock + exclusive activity_lock) ────
         rollback_commit = str(persistent.get("verified_commit") or head)
         currently_active = [u for u in MANAGED_SERVICES if ops.service_active_state(u) == "active"]
