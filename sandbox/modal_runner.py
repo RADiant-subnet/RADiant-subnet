@@ -593,6 +593,9 @@ def run_round_entry(
             "--eval-timeout", str(eval_timeout_s),
             "--per-request-timeout", str(min(120.0, max(10.0, eval_timeout_s))),
         ]
+        fbeta_threshold = ((manifest.get("scoring_rule") or {}).get("fbeta") or {}).get("threshold")
+        if isinstance(fbeta_threshold, (int, float)) and not isinstance(fbeta_threshold, bool):
+            coord_cmd.extend(["--decision-threshold", str(float(fbeta_threshold))])
         coord_tags = dict(tags)
         coord_tags["purpose"] = "radiant-round-coordinator"
         coord_kwargs = dict(
