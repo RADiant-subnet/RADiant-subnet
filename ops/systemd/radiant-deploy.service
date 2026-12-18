@@ -12,6 +12,8 @@ Type=oneshot
 ExecStart=/usr/local/bin/radiant-deploy tick
 EnvironmentFile=-/etc/radiant/deploy.env
 Environment=PYTHONUNBUFFERED=1
+# Prevent proxy or custom CA bundle injection (git, uv, psql, webhook).
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy REQUESTS_CA_BUNDLE CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR AWS_CA_BUNDLE
 Nice=10
 # Covers two 900s installer attempts (forward apply + rollback) plus stop/health/soak headroom.
 TimeoutStartSec=45min
