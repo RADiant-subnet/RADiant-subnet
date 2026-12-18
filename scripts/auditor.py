@@ -41,7 +41,13 @@ from campaign.models import ACTIVE_CAMPAIGN_STATUSES
 from chain.weights import submit_weights_on_chain, validate_weight_vector
 from round.quality import compute_entry_quality
 from round.rank import rank_round
-from round.score import EntryMetrics, min_crown_quality_for, score_round_entries
+from round.score import (
+    EntryMetrics,
+    mean_eligible_auroc,
+    min_crown_quality_for,
+    min_overtake_pauroc_gain_for,
+    score_round_entries,
+)
 from sandbox.pricing import CURRENT_PRICING_VERSION, PRICING_SCHEDULES, compute_cost_usd
 from weights.build import _allocate_weights, linear_decay_share
 
@@ -424,6 +430,7 @@ def verify_round_evidence(
                     eval_s=wall_s,
                     cost_usd=verified_cost,
                     commit_block=commit_block,
+                    mean_auroc=mean_eligible_auroc(q_rep.per_label),
                 )
             )
         else:
@@ -461,11 +468,13 @@ def verify_round_evidence(
 
     overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
     min_crown_quality = min_crown_quality_for(scoring_rule)
+    min_overtake_pauroc_gain = min_overtake_pauroc_gain_for(scoring_rule)
     decision = rank_round(
         metrics_list,
         recomputed_scored,
         overtake_epsilon=overtake_epsilon,
         min_crown_quality=min_crown_quality,
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain,
     )
     if decision.status != "completed":
         raise AuditMismatchError(

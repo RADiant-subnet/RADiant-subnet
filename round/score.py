@@ -32,6 +32,7 @@ class EntryMetrics:
     eval_s: float  # validator-measured total external sandbox wall time (started -> exit)
     cost_usd: float
     commit_block: int = 0
+    mean_auroc: float | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,40 @@ def min_crown_quality_for(scoring_rule: Mapping[str, object]) -> float:
         return 0.0
     raw = scoring_rule.get("min_crown_quality", 0.0)
     return max(0.0, float(raw))  # type: ignore[arg-type]
+
+
+def min_overtake_pauroc_gain_for(scoring_rule: Mapping[str, object]) -> float:
+    """Return the manifest-pinned minimum mean AUROC/pAUROC gain required to overtake a surviving leader."""
+    ensure_supported_scoring_rule(scoring_rule)
+    raw = scoring_rule.get("min_overtake_pauroc_gain", 0.0)
+    if raw is None:
+        return 0.0
+    return max(0.0, float(raw))  # type: ignore[arg-type]
+
+
+def mean_eligible_auroc(per_label_metrics: Mapping[str, Mapping[str, object]] | None) -> float | None:
+    """Compute label-weighted mean AUROC/pAUROC across included labels from ``per_label_metrics``."""
+    if not per_label_metrics:
+        return None
+    w_sum = 0.0
+    v_sum = 0.0
+    for entry in per_label_metrics.values():
+        if not isinstance(entry, Mapping) or not entry.get("included"):
+            continue
+        raw_val = entry.get("auroc")
+        if raw_val is None and entry.get("metric") == "auroc":
+            raw_val = entry.get("raw_metric")
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        w_raw = entry.get("weight", 1.0)
+        w = float(w_raw) if (w_raw is not None and not isinstance(w_raw, bool)) else 1.0
+        if w <= 0.0:
+            continue
+        v_sum += w * float(raw_val)  # type: ignore[arg-type]
+        w_sum += w
+    if w_sum <= 0.0:
+        return None
+    return v_sum / w_sum
 
 
 def score_round_entries(
