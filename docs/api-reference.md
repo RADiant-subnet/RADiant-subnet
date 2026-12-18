@@ -91,7 +91,7 @@ Database reachability probe. Exempt from rate limiting.
 ```json
 {
   "ok": true,
-  "migrations": 3
+  "migrations": 7
 }
 ```
 - **503 Service Unavailable:** Database unreachable (`{"detail": "database unavailable: OperationalError"}`).
@@ -164,21 +164,21 @@ Lists campaigns ordered by creation. Excludes `"draft"` campaigns unless `includ
 #### `GET /v1/campaigns/{campaign_id}`
 Full campaign metadata, pinned manifest, fee history, and reveal policy.
 
-- **Path parameters:** `campaign_id` (slug, e.g. `testnet-cxr-01`)
+- **Path parameters:** `campaign_id` (slug, e.g. `testnet-cxr-002`)
 - **Query parameters:**
   - `fresh` (`boolean`, default `false`): when `true`, bypasses the in-process API response cache (`X-Cache: BYPASS`, `Cache-Control: no-store`) and reads live campaign state directly from Postgres (used by `radiant-sdk submit` before uploading and right before paying the submission fee).
 - **200 OK**
 ```json
 {
-  "campaign_id": "testnet-cxr-01",
-  "title": "Testnet Chest X-Ray 01",
+  "campaign_id": "testnet-cxr-002",
+  "title": "Testnet chest X-ray 002: TB, silicosis, pneumonia, fibrosis",
   "status": "open",
   "accepting_submissions": true,
   "manifest_hash": "sha256:...",
   "manifest": {
     "manifest_version": 1,
-    "campaign_id": "testnet-cxr-01",
-    "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+    "campaign_id": "testnet-cxr-002",
+    "labels": ["fibrosis", "pneumonia", "silicosis", "tuberculosis"],
     "solution": {
       "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
       "sdk_version": "1.0.0",
@@ -207,7 +207,6 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
     },
     "harness": {
       "input_dtype": "uint16",
-      "max_batch_size": 5,
       "prediction_decimals": 3
     },
     "rounds": {
@@ -216,30 +215,55 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "round_max_wait_s": 129600,
       "round_sample_size": 100,
       "min_positives_per_label": 15,
-      "min_negatives_per_label": 20
+      "min_negatives_per_label": 50,
+      "sampling": {
+        "policy": "balanced-v2",
+        "normal_reserve_share": 0.4,
+        "single_label_share": 0.5,
+        "multi_label_share": 0.2,
+        "fill_mode": "normal_first",
+        "min_normal_studies": 35
+      }
     },
     "scoring_rule": {
       "name": "weighted_quality_speed_cost_v2",
       "metric": "auroc_fbeta",
+      "metric_aggregation": "geometric",
+      "label_aggregation": "geometric",
+      "healthy_negative_weight": 0.55,
       "pricing_version": "modal-sandbox-v2",
       "weights": { "quality": 0.7, "speed": 0.15, "cost": 0.15 },
       "overtake_epsilon": 0.01,
-      "min_crown_quality": 0.25,
+      "min_crown_quality": 0.4,
       "label_weights": {
-        "tuberculosis": 1.0,
-        "silicosis": 1.0,
+        "fibrosis": 1.0,
         "pneumonia": 1.0,
-        "fibrosis": 1.0
+        "silicosis": 1.0,
+        "tuberculosis": 1.0
       },
       "auroc": {
-        "weight": 0.8,
-        "curve": { "chance": 0.5, "knee": 0.8, "knee_value": 0.8, "curvature": 2.0 }
+        "weight": 0.6,
+        "max_fpr": 0.3,
+        "curve": {
+          "chance": 0.5,
+          "knee": 0.85,
+          "knee_value": 0.7,
+          "lower_curvature": 2.0,
+          "curvature": 2.0
+        }
       },
       "fbeta": {
-        "weight": 0.2,
+        "weight": 0.4,
         "beta": 2.0,
-        "threshold": 0.5,
-        "curve": { "chance": 0.0, "knee": 0.6, "knee_value": 0.8, "curvature": 2.0 }
+        "threshold": 0.2,
+        "target_prevalence": 0.05,
+        "curve": {
+          "chance": 0.0,
+          "knee": 0.8,
+          "knee_value": 0.8,
+          "lower_curvature": 2.0,
+          "curvature": 2.0
+        }
       }
     },
     "gates": {
@@ -253,7 +277,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "decay_blocks": 28800
     }
   },
-  "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+  "labels": ["fibrosis", "pneumonia", "silicosis", "tuberculosis"],
   "allowed_gpus": ["L40S", "T4"],
   "submission_fee": {
     "amount_tao": "0.01",
@@ -269,7 +293,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
   "visibility": {
     "mode": "public_after_reveal",
     "reveal_delay_s": 172800,
-    "fast_reveal_quality_threshold": 0.7,
+    "fast_reveal_quality_threshold": 0.5,
     "fast_reveal_delay_s": 21600
   },
   "opened_at_block": 8500000,
@@ -415,6 +439,8 @@ Lists submissions in a campaign (newest first), filterable by miner `hotkey` or 
       "code_sha256": "sha256:cccc...",
       "state": "scored",
       "gpu": "T4",
+      "cpus": 4,
+      "memory_mib": 4096,
       "commit_block": 8549050,
       "reason_code": null,
       "revealed": false,
@@ -489,6 +515,7 @@ Full status view for a submission hash: pipeline state, gate event log, round hi
           "gpu_observed": "T4",
           "cpus_requested": 4,
           "memory_mib_requested": 4096,
+          "pricing_version": "modal-sandbox-v2",
           "host_load_s": 11.2,
           "host_eval_s": 8.34,
           "sandbox_wall_s": 19.54,
@@ -688,6 +715,7 @@ Full scorecard for the campaign's latest round, a campaign round addressed by 1-
       "gpu_observed": "T4",
       "cpus_requested": 4,
       "memory_mib_requested": 4096,
+      "pricing_version": "modal-sandbox-v2",
       "host_load_s": 11.2,
       "host_eval_s": 8.34,
       "sandbox_wall_s": 19.54,
@@ -803,7 +831,7 @@ Publishes the complete, deterministic audit bundle for a **completed** round so 
 }
 ```
 - If an item failed inside the sandbox for a `scored` entry, its `predictions[opaque_item_id]` is `null` (scored as maximally wrong: `0.0` for positive labels, `1.0` for negative labels).
-- Non-`scored` entries (`failed` / `infra_failed`) always have `predictions: {}`.
+- Non-`scored` entries (`failed` / `score_drift` / `infra_failed`) always have `predictions: {}`.
 
 ---
 
@@ -908,6 +936,7 @@ export interface InfoResponse {
   netuid: number;
   sdk_versions: string[];
   fee_currency: "testTAO" | "TAO";
+  pricing_version: string;
 }
 
 export interface FeeEntry {
@@ -998,7 +1027,7 @@ export interface ScoreProgressSeries {
       submission_id: number;
       hotkey: string;
       role: "leader" | "challenger";
-      status: "pending" | "running" | "scored" | "failed" | "infra_failed";
+      status: "pending" | "running" | "scored" | "failed" | "score_drift" | "infra_failed";
       final_score: number | null;
       quality_score: number | null;
     }>;
@@ -1093,7 +1122,7 @@ export interface RoundEntry {
   sha256: string;
   hotkey: string;
   role: "leader" | "challenger";
-  status: "pending" | "running" | "scored" | "failed" | "infra_failed";
+  status: "pending" | "running" | "scored" | "failed" | "score_drift" | "infra_failed";
   reason_code: string | null;
   gpu_requested: string | null;
   gpu_observed: string | null;
@@ -1218,13 +1247,13 @@ export interface WeightSet {
 - **Identity / Integrity (g0–g1):**
   `NOT_REGISTERED`, `CAMPAIGN_NOT_OPEN`, `DISQUALIFIED`, `ZIP_MISSING`, `SHA256_MISMATCH`, `CODE_SHA256_MISMATCH`, `DUPLICATE`
 - **Archive & Descriptor (g2):**
-  `ZIP_TOO_LARGE`, `ZIP_INVALID`, `UNZIPPED_TOO_LARGE`, `TOO_MANY_FILES`, `PATH_ESCAPE`, `SYMLINK`, `NESTED_ARCHIVE`, `OPAQUE_BINARY`, `MISSING_FILE`, `UNEXPECTED_FILE`, `DESCRIPTOR_INVALID`, `BASE_CLASS_MISMATCH`, `SDK_VERSION_MISMATCH`, `GPU_NOT_ALLOWED`, `CPUS_OVER_LIMIT`, `BATCH_SIZE_INVALID`
+  `ZIP_TOO_LARGE`, `ZIP_INVALID`, `UNZIPPED_TOO_LARGE`, `TOO_MANY_FILES`, `PATH_ESCAPE`, `SYMLINK`, `NESTED_ARCHIVE`, `OPAQUE_BINARY`, `MISSING_FILE`, `UNEXPECTED_FILE`, `DESCRIPTOR_INVALID`, `BASE_CLASS_MISMATCH`, `SDK_VERSION_MISMATCH`, `GPU_NOT_ALLOWED`, `CPUS_OVER_LIMIT`, `MEMORY_INVALID`, `BATCH_SIZE_INVALID`
 - **Lockfile / `.env` / Contract / Obfuscation (g3–g5):**
-  `ENV_INVALID`, `ENV_UNKNOWN_KEY`, `ENV_BAD_REPO`, `ENV_BAD_REVISION`, `LOCK_INVALID`, `LOCK_UNPINNED`, `LOCK_MISSING_HASH`, `LOCK_FORBIDDEN_OPTION`, `SYNTAX_ERROR`, `CONTRACT_NO_SUBCLASS`, `CONTRACT_MULTIPLE_SUBCLASSES`, `CONTRACT_MISSING_OVERRIDE`, `BANNED_IMPORT`, `OBFUSCATED`
+  `ENV_INVALID`, `ENV_UNKNOWN_KEY`, `ENV_BAD_REPO`, `ENV_BAD_REVISION`, `LOCK_INVALID`, `LOCK_UNPINNED`, `LOCK_MISSING_HASH`, `LOCK_FORBIDDEN_OPTION`, `SYNTAX_ERROR`, `CONTRACT_NO_SUBCLASS`, `CONTRACT_MULTIPLE_SUBCLASSES`, `CONTRACT_MISSING_OVERRIDE`, `CONTRACT_FORBIDDEN_OVERRIDE`, `BANNED_IMPORT`, `OBFUSCATED`
 - **Hugging Face (g5):**
   `HF_UNREACHABLE`, `HF_REVISION_MISMATCH`, `HF_WEIGHTS_TOO_LARGE`, `HF_HASH_MISMATCH`, `HF_WEIGHTS_FORMAT`, `HF_TOKEN_WRITE_SCOPE`
 - **Build / Qualification / Round Sandbox (g7–g8 & rounds):**
-  `BUILD_FAILED`, `BUILD_TIMEOUT`, `IMPORT_FAILED`, `INIT_FAILED`, `LOAD_TIMEOUT`, `LOAD_CRASH`, `EVAL_CRASH`, `EVAL_TIMEOUT`, `BAD_OUTPUT`, `SANDBOX_FAILED`
+  `BUILD_FAILED`, `BUILD_TIMEOUT`, `IMPORT_FAILED`, `INIT_FAILED`, `LOAD_TIMEOUT`, `LOAD_CRASH`, `EVAL_CRASH`, `EVAL_TIMEOUT`, `BAD_OUTPUT`, `SCORE_DRIFT`, `SANDBOX_FAILED`
 
 ---
 

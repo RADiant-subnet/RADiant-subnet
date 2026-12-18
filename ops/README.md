@@ -77,7 +77,7 @@ Fill in secrets in each `/etc/radiant/*.env` file (either manually or automatica
 
 By default `/var/lib/radiant/scratch` and `/var/lib/radiant/round-scratch` are directories on ordinary disk, which works on any regular VM or bare-metal server.
 
-> **Required for the RAM-only evaluation image guarantee:** `radiant-round-worker.service` writes decoded `.npy` pixel arrays to `RADIANT_WORKER_SCRATCH=/var/lib/radiant/round-scratch` before uploading them to the ephemeral Modal Volume. That scratch directory is RAM-only **only** when you mount `tmpfs` on it as shown below; without the `tmpfs` mount, staged pixel arrays briefly reside on disk until directory cleanup.
+> **Required for the RAM-only evaluation image guarantee:** `radiant-round-worker.service` writes metadata-stripped 16-bit grayscale `.png` files to `RADIANT_WORKER_SCRATCH=/var/lib/radiant/round-scratch` before uploading them to the ephemeral Modal Volume (mounted read-only only into the CPU Coordinator Sandbox). That scratch directory is RAM-only **only** when you mount `tmpfs` on it as shown below; without the `tmpfs` mount, staged evaluation PNGs briefly reside on disk until directory cleanup.
 
 On **Confidential CPU VMs (AMD SEV-SNP / Intel TDX)** — or any VM with sufficient RAM where you want zero miner zips, weights, or DataHive evaluation images touching persistent disk — mount `tmpfs` on both scratch directories so transient artifacts stay exclusively in (hardware-encrypted) RAM:
 
@@ -112,10 +112,11 @@ Seed and open a campaign when ready:
 sudo bash -c '
   set -a; source /etc/radiant/admin.env; set +a
   cd /opt/radiant
-  .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
-  .venv/bin/python -m campaign.set_status testnet-cxr-001 open
+  .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-002.json
+  .venv/bin/python -m campaign.set_status testnet-cxr-002 open
 '
 ```
+*(Keep `campaign/fixtures/testnet-cxr-001.json` frozen for historical R8 audit replay only.)*
 
 Enable and start all services and timers (daily `/usage` audit and daily off-Neon DB backup):
 
@@ -168,7 +169,7 @@ sudo journalctl -u radiant-deploy.service -n 50 --no-pager
 Safety guarantees enforced on every tick:
 - **DB migrations remain manual:** `radiant-deploy` never reads `/etc/radiant/admin.env` and never runs `db.migrate`. Before draining or pulling, it inspects `db/migrations/*.sql` on `origin/main` against live `schema_migrations` (via least-privilege `/etc/radiant/api.env`). If a commit introduces an unapplied migration, auto-deploy stays `idle` (workers keep running) and sends a deduplicated webhook alert until you run `db.migrate` manually.
 - **Never interrupts an active round or gating job:** sets `/run/radiant-deploy/state.json` to `draining` so `radiant-worker` and `radiant-round-worker` stop claiming new work, acquires the exclusive `flock` on `/run/radiant-deploy/activity.lock` (held shared by workers across each round/gating cycle), double-checks Neon DB for running rounds or active gating leases, and waits for active `radiant-db-backup`/`radiant-usage-audit` runs.
-- **Git hygiene & automatic rollback:** runs git as the repo owner, requires a clean tracked worktree on `main` and a fast-forward merge, validates `Caddyfile` before reloading Caddy if changed, checks `/health` and strict `active` service states across a soak window, and rolls back automatically on failure (recording `failed_commit` so the timer does not retry-loop).
+- **Git hygiene, scoring-rule rollback safety & automatic rollback:** runs git as the repo owner, requires a clean tracked worktree on `main` and a fast-forward merge, validates `Caddyfile` before reloading Caddy if changed, checks `/health` and strict `active` service states across a soak window, and rolls back automatically on failure (recording `failed_commit` so the timer does not retry-loop). On rollback, `ops/deploy.py` inspects active campaigns' `scoring_rule` features (`name`, `metric_aggregation`, `label_aggregation`) against the rollback target commit and keeps `radiant-round-worker` stopped if rolling back would mis-score an active campaign.
 
 #### Manual Upgrade (and Applying New DB Migrations)
 ```bash
