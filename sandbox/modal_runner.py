@@ -435,6 +435,7 @@ def run_round_entry(
             "drain_lock": threading.Lock(),
             "drain_state": {"lines": [], "finished_at": None, "stream_error": None},
             "stream_error_snapshot": None,
+            "terminating": False,
             "exit_code": None,
             "wait_error": None,
             "load_failure": None,
@@ -640,6 +641,8 @@ def run_round_entry(
                     )
                     with slot["drain_lock"]:
                         slot["drain_state"].update(res)
+                        if not slot["terminating"] and res.get("stream_error") is not None:
+                            slot["stream_error_snapshot"] = res["stream_error"]
                 finally:
                     slot["drain_done"].set()
 
@@ -711,6 +714,10 @@ def run_round_entry(
             except Exception:
                 pass
         for s in miner_slots:
+            with s["drain_lock"]:
+                s["terminating"] = True
+                if s["stream_error_snapshot"] is None:
+                    s["stream_error_snapshot"] = s["drain_state"].get("stream_error")
             if s["sb"] is not None:
                 try:
                     s["sb"].terminate()

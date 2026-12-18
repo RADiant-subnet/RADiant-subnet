@@ -1500,9 +1500,23 @@ def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner
     import sandbox.modal_runner as mr
 
     monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.05)
+    orig_bounded_wait = mr._bounded_wait
+    monkeypatch.setattr(mr, "_bounded_wait", lambda sb, _timeout_s: orig_bounded_wait(sb, 5.0))
+    drain_done_events: list[threading.Event] = []
+    real_threading = mr.threading
+
+    class _TrackingThreading:
+        def __getattr__(self, name: str):
+            return getattr(real_threading, name)
+
+        def Event(self):
+            ev = real_threading.Event()
+            drain_done_events.append(ev)
+            return ev
+
+    monkeypatch.setattr(mr, "threading", _TrackingThreading())
     manifest = load_manifest_file(FIXTURE_002).pinned
     slot0_trigger_err = threading.Event()
-    slot0_err_recorded = threading.Event()
     miner_counter = {"n": 0}
 
     class _FakeTunnel:
@@ -1522,10 +1536,7 @@ def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner
             if self._idx == 0:
                 # Hold open past slot 0's drain_done.wait(0.05), then fail BEFORE terminate().
                 slot0_trigger_err.wait(timeout=5.0)
-                try:
-                    raise ConnectionError("pre-termination miner stdout stream dropped")
-                finally:
-                    slot0_err_recorded.set()
+                raise ConnectionError("pre-termination miner stdout stream dropped")
             else:
                 yield pfx + RESULT_PREFIX + json.dumps({
                     "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
@@ -1537,10 +1548,9 @@ def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner
         def wait(self, raise_on_termination: bool = False):
             if self._idx == 1:
                 # While runner waits on slot 1, trigger slot 0's pre-termination stream error
-                # and give _bg_drain a moment to record it into drain_state.
+                # and wait deterministically for _bg_drain to publish it into drain_state.
                 slot0_trigger_err.set()
-                slot0_err_recorded.wait(timeout=2.0)
-                time.sleep(0.05)
+                assert drain_done_events[0].wait(timeout=5.0), "slot 0 drain did not publish stream error"
             return None
 
         def terminate(self):
