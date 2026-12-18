@@ -82,7 +82,7 @@ RADiant extracts ground-truth labels deterministically in [`data/adapter.py`](..
 
 1. **Positive conditions (`y[label] = 1`):**
    - `condition` (case-insensitive, stripped) matches one of the campaign's `manifest.labels` verbatim (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`).
-   - `certainty` is in `data_pool.positive_certainty` (default: **`"definite"`** or **`"probable"`**). Studies marked `"possible"` map to `0`.
+   - `certainty` is in `data_pool.positive_certainty` (`["definite", "probable", "possible"]` on `testnet-cxr-002`, so all active findings count as `1`; legacy manifests default to `["definite", "probable"]` where `"possible"` maps to `0`).
    - `status` is **not** in `{"previous", "resolved"}`. Inactive/historical findings map to `0`.
 2. **Explicitly `normal` vs. non-campaign all-zero studies:**
    - A study counts as **`explicitly_normal`** if and only if its `findings` contain at least one active entry with `condition` in `{"normal", "no finding", "no findings"}` **and zero active pathology findings of any certainty (including `"possible"`)**.
