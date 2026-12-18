@@ -387,6 +387,7 @@ def select_round_studies(
     normal_reserve_share: float = DEFAULT_NORMAL_RESERVE_SHARE,
     fill_mode: str = DEFAULT_FILL_MODE,
     min_normal_studies: int = DEFAULT_MIN_NORMAL_STUDIES,
+    require_other_negatives: bool = False,
 ) -> DrawSelection:
     """Select up to ``sample_size`` studies balancing co-occurring, single-label, and campaign-negative scans.
 
@@ -851,6 +852,8 @@ def select_round_studies(
         #     back to greedy packing when slots are tight (finishing each label sequentially
         #     maximizes eligible labels when total quotas are infeasible).
         for lbl in ordered_labels:
+            if not eligible_possible[lbl]:
+                continue
             while (
                 len(selected_idx) < target
                 and pos_counts[lbl] < min_positives
@@ -876,6 +879,8 @@ def select_round_studies(
     # 2. Fill negative quotas rarest-negative-first, preserving joint completion
     #    (and packing unmet negatives when tight).
     for lbl in sorted(labels, key=lambda l: (not eligible_possible[l], avail_neg[l], l)):
+        if not eligible_possible[lbl]:
+            continue
         while len(selected_idx) < target and neg_counts[lbl] < min_negatives:
             avail = [i for i in neg_indices[lbl] if i not in chosen]
             if not avail:
@@ -953,9 +958,19 @@ def select_round_studies(
         eligible: tuple[str, ...] = ()
         skipped: tuple[str, ...] = tuple(labels)
     else:
-        eligible = tuple(
-            lbl for lbl in labels if counts[lbl]["pos"] >= min_positives and counts[lbl]["neg"] >= min_negatives
-        )
+        strat_active = bool(require_other_negatives) and num_labels > 1
+        eligible_list: list[str] = []
+        for lbl in labels:
+            if counts[lbl]["pos"] < min_positives or counts[lbl]["neg"] < min_negatives:
+                continue
+            if strat_active:
+                other_neg_cnt = sum(
+                    1 for i in selected_idx if pool[i].labels[lbl] == 0 and label_cardinality[i] > 0
+                )
+                if normal_count < 1 or other_neg_cnt < 1:
+                    continue
+            eligible_list.append(lbl)
+        eligible = tuple(eligible_list)
         skipped = tuple(lbl for lbl in labels if lbl not in eligible)
 
     policy_params: dict[str, Any] = {
@@ -967,6 +982,8 @@ def select_round_studies(
         policy_params["fill_mode"] = fill_mode
     if min_normal_studies > 0:
         policy_params["min_normal_studies"] = int(min_normal_studies)
+    if require_other_negatives and num_labels > 1:
+        policy_params["require_other_negatives"] = True
 
     return DrawSelection(
         draw_seed=draw_seed,
