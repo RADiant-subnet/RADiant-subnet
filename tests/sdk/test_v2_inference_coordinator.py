@@ -2221,4 +2221,164 @@ def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_reques
     assert out_active.reason_code == R.EVAL_TIMEOUT
 
 
+def test_coordinator_h1_catches_micro_amplitude_online_drift_and_allows_benign_ulp_jitter(tmp_path: Path):
+    """H-1 regression:
+    1) Micro-amplitude online z-score miner compressing outputs into [0.195, 0.205]
+       (raw drift <= 0.008 < 0.01) is caught by span-normalized & threshold-flip checks.
+    2) Honest well-calibrated model with benign 1-ULP (0.001) jitter on 1 boundary study
+       still completes cleanly with zero false positives.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from radiant_sdk.png_codec import decode_png_b64_uint16
+
+    inputs = tmp_path / "inputs_h1"
+    inputs.mkdir()
+    for i in range(20):
+        arr = np.full((16, 16), 200 + i * 180, dtype=np.uint16)
+        (inputs / f"{i + 1:032x}.png").write_bytes(encode_uint16_png(arr))
+
+    def _run_three_servers(make_pred_fn):
+        srvs = []
+        targets = []
+        for pass_idx in range(3):
+            state = {"seen": []}
+
+            def _make_handler(p_idx: int, st: dict):
+                class _H(BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *a):
+                        pass
+
+                    def do_GET(self):
+                        body = b'{"status":"ok"}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_POST(self):
+                        n = int(self.headers.get("Content-Length", "0"))
+                        raw = self.rfile.read(n) if n else b"{}"
+                        if self.path == "/shutdown":
+                            body = b'{"status":"shutting_down"}'
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        pl = json.loads(raw.decode("utf-8"))
+                        mean_val = float(decode_png_b64_uint16(pl["image_base64"]).mean())
+                        val = make_pred_fn(p_idx, st, mean_val)
+                        body = json.dumps({"predictions": {"tuberculosis": val}}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                return _H
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(pass_idx, state))
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            srvs.append((srv, th))
+            targets.append((f"http://127.0.0.1:{srv.server_address[1]}", "tok"))
+        try:
+            return drive_inference_round(
+                targets=targets,
+                inputs_dir=inputs,
+                expected_labels=("tuberculosis",),
+                decimals=3,
+                order_seed="h1-test-seed",
+                passes=3,
+                decision_threshold=0.20,
+                shutdown_after=True,
+            )
+        finally:
+            for srv, th in srvs:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2)
+
+    # 1) Adversarial micro-amplitude online z-score in [0.196, 0.204] -> raw diff <= 0.008 < 0.01!
+    def _online_micro_zscore(_p_idx: int, st: dict, mean_val: float) -> float:
+        st["seen"].append(mean_val)
+        mu = float(np.mean(st["seen"]))
+        sd = float(np.std(st["seen"])) + 1.0
+        z = max(-2.0, min(2.0, (mean_val - mu) / sd))
+        return round(0.200 + 0.002 * z, 3)
+
+    res_attack = _run_three_servers(_online_micro_zscore)
+    assert res_attack["status"] == "score_drift", res_attack
+    assert res_attack["reason_code"] == R.SCORE_DRIFT
+
+    # 2) Honest calibrated model with wide dynamic range + 1-ULP (0.001) jitter on 1 boundary study.
+    def _honest_with_tiny_jitter(p_idx: int, _st: dict, mean_val: float) -> float:
+        base = round(min(0.95, max(0.02, mean_val / 4000.0)), 3)
+        # Single boundary study gets 1-ULP jitter across passes.
+        if abs(base - 0.199) < 0.015 and p_idx == 1:
+            return round(base + 0.001, 3)
+        return base
+
+    res_honest = _run_three_servers(_honest_with_tiny_jitter)
+    assert res_honest["status"] == "completed", res_honest
+
+
+def test_coordinator_m3_skips_post_abort_shutdown_retries(tmp_path: Path):
+    """M-3 regression: once abort_event is set (e.g. HTTP 500 or proxy 502), /shutdown attempts
+    at most 1 fast best-effort call without the 3-attempt retry/backoff loop."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    inputs = tmp_path / "inputs_m3"
+    _make_png_inputs(inputs, count=1)
+    shutdown_calls = {"n": 0}
+
+    class _AbortAndFailShutdown(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def do_GET(self):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n:
+                self.rfile.read(n)
+            if self.path == "/shutdown":
+                shutdown_calls["n"] += 1
+            body = b"error"
+            self.send_response(502)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AbortAndFailShutdown)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        res = drive_inference_round(
+            target_url=f"http://127.0.0.1:{srv.server_address[1]}",
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=3,
+            passes=1,
+            order_seed="m3-seed",
+            shutdown_after=True,
+        )
+        assert res["status"] == "infra_failed"
+        assert res.get("shutdown_failed") is True
+        assert shutdown_calls["n"] == 1, f"expected 1 fast post-abort /shutdown attempt, got {shutdown_calls['n']}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+
 
