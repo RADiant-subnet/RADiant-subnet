@@ -1389,6 +1389,238 @@ class InterRequestPipeline(ChestXRayClassifier):
     )
 
 
+def test_modal_runner_confirmed_score_drift_not_masked_by_hung_miner_terminate_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """H-3 regression: once Coordinator confirms SCORE_DRIFT, terminating a hung miner sandbox
+    (which raises a gRPC stdout stream error) must NEVER convert SCORE_DRIFT into infra_failed
+    or stall waiting 30s per miner slot."""
+    from sandbox.modal_runner import run_round_entry
+
+    manifest = load_manifest_file(FIXTURE_002).pinned
+    terminated: list[str] = []
+
+    class _FakeTunnel:
+        url = "https://miner-drift.modal.host"
+
+    class _HungDriftMinerSandbox:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self._term_ev = threading.Event()
+            self.returncode = -9
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            # Hang until terminate() aborts the gRPC stdout stream.
+            self._term_ev.wait(timeout=10.0)
+            raise RuntimeError("gRPC stream aborted by terminate")
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            self._term_ev.wait(timeout=10.0)
+            raise RuntimeError("wait aborted after terminate")
+
+        def terminate(self):
+            terminated.append("miner")
+            self._term_ev.set()
+
+    class _DriftCoordinatorSandbox:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 1
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + RESULT_PREFIX + json.dumps({
+                "status": "score_drift",
+                "reason_code": R.SCORE_DRIFT,
+                "detail": "score drift across fresh shuffled passes",
+            }) + "\n"
+
+        def wait(self, raise_on_termination: bool = False):
+            return None
+
+        def terminate(self):
+            terminated.append("coordinator")
+
+    class _FakeImage:
+        def pip_install(self, *a, **k):
+            return self
+
+        def add_local_python_source(self, *a, **k):
+            return self
+
+    fake_modal = SimpleNamespace(
+        App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+        Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+        Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+        Sandbox=SimpleNamespace(
+            create=lambda *cmd, **kw: (
+                _HungDriftMinerSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
+                if "serve" in cmd
+                else _DriftCoordinatorSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    t0 = time.monotonic()
+    out = run_round_entry(
+        image_id="im-drift",
+        volume_name="vol-drift",
+        gpu="T4",
+        cpus=2,
+        manifest=manifest,
+        total_megapixels=1.0,
+        order_seed="h3-seed",
+        expected_item_count=1,
+        passes=3,
+    )
+    elapsed = time.monotonic() - t0
+    assert out.status == "score_drift", out
+    assert out.reason_code == R.SCORE_DRIFT
+    assert "coordinator" in terminated and terminated.count("miner") == 3
+    # Must NOT stall 15s+ per hung miner slot before terminating on confirmed SCORE_DRIFT.
+    assert elapsed < 5.0, f"confirmed SCORE_DRIFT stalled {elapsed:.2f}s waiting on hung miners"
+
+
+def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner_waits(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CodeRabbit PR #73 regression: if slot 0's drain wait times out and slot 0 records a
+    genuine pre-termination stream error while waiting on slot 1, the normal (non-drift)
+    round must still capture that stream error before terminate() and return infra_failed."""
+    import sandbox.modal_runner as mr
+
+    monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.05)
+    orig_bounded_wait = mr._bounded_wait
+    monkeypatch.setattr(mr, "_bounded_wait", lambda sb, _timeout_s: orig_bounded_wait(sb, 5.0))
+    drain_done_events: list[threading.Event] = []
+    real_threading = mr.threading
+
+    class _TrackingThreading:
+        def __getattr__(self, name: str):
+            return getattr(real_threading, name)
+
+        def Event(self):
+            ev = real_threading.Event()
+            drain_done_events.append(ev)
+            return ev
+
+    monkeypatch.setattr(mr, "threading", _TrackingThreading())
+    manifest = load_manifest_file(FIXTURE_002).pinned
+    slot0_trigger_err = threading.Event()
+    miner_counter = {"n": 0}
+
+    class _FakeTunnel:
+        url = "https://miner-late-err.modal.host"
+
+    class _MinerSandbox:
+        def __init__(self, proto: str, idx: int) -> None:
+            self._proto = proto
+            self._idx = idx
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            if self._idx == 0:
+                # Hold open past slot 0's drain_done.wait(0.05), then fail BEFORE terminate().
+                slot0_trigger_err.wait(timeout=5.0)
+                raise ConnectionError("pre-termination miner stdout stream dropped")
+            else:
+                yield pfx + RESULT_PREFIX + json.dumps({
+                    "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
+                }) + "\n"
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            if self._idx == 1:
+                # While runner waits on slot 1, trigger slot 0's pre-termination stream error
+                # and wait deterministically for _bg_drain to publish it into drain_state.
+                slot0_trigger_err.set()
+                assert drain_done_events[0].wait(timeout=5.0), "slot 0 drain did not publish stream error"
+            return None
+
+        def terminate(self):
+            slot0_trigger_err.set()
+
+    class _CompletedCoordinatorSandbox:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + RESULT_PREFIX + json.dumps({
+                "status": "completed",
+                "mode": "coordinator",
+                "eval_s": 0.1,
+                "items": 1,
+                "passes": 2,
+                "fresh_sandboxes": 2,
+                "invariance_max_diff": 0.0,
+                "predictions": {"00000000000000000000000000000001": {"tuberculosis": 0.5}},
+                "failed_items": 0,
+            }) + "\n"
+
+        def wait(self, raise_on_termination: bool = False):
+            return None
+
+        def terminate(self):
+            return None
+
+    class _FakeImage:
+        def pip_install(self, *a, **k):
+            return self
+
+        def add_local_python_source(self, *a, **k):
+            return self
+
+    def _create_sb(*cmd, **kw):
+        proto = kw["env"]["RADIANT_PROTO_TOKEN"]
+        if "serve" in cmd:
+            idx = miner_counter["n"]
+            miner_counter["n"] += 1
+            return _MinerSandbox(proto, idx)
+        return _CompletedCoordinatorSandbox(proto)
+
+    fake_modal = SimpleNamespace(
+        App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+        Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+        Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+        Sandbox=SimpleNamespace(create=_create_sb),
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    out = mr.run_round_entry(
+        image_id="im-late",
+        volume_name="vol-late",
+        gpu="T4",
+        cpus=2,
+        manifest=manifest,
+        total_megapixels=1.0,
+        order_seed="cr73-seed",
+        expected_item_count=1,
+        passes=2,
+    )
+    assert out.status == "infra_failed", out
+    assert out.reason_code == R.SANDBOX_FAILED
+
+
 def test_coordinator_maps_proxy_auth_429_and_health_timeout_to_infra_failed(tmp_path: Path):
     """H-2 regression: Modal tunnel proxy errors (502/503/504), edge 429 (never false SCORE_DRIFT),
     HTTP 401, unreachable /health, and transport drops must map to infra_failed, while HTTP 500 stays EVAL_CRASH."""
@@ -1987,8 +2219,6 @@ def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_reques
     out_active = _run_late_watchdog(watchdog_idle=False)
     assert out_active.status == "failed", out_active
     assert out_active.reason_code == R.EVAL_TIMEOUT
-
-
 
 
 

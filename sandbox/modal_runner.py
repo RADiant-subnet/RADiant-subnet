@@ -432,7 +432,10 @@ def run_round_entry(
             "tunnel_host": "",
             "lines": [],
             "drain_done": threading.Event(),
+            "drain_lock": threading.Lock(),
             "drain_state": {"lines": [], "finished_at": None, "stream_error": None},
+            "stream_error_snapshot": None,
+            "terminating": False,
             "exit_code": None,
             "wait_error": None,
             "load_failure": None,
@@ -636,7 +639,10 @@ def run_round_entry(
                         deadline=eval_deadline + 15.0,
                         max_result_bytes=65_536,
                     )
-                    slot["drain_state"].update(res)
+                    with slot["drain_lock"]:
+                        slot["drain_state"].update(res)
+                        if not slot["terminating"] and res.get("stream_error") is not None:
+                            slot["stream_error_snapshot"] = res["stream_error"]
                 finally:
                     slot["drain_done"].set()
 
@@ -663,21 +669,46 @@ def run_round_entry(
             else:
                 coord_exit_code = 0
 
-        for s in miner_slots:
-            s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 15.0))
-            m_done, m_wait_exc = _bounded_wait(s["sb"], min(POST_EOF_WAIT_S, 15.0))
-            if m_done and m_wait_exc is None:
-                s["exit_code"] = getattr(s["sb"], "returncode", 0)
-                if not s["drain_done"].is_set():
-                    # Process exited during _bounded_wait: let the stdout drain flush its
-                    # final RADIANT_RESULT line so exit_code and parsed result match.
-                    s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 5.0))
-            elif m_wait_exc is not None:
-                s["wait_error"] = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
-                s["exit_code"] = None
-            else:
-                s["exit_code"] = None
-            s["lines"].extend(s["drain_state"].get("lines") or [])
+        confirmed_score_drift = False
+        if (
+            not coord_phase["timed_out"]
+            and coord_phase["stream_error"] is None
+            and not coord_phase["result_overflow"]
+            and coord_wait_error is None
+        ):
+            try:
+                early_coord = parse_result("".join(coord_phase["lines"]), prefix=coord_prefix)
+                confirmed_score_drift = early_coord.get("status") == "score_drift"
+            except R.SolutionRejected:
+                confirmed_score_drift = False
+
+        if confirmed_score_drift:
+            # Confirmed SCORE_DRIFT: skip waiting on potentially hung miner sandboxes and
+            # snapshot whatever lines already arrived before finally: terminates them.
+            for s in miner_slots:
+                with s["drain_lock"]:
+                    s["lines"].extend(s["drain_state"].get("lines") or [])
+        else:
+            for s in miner_slots:
+                s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 15.0))
+                m_done, m_wait_exc = _bounded_wait(s["sb"], min(POST_EOF_WAIT_S, 15.0))
+                if m_done and m_wait_exc is None:
+                    s["exit_code"] = getattr(s["sb"], "returncode", 0)
+                    if not s["drain_done"].is_set():
+                        # Process exited during _bounded_wait: let the stdout drain flush its
+                        # final RADIANT_RESULT line so exit_code and parsed result match.
+                        s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 5.0))
+                elif m_wait_exc is not None:
+                    s["wait_error"] = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
+                    s["exit_code"] = None
+                else:
+                    s["exit_code"] = None
+            # Snapshot lines and pre-termination stream errors across all slots after all
+            # miner waits finish and immediately before finally: terminates sandboxes.
+            for s in miner_slots:
+                with s["drain_lock"]:
+                    s["lines"].extend(s["drain_state"].get("lines") or [])
+                    s["stream_error_snapshot"] = s["drain_state"].get("stream_error")
 
         finished_at = coord_phase["finished_at"] or time.monotonic()
     finally:
@@ -687,29 +718,37 @@ def run_round_entry(
             except Exception:
                 pass
         for s in miner_slots:
+            with s["drain_lock"]:
+                s["terminating"] = True
+                if s["stream_error_snapshot"] is None:
+                    s["stream_error_snapshot"] = s["drain_state"].get("stream_error")
             if s["sb"] is not None:
                 try:
                     s["sb"].terminate()
                 except Exception:
                     pass
 
-    miner_wait_error = next((s["wait_error"] for s in miner_slots if s["wait_error"] is not None), None)
-    miner_stream_error = next(
-        (s["drain_state"].get("stream_error") for s in miner_slots if s["drain_state"].get("stream_error") is not None),
-        None,
-    )
-    if (
-        coord_phase["stream_error"] is not None
-        or coord_wait_error is not None
-        or miner_wait_error is not None
-        or miner_stream_error is not None
-    ):
+    if coord_phase["stream_error"] is not None or coord_wait_error is not None:
         logger.warning(
-            "round sandbox infra interruption (gpu=%s): %s",
+            "coordinator sandbox infra interruption (gpu=%s): %s",
             gpu,
-            coord_phase["stream_error"] or coord_wait_error or miner_wait_error or miner_stream_error,
+            coord_phase["stream_error"] or coord_wait_error,
         )
         return _infra_fail(R.SANDBOX_FAILED)
+
+    if not confirmed_score_drift:
+        miner_wait_error = next((s["wait_error"] for s in miner_slots if s["wait_error"] is not None), None)
+        miner_stream_error = next(
+            (s["stream_error_snapshot"] for s in miner_slots if s["stream_error_snapshot"] is not None),
+            None,
+        )
+        if miner_wait_error is not None or miner_stream_error is not None:
+            logger.warning(
+                "round sandbox infra interruption (gpu=%s): %s",
+                gpu,
+                miner_wait_error or miner_stream_error,
+            )
+            return _infra_fail(R.SANDBOX_FAILED)
 
     # Best-effort parse of each fresh Miner Sandbox's trusted parent RADIANT_RESULT.
     miner_results: list[dict[str, Any]] = []
