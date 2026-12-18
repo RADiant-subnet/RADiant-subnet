@@ -702,15 +702,184 @@ def _cleanup_worker_home(proc: subprocess.Popen) -> None:
         shutil.rmtree(worker_home, ignore_errors=True)
 
 
+def _sync_cuda_if_loaded() -> None:
+    """Flush any queued CUDA work without importing torch for torchless miners."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None:
+        return
+    try:
+        is_init = getattr(cuda_mod, "is_initialized", None)
+        if callable(is_init) and not is_init():
+            return
+        sync = getattr(cuda_mod, "synchronize", None)
+        if callable(sync):
+            sync()
+    except Exception:
+        pass
+
+
+def _worker_extra_pids(root_pid: int, worker_uid: int | None) -> list[int]:
+    """Return Linux descendant PIDs (and same-UID PIDs when isolated) outside ``root_pid`` itself."""
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc"):
+        return []
+    self_pid = os.getpid()
+    children_by_ppid: dict[int, list[int]] = {}
+    uid_matches: set[int] = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid:
+            continue
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+            rp = raw.rfind(")")
+            if rp == -1:
+                continue
+            fields = raw[rp + 2 :].split()
+            if len(fields) >= 2:
+                ppid = int(fields[1])
+                children_by_ppid.setdefault(ppid, []).append(pid)
+        except (OSError, ValueError):
+            pass
+        if worker_uid is not None and pid != root_pid:
+            try:
+                with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("Uid:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and int(parts[1]) == worker_uid:
+                                uid_matches.add(pid)
+                            break
+            except (OSError, ValueError):
+                pass
+    descendants: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for child in children_by_ppid.get(cur, ()):
+            if child not in descendants and child != self_pid:
+                descendants.add(child)
+                stack.append(child)
+    extra = (descendants | uid_matches) - {root_pid, self_pid}
+    return sorted(extra)
+
+
+def _wait_worker_stopped_linux(pid: int, *, timeout_s: float = 0.2) -> None:
+    """Briefly wait on Linux until all threads of ``pid`` enter stopped state (``T``/``t``)."""
+    if not sys.platform.startswith("linux"):
+        return
+    task_dir = f"/proc/{pid}/task"
+    if not os.path.isdir(task_dir):
+        return
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while time.monotonic() < deadline:
+        try:
+            tids = [t for t in os.listdir(task_dir) if t.isdigit()]
+        except OSError:
+            return
+        if not tids:
+            return
+        all_stopped = True
+        for tid in tids:
+            try:
+                with open(f"{task_dir}/{tid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+                rp = raw.rfind(")")
+                if rp == -1:
+                    continue
+                state = raw[rp + 2 : rp + 3]
+                if state not in ("T", "t", "Z", "X"):
+                    all_stopped = False
+                    break
+            except OSError:
+                continue
+        if all_stopped:
+            return
+        time.sleep(0.001)
+
+
+def _freeze_worker(proc: subprocess.Popen) -> None:
+    """Kernel-freeze the worker process group (SIGSTOP) between timed load/inference intervals.
+
+    Prevents background threads or helper processes spawned in ``load_model()`` or
+    ``predict()`` from executing unbilled compute/I/O during untimed idle gaps (e.g.,
+    between ``LOADED_MARKER`` and Coordinator request #1, or between HTTP requests)
+    without restricting miner imports.
+    """
+    if not hasattr(signal, "SIGSTOP") or not hasattr(os, "killpg"):
+        return
+    poll_fn = getattr(proc, "poll", None)
+    if not callable(poll_fn) or poll_fn() is not None:
+        return
+    worker_uid = getattr(proc, "_radiant_worker_uid", None)
+    try:
+        os.killpg(proc.pid, signal.SIGSTOP)
+    except OSError:
+        pass
+    extra_pids = _worker_extra_pids(proc.pid, worker_uid)
+    for pid in extra_pids:
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except OSError:
+            pass
+    _wait_worker_stopped_linux(proc.pid)
+    # Re-sweep once in case a thread forked a detached child just before SIGSTOP took effect.
+    if sys.platform.startswith("linux"):
+        for pid in _worker_extra_pids(proc.pid, worker_uid):
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except OSError:
+                pass
+    setattr(proc, "_radiant_worker_frozen", True)
+
+
+def _thaw_worker(proc: subprocess.Popen) -> None:
+    """Resume a kernel-frozen worker process group (SIGCONT) immediately before timed IPC."""
+    if not getattr(proc, "_radiant_worker_frozen", False):
+        return
+    setattr(proc, "_radiant_worker_frozen", False)
+    if not hasattr(signal, "SIGCONT") or not hasattr(os, "killpg"):
+        return
+    poll_fn = getattr(proc, "poll", None)
+    if not callable(poll_fn) or poll_fn() is not None:
+        return
+    worker_uid = getattr(proc, "_radiant_worker_uid", None)
+    try:
+        os.killpg(proc.pid, signal.SIGCONT)
+    except OSError:
+        pass
+    for pid in _worker_extra_pids(proc.pid, worker_uid):
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+
+
 def _kill_worker(proc: subprocess.Popen) -> None:
+    worker_uid = getattr(proc, "_radiant_worker_uid", None)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
         pass
+    for pid in _worker_extra_pids(proc.pid, worker_uid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
     try:
         proc.wait(timeout=5)
     except Exception:
         pass
+    setattr(proc, "_radiant_worker_frozen", False)
     _cleanup_worker_home(proc)
 
 
@@ -762,6 +931,7 @@ def _worker_main(argv: list[str]) -> int:
         t_import = time.monotonic() - t0
         try:
             model.load_model(Path(args.weights), device)
+            _sync_cuda_if_loaded()
         except BaseException:
             _ipc_send(res_fd, {"event": "error", "nonce": load_nonce, "code": R.LOAD_CRASH,
                                "detail": traceback.format_exc()})
@@ -792,6 +962,7 @@ def _worker_main(argv: list[str]) -> int:
                 try:
                     raw_pred = model.predict(img)
                     mapped_pred = model.map_to_labels(raw_pred)
+                    _sync_cuda_if_loaded()
                 except BaseException:
                     _ipc_send(res_fd, {"event": "error", "nonce": cmd_nonce, "code": R.EVAL_CRASH,
                                        "detail": traceback.format_exc()})
@@ -809,12 +980,13 @@ def _worker_main(argv: list[str]) -> int:
 
 
 def _harden_parent_process() -> None:
-    """Disable ptrace/dumpability on the trusted parent harness process (Linux)."""
+    """Disable ptrace/dumpability and adopt orphaned worker descendants on Linux."""
     if not sys.platform.startswith("linux"):
         return
     try:
         libc = ctypes.CDLL(None)
-        libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4 -> SUID_DUMP_DISABLE = 0
+        libc.prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE = 4 -> SUID_DUMP_DISABLE = 0
+        libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER = 36 -> reparent orphaned grandchildren here
     except Exception:
         pass
 
@@ -938,6 +1110,14 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     setattr(proc, "_radiant_worker_home", worker_home)
+    setattr(proc, "_radiant_worker_frozen", False)
+    # Only sweep same-UID processes in single-tenant isolated containers (root + --check-isolation)
+    # so parallel local/CI runs never interfere with sibling processes.
+    setattr(
+        proc,
+        "_radiant_worker_uid",
+        unpriv[0] if (unpriv is not None and getattr(args, "check_isolation", False)) else None,
+    )
     proc_stdout = getattr(proc, "stdout", None)
     if capture_logs and proc_stdout is not None:
         err_bin = getattr(sys.stderr, "buffer", sys.stderr)
@@ -986,6 +1166,11 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         _kill_worker(proc)
         fail(R.LOAD_CRASH, "unexpected trailing worker IPC message after load")
 
+    # Kernel-freeze the worker process group BEFORE LOADED_MARKER so background threads or
+    # helper processes cannot execute unbilled loading/warmup while the Coordinator boots or
+    # pre-encodes inputs between LOADED_MARKER and the first /inference request.
+    _freeze_worker(proc)
+
     load_total_s = round(time.monotonic() - t0, 3)
     raw_import = msg.get("import_s")
     if isinstance(raw_import, (int, float)) and not isinstance(raw_import, bool) and math.isfinite(raw_import):
@@ -1008,6 +1193,7 @@ def _close_worker(proc: subprocess.Popen, req_w: int, res_r: int) -> None:
     if getattr(proc, "_radiant_worker_closed", False):
         return
     setattr(proc, "_radiant_worker_closed", True)
+    _thaw_worker(proc)
     try:
         _ipc_send(req_w, {"cmd": "exit", "nonce": secrets.token_hex(8)})
     except OSError:
@@ -1029,6 +1215,7 @@ def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcR
     if reader.has_pending():
         _kill_worker(proc)
         fail(R.SANDBOX_FAILED, "unexpected trailing worker IPC message before exit")
+    _thaw_worker(proc)
     exit_nonce = secrets.token_hex(16)
     try:
         _ipc_send(req_w, {"cmd": "exit", "nonce": exit_nonce})
@@ -1093,26 +1280,30 @@ def _eval_predict_via_worker(
     """
     t0 = time.monotonic()
     pred_nonce = secrets.token_hex(16)
+    _thaw_worker(proc)
     try:
-        _ipc_send(req_w, {"cmd": "eval_predict", "nonce": pred_nonce, "path": str(path)})
-        msg = reader.recv(t0 + timeout)
-    except TimeoutError:
-        raise _WorkerFatalError(R.EVAL_TIMEOUT, "predict exceeded per-request timeout") from None
-    except Exception as exc:
-        raise _WorkerFatalError(R.EVAL_CRASH, f"worker IPC error during predict: {exc}") from None
-    if msg is None:
-        raise _WorkerFatalError(R.EVAL_CRASH, "solution process exited unexpectedly during predict")
-    if not isinstance(msg, dict) or msg.get("nonce") != pred_nonce:
-        raise _WorkerFatalError(R.EVAL_CRASH, "unsolicited or forged worker IPC message during predict")
-    if msg.get("event") == "error":
-        raise _WorkerFatalError(
-            R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH),
-            str(msg.get("detail") or ""),
-        )
-    if msg.get("event") != "predict_done":
-        raise _WorkerFatalError(R.SANDBOX_FAILED, "unexpected worker event during predict")
-    if reader.has_pending():
-        raise _WorkerFatalError(R.EVAL_CRASH, "unexpected trailing worker IPC message after predict")
+        try:
+            _ipc_send(req_w, {"cmd": "eval_predict", "nonce": pred_nonce, "path": str(path)})
+            msg = reader.recv(t0 + timeout)
+        except TimeoutError:
+            raise _WorkerFatalError(R.EVAL_TIMEOUT, "predict exceeded per-request timeout") from None
+        except Exception as exc:
+            raise _WorkerFatalError(R.EVAL_CRASH, f"worker IPC error during predict: {exc}") from None
+        if msg is None:
+            raise _WorkerFatalError(R.EVAL_CRASH, "solution process exited unexpectedly during predict")
+        if not isinstance(msg, dict) or msg.get("nonce") != pred_nonce:
+            raise _WorkerFatalError(R.EVAL_CRASH, "unsolicited or forged worker IPC message during predict")
+        if msg.get("event") == "error":
+            raise _WorkerFatalError(
+                R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH),
+                str(msg.get("detail") or ""),
+            )
+        if msg.get("event") != "predict_done":
+            raise _WorkerFatalError(R.SANDBOX_FAILED, "unexpected worker event during predict")
+        if reader.has_pending():
+            raise _WorkerFatalError(R.EVAL_CRASH, "unexpected trailing worker IPC message after predict")
+    finally:
+        _freeze_worker(proc)
     # Record worker compute duration BEFORE validating the returned mapping so invalid
     # per-item predictions (HTTP 422) still count their compute work toward infer_s.
     infer_dt = time.monotonic() - t0
