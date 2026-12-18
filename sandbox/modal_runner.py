@@ -807,6 +807,30 @@ def run_round_entry(
         )
 
     if coord_result.get("status") == "infra_failed":
+        if miner_result.get("status") == "failed" or miner_exit_code not in (0, None):
+            miner_reason = R.sanitize_sandbox_reason(miner_result.get("reason_code"), default=R.EVAL_CRASH)
+            logger.warning(
+                "coordinator hit transport/proxy error caused by miner sandbox failure (gpu=%s, rc=%r, reason=%s): %s",
+                gpu,
+                miner_exit_code,
+                miner_reason,
+                coord_result.get("detail") or coord_result.get("reason_code"),
+            )
+            return SandboxEvalOutcome(
+                status="failed",
+                reason_code=miner_reason,
+                gpu_requested=gpu,
+                gpu_observed=observed_gpu,
+                host_load_s=host_load_s,
+                host_eval_s=host_eval_s,
+                sandbox_wall_s=rounded_wall_s,
+                cost_usd=cost_usd,
+                predictions={},
+                failed_items=0,
+                cpus_requested=cpus,
+                memory_mib_requested=resolved_mem_mib,
+                pricing_version=pricing_version,
+            )
         logger.warning(
             "coordinator reported infrastructure failure (gpu=%s): %s",
             gpu,
