@@ -1388,3 +1388,106 @@ class InterRequestPipeline(ChestXRayClassifier):
         f"background thread progressed during inter-request gap: infer_s={m_res['infer_s']}s vs ref={ref_work_s:.3f}s"
     )
 
+
+def test_modal_runner_confirmed_score_drift_not_masked_by_hung_miner_terminate_stream_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """H-3 regression: once Coordinator confirms SCORE_DRIFT, terminating a hung miner sandbox
+    (which raises a gRPC stdout stream error) must NEVER convert SCORE_DRIFT into infra_failed
+    or stall waiting 30s per miner slot."""
+    from sandbox.modal_runner import run_round_entry
+
+    manifest = load_manifest_file(FIXTURE_002).pinned
+    terminated: list[str] = []
+
+    class _FakeTunnel:
+        url = "https://miner-drift.modal.host"
+
+    class _HungDriftMinerSandbox:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self._term_ev = threading.Event()
+            self.returncode = -9
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            # Hang until terminate() aborts the gRPC stdout stream.
+            self._term_ev.wait(timeout=10.0)
+            raise RuntimeError("gRPC stream aborted by terminate")
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            self._term_ev.wait(timeout=10.0)
+            raise RuntimeError("wait aborted after terminate")
+
+        def terminate(self):
+            terminated.append("miner")
+            self._term_ev.set()
+
+    class _DriftCoordinatorSandbox:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 1
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + RESULT_PREFIX + json.dumps({
+                "status": "score_drift",
+                "reason_code": R.SCORE_DRIFT,
+                "detail": "score drift across fresh shuffled passes",
+            }) + "\n"
+
+        def wait(self, raise_on_termination: bool = False):
+            return None
+
+        def terminate(self):
+            terminated.append("coordinator")
+
+    class _FakeImage:
+        def pip_install(self, *a, **k):
+            return self
+
+        def add_local_python_source(self, *a, **k):
+            return self
+
+    fake_modal = SimpleNamespace(
+        App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+        Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+        Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+        Sandbox=SimpleNamespace(
+            create=lambda *cmd, **kw: (
+                _HungDriftMinerSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
+                if "serve" in cmd
+                else _DriftCoordinatorSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
+            )
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    t0 = time.monotonic()
+    out = run_round_entry(
+        image_id="im-drift",
+        volume_name="vol-drift",
+        gpu="T4",
+        cpus=2,
+        manifest=manifest,
+        total_megapixels=1.0,
+        order_seed="h3-seed",
+        expected_item_count=1,
+        passes=3,
+    )
+    elapsed = time.monotonic() - t0
+    assert out.status == "score_drift", out
+    assert out.reason_code == R.SCORE_DRIFT
+    assert "coordinator" in terminated and terminated.count("miner") == 3
+    # Must NOT stall 15s+ per hung miner slot before terminating on confirmed SCORE_DRIFT.
+    assert elapsed < 5.0, f"confirmed SCORE_DRIFT stalled {elapsed:.2f}s waiting on hung miners"
+
+
