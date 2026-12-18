@@ -1491,3 +1491,124 @@ def test_modal_runner_confirmed_score_drift_not_masked_by_hung_miner_terminate_s
     assert elapsed < 5.0, f"confirmed SCORE_DRIFT stalled {elapsed:.2f}s waiting on hung miners"
 
 
+def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner_waits(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CodeRabbit PR #73 regression: if slot 0's drain wait times out and slot 0 records a
+    genuine pre-termination stream error while waiting on slot 1, the normal (non-drift)
+    round must still capture that stream error before terminate() and return infra_failed."""
+    import sandbox.modal_runner as mr
+
+    monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.05)
+    manifest = load_manifest_file(FIXTURE_002).pinned
+    slot0_trigger_err = threading.Event()
+    slot0_err_recorded = threading.Event()
+    miner_counter = {"n": 0}
+
+    class _FakeTunnel:
+        url = "https://miner-late-err.modal.host"
+
+    class _MinerSandbox:
+        def __init__(self, proto: str, idx: int) -> None:
+            self._proto = proto
+            self._idx = idx
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            if self._idx == 0:
+                # Hold open past slot 0's drain_done.wait(0.05), then fail BEFORE terminate().
+                slot0_trigger_err.wait(timeout=5.0)
+                try:
+                    raise ConnectionError("pre-termination miner stdout stream dropped")
+                finally:
+                    slot0_err_recorded.set()
+            else:
+                yield pfx + RESULT_PREFIX + json.dumps({
+                    "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
+                }) + "\n"
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            if self._idx == 1:
+                # While runner waits on slot 1, trigger slot 0's pre-termination stream error
+                # and give _bg_drain a moment to record it into drain_state.
+                slot0_trigger_err.set()
+                slot0_err_recorded.wait(timeout=2.0)
+                time.sleep(0.05)
+            return None
+
+        def terminate(self):
+            slot0_trigger_err.set()
+
+    class _CompletedCoordinatorSandbox:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 0
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + RESULT_PREFIX + json.dumps({
+                "status": "completed",
+                "mode": "coordinator",
+                "eval_s": 0.1,
+                "items": 1,
+                "passes": 2,
+                "fresh_sandboxes": 2,
+                "invariance_max_diff": 0.0,
+                "predictions": {"00000000000000000000000000000001": {"tuberculosis": 0.5}},
+                "failed_items": 0,
+            }) + "\n"
+
+        def wait(self, raise_on_termination: bool = False):
+            return None
+
+        def terminate(self):
+            return None
+
+    class _FakeImage:
+        def pip_install(self, *a, **k):
+            return self
+
+        def add_local_python_source(self, *a, **k):
+            return self
+
+    def _create_sb(*cmd, **kw):
+        proto = kw["env"]["RADIANT_PROTO_TOKEN"]
+        if "serve" in cmd:
+            idx = miner_counter["n"]
+            miner_counter["n"] += 1
+            return _MinerSandbox(proto, idx)
+        return _CompletedCoordinatorSandbox(proto)
+
+    fake_modal = SimpleNamespace(
+        App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+        Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+        Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+        Sandbox=SimpleNamespace(create=_create_sb),
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    out = mr.run_round_entry(
+        image_id="im-late",
+        volume_name="vol-late",
+        gpu="T4",
+        cpus=2,
+        manifest=manifest,
+        total_megapixels=1.0,
+        order_seed="cr73-seed",
+        expected_item_count=1,
+        passes=2,
+    )
+    assert out.status == "infra_failed", out
+    assert out.reason_code == R.SANDBOX_FAILED
+
+
+

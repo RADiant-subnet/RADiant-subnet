@@ -688,9 +688,6 @@ def run_round_entry(
         else:
             for s in miner_slots:
                 s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 15.0))
-                with s["drain_lock"]:
-                    s["lines"].extend(s["drain_state"].get("lines") or [])
-                    s["stream_error_snapshot"] = s["drain_state"].get("stream_error")
                 m_done, m_wait_exc = _bounded_wait(s["sb"], min(POST_EOF_WAIT_S, 15.0))
                 if m_done and m_wait_exc is None:
                     s["exit_code"] = getattr(s["sb"], "returncode", 0)
@@ -699,6 +696,12 @@ def run_round_entry(
                     s["exit_code"] = None
                 else:
                     s["exit_code"] = None
+            # Snapshot lines and pre-termination stream errors across all slots after all
+            # miner waits finish and immediately before finally: terminates sandboxes.
+            for s in miner_slots:
+                with s["drain_lock"]:
+                    s["lines"].extend(s["drain_state"].get("lines") or [])
+                    s["stream_error_snapshot"] = s["drain_state"].get("stream_error")
 
         finished_at = coord_phase["finished_at"] or time.monotonic()
     finally:
