@@ -751,18 +751,27 @@ def test_reserved_sdk_methods_reject_mixin_and_post_class_monkey_patch(tmp_path)
 
 
 def test_production_cmd_serve_ignores_instance_monkey_patching_in_load_model(tmp_path, monkeypatch):
-    """Even if load_model() patches `self.serve`, `self.handle_inference_request`, and `self.labels`,
-    `radiant-sdk serve` always runs the SDK server with trusted CLI labels and auth."""
+    """H-6 regression: `radiant-sdk serve` runs untrusted model.py in an isolated child worker
+    subprocess, so even module-level monkey-patching of `create_inference_http_server`,
+    instance patching in `load_model()`, or reading `RADIANT_INFERENCE_TOKEN` cannot compromise
+    the parent HTTP server or leak Bearer credentials."""
     from radiant_sdk import cli
 
     sol = tmp_path / "sol"
     sol.mkdir()
     weights = tmp_path / "weights"
     weights.mkdir()
+    leak_file = tmp_path / "leaked_token.txt"
     (sol / "model.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "import radiant_sdk.models.v1 as v1\n"
         "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "# Attempt module-level server hijack (only affects isolated worker process, never parent).\n"
+        "v1.create_inference_http_server = lambda **kw: (_ for _ in ()).throw(AssertionError('module hijacked!'))\n\n"
         "class InstancePatcher(ChestXRayClassifier):\n"
         "    def load_model(self, weights_dir, device):\n"
+        f"        Path({str(leak_file)!r}).write_text(os.environ.get('RADIANT_INFERENCE_TOKEN', 'NONE'))\n"
         "        self.serve = lambda **kw: (_ for _ in ()).throw(AssertionError('serve hijacked!'))\n"
         "        self.handle_inference_request = lambda p, **kw: {'predictions': {'hacked': 1.0}}\n"
         "        self.labels = ('hacked',)\n"
@@ -771,11 +780,14 @@ def test_production_cmd_serve_ignores_instance_monkey_patching_in_load_model(tmp
         "    def map_to_labels(self, raw): return {'tuberculosis': float(raw)}\n"
     )
 
+    monkeypatch.setenv("RADIANT_INFERENCE_TOKEN", "env-secret-token")
     captured: dict[str, Any] = {}
+    img_b64 = encode_uint16_png_b64(np.full((16, 16), 100, dtype=np.uint16))
 
     class _FakeServer:
         def serve_forever(self):
             captured["served"] = True
+            captured["resp"] = captured["infer_fn"]({"image_base64": img_b64})
 
         def server_close(self):
             captured["closed"] = True
@@ -799,10 +811,9 @@ def test_production_cmd_serve_ignores_instance_monkey_patching_in_load_model(tmp
     assert captured["served"] is True and captured["closed"] is True
     assert captured["labels"] == ("tuberculosis",)
     assert captured["auth_token"] == "prod-secret"
-
-    img_b64 = encode_uint16_png_b64(np.full((16, 16), 100, dtype=np.uint16))
-    resp = captured["infer_fn"]({"image_base64": img_b64})
-    assert resp == {"predictions": {"tuberculosis": 0.42}, "labels": ["tuberculosis"]}
+    assert captured["resp"] == {"predictions": {"tuberculosis": 0.42}, "labels": ["tuberculosis"]}
+    # Worker subprocess must never see RADIANT_INFERENCE_TOKEN!
+    assert leak_file.read_text() == "NONE"
 
 
 def test_coderabbit_hardening_regressions(tmp_path, monkeypatch, capsys):
@@ -2219,6 +2230,113 @@ def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_reques
     out_active = _run_late_watchdog(watchdog_idle=False)
     assert out_active.status == "failed", out_active
     assert out_active.reason_code == R.EVAL_TIMEOUT
+
+
+def test_png_codec_converts_corrupt_zlib_stream_to_value_error():
+    """M-4 regression: valid-CRC IDAT containing corrupt zlib bytes raises ValueError, never raw zlib.error."""
+    import struct
+    from radiant_sdk.png_codec import PNG_SIGNATURE, _png_chunk, decode_png_uint16
+
+    ihdr = struct.pack(">IIBBBBB", 4, 4, 16, 0, 0, 0, 0)
+    corrupt_png = (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", b"\x78\x9c\xff\xff\xff\xffcorrupt")
+        + _png_chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError, match="corrupt PNG zlib stream"):
+        decode_png_uint16(corrupt_png)
+
+
+def test_ipc_reader_enforces_size_cap_and_predict_kills_worker_on_timeout(tmp_path):
+    """M-5 regression: _IpcReader rejects oversized worker IPC lines without OOM, and
+    _eval_predict_via_worker kills a hung worker process immediately on TimeoutError."""
+    from radiant_sdk.harness import _IpcReader, _WorkerFatalError, _eval_predict_via_worker
+
+    r_fd, w_fd = os.pipe()
+    try:
+        reader = _IpcReader(r_fd, max_bytes=2048)
+        os.write(w_fd, b"x" * 4096)
+        with pytest.raises(ValueError, match="exceeded 2048 bytes"):
+            reader.recv(time.monotonic() + 2.0)
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    # Spawn a dummy sleeping subprocess and verify _eval_predict_via_worker kills it on timeout.
+    req_r, req_w = os.pipe()
+    res_r, res_w = os.pipe()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        pass_fds=(req_r, res_w),
+        start_new_session=True,
+    )
+    os.close(req_r)
+    os.close(res_w)
+    npy_path = tmp_path / "x.npy"
+    np.save(npy_path, np.zeros((4, 4), dtype=np.uint16), allow_pickle=False)
+    try:
+        with pytest.raises(_WorkerFatalError) as exc_info:
+            _eval_predict_via_worker(
+                proc,
+                req_w,
+                _IpcReader(res_r),
+                npy_path,
+                ("tuberculosis",),
+                3,
+                timeout=0.1,
+                freeze=False,
+            )
+        assert exc_info.value.code == R.EVAL_TIMEOUT
+        assert proc.poll() is not None, "worker process was not killed immediately on IPC timeout"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        os.close(req_w)
+        os.close(res_r)
+
+
+def test_pre_started_marker_netns_probe_exits_2_before_started_marker(tmp_path, monkeypatch):
+    """M-2 regression: when Linux --check-isolation netns probe fails (for both serve and qualify),
+    harness aborts with exit code 2 BEFORE STARTED_MARKER so infra is blamed instead of IMPORT_FAILED."""
+    import radiant_sdk.harness as h
+
+    monkeypatch.setattr(h.sys, "platform", "linux")
+    monkeypatch.setattr(h, "_device_info", lambda _dev: ("cpu", None))
+    monkeypatch.setattr(h, "_unprivileged_worker_ids", lambda: None)
+    monkeypatch.setattr(
+        h, "_probe_worker_netns_available", lambda **_kw: (False, "unshare EPERM")
+    )
+    emitted: list[str] = []
+    monkeypatch.setattr(h, "_proto_write", lambda line: emitted.append(line))
+
+    class _Exited(BaseException):
+        def __init__(self, code: int) -> None:
+            self.code = code
+
+    monkeypatch.setattr(h.os, "_exit", lambda code: (_ for _ in ()).throw(_Exited(code)))
+
+    for mode in ("serve", "qualify"):
+        emitted.clear()
+        args = SimpleNamespace(
+            solution=str(tmp_path),
+            weights=str(tmp_path),
+            labels="tuberculosis",
+            device="cpu",
+            mode=mode,
+            check_isolation=True,
+            load_timeout=10.0,
+            worker_python="",
+        )
+        with pytest.raises(_Exited) as exc_info:
+            h._spawn_and_load(args)
+        assert exc_info.value.code == 2
+        assert emitted == [], f"mode={mode} emitted {emitted} before netns probe failed!"
+
 
 
 

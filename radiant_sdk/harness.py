@@ -188,6 +188,42 @@ def _isolate_worker_netns() -> None:
         os._exit(2)
 
 
+def _probe_worker_netns_available(
+    *,
+    worker_python: str = "",
+    unpriv: tuple[int, int] | None = None,
+) -> tuple[bool, str]:
+    """Verify ``unshare(CLONE_NEWUSER|CLONE_NEWNET)`` succeeds BEFORE ``STARTED_MARKER``.
+
+    Failing closed before ``STARTED_MARKER`` ensures host/container runtime restrictions
+    are attributed to infrastructure (``SANDBOX_FAILED``) instead of blaming the miner
+    with ``IMPORT_FAILED`` at score 0.0.
+    """
+    if not sys.platform.startswith("linux"):
+        return True, ""
+    py = worker_python or sys.executable
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.PIPE,
+        "close_fds": True,
+        "preexec_fn": _isolate_worker_netns,
+        "timeout": 10.0,
+    }
+    if unpriv is not None:
+        kwargs["user"] = unpriv[0]
+        kwargs["group"] = unpriv[1]
+        kwargs["extra_groups"] = []
+    try:
+        proc = subprocess.run([py, "-P", "-c", "pass"], **kwargs)
+    except Exception as exc:
+        return False, f"worker netns probe failed to run: {type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        return False, detail or f"worker netns probe exited {proc.returncode}"
+    return True, ""
+
+
 def _check_isolation(*, check_dns: bool = True) -> None:
     """Active isolation probe: verify offline sandbox has no secrets and no network egress."""
     import socket
@@ -531,12 +567,21 @@ def load(args) -> tuple[ChestXRayClassifier, dict[str, float]]:
 # ── isolated worker subprocess (keeps untrusted model.py away from _PROTO_OUT) ──
 
 
-class _IpcReader:
-    """Line-delimited JSON reader over a non-buffered OS pipe fd with hard deadlines."""
+MAX_IPC_MESSAGE_BYTES = 1_048_576  # 1 MiB ceiling prevents worker stdout OOM DoS on parent
 
-    def __init__(self, fd: int) -> None:
+
+class _IpcReader:
+    """Line-delimited JSON reader over a non-buffered OS pipe fd with hard deadlines and size cap."""
+
+    def __init__(self, fd: int, *, max_bytes: int = MAX_IPC_MESSAGE_BYTES) -> None:
         self._fd = fd
+        self._max_bytes = max(1024, int(max_bytes))
         self._buf = bytearray()
+
+    def _check_size(self) -> None:
+        if len(self._buf) > self._max_bytes:
+            self._buf.clear()
+            raise ValueError(f"worker IPC message exceeded {self._max_bytes} bytes")
 
     def has_pending(self) -> bool:
         if self._buf:
@@ -548,6 +593,7 @@ class _IpcReader:
             chunk = os.read(self._fd, 65536)
             if chunk:
                 self._buf.extend(chunk)
+                self._check_size()
                 return True
             return False
         except OSError:
@@ -557,9 +603,13 @@ class _IpcReader:
         while True:
             nl = self._buf.find(b"\n")
             if nl != -1:
+                if nl > self._max_bytes:
+                    self._buf.clear()
+                    raise ValueError(f"worker IPC message exceeded {self._max_bytes} bytes")
                 raw = bytes(self._buf[:nl])
                 del self._buf[:nl + 1]
                 return json.loads(raw.decode("utf-8"))
+            self._check_size()
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("ipc read timed out")
@@ -569,6 +619,7 @@ class _IpcReader:
             chunk = os.read(self._fd, 65536)
             if not chunk:
                 if self._buf:
+                    self._check_size()
                     raw = bytes(self._buf)
                     self._buf.clear()
                     return json.loads(raw.decode("utf-8"))
@@ -939,6 +990,7 @@ def _worker_main(argv: list[str]) -> int:
         _ipc_send(res_fd, {
             "event": "loaded",
             "nonce": load_nonce,
+            "class_name": cls.__name__,
             "import_s": round(t_import, 3),
             "device": device,
             "observed_gpu": observed_gpu,
@@ -1055,7 +1107,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
     isolate_worker_net = (
         sys.platform.startswith("linux")
         and getattr(args, "check_isolation", False)
-        and getattr(args, "mode", "qualify") == "serve"
+        and getattr(args, "mode", "qualify") in ("serve", "qualify")
     )
     if isolate_worker_net:
         cmd.append("--check-worker-isolation")
@@ -1100,6 +1152,12 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         popen_kwargs["user"] = uid
         popen_kwargs["group"] = gid
         popen_kwargs["extra_groups"] = []
+
+    if isolate_worker_net:
+        ok, probe_err = _probe_worker_netns_available(worker_python=worker_python, unpriv=unpriv)
+        if not ok:
+            print(f"isolation probe failed: {probe_err}", file=sys.stderr, flush=True)
+            os._exit(2)
 
     # Emit STARTED_MARKER before spawning the worker so worker Python startup and any
     # miner-installed wheel imports (including overridden numpy/torch) are strictly
@@ -1272,6 +1330,7 @@ def _eval_predict_via_worker(
     timeout: float,
     *,
     on_infer_s: Any = None,
+    freeze: bool = True,
 ) -> tuple[dict[str, float], float]:
     """Run one ``predict(image) -> map_to_labels(raw)`` roundtrip over IPC.
 
@@ -1280,30 +1339,47 @@ def _eval_predict_via_worker(
     """
     t0 = time.monotonic()
     pred_nonce = secrets.token_hex(16)
-    _thaw_worker(proc)
+    if freeze:
+        _thaw_worker(proc)
+    fatal_killed = False
     try:
         try:
             _ipc_send(req_w, {"cmd": "eval_predict", "nonce": pred_nonce, "path": str(path)})
             msg = reader.recv(t0 + timeout)
         except TimeoutError:
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(R.EVAL_TIMEOUT, "predict exceeded per-request timeout") from None
         except Exception as exc:
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(R.EVAL_CRASH, f"worker IPC error during predict: {exc}") from None
         if msg is None:
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(R.EVAL_CRASH, "solution process exited unexpectedly during predict")
         if not isinstance(msg, dict) or msg.get("nonce") != pred_nonce:
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(R.EVAL_CRASH, "unsolicited or forged worker IPC message during predict")
         if msg.get("event") == "error":
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(
                 R.sanitize_sandbox_reason(msg.get("code"), default=R.EVAL_CRASH),
                 str(msg.get("detail") or ""),
             )
         if msg.get("event") != "predict_done":
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(R.SANDBOX_FAILED, "unexpected worker event during predict")
         if reader.has_pending():
+            _kill_worker(proc)
+            fatal_killed = True
             raise _WorkerFatalError(R.EVAL_CRASH, "unexpected trailing worker IPC message after predict")
     finally:
-        _freeze_worker(proc)
+        if freeze and not fatal_killed:
+            _freeze_worker(proc)
     # Record worker compute duration BEFORE validating the returned mapping so invalid
     # per-item predictions (HTTP 422) still count their compute work toward infer_s.
     infer_dt = time.monotonic() - t0
@@ -1320,6 +1396,113 @@ def _stage_tmp_root() -> str | None:
     return None
 
 
+def spawn_serving_worker(
+    *,
+    solution_dir: Path,
+    weights_dir: Path,
+    labels: tuple[str, ...],
+    device: str = "auto",
+    load_timeout: float = 300.0,
+) -> tuple[subprocess.Popen, int, int, _IpcReader, str, str]:
+    """Spawn an isolated child worker subprocess for production ``radiant-sdk serve``.
+
+    Keeps untrusted ``model.py`` code out of the parent HTTP process holding the
+    serving server and ``RADIANT_INFERENCE_TOKEN`` (mirroring Modal round isolation).
+    Returns ``(proc, req_w, res_r, reader, resolved_device, model_class_name)``.
+    """
+    resolved_device, _ = _device_info(device)
+    req_r, req_w = os.pipe()
+    res_r, res_w = os.pipe()
+    cmd = [
+        sys.executable, "-P", "-m", "radiant_sdk.harness", "--_worker",
+        str(req_r), str(res_w),
+        "--solution", str(solution_dir),
+        "--weights", str(weights_dir),
+        "--labels", ",".join(labels),
+        "--device", resolved_device,
+    ]
+    child_env = {
+        k: v for k, v in os.environ.items()
+        if k not in (_PROTO_TOKEN_ENV, _INFERENCE_TOKEN_ENV) and k not in _FORBIDDEN_ENV
+    }
+    sdk_root = str(Path(__file__).resolve().parents[1])
+    existing_pp = [p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if sdk_root not in existing_pp:
+        existing_pp.insert(0, sdk_root)
+    child_env["PYTHONPATH"] = os.pathsep.join(existing_pp)
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": None,
+        "stderr": None,
+        "close_fds": True,
+        "pass_fds": (req_r, res_w),
+        "start_new_session": True,
+        "env": child_env,
+    }
+    worker_home: str | None = None
+    unpriv = _unprivileged_worker_ids()
+    if unpriv is not None:
+        uid, gid = unpriv
+        _harden_parent_process()
+        _ensure_world_readable(solution_dir)
+        _ensure_world_readable(weights_dir)
+        _ensure_world_readable(Path(__file__).resolve().parent)
+        worker_home = tempfile.mkdtemp(prefix="radiant-serve-worker-")
+        os.chown(worker_home, uid, gid)
+        os.chmod(worker_home, 0o700)
+        child_env["HOME"] = worker_home
+        child_env["TMPDIR"] = worker_home
+        child_env["XDG_CACHE_HOME"] = worker_home
+        child_env["TORCH_HOME"] = worker_home
+        popen_kwargs["user"] = uid
+        popen_kwargs["group"] = gid
+        popen_kwargs["extra_groups"] = []
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except BaseException:
+        for fd in (req_r, req_w, res_r, res_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if worker_home:
+            shutil.rmtree(worker_home, ignore_errors=True)
+        raise
+    setattr(proc, "_radiant_worker_home", worker_home)
+    setattr(proc, "_radiant_worker_frozen", False)
+    setattr(proc, "_radiant_worker_uid", None)
+    os.close(req_r)
+    os.close(res_w)
+    reader = _IpcReader(res_r)
+    deadline = time.monotonic() + max(5.0, float(load_timeout))
+    try:
+        ready = reader.recv(deadline)
+        if not isinstance(ready, dict) or ready.get("event") != "ready":
+            raise ValueError("serving worker exited before becoming ready")
+        load_nonce = secrets.token_hex(16)
+        _ipc_send(req_w, {"cmd": "load", "nonce": load_nonce})
+        msg = reader.recv(deadline)
+        if not isinstance(msg, dict) or msg.get("nonce") != load_nonce:
+            raise ValueError("unexpected or malformed serving worker IPC message during load")
+        if msg.get("event") == "error":
+            raise ValueError(f"{msg.get('code') or 'LOAD_CRASH'}: {msg.get('detail') or ''}")
+        if msg.get("event") != "loaded":
+            raise ValueError(f"unexpected serving worker event during load: {msg.get('event')!r}")
+        if reader.has_pending():
+            raise ValueError("unexpected trailing serving worker IPC message after load")
+        cls_name = str(msg.get("class_name") or "ChestXRayClassifier")
+        return proc, req_w, res_r, reader, resolved_device, cls_name
+    except BaseException:
+        _kill_worker(proc)
+        for fd in (req_w, res_r):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
 def _make_worker_infer_fn(
     proc: subprocess.Popen,
     req_w: int,
@@ -1330,6 +1513,7 @@ def _make_worker_infer_fn(
     stage_dir: Path,
     *,
     on_infer_s: Any = None,
+    freeze: bool = True,
 ):
     """Build the trusted parent-side ``/inference`` handler passing ONLY one image at a time to the worker."""
 
@@ -1346,6 +1530,7 @@ def _make_worker_infer_fn(
             preds, _ = _eval_predict_via_worker(
                 proc, req_w, reader, tmp_path, expected_labels, decimals, per_request_timeout,
                 on_infer_s=on_infer_s,
+                freeze=freeze,
             )
             return {"predictions": preds, "labels": list(expected_labels)}
         finally:

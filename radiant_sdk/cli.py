@@ -264,10 +264,17 @@ def cmd_status(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    """Run a ``ChestXRayClassifier`` solution as a production HTTP ``/inference`` server."""
-    from .harness import _device_info, import_solution
-    from .models.v1 import create_inference_http_server, validate_predictions, verify_reserved_methods
-    from .png_codec import decode_png_b64_uint16
+    """Run a ``ChestXRayClassifier`` solution as a production HTTP ``/inference`` server.
+
+    Executes untrusted ``model.py`` code inside an isolated child worker subprocess
+    (same process boundary as ``harness.py serve``) so ``model.py`` cannot tamper with
+    the parent HTTP server, bypass Bearer auth, or read ``RADIANT_INFERENCE_TOKEN``.
+    """
+    import tempfile
+    import threading
+
+    from .harness import _close_worker, _make_worker_infer_fn, _stage_tmp_root, spawn_serving_worker
+    from .models.v1 import create_inference_http_server
     from .validate import fetch_campaign
 
     labels: tuple[str, ...]
@@ -296,13 +303,6 @@ def cmd_serve(args) -> int:
     if not weights_dir.is_dir():
         raise ValueError(f"weights directory does not exist: {weights_dir}")
 
-    cls = import_solution(solution_dir)
-    verify_reserved_methods(cls)
-    cls.labels = labels
-    device, _ = _device_info(args.device)
-    model = cls()
-    model.load_model(weights_dir, device)
-
     auth_token = args.auth_token if args.auth_token is not None else os.environ.get("RADIANT_INFERENCE_TOKEN", "")
     bind_host = str(args.host).strip()
     is_loopback = bind_host.lower() in ("127.0.0.1", "localhost", "::1")
@@ -311,40 +311,64 @@ def cmd_serve(args) -> int:
             f"refusing to bind {bind_host!r} without authentication; "
             "set RADIANT_INFERENCE_TOKEN / --auth-token or bind to 127.0.0.1 for local testing"
         )
+
+    proc, req_w, res_r, reader, device, cls_name = spawn_serving_worker(
+        solution_dir=solution_dir,
+        weights_dir=weights_dir,
+        labels=labels,
+        device=args.device,
+    )
     print(
-        f"[radiant-sdk:serve] serving {cls.__name__} on http://{bind_host}:{args.port} "
-        f"(device={device}, labels={list(labels)}, auth={'bearer' if auth_token else 'none'})",
+        f"[radiant-sdk:serve] serving {cls_name} on http://{bind_host}:{args.port} "
+        f"(device={device}, labels={list(labels)}, auth={'bearer' if auth_token else 'none'}, isolated=worker)",
         file=sys.stderr,
         flush=True,
     )
 
-    # Dispatch through the SDK's own server and trusted `labels` tuple directly so even
-    # instance-attribute monkey-patching inside load_model() (e.g. `self.serve = ...` or
-    # `self.labels = ...`) cannot alter production /inference behavior.
-    def _prod_infer(payload: dict) -> dict:
-        if not isinstance(payload, dict):
-            raise ValueError("request body must be a JSON object")
-        image_b64 = payload.get("image_base64")
-        if not isinstance(image_b64, str) or not image_b64.strip():
-            raise ValueError("request body must contain a non-empty 'image_base64' string")
-        pixels = decode_png_b64_uint16(image_b64)
-        raw = model.predict(pixels)
-        preds = validate_predictions(model.map_to_labels(raw), labels, decimals=decimals)
-        return {"predictions": preds, "labels": list(labels)}
+    fatal_box: list[BaseException] = []
+    server_ref: list[Any] = []
 
-    server = create_inference_http_server(
-        infer_fn=_prod_infer,
-        labels=labels,
-        host=args.host,
-        port=int(args.port),
-        auth_token=auth_token,
-    )
+    def _on_fatal(exc: BaseException) -> None:
+        if not fatal_box:
+            fatal_box.append(exc)
+        srv = server_ref[0] if server_ref else None
+        if srv is not None:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        return 0
+        with tempfile.TemporaryDirectory(prefix="radiant-serve-stage-", dir=_stage_tmp_root()) as stage_tmp:
+            os.chmod(stage_tmp, 0o755)
+            infer_fn = _make_worker_infer_fn(
+                proc,
+                req_w,
+                reader,
+                labels,
+                decimals,
+                300.0,
+                Path(stage_tmp),
+                freeze=False,
+            )
+            server = create_inference_http_server(
+                infer_fn=infer_fn,
+                labels=labels,
+                host=args.host,
+                port=int(args.port),
+                auth_token=auth_token,
+                fatal_error_fn=_on_fatal,
+            )
+            server_ref.append(server)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                server.server_close()
     finally:
-        server.server_close()
+        _close_worker(proc, req_w, res_r)
+
+    if fatal_box:
+        print(f"radiant-sdk serve: worker failed: {fatal_box[0]}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
