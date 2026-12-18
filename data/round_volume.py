@@ -320,13 +320,12 @@ def prepare_and_upload_round_volume(
         fill_mode=str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)),
         min_normal_studies=min_normals,
     )
-    if not selection.candidates:
-        raise RuntimeError(f"no eligible DataHive studies available for {campaign_id} round {round_ordinal}")
-
-    # Fast-path pre-download void: if zero labels met quota at draw time (e.g., normal floor
-    # unmet), record the auditable draw row directly in volume_state='deleted' without
-    # downloading from DataHive, uploading a Modal Volume, or blacklisting seen_eval_images.
-    if not selection.eligible_labels:
+    # Fast-path pre-download void: if zero candidates are available or zero labels met
+    # quota at draw time (e.g., empty unserved pool or normal floor unmet), record the
+    # auditable draw row directly in volume_state='deleted' without downloading from
+    # DataHive, uploading a Modal Volume, or blacklisting seen_eval_images.
+    if not selection.candidates or not selection.eligible_labels:
+        skipped = list(selection.skipped_labels) if not selection.eligible_labels else list(labels)
         row = conn.execute(
             """
             INSERT INTO round_data_draws
@@ -347,7 +346,7 @@ def prepare_and_upload_round_volume(
                 selection.listing_sha256,
                 None,
                 Jsonb([]),
-                Jsonb(list(selection.skipped_labels)),
+                Jsonb(skipped),
                 selection.policy,
                 Jsonb(selection.policy_params),
                 Jsonb(draw_inputs),
@@ -365,7 +364,7 @@ def prepare_and_upload_round_volume(
             item_count=0,
             invalid_files=(),
             eligible_labels=(),
-            skipped_labels=tuple(selection.skipped_labels),
+            skipped_labels=tuple(skipped),
             scratch_dir=Path(scratch_root) / f"round-{draw_id}-void",
         )
 
