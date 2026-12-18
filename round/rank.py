@@ -82,6 +82,7 @@ def rank_round(
             not enforce_pauroc_gain
             or (
                 e.mean_auroc is not None
+                and (e.mean_auroc - leader_entry.mean_auroc) > 0.0  # type: ignore[operator]
                 and (e.mean_auroc - leader_entry.mean_auroc) >= (min_pauroc_gain - 1e-9)  # type: ignore[operator]
             )
         )

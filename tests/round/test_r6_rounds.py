@@ -1088,6 +1088,27 @@ def test_min_overtake_pauroc_gain_blocks_threshold_clone_without_shadowing_genui
     assert dec_blocked.overtaken is False
     assert dec_blocked.winner_submission_id == 1
 
+    # Even tiny positive settings (e.g. 1e-9) must still reject equal-AUROC clones (delta == 0.0),
+    # while 0.0 preserves the bypass.
+    dec_tiny_pos = rank_round(
+        [leader, clone],
+        scored_clone_only,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=1e-9,
+    )
+    assert dec_tiny_pos.overtaken is False
+    assert dec_tiny_pos.winner_submission_id == 1
+    dec_zero_gate = rank_round(
+        [leader, clone],
+        scored_clone_only,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=0.0,
+    )
+    assert dec_zero_gate.overtaken is True
+    assert dec_zero_gate.winner_submission_id == 2
+
     # Adding a genuine challenger (slightly lower final_score than clone, but >1.05x leader AND delta pAUROC=+0.015):
     # clone must NOT shadow the genuine challenger.
     genuine = EntryMetrics(submission_id=3, role="challenger", status="scored", quality=0.70, eval_s=10.0, cost_usd=0.01, commit_block=120, mean_auroc=0.865)

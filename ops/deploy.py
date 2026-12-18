@@ -389,14 +389,22 @@ try:
         rule_rows = conn.execute(
             "SELECT DISTINCT COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1') AS rule_name, "
             "COALESCE(manifest->'scoring_rule'->>'metric_aggregation', 'arithmetic') AS metric_agg, "
-            "COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') AS label_agg "
-            "FROM campaigns WHERE status IN ('open', 'submissions_closed') ORDER BY rule_name, metric_agg, label_agg"
+            "COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') AS label_agg, "
+            "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
+            "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
+            "THEN 'positive' ELSE 'none' END) AS min_pauroc_gain_mode "
+            "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+            "ORDER BY rule_name, metric_agg, label_agg, min_pauroc_gain_mode"
         ).fetchall()
     open_features = sorted({
         f"{k}={r[col]}"
         for r in rule_rows
-        for k, col in (("metric_aggregation", "metric_agg"), ("label_aggregation", "label_agg"))
-        if r.get(col) and str(r[col]) != "arithmetic"
+        for k, col, default_v in (
+            ("metric_aggregation", "metric_agg", "arithmetic"),
+            ("label_aggregation", "label_agg", "arithmetic"),
+            ("min_overtake_pauroc_gain", "min_pauroc_gain_mode", "none"),
+        )
+        if r.get(col) and str(r[col]) != default_v
     })
     print(json.dumps({
         "ok": True,
@@ -449,7 +457,12 @@ _PSQL_PROBE_SQL = (
     "UNION "
     "SELECT 'label_aggregation=' || (manifest->'scoring_rule'->>'label_aggregation') AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-    "AND COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') <> 'arithmetic'"
+    "AND COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') <> 'arithmetic' "
+    "UNION "
+    "SELECT 'min_overtake_pauroc_gain=positive' AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
+    "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0"
     ") AS f), '[]'::json)"
     ")::text;"
 )
@@ -542,16 +555,31 @@ def _incompatible_open_scoring_rules(
             supported = found if found else {"weighted_quality_speed_cost_v1"}
             incompatible.extend(rule for rule in open_scoring_rules if rule not in supported)
     if open_scoring_features:
-        q_proc = ops.run_git(cfg, "show", f"{commit}:round/quality.py")
-        if q_proc.returncode != 0:
-            incompatible.extend(open_scoring_features)
-        else:
-            for feat in open_scoring_features:
-                if "=" not in feat:
-                    incompatible.append(feat)
-                    continue
-                key, val = feat.split("=", 1)
-                if val not in _supported_quality_modes(q_proc.stdout, key):
+        quality_features = [f for f in open_scoring_features if not f.startswith("min_overtake_pauroc_gain=")]
+        ranking_features = [f for f in open_scoring_features if f.startswith("min_overtake_pauroc_gain=")]
+        if quality_features:
+            q_proc = ops.run_git(cfg, "show", f"{commit}:round/quality.py")
+            if q_proc.returncode != 0:
+                incompatible.extend(quality_features)
+            else:
+                for feat in quality_features:
+                    if "=" not in feat:
+                        incompatible.append(feat)
+                        continue
+                    key, val = feat.split("=", 1)
+                    if val not in _supported_quality_modes(q_proc.stdout, key):
+                        incompatible.append(feat)
+        if ranking_features:
+            rk_proc = ops.run_git(cfg, "show", f"{commit}:round/rank.py")
+            rn_proc = ops.run_git(cfg, "show", f"{commit}:round/runner.py")
+            rank_ok = (
+                rk_proc.returncode == 0
+                and rn_proc.returncode == 0
+                and "min_overtake_pauroc_gain" in rk_proc.stdout
+                and "min_overtake_pauroc_gain" in rn_proc.stdout
+            )
+            for feat in ranking_features:
+                if feat != "min_overtake_pauroc_gain=positive" or not rank_ok:
                     incompatible.append(feat)
     return sorted(set(incompatible))
 
