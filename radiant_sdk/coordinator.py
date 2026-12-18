@@ -514,7 +514,7 @@ def drive_inference_round(
                         last_shutdown_err = f"{type(exc).__name__}: {exc}"
                     if attempt < 2:
                         time.sleep(0.25 * (attempt + 1))
-                if not shutdown_ok and not abort_event.is_set():
+                if not shutdown_ok:
                     with state_lock:
                         shutdown_failures.append(last_shutdown_err or "shutdown request failed")
             client.close()
@@ -539,13 +539,17 @@ def drive_inference_round(
                 fut.result()
 
     if terminal_error:
-        return terminal_error[0]
+        out = dict(terminal_error[0])
+        if out.get("status") == "infra_failed" and shutdown_failures:
+            out["shutdown_failed"] = True
+        return out
 
     if shutdown_failures:
         return {
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "failure_phase": "shutdown",
+            "shutdown_failed": True,
             "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
         }
 

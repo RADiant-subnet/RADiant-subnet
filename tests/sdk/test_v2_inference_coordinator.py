@@ -1777,5 +1777,81 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
     assert out_mixed_rc.status == "failed", out_mixed_rc
     assert out_mixed_rc.reason_code == R.EVAL_CRASH
 
+    # 3) Inference outage (HTTP 502) that ALSO blocks /shutdown:
+    #    - Coordinator must attach shutdown_failed=True onto the infra_failed terminal result.
+    #    - Runner must keep infra_failed when the miner only emits watchdog EVAL_TIMEOUT (rc=1),
+    #      while STILL catching an independent miner crash (e.g. OOM rc=137 on another slot).
+    class _FailInferAndShutdownHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def do_GET(self):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = b"bad gateway"
+            self.send_response(502)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv2 = ThreadingHTTPServer(("127.0.0.1", 0), _FailInferAndShutdownHandler)
+    port2 = srv2.server_address[1]
+    t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+    t2.start()
+    try:
+        res_both = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port2}",
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=6,
+            passes=1,
+            order_seed="infer-and-shutdown-seed",
+            eval_timeout_s=10.0,
+            shutdown_after=True,
+        )
+        assert res_both["status"] == "infra_failed", res_both
+        assert res_both["reason_code"] == R.SANDBOX_FAILED
+        assert res_both.get("shutdown_failed") is True, res_both
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        t2.join(timeout=2)
+
+    out_infer_plus_shutdown_timeout = _run_multi(
+        coord_payload={
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "shutdown_failed": True,
+            "detail": "HTTP 502",
+        },
+        slot_rcs=[1],
+        slot_failed=[True],
+    )
+    assert out_infer_plus_shutdown_timeout.status == "infra_failed", out_infer_plus_shutdown_timeout
+    assert out_infer_plus_shutdown_timeout.reason_code == R.SANDBOX_FAILED
+
+    out_infer_plus_shutdown_independent_oom = _run_multi(
+        coord_payload={
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "shutdown_failed": True,
+            "detail": "HTTP 502",
+        },
+        slot_rcs=[1, 137],
+        slot_failed=[True, False],
+    )
+    assert out_infer_plus_shutdown_independent_oom.status == "failed", out_infer_plus_shutdown_independent_oom
+    assert out_infer_plus_shutdown_independent_oom.reason_code == R.EVAL_CRASH
+
+
 
 

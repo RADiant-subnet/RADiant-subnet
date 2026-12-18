@@ -813,32 +813,46 @@ def run_round_entry(
         )
 
     if coord_result.get("status") == "infra_failed":
-        if coord_result.get("failure_phase") != "shutdown" and (
-            miner_result.get("status") == "failed" or miner_exit_code not in (0, None)
-        ):
-            miner_reason = R.sanitize_sandbox_reason(miner_result.get("reason_code"), default=R.EVAL_CRASH)
-            logger.warning(
-                "coordinator hit transport/proxy error caused by miner sandbox failure (gpu=%s, rc=%r, reason=%s): %s",
-                gpu,
-                miner_exit_code,
-                miner_reason,
-                coord_result.get("detail") or coord_result.get("reason_code"),
-            )
-            return SandboxEvalOutcome(
-                status="failed",
-                reason_code=miner_reason,
-                gpu_requested=gpu,
-                gpu_observed=observed_gpu,
-                host_load_s=host_load_s,
-                host_eval_s=host_eval_s,
-                sandbox_wall_s=rounded_wall_s,
-                cost_usd=cost_usd,
-                predictions={},
-                failed_items=0,
-                cpus_requested=cpus,
-                memory_mib_requested=resolved_mem_mib,
-                pricing_version=pricing_version,
-            )
+        if coord_result.get("failure_phase") != "shutdown":
+            shutdown_failed = bool(coord_result.get("shutdown_failed"))
+            independent_crash_reason: str | None = None
+            independent_crash_rc: int | None = None
+            for slot, mres in zip(miner_slots, miner_results):
+                m_status = mres.get("status")
+                m_reason = mres.get("reason_code")
+                slot_rc = slot["exit_code"]
+                # If /shutdown could not be delivered during an infra outage, the harness
+                # serve watchdog may expire and emit failed/EVAL_TIMEOUT (exit 1) even for
+                # an honest miner; do not treat that shutdown-induced timeout as crash evidence.
+                if shutdown_failed and m_status == "failed" and m_reason == R.EVAL_TIMEOUT:
+                    continue
+                if m_status == "failed" or slot_rc not in (0, None):
+                    independent_crash_reason = R.sanitize_sandbox_reason(m_reason, default=R.EVAL_CRASH)
+                    independent_crash_rc = slot_rc
+                    break
+            if independent_crash_reason is not None:
+                logger.warning(
+                    "coordinator hit transport/proxy error caused by miner sandbox failure (gpu=%s, rc=%r, reason=%s): %s",
+                    gpu,
+                    independent_crash_rc,
+                    independent_crash_reason,
+                    coord_result.get("detail") or coord_result.get("reason_code"),
+                )
+                return SandboxEvalOutcome(
+                    status="failed",
+                    reason_code=independent_crash_reason,
+                    gpu_requested=gpu,
+                    gpu_observed=observed_gpu,
+                    host_load_s=host_load_s,
+                    host_eval_s=host_eval_s,
+                    sandbox_wall_s=rounded_wall_s,
+                    cost_usd=cost_usd,
+                    predictions={},
+                    failed_items=0,
+                    cpus_requested=cpus,
+                    memory_mib_requested=resolved_mem_mib,
+                    pricing_version=pricing_version,
+                )
         logger.warning(
             "coordinator reported infrastructure failure (gpu=%s): %s",
             gpu,
