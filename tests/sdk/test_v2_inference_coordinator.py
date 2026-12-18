@@ -798,6 +798,7 @@ def test_production_cmd_serve_ignores_instance_monkey_patching_in_load_model(tmp
         captured["auth_token"] = auth_token
         return _FakeServer()
 
+    monkeypatch.setattr("radiant_sdk.harness._unprivileged_worker_ids", lambda: None)
     monkeypatch.setattr("radiant_sdk.models.v1.create_inference_http_server", _fake_create_server)
     rc = cli.main([
         "serve",
@@ -2336,6 +2337,177 @@ def test_pre_started_marker_netns_probe_exits_2_before_started_marker(tmp_path, 
             h._spawn_and_load(args)
         assert exc_info.value.code == 2
         assert emitted == [], f"mode={mode} emitted {emitted} before netns probe failed!"
+
+
+def test_pr76_coderabbit_hardening_regressions(tmp_path, monkeypatch):
+    """Regressions for all PR #76 CodeRabbit findings:
+    - truncated zlib stream missing EOF/Adler-32 trailer -> ValueError
+    - netns probe disables site hooks via -S
+    - _IpcReader.recv(None) persistent wait & --persistent in spawn_serving_worker
+    - _harden_parent_process runs on non-root spawn_serving_worker
+    - _paths_accessible_by_uid detects 0700 private ancestors without chmodding them
+    - _strip_auth_token_from_argv & --auth-token-file & private 0700/0600 staging permissions
+    - _finish_worker sweeps worker process group on clean exit
+    """
+    import stat
+    import struct
+    import zlib
+    from radiant_sdk import cli
+    import radiant_sdk.harness as h
+    from radiant_sdk.png_codec import PNG_SIGNATURE, decode_png_uint16
+
+    # 1. Truncated zlib stream missing its 4-byte Adler-32 trailer (decomp.eof is False) -> ValueError.
+    def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 4, 4, 16, 0, 0, 0, 0)
+    raw_scanlines = b"".join(b"\x00" + b"\x00\x01" * 4 for _ in range(4))
+    z_full = zlib.compress(raw_scanlines)
+    z_no_trailer = z_full[:-4]
+    truncated_png = (
+        PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", z_no_trailer)
+        + _png_chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError, match="truncated PNG zlib stream"):
+        decode_png_uint16(truncated_png)
+
+    # 2. _probe_worker_netns_available runs python with -P -S so miner .pth hooks never run.
+    seen_probe_cmd: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen_probe_cmd.append(list(cmd))
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(h.sys, "platform", "linux")
+    monkeypatch.setattr(h.subprocess, "run", _fake_run)
+    ok, err = h._probe_worker_netns_available(worker_python="/opt/py", unpriv=None)
+    assert ok and err == ""
+    assert seen_probe_cmd == [["/opt/py", "-P", "-S", "-c", "pass"]]
+    monkeypatch.undo()
+
+    # 3. _IpcReader.recv(None) supports persistent blocking wait without idle timeout.
+    r_fd, w_fd = os.pipe()
+    try:
+        reader = h._IpcReader(r_fd)
+        h._ipc_send(w_fd, {"event": "pong"})
+        assert reader.recv(None) == {"event": "pong"}
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+    # 4. _paths_accessible_by_uid detects 0700 private ancestor without modifying it.
+    private_dir = tmp_path / "private_home"
+    private_dir.mkdir(mode=0o700)
+    os.chmod(private_dir, 0o700)
+    nested = private_dir / "model"
+    nested.mkdir()
+    ok_acc, blocked = h._paths_accessible_by_uid((nested,), uid=65534, gid=65534)
+    assert not ok_acc
+    assert Path(blocked) == private_dir.resolve()
+    assert stat.S_IMODE(os.stat(private_dir).st_mode) == 0o700
+
+    # 5. _strip_auth_token_from_argv strips both --auth-token VAL and --auth-token=VAL.
+    assert cli._strip_auth_token_from_argv(
+        ["serve", "/sol", "--auth-token", "s3cr3t", "--port", "9000"]
+    ) == ["serve", "/sol", "--port", "9000"]
+    assert cli._strip_auth_token_from_argv(
+        ["serve", "--auth-token=s3cr3t", "/sol"]
+    ) == ["serve", "/sol"]
+
+    # 6. spawn_serving_worker hardens parent on non-root path & passes --persistent,
+    #    and cmd_serve supports --auth-token-file + keeps staging dir/files private (0700/0600).
+    sol = tmp_path / "sol"
+    sol.mkdir()
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    token_file = tmp_path / "token.txt"
+    token_file.write_text("file-bearer-token\n", encoding="utf-8")
+    (sol / "model.py").write_text(
+        "import os, stat\n"
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n"
+        "class M(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device): pass\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.25\n"
+        "    def map_to_labels(self, raw): return {'tuberculosis': float(raw)}\n"
+    )
+    harden_calls: list[bool] = []
+    real_harden = h._harden_parent_process
+    monkeypatch.setattr(h, "_harden_parent_process", lambda: (harden_calls.append(True), real_harden()))
+    monkeypatch.setattr(h, "_unprivileged_worker_ids", lambda: None)
+
+    captured_modes: dict[str, int] = {}
+    real_eval_predict = h._eval_predict_via_worker
+
+    def _spy_eval_predict(proc, req_w, reader, path, *a, **kw):
+        captured_modes["dir"] = stat.S_IMODE(os.stat(path.parent).st_mode)
+        captured_modes["file"] = stat.S_IMODE(os.stat(path).st_mode)
+        return real_eval_predict(proc, req_w, reader, path, *a, **kw)
+
+    monkeypatch.setattr(h, "_eval_predict_via_worker", _spy_eval_predict)
+    captured_srv: dict[str, Any] = {}
+    img_b64 = encode_uint16_png_b64(np.full((16, 16), 100, dtype=np.uint16))
+
+    class _FakeServer:
+        def serve_forever(self):
+            captured_srv["resp"] = captured_srv["infer_fn"]({"image_base64": img_b64})
+
+        def server_close(self):
+            pass
+
+    def _fake_create_server(*, infer_fn, labels, host, port, auth_token, **kw):
+        captured_srv["infer_fn"] = infer_fn
+        captured_srv["auth_token"] = auth_token
+        return _FakeServer()
+
+    monkeypatch.setattr("radiant_sdk.models.v1.create_inference_http_server", _fake_create_server)
+    rc = cli.main([
+        "serve",
+        str(sol),
+        "--weights", str(weights),
+        "--labels", "tuberculosis",
+        "--device", "cpu",
+        "--auth-token-file", str(token_file),
+    ])
+    assert rc == 0
+    assert harden_calls, "_harden_parent_process must run on non-root serving path"
+    assert captured_srv["auth_token"] == "file-bearer-token"
+    assert captured_srv["resp"] == {"predictions": {"tuberculosis": 0.25}, "labels": ["tuberculosis"]}
+    assert captured_modes["dir"] == 0o700
+    assert captured_modes["file"] == 0o600
+
+    # 7. _finish_worker calls _kill_worker on clean exit so helpers in worker's pgrp are swept.
+    killed: list[Any] = []
+    monkeypatch.setattr(h, "_kill_worker", lambda p: killed.append(p))
+    req_r, req_w = os.pipe()
+    res_r, res_w = os.pipe()
+    try:
+        # Start a tiny process that reads exit command, replies exiting, and exits 0.
+        child_code = (
+            "import json, os, sys; "
+            "r, w = int(sys.argv[1]), int(sys.argv[2]); "
+            "msg = json.loads(os.read(r, 4096).decode()); "
+            "os.write(w, (json.dumps({'event': 'exiting', 'nonce': msg['nonce']}) + '\\n').encode())"
+        )
+        p = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(req_r), str(res_w)],
+            pass_fds=(req_r, res_w),
+            start_new_session=True,
+        )
+        os.close(req_r)
+        os.close(res_w)
+        h._finish_worker(p, req_w, res_r, h._IpcReader(res_r))
+        assert killed == [p], "_finish_worker must sweep worker process group on clean exit"
+    finally:
+        for fd in (req_w, res_r):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 
 
 

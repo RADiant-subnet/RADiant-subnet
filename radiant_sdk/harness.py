@@ -215,7 +215,9 @@ def _probe_worker_netns_available(
         kwargs["group"] = unpriv[1]
         kwargs["extra_groups"] = []
     try:
-        proc = subprocess.run([py, "-P", "-c", "pass"], **kwargs)
+        # Use -S to disable site.py / miner .pth hooks so miner-installed startup hooks
+        # cannot run before STARTED_MARKER and turn miner startup errors into infra failures.
+        proc = subprocess.run([py, "-P", "-S", "-c", "pass"], **kwargs)
     except Exception as exc:
         return False, f"worker netns probe failed to run: {type(exc).__name__}: {exc}"
     if proc.returncode != 0:
@@ -599,7 +601,7 @@ class _IpcReader:
         except OSError:
             return False
 
-    def recv(self, deadline: float) -> dict[str, Any] | None:
+    def recv(self, deadline: float | None) -> dict[str, Any] | None:
         while True:
             nl = self._buf.find(b"\n")
             if nl != -1:
@@ -610,10 +612,13 @@ class _IpcReader:
                 del self._buf[:nl + 1]
                 return json.loads(raw.decode("utf-8"))
             self._check_size()
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("ipc read timed out")
-            ready, _, _ = select.select([self._fd], [], [], left)
+            if deadline is None:
+                ready, _, _ = select.select([self._fd], [], [])
+            else:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("ipc read timed out")
+                ready, _, _ = select.select([self._fd], [], [], left)
             if not ready:
                 raise TimeoutError("ipc read timed out")
             chunk = os.read(self._fd, 65536)
@@ -944,6 +949,7 @@ def _worker_main(argv: list[str]) -> int:
     p.add_argument("--labels", required=True)
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p.add_argument("--check-worker-isolation", action="store_true")
+    p.add_argument("--persistent", action="store_true")
     args = p.parse_args(argv)
 
     # Clear sys.argv so model.py never sees internal IPC fd numbers either.
@@ -997,7 +1003,7 @@ def _worker_main(argv: list[str]) -> int:
         })
 
         while True:
-            cmd = reader.recv(time.monotonic() + 3600.0)
+            cmd = reader.recv(None if args.persistent else time.monotonic() + 3600.0)
             if cmd is None:
                 return 0
             if not isinstance(cmd, dict):
@@ -1176,6 +1182,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         "_radiant_worker_uid",
         unpriv[0] if (unpriv is not None and getattr(args, "check_isolation", False)) else None,
     )
+    setattr(proc, "_radiant_stage_owner", unpriv)
     proc_stdout = getattr(proc, "stdout", None)
     if capture_logs and proc_stdout is not None:
         err_bin = getattr(sys.stderr, "buffer", sys.stderr)
@@ -1295,7 +1302,8 @@ def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcR
     except Exception:
         _kill_worker(proc)
         fail(R.SANDBOX_FAILED, "worker did not exit after exit acknowledgement")
-    _cleanup_worker_home(proc)
+    # Sweep any background helpers left in the worker's process group (also cleans worker_home).
+    _kill_worker(proc)
     if rc != 0:
         fail(R.SANDBOX_FAILED, f"worker exited with non-zero status {rc}")
 
@@ -1396,6 +1404,45 @@ def _stage_tmp_root() -> str | None:
     return None
 
 
+def _paths_accessible_by_uid(paths: tuple[Path, ...], uid: int, gid: int) -> tuple[bool, str]:
+    """Return ``(True, '')`` iff every ancestor directory of each path is traversable by ``(uid, gid)``.
+
+    Prevents production ``radiant-sdk serve`` from mutating or failing opaque imports when a root
+    operator serves a model under a private ``0700`` directory (e.g. ``/root/model``).
+    """
+    import stat
+
+    seen: set[Path] = set()
+    for p in paths:
+        for anc in p.resolve().parents:
+            if anc in seen:
+                continue
+            seen.add(anc)
+            try:
+                st = os.stat(anc)
+            except OSError as exc:
+                return False, f"{anc} ({exc})"
+            mode = st.st_mode
+            if st.st_uid == uid:
+                traversable = bool(mode & stat.S_IXUSR)
+            elif st.st_gid == gid:
+                traversable = bool(mode & stat.S_IXGRP)
+            else:
+                traversable = bool(mode & stat.S_IXOTH)
+            if not traversable:
+                return False, str(anc)
+    return True, ""
+
+
+def _configure_stage_dir(stage_tmp: str | Path, proc: subprocess.Popen) -> None:
+    """Restrict the single-image staging directory to parent + worker only (never world-readable)."""
+    stage_owner = getattr(proc, "_radiant_stage_owner", None)
+    if stage_owner is not None:
+        uid, gid = stage_owner
+        os.chown(stage_tmp, uid, gid)
+    os.chmod(stage_tmp, 0o700)
+
+
 def spawn_serving_worker(
     *,
     solution_dir: Path,
@@ -1410,6 +1457,10 @@ def spawn_serving_worker(
     serving server and ``RADIANT_INFERENCE_TOKEN`` (mirroring Modal round isolation).
     Returns ``(proc, req_w, res_r, reader, resolved_device, model_class_name)``.
     """
+    # Always harden parent dumpability (PR_SET_DUMPABLE=0 on Linux) even on non-root hosts
+    # so a same-UID worker subprocess cannot read /proc/{ppid}/environ or /proc/{ppid}/mem.
+    _harden_parent_process()
+
     resolved_device, _ = _device_info(device)
     req_r, req_w = os.pipe()
     res_r, res_w = os.pipe()
@@ -1420,6 +1471,7 @@ def spawn_serving_worker(
         "--weights", str(weights_dir),
         "--labels", ",".join(labels),
         "--device", resolved_device,
+        "--persistent",
     ]
     child_env = {
         k: v for k, v in os.environ.items()
@@ -1440,23 +1492,39 @@ def spawn_serving_worker(
         "env": child_env,
     }
     worker_home: str | None = None
+    stage_owner: tuple[int, int] | None = None
     unpriv = _unprivileged_worker_ids()
     if unpriv is not None:
         uid, gid = unpriv
-        _harden_parent_process()
-        _ensure_world_readable(solution_dir)
-        _ensure_world_readable(weights_dir)
-        _ensure_world_readable(Path(__file__).resolve().parent)
-        worker_home = tempfile.mkdtemp(prefix="radiant-serve-worker-")
-        os.chown(worker_home, uid, gid)
-        os.chmod(worker_home, 0o700)
-        child_env["HOME"] = worker_home
-        child_env["TMPDIR"] = worker_home
-        child_env["XDG_CACHE_HOME"] = worker_home
-        child_env["TORCH_HOME"] = worker_home
-        popen_kwargs["user"] = uid
-        popen_kwargs["group"] = gid
-        popen_kwargs["extra_groups"] = []
+        ok_paths, blocked_ancestor = _paths_accessible_by_uid(
+            (solution_dir, weights_dir, Path(__file__).resolve().parent, Path(sys.executable).resolve()),
+            uid,
+            gid,
+        )
+        if ok_paths:
+            _ensure_world_readable(solution_dir)
+            _ensure_world_readable(weights_dir)
+            _ensure_world_readable(Path(__file__).resolve().parent)
+            worker_home = tempfile.mkdtemp(prefix="radiant-serve-worker-")
+            os.chown(worker_home, uid, gid)
+            os.chmod(worker_home, 0o700)
+            child_env["HOME"] = worker_home
+            child_env["TMPDIR"] = worker_home
+            child_env["XDG_CACHE_HOME"] = worker_home
+            child_env["TORCH_HOME"] = worker_home
+            popen_kwargs["user"] = uid
+            popen_kwargs["group"] = gid
+            popen_kwargs["extra_groups"] = []
+            stage_owner = (uid, gid)
+        else:
+            print(
+                f"[radiant-sdk:serve] warning: {blocked_ancestor} is not traversable by uid={uid}; "
+                "running isolated worker under current uid without making private parent directories "
+                "world-readable (place solution/weights under a traversable path such as /srv/radiant "
+                "to enable unprivileged nobody worker drop)",
+                file=sys.stderr,
+                flush=True,
+            )
 
     try:
         proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -1472,6 +1540,7 @@ def spawn_serving_worker(
     setattr(proc, "_radiant_worker_home", worker_home)
     setattr(proc, "_radiant_worker_frozen", False)
     setattr(proc, "_radiant_worker_uid", None)
+    setattr(proc, "_radiant_stage_owner", stage_owner)
     os.close(req_r)
     os.close(res_w)
     reader = _IpcReader(res_r)
@@ -1523,9 +1592,16 @@ def _make_worker_infer_fn(
             raise ValueError("request body must contain a non-empty 'image_base64' string")
         pixels = decode_png_b64_uint16(image_b64)
         tmp_path = stage_dir / f"{secrets.token_hex(16)}.npy"
+        stage_owner = getattr(proc, "_radiant_stage_owner", None)
         try:
-            np.save(tmp_path, pixels, allow_pickle=False)
-            os.chmod(tmp_path, 0o644)
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                np.save(f, pixels, allow_pickle=False)
+            if stage_owner is not None:
+                os.chown(tmp_path, stage_owner[0], stage_owner[1])
+                os.chmod(tmp_path, 0o400)
+            else:
+                os.chmod(tmp_path, 0o600)
             del pixels
             preds, _ = _eval_predict_via_worker(
                 proc, req_w, reader, tmp_path, expected_labels, decimals, per_request_timeout,
@@ -1570,7 +1646,7 @@ def qualify(args) -> None:
 
     try:
         with tempfile.TemporaryDirectory(prefix="radiant-infer-stage-", dir=_stage_tmp_root()) as stage_tmp:
-            os.chmod(stage_tmp, 0o755)
+            _configure_stage_dir(stage_tmp, proc)
             stage_dir = Path(stage_tmp)
             warmup_infer_s = 0.0
             first_infer_s = 0.0
@@ -1739,7 +1815,7 @@ def serve(args) -> None:
 
     try:
         with tempfile.TemporaryDirectory(prefix="radiant-infer-stage-", dir=_stage_tmp_root()) as stage_tmp:
-            os.chmod(stage_tmp, 0o755)
+            _configure_stage_dir(stage_tmp, proc)
             stage_dir = Path(stage_tmp)
 
             def _accum_infer(dt: float) -> None:
