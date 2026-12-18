@@ -456,6 +456,15 @@ class _FakeRoundDB:
                 s["state"] = "queued"
                 return _FakeCur([], rowcount=1)
             return _FakeCur([], rowcount=0)
+        if q.startswith("UPDATE submissions SET state = 'queued', next_attempt_at = GREATEST"):
+            retry_at, sid = params[0], int(params[2])
+            s = self.submissions.get(sid)
+            if s and s["state"] == "in_round":
+                s["state"] = "queued"
+                prev = s.get("next_attempt_at")
+                s["next_attempt_at"] = max(prev, retry_at) if prev is not None else retry_at
+                return _FakeCur([], rowcount=1)
+            return _FakeCur([], rowcount=0)
         if q.startswith("UPDATE submissions s SET state = 'queued'"):
             if self.fail_requeue_once:
                 self.fail_requeue_once = False
@@ -1564,6 +1573,7 @@ def test_execute_round_voids_immediately_when_data_prep_raises_before_draw(
     assert db.rounds[1]["void_reason"] == "void_data_prep_failed"
     assert db.submissions[10]["state"] == "queued"
     assert db.submissions[10]["infra_failures"] == 0
+    assert db.submissions[10].get("next_attempt_at") is not None
     assert any(ev[1] == "round_void_requeued" and ev[2]["void_reason"] == "void_data_prep_failed" for ev in db.submission_events)
 
 

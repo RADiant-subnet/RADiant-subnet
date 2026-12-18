@@ -316,10 +316,19 @@ def execute_round(
             if claimed != 1:
                 fenced = True
             else:
+                # Apply a backoff window without incrementing infra_failures so a transient
+                # DataHive outage cannot spin-retry every poll interval and burn MAX_ROUNDS_PER_24H.
+                retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(0, infra_retry_after_s))
                 for sid in created.challenger_submission_ids:
                     conn.execute(
-                        "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
-                        (sid,),
+                        """
+                        UPDATE submissions
+                        SET state = 'queued',
+                            next_attempt_at = GREATEST(COALESCE(next_attempt_at, %s), %s),
+                            updated_at = now()
+                        WHERE id = %s AND state = 'in_round'
+                        """,
+                        (retry_at, retry_at, sid),
                     )
                     conn.execute(
                         "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'round_void_requeued', %s)",
