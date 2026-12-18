@@ -77,7 +77,7 @@ Other strong vision-language / embedding foundations compatible with this exact 
 - **MONAI gate gotchas:**
   1. **Never pin `monai[all]` in `requirements.lock`:** It drags in dozens of heavy 3D/pathology packages (`itk`, `nibabel`, `openslide`, `tensorboard`, etc.), bloating image build time and risking `modal_build_timeout_s`. Pin bare `monai==...` only if `model.py` actually imports it.
   2. **Convert checkpoints to `.safetensors`:** MONAI checkpoints and Model Zoo bundles ship `.pt`/`.pth`/`.ts` files, which gate g5 rejects.
-  3. **Never pass `pretrained=True` in `model.py`:** Sandboxes run offline (`block_network=True`); all weights must load strictly from `/weights`.
+  3. **Never pass `pretrained=True` in `model.py`:** Sandboxes run offline (`block_network=True` in `g8` qualification; `outbound_cidr_allowlist=[]` + worker `CLONE_NEWUSER|CLONE_NEWNET` empty Linux netns in live round serving); all weights must load strictly from `/weights`.
 
 ### Practical 16-bit (`uint16`) CXR preprocessing tips
 - RADiant delivers raw 2-D `uint16` arrays (commonly 12-bit `[0, 4095]` or 16-bit `[0, 65535]`, variable non-square resolutions like `2500×2048` or `3000×2500`).

@@ -67,7 +67,7 @@ RADiant's default `balanced-v2` selector ([`data/draw.py`](../data/draw.py)) str
 
 | Subpopulation | Default Policy Parameter | Meaning (100-study round, `min_positives=15`) |
 | --- | --- | --- |
-| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share` (`0.15` legacy; **`0.40`** on new campaigns) + `min_normal_studies` (`0` legacy; **`35`** on new campaigns) | Soft reserve of `~40` all-zero studies prioritizing explicitly finding-free `normal` scans, backed by a **hard floor of `35` all-zero studies** (rounds below `min_normal_studies` void cleanly and report images `unused` instead of settling disease-only draws). |
+| **(i) Normal / campaign-negative X-rays** | `normal_reserve_share` (`0.15` legacy; **`0.40`** on new campaigns) + `min_normal_studies` (`0` legacy; **`35`** on new campaigns) | Soft reserve of `~40` all-zero studies prioritizing explicitly finding-free `normal` scans, backed by a **hard floor of `35` all-zero studies** (when breached at draw time, the round voids cleanly before downloading any images, uploading any Modal Volume, or blacklisting unseen DataHive studies; if breached post-decode, Modal Volume upload and `seen_eval_images` are skipped and valid downloaded files are reported `unused`). |
 | **(ii) Single-condition X-rays** | `single_label_share = 0.50` | Isolated single-label floor of `floor(0.50 * 15) = 7` studies per condition (`cardinality == 1`). |
 | **(iii) Multi-condition co-occurring X-rays** | `multi_label_share = 0.20` | Bounded uniform co-occurrence slice of `floor(0.20 * 15) = 3` studies per condition (`cardinality >= 2`). |
 | **(iv) Residual slot fill** | `fill_mode` (`"uniform"` legacy; **`"normal_first"`** on new campaigns) | When `"normal_first"`, negative quota shortfalls and residual slots draw explicitly normal healthy lungs before extra diseased scans, lifting healthy share to `~45–52%` on 100-study rounds (paired with `healthy_negative_weight = 0.55` — a `55/45` healthy/other-disease negative weighting split — `fbeta.target_prevalence = 0.05`, and geometric `metric_aggregation` / `label_aggregation` so 100-study rounds enforce high-specificity ranking and calibrated `5%`-prior `F₂ @ 0.20` triage on every label without increasing per-round data spend). |
@@ -150,7 +150,8 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 2. **Verify API & manifest hash:**
    - Check `GET /v1/campaigns/<campaign-id>` matches the `manifest_hash` printed by `scripts/campaign_draw_uac.py`.
 3. **Seed leader (optional):**
-   - Submit the reference baseline miner from a fee-exempt hotkey (`RADIANT_FEE_EXEMPT_HOTKEYS`), verify it qualifies (`queued`), and confirm its baseline quality on a live round.
+   - Submit a baseline miner from a fee-exempt hotkey (`RADIANT_FEE_EXEMPT_HOTKEYS`), verify it qualifies (`queued`), and confirm its baseline quality on a live round.
+   - **Note for `testnet-cxr-002` (dual geometric aggregation):** The bundled 2-label DenseNet reference miner outputs `0.0` for `tuberculosis` and `silicosis`, so it scores exact **`Q = 0.0`** on `testnet-cxr-002` (useful only as an end-to-end pipeline smoke check). Any seed leader intended to hold the crown must output calibrated discriminative probabilities crossing `fbeta.threshold = 0.20` on all 4 labels.
 4. **Post-first-round audit:**
    - Confirm `POST /feedback` succeeded (`round_data_draws.feedback_sent_at IS NOT NULL`) and the ephemeral Modal Volume v2 was deleted (`volume_state = 'deleted'`).
    - Run `uv run --extra validator python -m data.usage_audit --hours 24` and verify exit code `0` (0 breach findings).
@@ -161,5 +162,5 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
 ## 7. Operational Lifecycle Controls
 
 - **Open / close submissions / close a campaign:** `uv run --extra validator python -m campaign.set_status <campaign-id> <open|submissions_closed|closed>` (or directly in SQL editor: `UPDATE campaigns SET status = 'submissions_closed' WHERE id = '<campaign-id>';`). Before first using `submissions_closed`, ensure the API, watcher, gate worker, round worker, weights loop, and independent auditors are upgraded past migration `0006` so older gate workers cannot reject draining submissions or older weight producers omit active emissions.
-- **Adjust submission fee (effective at a future block):** `uv run --extra validator python -m campaign.set_fee <campaign-id> --amount-tao <tao> --effective-block <block>`
+- **Adjust submission fee (effective at a future block):** `uv run --extra validator python -m campaign.set_fee <campaign-id> --amount-tao <tao> --effective-from-block <block>`
 - **Disqualify or requeue a submission:** See `python -m worker.admin --help`.

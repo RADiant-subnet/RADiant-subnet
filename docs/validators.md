@@ -2,7 +2,7 @@
 
 RADiant splits validator responsibilities into two roles:
 
-1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector (`GET /v1/weights`), replay every open campaign's crown history against settled per-round audit evidence (`GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence`, falling back to `GET /v1/rounds/{round_id}/evidence`), independently verify AUROC + chance-adjusted F2-beta scores, linear decay, and burn allocation bit-for-bit, and submit weights on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**.
+1. **Auditor validators (any subnet validator):** fetch the owner validator's published weight vector (`GET /v1/weights`), replay every active (`open` or `submissions_closed`) campaign's crown history against settled per-round audit evidence (`GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence`, falling back to `GET /v1/rounds/{round_id}/evidence`), independently verify AUROC + chance-adjusted F2-beta scores, linear decay, and burn allocation bit-for-bit, and submit weights on chain every 360 blocks — **no DataHive key, Modal account, or GPUs required**.
 2. **Owner validator:** runs the five-service evaluation stack (`api`, `watcher`, `worker`, `round-worker`, `weights`) backed by Neon Postgres, Hippius S3, Modal, Hugging Face, and DataHive. For deploying winning crown-holder models as clinical pre-screening triage services, see [`docs/shipping-crown-models.md`](shipping-crown-models.md).
 
 ---
@@ -19,7 +19,7 @@ RADiant splits validator responsibilities into two roles:
 ### Install
 
 ```bash
-git clone https://github.com/tripathiarpan20/RADiant-subnet.git
+git clone https://github.com/RADiant-subnet/RADiant-subnet.git
 cd RADiant-subnet
 uv sync --python 3.12 --frozen --extra chain
 ```
@@ -75,7 +75,7 @@ journalctl --user -u radiant-auditor-deploy.service -n 30 --no-pager
 
 *(On testnet `netuid 706`, the owner/burn UID is `0`, so no `--burn-uid` flag is needed. On mainnet `finney`, pin the subnet owner's burn hotkey with `--burn-hotkey <owner-hotkey>` — required for live mainnet verification — instead of relying on an unpinned burn UID. `--state-file` must point to a path writable by the user running the auditor; its parent directory is created automatically.)*
 
-By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), cross-checks `GET /v1/pricing` against its local locked Modal Sandbox pricing schedules (including the 3× Sandbox CPU & RAM multiplier), downloads the latest `GET /v1/weights` snapshot, verifies every open campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, `cost_usd` from `(gpu_requested, cpus_requested, memory_mib_requested, pricing_version, sandbox_wall_s)`, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
+By default, `scripts/auditor.py` runs in recomputing verification mode on every `--interval-blocks` tick (default `360` blocks ≈ 72 min, matching `weights.loop`): it fetches a fresh Bittensor metagraph (`bittensor.metagraph.fetch`), cross-checks `GET /v1/pricing` against its local locked Modal Sandbox pricing schedules (including the 3× Sandbox CPU & RAM multiplier), downloads the latest `GET /v1/weights` snapshot, verifies every active (`open` or `submissions_closed`) campaign's `manifest_hash`, paginates `GET /v1/campaigns/{id}/leader-history` up to the snapshot cutoff, fetches settled per-round evidence from `GET /v1/campaigns/{id}/rounds/{round_ordinal}/evidence` (the same 1-hop campaign-scoped evidence route used by the dashboard audit explorer, with fallback to `GET /v1/rounds/{round_id}/evidence`), recomputes AUROC + chance-adjusted F2-beta quality, `cost_usd` from `(gpu_requested, cpus_requested, memory_mib_requested, pricing_version, sandbox_wall_s)`, relative speed/cost, crown decisions, metagraph UID ownership, and linear-decay burn allocation bit-for-bit, and only then submits `bt.SetWeights` (which automatically handles plaintext or timelocked commit-reveal based on subnet hyperparameters). Pass `--state-file` to retain a chain/holder-bound fallback vector on mismatch, or `--copy-only` for legacy weight-copy mode without recomputation.
 
 ### End-to-End Verification (`scripts.auditor_e2e`)
 
@@ -151,7 +151,7 @@ For step-by-step Linux host installation (`systemd` + Caddy + Neon Postgres + Hi
 
    # Pre-launch DataHive API UAT & Campaign Draw UAC (balanced-v2)
    uv run --extra validator python -m scripts.datahive_uat --out /tmp/uat-report.md
-   uv run --extra validator python -m scripts.campaign_draw_uac --out /tmp/draw-uac.md
+   uv run --extra validator python -m scripts.campaign_draw_uac --manifest campaign/fixtures/testnet-cxr-002.json --out /tmp/draw-uac.md
 
    # Full R8.1 staging cutover gate (sources .env automatically; add --dry-sandbox to skip Modal GPU)
    ./scripts/r8_1_exit_gate.sh --out /tmp/r8-1-report.md
@@ -251,8 +251,8 @@ Once `.env` is verified above, run these steps on your Linux validator host (Ubu
      cd /opt/radiant
      .venv/bin/python -m db.migrate
      .venv/bin/python -m storage.bucket
-     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
-     .venv/bin/python -m campaign.set_status testnet-cxr-001 open
+     .venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-002.json
+     .venv/bin/python -m campaign.set_status testnet-cxr-002 open
    ' && sudo systemctl enable --now \
      radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights \
      radiant-usage-audit.timer radiant-db-backup.timer caddy \
@@ -352,12 +352,15 @@ Every daemon runs under its own unprivileged OS user, its own `0600 root:root` `
 | Route | Purpose |
 | :--- | :--- |
 | `GET /health` | Database connectivity & applied migration count |
-| `GET /v1/info` | Network, netuid, supported SDK versions, fee currency |
+| `GET /v1/info` | Network, netuid, supported SDK versions, fee currency, active `pricing_version` |
+| `GET /v1/pricing` | Locked Modal Sandbox GPU, CPU, and RAM cost schedules (`modal-sandbox-v2`) |
 | `GET /v1/campaigns` | Non-draft campaigns (`?include_drafts=1` for drafts) |
 | `GET /v1/campaigns/{id}` | Campaign manifest, `manifest_hash`, fee history, reveal policy |
 | `GET /v1/campaigns/{id}/leader` | Current crown holder (`pin_repo` exposed only after reveal) |
 | `GET /v1/campaigns/{id}/leader-history` | Crown timeline (`seeded`, `overtaken`, `defended`, `vacated`) |
+| `GET /v1/campaigns/{id}/score-progress` | Per-round leader/challenger score progression series for charts |
 | `GET /v1/campaigns/{id}/submissions` | Submissions in a campaign (filterable by `?hotkey=` and `?state=`) |
+| `GET /v1/campaigns/{id}/submissions/{sha256}` | Single submission detail scoped to a campaign |
 | `GET /v1/campaigns/{id}/rounds` | Recent rounds + current `queued_challengers` count |
 | `GET /v1/campaigns/{id}/rounds/latest` | Full scorecard for the campaign's most recent round |
 | `GET /v1/campaigns/{id}/rounds/{round_ordinal}` | Full scorecard for a campaign round by 1-based ordinal |
@@ -380,8 +383,8 @@ All operator CLIs run from `/opt/radiant` with `admin.env` sourced (using Neon's
 .venv/bin/python -m db.migrate
 .venv/bin/python -m db.migrate --status
 
-# Campaign lifecycle (ensure all validator services & auditors are upgraded past migration 0006 before using submissions_closed)
-.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-001.json
+# Campaign lifecycle (ensure all validator services & auditors are upgraded past migration 0006 before using submissions_closed; keep testnet-cxr-001.json frozen for historical R8 replay only)
+.venv/bin/python -m campaign.seed --manifest campaign/fixtures/testnet-cxr-002.json
 .venv/bin/python -m campaign.set_status <campaign_id> open                # draft -> open <-> submissions_closed -> closed -> archived
 .venv/bin/python -m campaign.set_status <campaign_id> submissions_closed  # bar new submissions; drain in-flight queue & decay crown to floor until closed
 .venv/bin/python -m campaign.set_fee <campaign_id> --amount-tao 0.05 --effective-from-block <block>
