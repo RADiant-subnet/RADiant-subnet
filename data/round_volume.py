@@ -548,10 +548,14 @@ def prepare_and_upload_round_volume(
         # Wrap all item inserts + the volume_state transition in one atomic transaction
         # fenced on volume_state = 'pending' so a concurrent reaper never sees a partial
         # item subset and a stale preparer never resurrects a torn-down draw.
-        # When eligible_labels is empty (post-decode void), skip seen_eval_images (zero
-        # sandboxes ever saw these pixels) and commit directly to volume_state='deleted'
-        # with volume_name=NULL while keeping round_data_items so DataHive /feedback
-        # returns every downloaded valid study to the unserved pool as 'unused'.
+        # seen_eval_images is NOT written here: it is recorded atomically when the round
+        # settles as 'completed' (see record_seen_eval_images), so voided or reaped
+        # rounds (which report status='unused' back to DataHive) never permanently
+        # blacklist unseen studies locally.
+        # When eligible_labels is empty (post-decode void), commit directly to
+        # volume_state='deleted' with volume_name=NULL while keeping round_data_items so
+        # DataHive /feedback returns every downloaded valid study to the unserved pool
+        # as 'unused'.
         tx_ctx = conn.transaction() if hasattr(conn, "transaction") else nullcontext()
         with tx_ctx:
             for idx, it in enumerate(valid_items):
@@ -579,15 +583,6 @@ def prepare_and_upload_round_volume(
                         Jsonb(it["labels"]),
                     ),
                 )
-                if eligible_labels:
-                    conn.execute(
-                        """
-                        INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
-                        VALUES (%s, %s, %s)
-                        ON CONFLICT (image_sha256) DO NOTHING
-                        """,
-                        (it["image_sha256"], it["filename"], draw_id),
-                    )
 
             if eligible_labels:
                 cur = conn.execute(
@@ -699,6 +694,28 @@ def teardown_round_volume(
         (draw_id,),
     )
     return vol_name
+
+
+def record_seen_eval_images(conn, draw_id: int) -> int:
+    """Record all round_data_items for a completed draw in ``seen_eval_images``.
+
+    Called atomically inside round settlement only when a round settles as
+    ``completed`` (never on voided or reaped rounds), keeping the local hash
+    backstop aligned with DataHive ``status='used'`` feedback while requiring
+    only ``SELECT, INSERT`` privileges on ``seen_eval_images``.
+    """
+    cur = conn.execute(
+        """
+        INSERT INTO seen_eval_images (image_sha256, filename, first_draw_id)
+        SELECT image_sha256, filename, draw_id
+        FROM round_data_items
+        WHERE draw_id = %s
+        ORDER BY item_index
+        ON CONFLICT (image_sha256) DO NOTHING
+        """,
+        (draw_id,),
+    )
+    return int(getattr(cur, "rowcount", 0) or 0)
 
 
 def report_round_feedback(

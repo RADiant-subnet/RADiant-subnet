@@ -365,6 +365,7 @@ class _FakeRoundDB:
         self.leader_history: list[dict[str, Any]] = []
         self.draws: dict[int, dict[str, Any]] = {}
         self.items: list[dict[str, Any]] = []
+        self.seen: set[str] = set()
         self.fetch_log: list[dict[str, Any]] = []
         self.fail_on_sql: str | None = None
         self.fail_attach_once: bool = False
@@ -381,6 +382,7 @@ class _FakeRoundDB:
             self.leader_history,
             self.draws,
             self.items,
+            self.seen,
             self.fetch_log,
         ))
         prev = self._in_tx
@@ -396,6 +398,7 @@ class _FakeRoundDB:
                 self.leader_history,
                 self.draws,
                 self.items,
+                self.seen,
                 self.fetch_log,
             ) = snap
             raise
@@ -628,6 +631,16 @@ class _FakeRoundDB:
                 r["leader_quality"] = params[4]
                 return _FakeCur([], rowcount=1)
             return _FakeCur([], rowcount=0)
+        if q.startswith("INSERT INTO seen_eval_images"):
+            did = params[0]
+            added = 0
+            for it in self.items:
+                if it["draw_id"] == did:
+                    h = it["image_sha256"]
+                    if h not in self.seen:
+                        self.seen.add(h)
+                        added += 1
+            return _FakeCur([], rowcount=added)
         if "FROM round_data_items WHERE draw_id = %s ORDER BY item_index" in q:
             return _FakeCur([it for it in self.items if it["draw_id"] == params[0]])
         if q.startswith("UPDATE round_data_items SET feedback_status = %s"):
@@ -847,9 +860,11 @@ def _setup_round_db_and_prep(tmp_path: Path):
     }
     db.items = [
         {"draw_id": 50, "item_index": 0, "filename": "f0.png", "opaque_item_id": "0" * 64,
-         "volume_token": "00000000000000000000000000000001", "width": 32, "height": 32, "labels_json": {"tuberculosis": 1}},
+         "volume_token": "00000000000000000000000000000001", "image_sha256": "a" * 64,
+         "width": 32, "height": 32, "labels_json": {"tuberculosis": 1}},
         {"draw_id": 50, "item_index": 1, "filename": "f1.png", "opaque_item_id": "1" * 64,
-         "volume_token": "00000000000000000000000000000002", "width": 32, "height": 32, "labels_json": {"tuberculosis": 0}},
+         "volume_token": "00000000000000000000000000000002", "image_sha256": "b" * 64,
+         "width": 32, "height": 32, "labels_json": {"tuberculosis": 0}},
     ]
     created = CreatedRound(
         round_id=1, campaign_id="cxr-01", round_ordinal=1,
@@ -910,6 +925,7 @@ def test_execute_round_fences_stale_settlement_when_round_already_voided(tmp_pat
     assert db.leader_history == []
     # Unused feedback was persisted for retry and volume was torn down.
     assert db.draws[50]["feedback_status"] == "unused"
+    assert db.seen == set()
     assert not backend.volume_exists(prepared.volume_name)
 
 
@@ -932,6 +948,7 @@ def test_execute_round_preserves_challenger_infra_reason_on_void_no_challengers(
         hmac_secret="h", shuffle_secret="s", volume_backend=backend, eval_entry_fn=_eval_start_failed,
     )
     assert res.status == "void" and res.void_reason == "void_no_challengers"
+    assert db.seen == set()
     assert db.submissions[10]["reason_code"] == R.SANDBOX_START_FAILED
     assert db.submission_events[-1][2]["reason_code"] == R.SANDBOX_START_FAILED
 
@@ -974,6 +991,7 @@ def test_execute_round_persists_feedback_and_retries_after_transient_post_failur
     assert res.winner_submission_id == 10
     assert res.feedback_status == "used"
     assert res.feedback_accepted == 0
+    assert db.seen == {"a" * 64, "b" * 64}
     assert db.draws[50]["feedback_status"] == "used"
     assert db.draws[50]["feedback_sent_at"] is None
     assert len(db.draws[50]["feedback_invalid_json"]) == 1
@@ -1638,4 +1656,57 @@ def test_execute_round_fences_when_reaped_during_failed_data_prep(
     # Must NOT overwrite reaper void_reason or hijack submission 10 from its replacement round.
     assert db.rounds[1]["void_reason"] == "void_stale_heartbeat"
     assert db.submissions[10]["state"] == "in_round"
+
+
+def test_execute_round_void_leader_infra_does_not_blacklist_seen_eval_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, _, prepared = _setup_round_db_and_prep(tmp_path)
+    # Add a leader submission (id=1) alongside challenger (id=10).
+    db.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK01", "state": "scored",
+        "gpu": "T4", "commit_block": 50, "image_id": "im-1", "infra_failures": 0, "reason_code": None,
+    }
+    db.round_entries[2] = {
+        "id": 2, "round_id": 1, "submission_id": 1, "role": "leader",
+        "status": "pending", "gpu_requested": "T4", "reason_code": None,
+    }
+    created = CreatedRound(
+        round_id=1, campaign_id="cxr-01", round_ordinal=1,
+        seed_block=500, seed_block_hash="0x" + "1" * 64,
+        leader_submission_id=1, challenger_submission_ids=(10,),
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prepared)
+
+    class _OkClient:
+        def post_feedback(self, payload):
+            return {"accepted": len(payload)}
+
+    def _eval_leader_infra(submission_id: int, **_kw) -> SandboxEvalOutcome:
+        if submission_id == 1:
+            return SandboxEvalOutcome(
+                status="infra_failed", reason_code=R.GPU_UNAVAILABLE, gpu_requested="T4", gpu_observed="T4",
+                host_load_s=0.0, host_eval_s=0.0, sandbox_wall_s=0.0, cost_usd=0.0, predictions={}, failed_items=0,
+            )
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=1.0, host_eval_s=1.0, sandbox_wall_s=2.0, cost_usd=0.001,
+            predictions={
+                "00000000000000000000000000000001": {"tuberculosis": 0.9},
+                "00000000000000000000000000000002": {"tuberculosis": 0.1},
+            },
+            failed_items=0,
+        )
+
+    res = execute_round(
+        db, created, client=_OkClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend, eval_entry_fn=_eval_leader_infra,
+    )
+    assert res.status == "void"
+    assert res.void_reason == "void_leader_infra"
+    assert res.feedback_status == "unused"
+    assert db.draws[50]["feedback_status"] == "unused"
+    assert db.submissions[10]["state"] == "queued"
+    # Unseen DataHive studies returned as 'unused' must NOT be locally blacklisted.
+    assert db.seen == set()
 
