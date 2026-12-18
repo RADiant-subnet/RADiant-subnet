@@ -361,6 +361,7 @@ def test_round_evidence_route_settled_only_and_sanitized(monkeypatch) -> None:
     body = r.json()
     assert body["evidence_version"] == 1
     assert body["manifest_hash"] == fx_done["manifest_hash"]
+    assert "min_overtake_pauroc_gain" not in body
     assert len(body["items"]) == 40
     # Strictly no sensitive DataHive fields anywhere in serialized evidence.
     raw_text = json.dumps(body)
@@ -2373,4 +2374,77 @@ def test_auditor_enforces_min_overtake_pauroc_gain_on_testnet_002():
     tampered["leader_quality"] = scored[402].quality
     with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
         auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)
+
+    # Also verify /v1/rounds/{id}/evidence exposes top-level min_overtake_pauroc_gain when > 0.
+    t0 = datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc)
+    api_fx = {
+        "campaign": {
+            "id": manifest["campaign_id"],
+            "title": "Testnet CXR 02",
+            "status": "open",
+            "manifest_version": 1,
+            "manifest": manifest,
+            "manifest_hash": mhash,
+            "submission_fee_history": [],
+            "visibility": built.visibility,
+            "opened_at_block": 100,
+            "created_at": t0,
+            "updated_at": t0,
+        },
+        "round": {
+            "id": 108,
+            "campaign_id": manifest["campaign_id"],
+            "round_ordinal": 2,
+            "status": dec.status,
+            "void_reason": dec.void_reason,
+            "seed_block": 9600,
+            "leader_submission_id": 401,
+            "winner_submission_id": dec.winner_submission_id,
+            "overtaken": dec.overtaken,
+            "leader_quality": dec.leader_quality,
+            "eligible_labels": list(labels),
+            "skipped_labels": [],
+            "started_at": t0,
+            "settled_at": t0,
+            "draw_id": 108,
+            "draw_seed": "a" * 64,
+            "listing_sha256": "sha256:" + "b" * 64,
+            "draw_policy": "balanced-v2",
+            "draw_policy_params": {},
+        },
+        "items": [
+            {"item_index": i, "opaque_item_id": it["opaque_item_id"], "labels_json": it["labels"]}
+            for i, it in enumerate(items_db)
+        ],
+        "entries": [
+            {
+                **e,
+                "sha256": "sha256:" + f"{e['submission_id']:064x}",
+                "reason_code": None,
+                "gpu_observed": "T4",
+                "host_load_s": 5.0,
+                "host_eval_s": 5.0,
+                "predictions_json": e["predictions"],
+                "completed_at": t0,
+            }
+            for e in evidence["entries"]
+        ],
+    }
+    api_conn = _EvidenceApiConn({108: api_fx}, api_fx["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield api_conn
+
+    orig_connect = server.connect
+    server.connect = _fake_connect  # type: ignore[assignment]
+    try:
+        resp = TestClient(server.app).get("/v1/rounds/108/evidence")
+        assert resp.status_code == 200
+        api_body = resp.json()
+        assert api_body["overtake_epsilon"] == 0.05
+        assert api_body["min_overtake_pauroc_gain"] == 0.01
+        assert api_body["scoring_rule"]["min_overtake_pauroc_gain"] == 0.01
+    finally:
+        server.connect = orig_connect  # type: ignore[assignment]
 
