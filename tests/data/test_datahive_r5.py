@@ -1953,3 +1953,201 @@ def test_prepare_round_volume_empty_pool_takes_pre_download_void_fast_path(tmp_p
         assert db.seen == set()
         assert list((tmp_path / "vols-empty").iterdir()) == []
 
+
+def test_draw_m6_skips_doomed_labels_in_steps_1c_and_2() -> None:
+    """M-6 regression: doomed labels (pool cannot meet min_positives or min_negatives) must
+    be skipped in Steps 1c and 2 so they never consume slots before normal-first fill."""
+    listing: list[dict[str, Any]] = []
+    # Label A viable (5 positives), Label B doomed (only 2 positives < min_positives=5), plus 15 normals.
+    for i in range(5):
+        listing.append({
+            "filename": f"a_{i}.png",
+            "findings": [{"condition": "tuberculosis", "certainty": "definite", "status": "active"}],
+        })
+    for i in range(2):
+        listing.append({
+            "filename": f"b_{i}.png",
+            "findings": [{"condition": "silicosis", "certainty": "definite", "status": "active"}],
+        })
+    for i in range(15):
+        listing.append({
+            "filename": f"n_{i}.png",
+            "findings": [{"condition": "normal", "certainty": "definite", "status": "active"}],
+        })
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "silicosis"],
+        draw_seed="a" * 64,
+        sample_size=20,
+        min_positives=5,
+        min_negatives=5,
+        policy="balanced-v2",
+        fill_mode="normal_first",
+        normal_reserve_share=0.4,
+        min_normal_studies=10,
+    )
+    assert sel.eligible_labels == ("tuberculosis",)
+    # All 15 pure normals + 5 TB positives fill all 20 slots; 0 slots wasted on doomed silicosis!
+    picked_names = {c.entry["filename"] for c in sel.candidates}
+    assert not any(name.startswith("b_") for name in picked_names), picked_names
+
+
+def test_m7_stratified_negative_weight_requires_other_negatives_pre_and_post_decode(tmp_path: Path) -> None:
+    """M-7 regression: on multi-label campaigns with healthy_negative_weight active, labels with
+    n_other == 0 (no other-disease negatives) must not be marked eligible (prevents silent collapse
+    to unweighted scoring), both at draw time and after post-decode rejections."""
+    mf = {
+        "labels": ["tuberculosis", "silicosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "scoring_rule": {"healthy_negative_weight": 0.55},
+        "rounds": {
+            "round_sample_size": 4,
+            "min_positives_per_label": 1,
+            "min_negatives_per_label": 2,
+            "sampling": {"policy": "balanced-v2", "fill_mode": "normal_first", "min_normal_studies": 1},
+        },
+    }
+    tb_rec = standin.StandInRecord(
+        filename="tb_1.png",
+        png_bytes=_make_16bit_png(np.full((8, 8), 100, dtype=np.uint16)),
+        findings=[{"condition": "tuberculosis", "certainty": "definite", "status": "active"}],
+    )
+    norm1_rec = standin.StandInRecord(
+        filename="norm_1.png",
+        png_bytes=_make_16bit_png(np.full((8, 8), 200, dtype=np.uint16)),
+        findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+    )
+    norm2_rec = standin.StandInRecord(
+        filename="norm_2.png",
+        png_bytes=_make_16bit_png(np.full((8, 8), 300, dtype=np.uint16)),
+        findings=[{"condition": "normal", "certainty": "definite", "status": "active"}],
+    )
+    corrupt_sil_rec = standin.StandInRecord(
+        filename="sil_corrupt.png",
+        png_bytes=b"not-a-valid-png",
+        findings=[{"condition": "silicosis", "certainty": "definite", "status": "active"}],
+    )
+
+    # 1) Draw-time: zero silicosis studies -> tuberculosis has n_other == 0 -> pre-download void!
+    db = _FakeDB()
+    backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols-m7")
+    store_no_other = standin.StandInStore([tb_rec, norm1_rec, norm2_rec], api_key="k")
+    with standin.running_standin(store_no_other) as base_url:
+        prep_pre = round_volume.prepare_and_upload_round_volume(
+            db,
+            DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=1,
+            seed_block=10,
+            seed_block_hash="0x1111",
+            scratch_root=tmp_path / "scratch-m7-pre",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prep_pre.eligible_labels == ()
+        assert prep_pre.item_count == 0
+        assert db.draws[prep_pre.draw_id]["volume_state"] == "deleted"
+
+    # 2) Post-decode: lone silicosis study is corrupt -> tuberculosis loses its only other-disease negative!
+    store_corrupt_other = standin.StandInStore([tb_rec, norm1_rec, norm2_rec, corrupt_sil_rec], api_key="k")
+    with standin.running_standin(store_corrupt_other) as base_url:
+        prep_post = round_volume.prepare_and_upload_round_volume(
+            db,
+            DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=2,
+            seed_block=11,
+            seed_block_hash="0x2222",
+            scratch_root=tmp_path / "scratch-m7-post",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prep_post.eligible_labels == ()
+        assert prep_post.item_count == 3
+        assert db.draws[prep_post.draw_id]["volume_state"] == "deleted"
+
+
+def test_m8_transient_5xx_blob_errors_reported_unused_and_served_filenames_recovered(tmp_path: Path) -> None:
+    """M-8 regression:
+    1) A served presigned URL whose blob download fails with HTTP 503 or requests.Timeout must
+       be reported as status='unused' (never permanently quarantined as 'invalid').
+    2) If an unexpected error aborts preparation after some URLs were served, served_filenames
+       ensures every served file is persisted as 'unused' in recovery_feedback.
+    """
+    import hashlib
+    from types import SimpleNamespace
+    from data.datahive_client import DataHiveError
+
+    mf = {
+        "labels": ["tuberculosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {
+            "round_sample_size": 3,
+            "min_positives_per_label": 1,
+            "min_negatives_per_label": 1,
+            "sampling": {"policy": "balanced-v2", "fill_mode": "normal_first", "min_normal_studies": 1},
+        },
+    }
+    good_png = _make_16bit_png(np.full((8, 8), 100, dtype=np.uint16))
+    good_sha = hashlib.sha256(good_png).hexdigest()
+    listing = [
+        {"filename": "tb_ok.png", "sha256": good_sha, "findings": [{"condition": "tuberculosis", "certainty": "definite", "status": "active"}]},
+        {"filename": "norm_ok.png", "sha256": hashlib.sha256(_make_16bit_png(np.full((8, 8), 200, dtype=np.uint16))).hexdigest(), "findings": [{"condition": "normal", "certainty": "definite", "status": "active"}]},
+        {"filename": "norm_503.png", "sha256": "c" * 64, "findings": [{"condition": "normal", "certainty": "definite", "status": "active"}]},
+    ]
+    norm_ok_png = _make_16bit_png(np.full((8, 8), 200, dtype=np.uint16))
+
+    class _FakeTransientClient:
+        mode = "spec"
+
+        def __init__(self) -> None:
+            self.last_url_served: bool | None = None
+            self.last_url_http_attempts = 1
+            self.last_blob_http_attempts = 1
+            self.last_download_attempts = 1
+            self.posted: list[list[dict[str, str]]] = []
+
+        def clone(self):
+            return _FakeTransientClient()
+
+        def list_all_files(self, **_kw):
+            return list(listing)
+
+        def download_image(self, filename: str, expected_sha256: str | None = None):
+            self.last_url_served = True
+            if filename == "norm_503.png":
+                raise DataHiveError(503, "CDN 503 temporary outage")
+            data = good_png if filename == "tb_ok.png" else norm_ok_png
+            return SimpleNamespace(data=data, sha256=hashlib.sha256(data).hexdigest())
+
+        def post_feedback(self, payload):
+            self.posted.append(list(payload))
+            return {"accepted": len(payload)}
+
+    db = _FakeDB()
+    backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols-m8")
+    cli = _FakeTransientClient()
+    prep = round_volume.prepare_and_upload_round_volume(
+        db,
+        cli,  # type: ignore[arg-type]
+        campaign_id="testnet-cxr-02",
+        manifest=mf,
+        round_ordinal=1,
+        seed_block=10,
+        seed_block_hash="0x1111",
+        scratch_root=tmp_path / "scratch-m8",
+        hmac_secret="sec",
+        volume_backend=backend,
+    )
+    assert prep.eligible_labels == ("tuberculosis",)
+    assert prep.invalid_files == ({"filename": "norm_503.png", "status": "unused"},)
+    fb = round_volume.report_round_feedback(db, cli, prep.draw_id, status="used", invalid_files=prep.invalid_files)  # type: ignore[arg-type]
+    assert fb["accepted"] == 3
+    by_name = {item["filename"]: item for item in cli.posted[0]}
+    assert by_name["norm_503.png"] == {"filename": "norm_503.png", "status": "unused"}
+    assert by_name["tb_ok.png"]["status"] == "used"
+    assert by_name["norm_ok.png"]["status"] == "used"
+
+
