@@ -80,6 +80,14 @@ def test_label_extraction_certainty_and_inactive_rules():
     labels = adapter.extract_labels(findings, ["tuberculosis", "silicosis", "pneumonia", "fibrosis"])
     assert labels == {"tuberculosis": 1, "silicosis": 1, "pneumonia": 0, "fibrosis": 0}
 
+    # With testnet-cxr-002's positive_certainty (definite, probable, possible), active possible also maps to 1.
+    labels_all_cert = adapter.extract_labels(
+        findings,
+        ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+        positive_certainty=("definite", "probable", "possible"),
+    )
+    assert labels_all_cert == {"tuberculosis": 1, "silicosis": 1, "pneumonia": 1, "fibrosis": 0}
+
 
 def test_decode_strip_uint16_removes_all_png_metadata_and_preserves_pixels():
     arr = np.arange(64 * 48, dtype=np.uint16).reshape(64, 48) * 10

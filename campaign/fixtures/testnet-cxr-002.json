@@ -8,7 +8,7 @@
     "sdk_version": "1.0.0",
     "format": "r1"
   },
-  "data_pool": {"source": "datahive", "api_version": "v1", "countries": [], "positive_certainty": ["definite", "probable"]},
+  "data_pool": {"source": "datahive", "api_version": "v1", "countries": [], "positive_certainty": ["definite", "probable", "possible"]},
   "hardware": {"allowed_gpus": ["L40S", "T4"], "max_cpus": 8, "max_memory_mib": 32768},
   "limits": {
     "max_solution_zip_mb": 10,

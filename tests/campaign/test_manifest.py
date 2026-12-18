@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 17 Dec 2026 (campaign_id='testnet-cxr-002', single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:f234475f6b4703caaeab30df08b45930ff7ea4f1d2e213999767795d695d951b"
+# Pinned on 18 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:fe67fa4e6a97d0adc4e3661c416a1957cb748fcc5aaf2f5dc556a3fa900df3a9"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -86,6 +86,7 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
 
     built_002 = build_manifest(raw_002())
     assert built_002.manifest_hash == FIXTURE_002_HASH
+    assert built_002.pinned["data_pool"]["positive_certainty"] == ["definite", "probable", "possible"]
     sr = built_002.pinned["scoring_rule"]
     assert sr["metric_aggregation"] == "geometric"
     assert sr["label_aggregation"] == "geometric"
