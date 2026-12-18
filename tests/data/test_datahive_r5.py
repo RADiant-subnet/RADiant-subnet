@@ -261,6 +261,16 @@ class _FakeDB:
             })
             return _FakeCur([])
         if q.startswith("INSERT INTO seen_eval_images"):
+            if "FROM round_data_items WHERE draw_id = %s" in q:
+                did = params[0]
+                added = 0
+                for it in self.items:
+                    if it["draw_id"] == did and it["image_sha256"] not in self.seen:
+                        self.seen.add(it["image_sha256"])
+                        added += 1
+                cur = _FakeCur([])
+                cur.rowcount = added
+                return cur
             self.seen.add(params[0])
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
@@ -1893,6 +1903,12 @@ def test_void_round_preserves_unseen_pool_pre_download_and_post_decode(tmp_path:
         assert prep_ok.item_count == 3
         assert prep_ok.volume_name != ""
         assert backend.volume_exists(prep_ok.volume_name)
+        # seen_eval_images is deferred until completed round settlement (not written at upload time).
+        assert db.seen == set()
+        inserted = round_volume.record_seen_eval_images(db, prep_ok.draw_id)
+        assert inserted == 3
         assert len(db.seen) == 3
+        # Idempotent on repeat call (ON CONFLICT DO NOTHING).
+        assert round_volume.record_seen_eval_images(db, prep_ok.draw_id) == 0
         r3_filenames = {it["filename"] for it in db.items if it["draw_id"] == prep_ok.draw_id}
         assert r3_filenames == {"pos_tb.png", "norm_1.png", "norm_2.png"}

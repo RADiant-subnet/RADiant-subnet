@@ -734,6 +734,11 @@ def execute_round(
                                 ),
                             )
 
+                    # Record served study hashes in seen_eval_images only when the round
+                    # actually settles as 'completed' (never on voided or fenced rounds),
+                    # keeping the local hash backstop aligned with DataHive 'used' feedback.
+                    round_volume.record_seen_eval_images(conn, prepared.draw_id)
+
                 _record_pending_feedback(
                     conn, prepared.draw_id, status=fb_status, invalid_files=prepared.invalid_files
                 )
