@@ -1896,3 +1896,44 @@ def test_void_round_preserves_unseen_pool_pre_download_and_post_decode(tmp_path:
         assert len(db.seen) == 3
         r3_filenames = {it["filename"] for it in db.items if it["draw_id"] == prep_ok.draw_id}
         assert r3_filenames == {"pos_tb.png", "norm_1.png", "norm_2.png"}
+
+
+def test_prepare_round_volume_empty_pool_takes_pre_download_void_fast_path(tmp_path: Path) -> None:
+    """When DataHive /files returns zero usable candidates, fast-path void cleanly instead of raising."""
+    mf = {
+        "labels": ["tuberculosis", "silicosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "rounds": {
+            "round_sample_size": 3,
+            "min_positives_per_label": 1,
+            "min_negatives_per_label": 1,
+            "sampling": {"policy": "balanced-v2", "fill_mode": "normal_first", "min_normal_studies": 2},
+        },
+    }
+    db = _FakeDB()
+    backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols-empty")
+    store = standin.StandInStore([], api_key="k")
+    with standin.running_standin(store) as base_url:
+        prep = round_volume.prepare_and_upload_round_volume(
+            db,
+            DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=1,
+            seed_block=10,
+            seed_block_hash="0x1111",
+            scratch_root=tmp_path / "scratch-empty",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+        assert prep.eligible_labels == ()
+        assert prep.skipped_labels == tuple(mf["labels"])
+        assert prep.item_count == 0
+        assert prep.volume_name == ""
+        assert prep.volume_files == ()
+        assert db.draws[prep.draw_id]["volume_state"] == "deleted"
+        assert db.draws[prep.draw_id]["volume_name"] is None
+        assert db.items == []
+        assert db.seen == set()
+        assert list((tmp_path / "vols-empty").iterdir()) == []
+

@@ -526,7 +526,12 @@ class _FakeRoundDB:
         if q.startswith("UPDATE round_data_draws SET feedback_status = 'unused' WHERE id = %s"):
             d = self.draws.get(int(params[0]))
             if d and d.get("feedback_status") is None and d.get("feedback_sent_at") is None:
-                if "volume_state <> 'deleted'" in q:
+                if "volume_state IN ('pending', 'uploaded')" in q:
+                    has_items = any(it["draw_id"] == d["id"] for it in self.items)
+                    has_invalid = bool(d.get("feedback_invalid_json"))
+                    if d.get("volume_state") not in ("pending", "uploaded") and not has_items and not has_invalid:
+                        return _FakeCur([], rowcount=0)
+                elif "volume_state <> 'deleted'" in q:
                     has_items = any(it["draw_id"] == d["id"] for it in self.items)
                     has_invalid = bool(d.get("feedback_invalid_json"))
                     if d.get("volume_state") == "deleted" and not has_items and not has_invalid:
@@ -592,6 +597,16 @@ class _FakeRoundDB:
             if r and r["status"] == "running":
                 r["status"] = "void"
                 r["void_reason"] = "void_no_eligible_labels"
+                return _FakeCur([], rowcount=1)
+            return _FakeCur([], rowcount=0)
+        if q.startswith("UPDATE rounds SET status = 'void', void_reason = 'void_data_prep_failed'"):
+            draw_id, rid = params[0], int(params[1])
+            r = self.rounds.get(rid)
+            if r and r["status"] == "running":
+                r["status"] = "void"
+                r["void_reason"] = "void_data_prep_failed"
+                if r.get("draw_id") is None:
+                    r["draw_id"] = draw_id
                 return _FakeCur([], rowcount=1)
             return _FakeCur([], rowcount=0)
         if q.startswith("UPDATE rounds SET status = %s, void_reason = %s"):
@@ -1497,3 +1512,120 @@ def test_reap_stale_rounds_skips_feedback_for_empty_pre_download_void_draw() -> 
     assert voided == [1]
     assert db.rounds[1]["status"] == "void"
     assert db.draws[88]["feedback_status"] is None
+
+
+def test_reap_stale_rounds_skips_feedback_for_empty_failed_draw_avoiding_zombie() -> None:
+    db = _FakeRoundDB()
+    db.rounds[1] = {
+        "id": 1, "campaign_id": "cxr-01", "round_ordinal": 1,
+        "draw_id": 89, "status": "running", "heartbeat_at": db.t0,
+    }
+    # All DataHive downloads rejected with HTTP 429 -> volume_state='failed', 0 items, empty invalid list.
+    db.draws[89] = {
+        "id": 89, "campaign_id": "cxr-01", "round_ordinal": 1,
+        "volume_name": "vol-failed-empty", "volume_state": "failed",
+        "feedback_status": None, "feedback_invalid_json": [], "feedback_sent_at": None,
+        "torn_down_at": None,
+    }
+    voided = reap_stale_rounds(db, now=db.t0 + timedelta(hours=2), teardown_draw_fn=None)
+    assert voided == [1]
+    assert db.rounds[1]["status"] == "void"
+    # Must NOT stamp feedback_status='unused' on an empty failed draw (prevents infinite retry loop).
+    assert db.draws[89]["feedback_status"] is None
+
+    class _NoCallClient:
+        def post_feedback(self, payload):
+            raise AssertionError(f"unexpected feedback call: {payload}")
+
+    assert retry_pending_feedback(db, _NoCallClient()) == 0  # type: ignore[arg-type]
+
+
+def test_execute_round_voids_immediately_when_data_prep_raises_before_draw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, created, _ = _setup_round_db_and_prep(tmp_path)
+    db.draws.clear()
+    db.items.clear()
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("DataHive /files HTTP 503")
+
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", _boom)
+
+    res = execute_round(
+        db, created, client=object(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend,
+    )
+    assert res.status == "void"
+    assert res.void_reason == "void_data_prep_failed"
+    assert res.draw_id is None
+    assert res.feedback_accepted == 0
+    assert db.rounds[1]["status"] == "void"
+    assert db.rounds[1]["void_reason"] == "void_data_prep_failed"
+    assert db.submissions[10]["state"] == "queued"
+    assert db.submissions[10]["infra_failures"] == 0
+    assert any(ev[1] == "round_void_requeued" and ev[2]["void_reason"] == "void_data_prep_failed" for ev in db.submission_events)
+
+
+def test_execute_round_voids_immediately_and_delivers_invalid_feedback_when_data_prep_fails_after_draw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, created, _ = _setup_round_db_and_prep(tmp_path)
+    db.items.clear()
+    db.draws[50] = {
+        "id": 50, "campaign_id": "cxr-01", "round_ordinal": 1, "volume_name": "vol-r1",
+        "volume_state": "failed", "feedback_status": "unused",
+        "feedback_invalid_json": [{"filename": "bad.png", "status": "invalid", "reason": "corrupt"}],
+        "feedback_sent_at": None,
+    }
+
+    def _all_invalid(*_a, **_k):
+        raise RuntimeError("all 1 downloaded images were invalid for draw 50")
+
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", _all_invalid)
+
+    posted: list[list[dict[str, Any]]] = []
+
+    class _TrackClient:
+        def post_feedback(self, payload):
+            posted.append(list(payload))
+            return {"accepted": len(payload)}
+
+    res = execute_round(
+        db, created, client=_TrackClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend,
+    )
+    assert res.status == "void"
+    assert res.void_reason == "void_data_prep_failed"
+    assert res.draw_id == 50
+    assert res.feedback_accepted == 1
+    assert db.rounds[1]["status"] == "void"
+    assert db.rounds[1]["draw_id"] == 50
+    assert db.submissions[10]["state"] == "queued"
+    assert db.draws[50]["feedback_sent_at"] is not None
+    assert posted == [[{"filename": "bad.png", "status": "invalid", "reason": "corrupt"}]]
+
+
+def test_execute_round_fences_when_reaped_during_failed_data_prep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, backend, created, _ = _setup_round_db_and_prep(tmp_path)
+
+    def _reaped_during_prep(*_a, **_k):
+        # Simulate concurrent reaper voiding round 1 and another round claiming submission 10.
+        db.rounds[1]["status"] = "void"
+        db.rounds[1]["void_reason"] = "void_stale_heartbeat"
+        db.submissions[10]["state"] = "in_round"
+        raise RuntimeError("draw 50 was torn down before volume upload committed")
+
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", _reaped_during_prep)
+
+    with pytest.raises(RoundFencedError):
+        execute_round(
+            db, created, client=object(), scratch_root=tmp_path,  # type: ignore[arg-type]
+            hmac_secret="h", shuffle_secret="s", volume_backend=backend,
+        )
+    # Must NOT overwrite reaper void_reason or hijack submission 10 from its replacement round.
+    assert db.rounds[1]["void_reason"] == "void_stale_heartbeat"
+    assert db.submissions[10]["state"] == "in_round"
+

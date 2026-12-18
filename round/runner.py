@@ -46,7 +46,7 @@ class RoundSettlement:
     round_id: int
     campaign_id: str
     round_ordinal: int
-    draw_id: int
+    draw_id: int | None
     status: str  # 'completed' | 'void'
     void_reason: str | None
     winner_submission_id: int | None
@@ -265,24 +265,93 @@ def execute_round(
     decimals = int(manifest["harness"]["prediction_decimals"])
 
     # 1. R5 Option A: fetch into RAM tmpfs -> strip PNG->uint16 -> upload label-free Modal Volume.
-    prepared = round_volume.prepare_and_upload_round_volume(
-        conn,
-        client,
-        campaign_id=created.campaign_id,
-        manifest=manifest,
-        round_ordinal=created.round_ordinal,
-        seed_block=created.seed_block,
-        seed_block_hash=created.seed_block_hash,
-        scratch_root=scratch_root,
-        hmac_secret=hmac_secret,
-        concurrency=fetch_concurrency,
-        sample_size_override=sample_size_override,
-        min_positives_override=min_positives_override,
-        min_negatives_override=min_negatives_override,
-        min_normals_override=min_normals_override,
-        modal_environment=modal_environment,
-        volume_backend=volume_backend,
-    )
+    try:
+        prepared = round_volume.prepare_and_upload_round_volume(
+            conn,
+            client,
+            campaign_id=created.campaign_id,
+            manifest=manifest,
+            round_ordinal=created.round_ordinal,
+            seed_block=created.seed_block,
+            seed_block_hash=created.seed_block_hash,
+            scratch_root=scratch_root,
+            hmac_secret=hmac_secret,
+            concurrency=fetch_concurrency,
+            sample_size_override=sample_size_override,
+            min_positives_override=min_positives_override,
+            min_negatives_override=min_negatives_override,
+            min_normals_override=min_normals_override,
+            modal_environment=modal_environment,
+            volume_backend=volume_backend,
+        )
+    except RoundFencedError:
+        raise
+    except Exception:
+        logger.exception(
+            "round %d (campaign=%s ordinal=%d) data preparation failed; voiding immediately",
+            created.round_id,
+            created.campaign_id,
+            created.round_ordinal,
+        )
+        draw_id: int | None = None
+        fenced = False
+        with conn.transaction():
+            d_row = conn.execute(
+                "SELECT id FROM round_data_draws WHERE campaign_id = %s AND round_ordinal = %s",
+                (created.campaign_id, created.round_ordinal),
+            ).fetchone()
+            if d_row is not None:
+                draw_id = int(d_row["id"])
+            claimed = conn.execute(
+                """
+                UPDATE rounds
+                SET status = 'void',
+                    void_reason = 'void_data_prep_failed',
+                    draw_id = COALESCE(draw_id, %s),
+                    settled_at = now()
+                WHERE id = %s AND status = 'running'
+                """,
+                (draw_id, created.round_id),
+            ).rowcount
+            if claimed != 1:
+                fenced = True
+            else:
+                for sid in created.challenger_submission_ids:
+                    conn.execute(
+                        "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
+                        (sid,),
+                    )
+                    conn.execute(
+                        "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'round_void_requeued', %s)",
+                        (sid, Jsonb({"round_id": created.round_id, "void_reason": "void_data_prep_failed"})),
+                    )
+        if fenced:
+            raise RoundFencedError(f"round {created.round_id} is no longer running after data prep failure")
+
+        fb_accepted = 0
+        if draw_id is not None:
+            try:
+                fb_accepted = _deliver_pending_feedback(conn, client, draw_id)
+            except Exception:
+                logger.warning(
+                    "DataHive feedback delivery failed for failed draw_id=%d; persisted for retry",
+                    draw_id,
+                    exc_info=True,
+                )
+        return RoundSettlement(
+            round_id=created.round_id,
+            campaign_id=created.campaign_id,
+            round_ordinal=created.round_ordinal,
+            draw_id=draw_id,
+            status="void",
+            void_reason="void_data_prep_failed",
+            winner_submission_id=created.leader_submission_id,
+            overtaken=False,
+            leader_quality=None,
+            scored_entries={},
+            feedback_status="unused",
+            feedback_accepted=fb_accepted,
+        )
 
     has_served_items = prepared.item_count > 0 or bool(prepared.invalid_files)
 

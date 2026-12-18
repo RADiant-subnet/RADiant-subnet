@@ -165,7 +165,7 @@ def reap_stale_rounds(
                       AND feedback_status IS NULL
                       AND feedback_sent_at IS NULL
                       AND (
-                        volume_state <> 'deleted'
+                        volume_state IN ('pending', 'uploaded')
                         OR EXISTS (SELECT 1 FROM round_data_items i WHERE i.draw_id = round_data_draws.id)
                         OR jsonb_array_length(feedback_invalid_json) > 0
                       )
