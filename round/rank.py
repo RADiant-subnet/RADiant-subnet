@@ -38,10 +38,12 @@ def rank_round(
     *,
     overtake_epsilon: float = 0.01,
     min_crown_quality: float = 0.0,
+    min_overtake_pauroc_gain: float = 0.0,
 ) -> RankDecision:
     leader_entry = next((e for e in entries if e.role == "leader"), None)
     challengers = [e for e in entries if e.role == "challenger"]
     min_crown_q = max(0.0, float(min_crown_quality))
+    min_pauroc_gain = max(0.0, float(min_overtake_pauroc_gain))
 
     # 1. Leader infra failure always voids the round without penalising challengers.
     if leader_entry is not None and leader_entry.status == "infra_failed":
@@ -64,10 +66,26 @@ def rank_round(
             leader_quality=scored[leader_entry.submission_id].quality if leader_entry else None,
         )
 
-    # 3. Pick best surviving challenger meeting min_crown_quality (deterministic tie-break: higher score, earlier commit_block, lower id).
+    # 3. Pick best surviving challenger meeting min_crown_quality (and min_overtake_pauroc_gain against
+    #    a surviving leader when configured). Deterministic tie-break: higher score, earlier commit_block, lower id.
+    enforce_pauroc_gain = (
+        leader_entry is not None
+        and leader_entry.status == "scored"
+        and min_pauroc_gain > 0.0
+        and leader_entry.mean_auroc is not None
+    )
     surviving_challengers = [
         e for e in challengers
-        if e.status == "scored" and scored[e.submission_id].quality >= min_crown_q
+        if e.status == "scored"
+        and scored[e.submission_id].quality >= min_crown_q
+        and (
+            not enforce_pauroc_gain
+            or (
+                e.mean_auroc is not None
+                and (e.mean_auroc - leader_entry.mean_auroc) > 0.0  # type: ignore[operator]
+                and (e.mean_auroc - leader_entry.mean_auroc) >= (min_pauroc_gain - 1e-9)  # type: ignore[operator]
+            )
+        )
     ]
     best_challenger = (
         min(

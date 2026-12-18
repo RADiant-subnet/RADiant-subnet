@@ -358,7 +358,8 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 
 SCORING_KEYS = {
     "name", "metric", "metric_aggregation", "label_aggregation", "healthy_negative_weight", "max_fpr", "auroc",
-    "fbeta", "curve", "weights", "label_weights", "overtake_epsilon", "pricing_version", "min_crown_quality",
+    "fbeta", "curve", "weights", "label_weights", "overtake_epsilon", "min_overtake_pauroc_gain",
+    "pricing_version", "min_crown_quality",
 }
 METRIC_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
@@ -559,6 +560,18 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
             f"scoring_rule.pricing_version must be one of {sorted(PRICING_SCHEDULES)}, got {pricing_version!r}"
         )
 
+    raw_min_pauroc_gain = v.get("min_overtake_pauroc_gain")
+    min_overtake_pauroc_gain = 0.0
+    if raw_min_pauroc_gain is not None:
+        if metric not in ("auroc", "auroc_fbeta"):
+            raise ManifestError("scoring_rule.min_overtake_pauroc_gain applies only when metric is 'auroc' or 'auroc_fbeta'")
+        min_overtake_pauroc_gain = _num(
+            raw_min_pauroc_gain,
+            "scoring_rule.min_overtake_pauroc_gain",
+            lo=0.0,
+            hi=0.5,
+        )
+
     out: dict[str, Any] = {
         "name": name,
         "metric": metric,
@@ -567,6 +580,9 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         "label_weights": label_weights,
         "overtake_epsilon": _num(v.get("overtake_epsilon", 0.01), "scoring_rule.overtake_epsilon", lo=0.0, hi=0.5),
     }
+    # Omit default min_overtake_pauroc_gain=0.0 so historical manifests keep identical hashes.
+    if min_overtake_pauroc_gain > 0.0:
+        out["min_overtake_pauroc_gain"] = min_overtake_pauroc_gain
     # Omit default metric_aggregation/label_aggregation='arithmetic' so historical manifests keep identical hashes.
     if metric_aggregation != "arithmetic":
         out["metric_aggregation"] = metric_aggregation

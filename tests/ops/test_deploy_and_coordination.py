@@ -1363,3 +1363,109 @@ def test_rollback_defers_round_worker_when_open_campaign_uses_geometric_metric_a
     assert deploy.tick(cfg, ops=ops) == 0
     assert log["states"]["radiant-round-worker"] == "active"
     assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == []
+
+
+def test_rollback_defers_round_worker_when_open_campaign_uses_min_overtake_pauroc_gain(tmp_path):
+    """Rolling back to a commit lacking min_overtake_pauroc_gain enforcement must defer radiant-round-worker."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
+        encoding="utf-8",
+    )
+    (pusher / "round" / "rank.py").write_text("def rank_round(entries, scored, *, overtake_epsilon=0.01): pass\n", encoding="utf-8")
+    (pusher / "round" / "runner.py").write_text("def execute_round(): rank_round([], {})\n", encoding="utf-8")
+    _git(pusher, "add", "round/score.py", "round/rank.py", "round/runner.py")
+    _git(pusher, "commit", "-m", "v2 without min_overtake_pauroc_gain")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    pre_gate_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    (pusher / "round" / "rank.py").write_text(
+        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0): pass\n",
+        encoding="utf-8",
+    )
+    (pusher / "round" / "runner.py").write_text(
+        "def execute_round(): rank_round([], {}, min_overtake_pauroc_gain=0.01)\n",
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/rank.py", "round/runner.py")
+    _git(pusher, "commit", "-m", "add min_overtake_pauroc_gain")
+    _git(pusher, "push", "origin", "main")
+    gate_commit = _git(pusher, "rev-parse", "HEAD")
+    _git(host_repo, "fetch", "origin")
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+    orig_probe = ops.probe_db
+
+    def _dynamic_probe(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        res = orig_probe(c)
+        res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+        res.open_scoring_features = ("min_overtake_pauroc_gain=positive",)
+        return res
+
+    ops.probe_db = _dynamic_probe
+
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, pre_gate_commit, ("weighted_quality_speed_cost_v2",), ("min_overtake_pauroc_gain=positive",)
+    ) == ["min_overtake_pauroc_gain=positive"]
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, gate_commit, ("weighted_quality_speed_cost_v2",), ("min_overtake_pauroc_gain=positive",)
+    ) == []
+
+    # Failed health check rolls back to pre_gate_commit and keeps radiant-round-worker stopped.
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert _git(host_repo, "rev-parse", "HEAD") == pre_gate_commit
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == ["radiant-round-worker"]
+
+
+def test_post_drain_probe_blocks_deploy_when_gain_campaign_opens_during_drain(tmp_path):
+    """If a min_overtake_pauroc_gain campaign opens after the pre-drain probe, post-drain re-check must block apply."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
+        encoding="utf-8",
+    )
+    (pusher / "round" / "rank.py").write_text("def rank_round(entries, scored, *, overtake_epsilon=0.01): pass\n", encoding="utf-8")
+    (pusher / "round" / "runner.py").write_text("def execute_round(): rank_round([], {})\n", encoding="utf-8")
+    _git(pusher, "add", "round/score.py", "round/rank.py", "round/runner.py")
+    _git(pusher, "commit", "-m", "v2 without min_overtake_pauroc_gain")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    head_before = _git(host_repo, "rev-parse", "HEAD")
+
+    # Advance origin with another commit still lacking min_overtake_pauroc_gain.
+    (pusher / "app.py").write_text("NO_GATE_YET = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "unrelated change without gate")
+    _git(pusher, "push", "origin", "main")
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=True)
+    orig_probe = ops.probe_db
+    probe_count = 0
+
+    def _race_probe(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        nonlocal probe_count
+        probe_count += 1
+        res = orig_probe(c)
+        if probe_count >= 2:
+            res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+            res.open_scoring_features = ("min_overtake_pauroc_gain=positive",)
+        return res
+
+    ops.probe_db = _race_probe
+
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert probe_count == 2
+    assert _git(host_repo, "rev-parse", "HEAD") == head_before
+    assert log["installed_commits"] == []
+    assert deploy.read_json(cfg.runtime_state_path)["phase"] == "idle"
+    assert deploy.read_json(cfg.persistent_state_path)["last_step"] == "unsupported-scoring-rules"
+
+

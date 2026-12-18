@@ -22,7 +22,15 @@ from sandbox.modal_runner import SandboxEvalOutcome, run_round_entry
 from .create import CreatedRound, current_leader
 from .quality import compute_entry_quality
 from .rank import RankDecision, rank_round
-from .score import EntryMetrics, ScoredEntry, ensure_supported_scoring_rule, min_crown_quality_for, score_round_entries
+from .score import (
+    EntryMetrics,
+    ScoredEntry,
+    ensure_supported_scoring_rule,
+    mean_eligible_auroc,
+    min_crown_quality_for,
+    min_overtake_pauroc_gain_for,
+    score_round_entries,
+)
 
 logger = logging.getLogger("radiant.round")
 
@@ -571,6 +579,7 @@ def execute_round(
                     eval_s=outcome.sandbox_wall_s,
                     cost_usd=outcome.cost_usd,
                     commit_block=int(er["commit_block"]),
+                    mean_auroc=mean_eligible_auroc(q_rep.per_label),
                 )
             )
 
@@ -581,6 +590,7 @@ def execute_round(
             scored,
             overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
             min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+            min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
         )
 
         # 6. Atomically commit terminal round status, entry scores, submission transitions,

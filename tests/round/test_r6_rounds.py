@@ -1041,3 +1041,98 @@ def test_score_round_entries_rejects_unknown_scoring_rule_name():
     with pytest.raises(ValueError, match="unsupported scoring rule"):
         trigger_round(stub, "cxr-v99", max_rounds_per_24h=1, seed_block=100, seed_block_hash="0x" + "a" * 64)
     assert not any("INSERT INTO rounds" in q for q in stub.queries)
+
+
+def test_min_overtake_pauroc_gain_blocks_threshold_clone_without_shadowing_genuine_winner():
+    from campaign.manifest import build_manifest
+    from campaign.models import ManifestError
+    from round.score import mean_eligible_auroc, min_overtake_pauroc_gain_for
+
+    # fbeta-only manifests reject min_overtake_pauroc_gain; 0.0 is omitted from canonical manifest.
+    base = {
+        "campaign_id": "cxr-gate-test",
+        "labels": ["tuberculosis"],
+        "submission_fee": {"amount_tao": "0.01", "recipient": "5Dest"},
+    }
+    with pytest.raises(ManifestError, match="min_overtake_pauroc_gain"):
+        build_manifest({**base, "scoring_rule": {"metric": "fbeta", "min_overtake_pauroc_gain": 0.01}})
+    b_zero = build_manifest({**base, "scoring_rule": {"min_overtake_pauroc_gain": 0.0}})
+    assert "min_overtake_pauroc_gain" not in b_zero.pinned["scoring_rule"]
+    assert min_overtake_pauroc_gain_for(b_zero.pinned["scoring_rule"]) == 0.0
+
+    # Weighted mean_eligible_auroc helper ignores excluded labels and respects weights.
+    assert mean_eligible_auroc({
+        "a": {"included": True, "auroc": 0.80, "weight": 1.0},
+        "b": {"included": True, "auroc": 0.90, "weight": 3.0},
+        "c": {"included": False, "auroc": 0.10, "weight": 1.0},
+    }) == pytest.approx(0.875)
+
+    rule = {
+        "name": "weighted_quality_speed_cost_v2",
+        "weights": {"quality": 0.7, "speed": 0.15, "cost": 0.15},
+        "min_crown_quality": 0.4,
+        "overtake_epsilon": 0.05,
+        "min_overtake_pauroc_gain": 0.01,
+    }
+    leader = EntryMetrics(submission_id=1, role="leader", status="scored", quality=0.65, eval_s=10.0, cost_usd=0.01, commit_block=100, mean_auroc=0.85)
+    # Threshold-jitter clone: higher Q & final_score (>1.05x) from threshold luck, but identical pAUROC (delta=0.000).
+    clone = EntryMetrics(submission_id=2, role="challenger", status="scored", quality=0.73, eval_s=10.0, cost_usd=0.01, commit_block=110, mean_auroc=0.85)
+    scored_clone_only = score_round_entries([leader, clone], rule)
+    dec_blocked = rank_round(
+        [leader, clone],
+        scored_clone_only,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=0.01,
+    )
+    assert dec_blocked.overtaken is False
+    assert dec_blocked.winner_submission_id == 1
+
+    # Even tiny positive settings (e.g. 1e-9) must still reject equal-AUROC clones (delta == 0.0),
+    # while 0.0 preserves the bypass.
+    dec_tiny_pos = rank_round(
+        [leader, clone],
+        scored_clone_only,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=1e-9,
+    )
+    assert dec_tiny_pos.overtaken is False
+    assert dec_tiny_pos.winner_submission_id == 1
+    dec_zero_gate = rank_round(
+        [leader, clone],
+        scored_clone_only,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=0.0,
+    )
+    assert dec_zero_gate.overtaken is True
+    assert dec_zero_gate.winner_submission_id == 2
+
+    # Adding a genuine challenger (slightly lower final_score than clone, but >1.05x leader AND delta pAUROC=+0.015):
+    # clone must NOT shadow the genuine challenger.
+    genuine = EntryMetrics(submission_id=3, role="challenger", status="scored", quality=0.70, eval_s=10.0, cost_usd=0.01, commit_block=120, mean_auroc=0.865)
+    scored_both = score_round_entries([leader, clone, genuine], rule)
+    dec_genuine = rank_round(
+        [leader, clone, genuine],
+        scored_both,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=0.01,
+    )
+    assert dec_genuine.overtaken is True
+    assert dec_genuine.winner_submission_id == 3
+
+    # Vacant crown and crashed leader still allow overtaking without a leader pAUROC baseline.
+    crashed_leader = EntryMetrics(submission_id=1, role="leader", status="failed", quality=0.0, eval_s=0.0, cost_usd=0.0, commit_block=100, mean_auroc=None)
+    scored_crash = score_round_entries([crashed_leader, clone], rule)
+    dec_crash = rank_round(
+        [crashed_leader, clone],
+        scored_crash,
+        overtake_epsilon=0.05,
+        min_crown_quality=0.4,
+        min_overtake_pauroc_gain=0.01,
+    )
+    assert dec_crash.overtaken is True
+    assert dec_crash.winner_submission_id == 2
+

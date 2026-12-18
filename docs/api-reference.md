@@ -794,6 +794,7 @@ Publishes the complete, deterministic audit bundle for a **completed** round so 
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
   "prediction_decimals": 3,
   "overtake_epsilon": 0.01,
+  "min_overtake_pauroc_gain": 0.01,
   "scoring_rule": { "...": {} },
   "leader_submission_id": 31,
   "winner_submission_id": 42,
@@ -1172,6 +1173,7 @@ export interface RoundEvidence extends Omit<RoundDetail, "void_reason" | "heartb
   labels: string[];
   prediction_decimals: number;
   overtake_epsilon: number;
+  min_overtake_pauroc_gain?: number; // present when > 0 in scoring_rule
   scoring_rule: Record<string, unknown>;
   items: Array<{
     opaque_item_id: string;

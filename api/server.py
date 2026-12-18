@@ -1452,6 +1452,8 @@ def _round_evidence_payload(
     scoring_rule = manifest.get("scoring_rule") or {}
     decimals = int((manifest.get("harness") or {}).get("prediction_decimals", 3))
     overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
+    raw_min_pauroc_gain = scoring_rule.get("min_overtake_pauroc_gain")
+    min_overtake_pauroc_gain = float(raw_min_pauroc_gain) if raw_min_pauroc_gain is not None else 0.0
 
     # Query the settled-only SQL view (radiant_api has no grant on raw round_data_items).
     item_rows = conn.execute(
@@ -1507,7 +1509,7 @@ def _round_evidence_payload(
             pub["predictions"] = {}
         entries_out.append(pub)
 
-    return {
+    out: dict[str, Any] = {
         "evidence_version": 1,
         "round_id": round_id,
         "campaign_id": r_row["campaign_id"],
@@ -1530,6 +1532,9 @@ def _round_evidence_payload(
         "items": items,
         "entries": entries_out,
     }
+    if min_overtake_pauroc_gain > 0.0:
+        out["min_overtake_pauroc_gain"] = min_overtake_pauroc_gain
+    return out
 
 
 @app.get("/v1/campaigns/{campaign_id}/rounds/{round_ordinal}/evidence")

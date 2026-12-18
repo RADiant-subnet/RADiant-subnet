@@ -361,6 +361,7 @@ def test_round_evidence_route_settled_only_and_sanitized(monkeypatch) -> None:
     body = r.json()
     assert body["evidence_version"] == 1
     assert body["manifest_hash"] == fx_done["manifest_hash"]
+    assert "min_overtake_pauroc_gain" not in body
     assert len(body["items"]) == 40
     # Strictly no sensitive DataHive fields anywhere in serialized evidence.
     raw_text = json.dumps(body)
@@ -2247,3 +2248,203 @@ def test_r8_auditor_verifies_prevalence_adjusted_healthy_stratified_pauroc_evide
     tampered_additive["entries"][2]["quality_score"] = 0.6
     with pytest.raises(auditor.AuditMismatchError, match="quality_score"):
         auditor.verify_round_evidence(tampered_additive, manifest, expected_manifest_hash=mhash)
+
+
+def test_auditor_enforces_min_overtake_pauroc_gain_on_testnet_002():
+    """R8 auditor rejects a threshold-shifted clone overtake whose mean pAUROC gain is below min_overtake_pauroc_gain."""
+    from campaign.manifest import load_manifest_file
+    from round.score import mean_eligible_auroc, min_crown_quality_for, min_overtake_pauroc_gain_for
+    from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+
+    built = load_manifest_file(REPO / "campaign" / "fixtures" / "testnet-cxr-002.json")
+    manifest, mhash = built.pinned, built.manifest_hash
+    labels = tuple(manifest["labels"])
+
+    items_db: list[dict[str, Any]] = []
+    idx = 0
+    for _ in range(50):
+        items_db.append({"opaque_item_id": hashlib.sha256(f"pauc-gate-{idx}".encode()).hexdigest(), "labels": {l: 0 for l in labels}})
+        idx += 1
+    for lbl in labels:
+        for _ in range(10):
+            items_db.append({"opaque_item_id": hashlib.sha256(f"pauc-gate-{idx}".encode()).hexdigest(), "labels": {l: (1 if l == lbl else 0) for l in labels}})
+            idx += 1
+    for pair in (("tuberculosis", "silicosis"), ("pneumonia", "fibrosis")):
+        for _ in range(5):
+            items_db.append({"opaque_item_id": hashlib.sha256(f"pauc-gate-{idx}".encode()).hexdigest(), "labels": {l: (1 if l in pair else 0) for l in labels}})
+            idx += 1
+
+    # Leader misses 3 positives per label across the 0.20 threshold; clone shifts every score up monotonically
+    # (identical ranking -> delta mean_pAUROC == 0.0, higher F2 & Q > 1.05x leader!).
+    leader_preds: dict[str, dict[str, float]] = {}
+    clone_preds: dict[str, dict[str, float]] = {}
+    pos_seen = {l: 0 for l in labels}
+    for it in items_db:
+        oid = it["opaque_item_id"]
+        lp: dict[str, float] = {}
+        cp: dict[str, float] = {}
+        for l in labels:
+            if it["labels"][l]:
+                pos_seen[l] += 1
+                if pos_seen[l] <= 12:
+                    lp[l] = 0.80
+                    cp[l] = 0.90
+                else:
+                    lp[l] = 0.18  # below 0.20 for leader
+                    cp[l] = 0.30  # shifted above 0.20 for clone (same strict rank order above 0.05!)
+            else:
+                lp[l] = 0.05
+                cp[l] = 0.05
+        leader_preds[oid] = lp
+        clone_preds[oid] = cp
+
+    q_lead = compute_entry_quality(items=items_db, predictions_by_key=leader_preds, key_field="opaque_item_id", manifest=manifest)
+    q_clone = compute_entry_quality(items=items_db, predictions_by_key=clone_preds, key_field="opaque_item_id", manifest=manifest)
+    assert mean_eligible_auroc(q_lead.per_label) == pytest.approx(mean_eligible_auroc(q_clone.per_label))
+    assert q_clone.quality > q_lead.quality * 1.05
+
+    cost = compute_cost_usd("T4", 10.0, cpus=4, memory_mib=32768, pricing_version=CURRENT_PRICING_VERSION)
+    em_lead = EntryMetrics(
+        submission_id=401, role="leader", status="scored", quality=q_lead.quality,
+        eval_s=10.0, cost_usd=cost, commit_block=9500, mean_auroc=mean_eligible_auroc(q_lead.per_label),
+    )
+    em_clone = EntryMetrics(
+        submission_id=402, role="challenger", status="scored", quality=q_clone.quality,
+        eval_s=10.0, cost_usd=cost, commit_block=9510, mean_auroc=mean_eligible_auroc(q_clone.per_label),
+    )
+    scored = score_round_entries([em_lead, em_clone], manifest["scoring_rule"])
+    dec = rank_round(
+        [em_lead, em_clone],
+        scored,
+        overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+        min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+    )
+    assert dec.overtaken is False and dec.winner_submission_id == 401
+
+    evidence = {
+        "evidence_version": 1,
+        "round_id": 108,
+        "campaign_id": manifest["campaign_id"],
+        "round_ordinal": 2,
+        "status": dec.status,
+        "seed_block": 9600,
+        "manifest_hash": mhash,
+        "labels": list(labels),
+        "prediction_decimals": 3,
+        "overtake_epsilon": float(manifest["scoring_rule"]["overtake_epsilon"]),
+        "scoring_rule": manifest["scoring_rule"],
+        "leader_submission_id": 401,
+        "winner_submission_id": dec.winner_submission_id,
+        "leader_quality": dec.leader_quality,
+        "overtaken": dec.overtaken,
+        "eligible_labels": list(labels),
+        "skipped_labels": [],
+        "items": items_db,
+        "entries": [
+            {
+                "entry_id": 1, "round_id": 108, "submission_id": 401, "hotkey": "5Leader",
+                "commit_block": 9500, "role": "leader", "status": "scored",
+                "gpu_requested": "T4", "cpus_requested": 4, "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION, "sandbox_wall_s": 10.0, "cost_usd": cost,
+                "quality_score": scored[401].quality, "speed_score": scored[401].speed,
+                "cost_score": scored[401].cost, "final_score": scored[401].final_score,
+                "per_label_metrics": q_lead.per_label, "failed_items": q_lead.failed_items,
+                "predictions": leader_preds,
+            },
+            {
+                "entry_id": 2, "round_id": 108, "submission_id": 402, "hotkey": "5ThresholdClone",
+                "commit_block": 9510, "role": "challenger", "status": "scored",
+                "gpu_requested": "T4", "cpus_requested": 4, "memory_mib_requested": 32768,
+                "pricing_version": CURRENT_PRICING_VERSION, "sandbox_wall_s": 10.0, "cost_usd": cost,
+                "quality_score": scored[402].quality, "speed_score": scored[402].speed,
+                "cost_score": scored[402].cost, "final_score": scored[402].final_score,
+                "per_label_metrics": q_clone.per_label, "failed_items": q_clone.failed_items,
+                "predictions": clone_preds,
+            },
+        ],
+    }
+
+    verified = auditor.verify_round_evidence(evidence, manifest, expected_manifest_hash=mhash)
+    assert verified["winner_submission_id"] == 401 and verified["overtaken"] is False
+
+    tampered = copy.deepcopy(evidence)
+    tampered["winner_submission_id"] = 402
+    tampered["overtaken"] = True
+    tampered["leader_quality"] = scored[402].quality
+    with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
+        auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)
+
+    # Also verify /v1/rounds/{id}/evidence exposes top-level min_overtake_pauroc_gain when > 0.
+    t0 = datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc)
+    api_fx = {
+        "campaign": {
+            "id": manifest["campaign_id"],
+            "title": "Testnet CXR 02",
+            "status": "open",
+            "manifest_version": 1,
+            "manifest": manifest,
+            "manifest_hash": mhash,
+            "submission_fee_history": [],
+            "visibility": built.visibility,
+            "opened_at_block": 100,
+            "created_at": t0,
+            "updated_at": t0,
+        },
+        "round": {
+            "id": 108,
+            "campaign_id": manifest["campaign_id"],
+            "round_ordinal": 2,
+            "status": dec.status,
+            "void_reason": dec.void_reason,
+            "seed_block": 9600,
+            "leader_submission_id": 401,
+            "winner_submission_id": dec.winner_submission_id,
+            "overtaken": dec.overtaken,
+            "leader_quality": dec.leader_quality,
+            "eligible_labels": list(labels),
+            "skipped_labels": [],
+            "started_at": t0,
+            "settled_at": t0,
+            "draw_id": 108,
+            "draw_seed": "a" * 64,
+            "listing_sha256": "sha256:" + "b" * 64,
+            "draw_policy": "balanced-v2",
+            "draw_policy_params": {},
+        },
+        "items": [
+            {"item_index": i, "opaque_item_id": it["opaque_item_id"], "labels_json": it["labels"]}
+            for i, it in enumerate(items_db)
+        ],
+        "entries": [
+            {
+                **e,
+                "sha256": "sha256:" + f"{e['submission_id']:064x}",
+                "reason_code": None,
+                "gpu_observed": "T4",
+                "host_load_s": 5.0,
+                "host_eval_s": 5.0,
+                "predictions_json": e["predictions"],
+                "completed_at": t0,
+            }
+            for e in evidence["entries"]
+        ],
+    }
+    api_conn = _EvidenceApiConn({108: api_fx}, api_fx["campaign"], [], {})
+
+    @contextmanager
+    def _fake_connect(*_a, **_kw):
+        yield api_conn
+
+    orig_connect = server.connect
+    server.connect = _fake_connect  # type: ignore[assignment]
+    try:
+        resp = TestClient(server.app).get("/v1/rounds/108/evidence")
+        assert resp.status_code == 200
+        api_body = resp.json()
+        assert api_body["overtake_epsilon"] == 0.05
+        assert api_body["min_overtake_pauroc_gain"] == 0.01
+        assert api_body["scoring_rule"]["min_overtake_pauroc_gain"] == 0.01
+    finally:
+        server.connect = orig_connect  # type: ignore[assignment]
+
