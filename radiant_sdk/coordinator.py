@@ -292,6 +292,7 @@ def drive_inference_round(
     abort_event = threading.Event()
     terminal_error: list[dict[str, Any]] = []
     shutdown_failures: list[str] = []
+    shutdown_failed_passes: set[int] = set()
 
     pass0_preds: dict[str, dict[str, float] | None] = {}
     seen_validity: dict[str, bool] = {}  # token -> True if valid dict, False if None
@@ -299,11 +300,14 @@ def drive_inference_round(
     max_preds: dict[str, dict[str, float]] = {}
     drift_box = {"max_drift": 0.0}
 
+    _TERMINAL_PRIORITY = {"infra_failed": 1, "failed": 2, "score_drift": 3}
+
     def _set_terminal(res: dict[str, Any]) -> None:
         with state_lock:
-            # Always prioritize score_drift over secondary connection/abort errors.
+            # Always prioritize score_drift > failed > infra_failed over secondary abort errors.
             if not terminal_error or (
-                res.get("status") == "score_drift" and terminal_error[0].get("status") != "score_drift"
+                _TERMINAL_PRIORITY.get(str(res.get("status")), 0)
+                > _TERMINAL_PRIORITY.get(str(terminal_error[0].get("status")), 0)
             ):
                 terminal_error[:] = [res]
         abort_event.set()
@@ -380,9 +384,11 @@ def drive_inference_round(
             try:
                 wait_for_health(client, timeout_s=health_timeout_s, abort_event=abort_event)
             except TimeoutError as exc:
+                # Miner sandboxes already emitted LOADED_MARKER before Coordinator startup;
+                # an unreachable tunnel /health is infra_failed unless modal_runner sees a miner crash.
                 _set_terminal({
-                    "status": "failed",
-                    "reason_code": R.LOAD_TIMEOUT,
+                    "status": "infra_failed",
+                    "reason_code": R.SANDBOX_FAILED,
                     "detail": str(exc),
                 })
                 return
@@ -424,10 +430,19 @@ def drive_inference_round(
                             "detail": f"inference request timed out for {token} (pass {pass_idx + 1})",
                         })
                         return
-                    except Exception as exc:
+                    except ValueError as exc:
+                        # Local response-cap violation (e.g. > MAX_RESPONSE_BYTES response bomb).
                         _set_terminal({
                             "status": "failed",
                             "reason_code": R.EVAL_CRASH,
+                            "detail": f"invalid response from miner inference server: {exc}",
+                        })
+                        return
+                    except Exception as exc:
+                        # Transport/TLS/DNS/tunnel drops are infra unless modal_runner observes a miner crash.
+                        _set_terminal({
+                            "status": "infra_failed",
+                            "reason_code": R.SANDBOX_FAILED,
                             "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
                         })
                         return
@@ -439,17 +454,27 @@ def drive_inference_round(
                         })
                         return
                     if status == 401:
+                        # Bearer auth is enforced exclusively by the trusted parent harness;
+                        # HTTP 401 indicates token/tunnel routing mismatch, not miner code failure.
                         _set_terminal({
-                            "status": "failed",
+                            "status": "infra_failed",
                             "reason_code": R.SANDBOX_FAILED,
                             "detail": "miner inference server rejected coordinator bearer token",
                         })
                         return
-                    if status in (500, 502, 503, 504):
+                    if status == 500:
                         _set_terminal({
                             "status": "failed",
                             "reason_code": R.EVAL_CRASH,
-                            "detail": str(payload.get("error") or f"miner inference server returned HTTP {status}")[:1000],
+                            "detail": str(payload.get("error") or "miner inference server returned HTTP 500")[:1000],
+                        })
+                        return
+                    if status in (502, 503, 504):
+                        # Modal tunnel/edge proxy errors (trusted parent v1.py only emits 500 on crash).
+                        _set_terminal({
+                            "status": "infra_failed",
+                            "reason_code": R.SANDBOX_FAILED,
+                            "detail": str(payload.get("error") or f"miner tunnel proxy returned HTTP {status}")[:1000],
                         })
                         return
 
@@ -459,6 +484,17 @@ def drive_inference_round(
                             parsed_pred = check_output(payload.get("predictions"), expected_labels, decimals)
                         except ValueError:
                             parsed_pred = None
+                    elif status == 422:
+                        parsed_pred = None
+                    else:
+                        # Unexpected non-422 4xx/other statuses (e.g. edge HTTP 429) must never
+                        # fall through to parsed_pred=None (which would trigger false SCORE_DRIFT).
+                        _set_terminal({
+                            "status": "infra_failed",
+                            "reason_code": R.SANDBOX_FAILED,
+                            "detail": str(payload.get("error") or f"unexpected HTTP {status} from miner endpoint")[:1000],
+                        })
+                        return
 
                     if not _record_prediction(pass_idx, token, parsed_pred):
                         return
@@ -479,9 +515,10 @@ def drive_inference_round(
                         last_shutdown_err = f"{type(exc).__name__}: {exc}"
                     if attempt < 2:
                         time.sleep(0.25 * (attempt + 1))
-                if not shutdown_ok and not abort_event.is_set():
+                if not shutdown_ok:
                     with state_lock:
                         shutdown_failures.append(last_shutdown_err or "shutdown request failed")
+                        shutdown_failed_passes.update(p_idx for p_idx, _ in assigned_passes)
             client.close()
 
     deadline_box: dict[str, float] = {}
@@ -504,12 +541,19 @@ def drive_inference_round(
                 fut.result()
 
     if terminal_error:
-        return terminal_error[0]
+        out = dict(terminal_error[0])
+        if out.get("status") == "infra_failed" and shutdown_failures:
+            out["shutdown_failed"] = True
+            out["shutdown_failed_passes"] = sorted(shutdown_failed_passes)
+        return out
 
     if shutdown_failures:
         return {
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
+            "failure_phase": "shutdown",
+            "shutdown_failed": True,
+            "shutdown_failed_passes": sorted(shutdown_failed_passes),
             "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
         }
 

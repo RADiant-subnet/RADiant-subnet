@@ -694,6 +694,10 @@ def run_round_entry(
                 m_done, m_wait_exc = _bounded_wait(s["sb"], min(POST_EOF_WAIT_S, 15.0))
                 if m_done and m_wait_exc is None:
                     s["exit_code"] = getattr(s["sb"], "returncode", 0)
+                    if not s["drain_done"].is_set():
+                        # Process exited during _bounded_wait: let the stdout drain flush its
+                        # final RADIANT_RESULT line so exit_code and parsed result match.
+                        s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 5.0))
                 elif m_wait_exc is not None:
                     s["wait_error"] = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
                     s["exit_code"] = None
@@ -790,7 +794,13 @@ def run_round_entry(
         pricing_version=pricing_version,
     )
 
-    miner_exit_code = next((s["exit_code"] for s in miner_slots if s["exit_code"] != 0), 0)
+    known_nonzero = [s["exit_code"] for s in miner_slots if s["exit_code"] not in (0, None)]
+    if known_nonzero:
+        miner_exit_code = known_nonzero[0]
+    elif any(s["exit_code"] is None for s in miner_slots):
+        miner_exit_code = None
+    else:
+        miner_exit_code = 0
 
     if coord_phase["timed_out"] or coord_phase["result_overflow"]:
         return SandboxEvalOutcome(
@@ -846,6 +856,65 @@ def run_round_entry(
         )
 
     if coord_result.get("status") == "infra_failed":
+        if coord_result.get("failure_phase") != "shutdown":
+            raw_failed_passes = coord_result.get("shutdown_failed_passes")
+            if isinstance(raw_failed_passes, list):
+                shutdown_failed_passes = {
+                    int(p) for p in raw_failed_passes if isinstance(p, int) and not isinstance(p, bool)
+                }
+            else:
+                shutdown_failed_passes = (
+                    {int(s["pass_idx"]) for s in miner_slots}
+                    if coord_result.get("shutdown_failed")
+                    else set()
+                )
+            independent_crash_reason: str | None = None
+            independent_crash_rc: int | None = None
+            for slot, mres in zip(miner_slots, miner_results):
+                m_status = mres.get("status")
+                m_reason = mres.get("reason_code")
+                slot_rc = slot["exit_code"]
+                slot_shutdown_failed = int(slot["pass_idx"]) in shutdown_failed_passes
+                watchdog_idle = mres.get("watchdog_idle")
+                # If /shutdown could not be delivered to THIS slot during an infra outage
+                # and the harness serve watchdog expired while idle (no in-flight request;
+                # legacy harness images omit watchdog_idle), keep infra_failed rather than
+                # penalizing an honest miner. An active-request timeout (watchdog_idle=False)
+                # or any failure on a slot whose /shutdown succeeded is still penalized.
+                if (
+                    slot_shutdown_failed
+                    and m_status == "failed"
+                    and m_reason == R.EVAL_TIMEOUT
+                    and watchdog_idle is not False
+                ):
+                    continue
+                if m_status == "failed" or slot_rc not in (0, None):
+                    independent_crash_reason = R.sanitize_sandbox_reason(m_reason, default=R.EVAL_CRASH)
+                    independent_crash_rc = slot_rc
+                    break
+            if independent_crash_reason is not None:
+                logger.warning(
+                    "coordinator hit transport/proxy error caused by miner sandbox failure (gpu=%s, rc=%r, reason=%s): %s",
+                    gpu,
+                    independent_crash_rc,
+                    independent_crash_reason,
+                    coord_result.get("detail") or coord_result.get("reason_code"),
+                )
+                return SandboxEvalOutcome(
+                    status="failed",
+                    reason_code=independent_crash_reason,
+                    gpu_requested=gpu,
+                    gpu_observed=observed_gpu,
+                    host_load_s=host_load_s,
+                    host_eval_s=host_eval_s,
+                    sandbox_wall_s=rounded_wall_s,
+                    cost_usd=cost_usd,
+                    predictions={},
+                    failed_items=0,
+                    cpus_requested=cpus,
+                    memory_mib_requested=resolved_mem_mib,
+                    pricing_version=pricing_version,
+                )
         logger.warning(
             "coordinator reported infrastructure failure (gpu=%s): %s",
             gpu,
