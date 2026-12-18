@@ -111,10 +111,10 @@ To prevent silent post-download quota breaches and miner shortcut exploits:
 
 | Pool Condition | Draw / Validator Outcome | DataHive Billing / Feedback |
 | --- | --- | --- |
-| `< min_normal_studies` (`< 35`) valid all-zero studies with `>= 1` valid image decoded | `eligible_labels = []`, all 4 labels placed in `skipped_labels` → round settles as **`void` (`void_no_eligible_labels`)**; challengers re-queued without penalty | Valid served images reported `status = "unused"` via `POST /feedback` (corrupt/duplicate files reported `status = "invalid"`) |
+| **Pre-download void:** draw-time pool has `< min_normal_studies` (`< 35`) all-zero studies OR all 4 labels fail `< 15` positives / `< 50` negatives | `eligible_labels = []` at draw time → fast-path **`void` (`void_no_eligible_labels`)**; **0** DataHive image downloads, **0** Modal Volume uploads, **0** `seen_eval_images` inserts; challengers re-queued without penalty | **Zero** images served and **zero** `POST /feedback` calls (`feedback_status = NULL`); entire unseen pool stays preserved |
+| **Post-decode void:** draw initially passed quotas, but PNG decode/checksum rejections dropped valid all-zero studies `< 35` or left all 4 labels below `< 15` pos / `< 50` neg (with `>= 1` valid image decoded) | `eligible_labels = []` post-decode → Modal Volume upload and `seen_eval_images` are skipped; round settles as **`void` (`void_no_eligible_labels`)**; challengers re-queued without penalty | Valid downloaded images reported `status = "unused"` via `POST /feedback` (corrupt/duplicate files reported `status = "invalid"`) |
 | **All** downloaded images in the draw are corrupt/duplicate (`0` valid items) | `prepare_and_upload_round_volume` raises `RuntimeError` before `runner.py` reaches `void_no_eligible_labels`; the draw is marked `volume_state = 'failed'` and the worker logs the exception (reaper/recovery re-queues the round) | `feedback_status = 'unused'` and `feedback_invalid_json` are persisted on `round_data_draws` for delivery/retry |
 | One label has `< 15` valid positives (e.g. only `10` silicosis scans), others meet quotas + `>= 35` normals | That label is placed in `skipped_labels` and excluded from round `Q`; remaining `3` labels still score and settle | Served images reported `status = "used"` |
-| All 4 labels fail `< 15` positives (or `< 50` negatives) | `eligible_labels = []` → round settles as **`void` (`void_no_eligible_labels`)** | All served images reported `status = "unused"` |
 
 ---
 

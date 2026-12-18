@@ -31,7 +31,7 @@ where `Q_i`, `S_i`, and `C_i` are each clamped to `[0, 1]` and rounded to 6 deci
 | **Fastest & cheapest qualified model (`S = 1.0, C = 1.0`)** | `1.00 * Q` | Retains **100% of diagnostic quality `Q`** (`Final == Q`). |
 | **Slower or pricier model (`S < 1.0` or `C < 1.0`)** | Between `0.70 * Q` and `1.00 * Q` | Discounted smoothly within a 30% efficiency band relative to the fastest/cheapest qualified contender. |
 | **Zero-skill / constant / random predictor (`Q = 0.0`)** | `0.000000` | Earns **zero** speed or cost credit regardless of how fast or cheap it runs. |
-| **Crashed / timed-out / invalid output (`status == "failed"`)** | `0.000000` (`Q = S = C = 0`) | Never enters the speed/cost anchor pool and never distorts surviving contenders. |
+| **Crashed / timed-out / invalid output / drifted (`status IN ("failed", "score_drift")`)** | `0.000000` (`Q = S = C = 0`) | Never enters the speed/cost anchor pool and never distorts surviving contenders. |
 
 ### Why quality-gated `v2` replaced additive `v1`
 
@@ -67,19 +67,19 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 Speed and cost are computed strictly from **`sandbox_wall_s`**, measured on the **validator host's external monotonic clock** ([`sandbox/modal_runner.py`](../sandbox/modal_runner.py), [`radiant_sdk/harness.py`](../radiant_sdk/harness.py)) — never from self-reported timestamps inside the miner's container.
 
 ```text
-Container boot / GPU queue  |  Parent NVML probe  |  [STARTED_MARKER] ==================> [Process Exit]
-      (NOT timed)           |     (NOT timed)     |   <--- host_load_s ---> <--- host_eval_s --->
-                                                  |   <============= sandbox_wall_s ==============>
-                                                              (USED FOR S_i AND cost_usd)
+Container boot / GPU queue  |  Parent NVML probe  |  [STARTED_MARKER] -> [LOADED_MARKER]  +  3 Fresh-Sandbox /inference Passes
+      (NOT timed)           |     (NOT timed)     |   <--- host_load_s = median(pass_1..3) --->   <--- host_eval_s = max(pass_1..3 infer_s) --->
+                                                  |   <==================== sandbox_wall_s = host_load_s + host_eval_s ====================>
+                                                                           (USED FOR S_i AND cost_usd; HTTP/PNG transport excluded)
 ```
 
-- **What IS included in `sandbox_wall_s` (the whole miner wall clock):**
+- **What IS included in `sandbox_wall_s` (the whole miner compute wall clock):**
   1. Spawning the isolated miner Python worker subprocess.
   2. **Cold-start imports** (`import torch`, `import timm`, `import onnxruntime`, `import monai`, etc.).
   3. **Model & checkpoint loading** (`load_model` and `load_model_checkpoint`, reading `.safetensors` weights from `/weights` and transferring them to GPU/CPU).
-  4. **All per-image preprocessing** (16-bit `uint16` normalization, resizing, augmentation/TTA) and **single-image `/inference` execution** (`predict(image)` across every study in the round, default `100` studies). Each of the three independently shuffled passes runs inside its own **fresh Miner Sandbox** (zero shared RAM between passes), and pure single-pass worker inference time **`max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s)`** (measured by each sandbox's trusted parent harness around worker IPC) is combined with external `host_load_s` so Modal HTTP tunnel/PNG transport never bottlenecks miner speed (`S_i`) or cost (`C_i`), while pixel-hash caching can never fake a speedup.
-  5. **`map_to_labels` postprocessing**, result serialization, and worker shutdown.
-- **Why load time is included in scoring:** The validator also records `host_load_s` (from `STARTED_MARKER` to `LOADED_MARKER`, used to enforce `limits.model_load_timeout_s = 60`) and `host_eval_s` (from `LOADED_MARKER` to exit) as diagnostic telemetry. However, **`S_i` and `cost_usd` intentionally use total `sandbox_wall_s`** so miners cannot game speed by doing lazy work inside `load_model` or shipping bloated multi-second cold-start dependencies.
+  4. **All per-image preprocessing** (16-bit `uint16` normalization, resizing, augmentation/TTA) and **single-image `/inference` execution** (`predict(image)` across every study in the round, default `100` studies). Each of the three independently shuffled passes runs inside its own **fresh Miner Sandbox** (zero shared RAM between passes), and pure single-pass worker inference time **`max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s)`** (measured by each sandbox's trusted parent harness around worker IPC, capped by Coordinator wall clock) is combined with external `host_load_s = median(pass_1..3 load_s)` so Modal HTTP tunnel/PNG transport never bottlenecks miner speed (`S_i`) or cost (`C_i`), while pixel-hash caching can never fake a speedup.
+  5. **`map_to_labels` postprocessing** and worker IPC serialization for every study (including HTTP `422` invalid outputs).
+- **Why load time is included in scoring:** The validator records `host_load_s = median(pass_1..3 load_s)` (each measured externally from `STARTED_MARKER` to `LOADED_MARKER`, enforcing `limits.model_load_timeout_s = 60`) and `host_eval_s = min(coord_wall_s, max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s))` as telemetry, and scores **`S_i` and `cost_usd` from `sandbox_wall_s = host_load_s + host_eval_s`** so miners cannot game speed by doing lazy work inside `load_model` or shipping bloated multi-second cold-start dependencies.
 - **What is EXCLUDED from `sandbox_wall_s`:**
   - Modal image build time (runs once at gate `g7`).
   - Modal container provisioning and GPU queue wait before `STARTED_MARKER`.
@@ -285,7 +285,7 @@ Every constant predictor (all-`0.0`, all-`1.0`, all-`0.20`) and every blind rand
 
 ### 3.5 Geometric vs arithmetic aggregation
 
-`testnet-cxr-002` applies **weighted geometric aggregation at both levels** ([`round/quality.py:502-555`](../round/quality.py)):
+`testnet-cxr-002` applies **weighted geometric aggregation at both levels** ([`round/quality.py:502-558`](../round/quality.py)):
 
 1. **Intra-label metric aggregation (`scoring_rule.metric_aggregation`):**
    - **Geometric (`metric_aggregation = "geometric"`, enabled on `testnet-cxr-002`):**
