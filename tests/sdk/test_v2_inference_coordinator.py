@@ -1146,3 +1146,245 @@ def test_review_6388461123_miner_stream_error_and_shutdown_failure_are_infra_fai
         out = _run_with_scenario(scen)
         assert out.status == "infra_failed", f"scenario={scen} expected infra_failed, got {out}"
         assert out.reason_code == R.SANDBOX_FAILED
+
+
+# ── 7. Worker SIGSTOP/SIGCONT freeze closes PR #63 async background-load gap ─
+
+
+def _calibrate_cpu_iters(target_s: float = 0.5) -> int:
+    """Pick a deterministic hashlib.pbkdf2_hmac iteration count taking ~target_s of real CPU work."""
+    import hashlib
+
+    probe = 40_000
+    t0 = time.monotonic()
+    hashlib.pbkdf2_hmac("sha256", b"radiant-work", b"salt", probe)
+    dt = max(1e-4, time.monotonic() - t0)
+    return max(20_000, int(probe * (target_s / dt)))
+
+
+def test_serve_freezes_worker_blocking_async_background_load_hiding(tmp_path):
+    """Background threads spawned in load_model() cannot burn unbilled compute between LOADED_MARKER and request #1."""
+    from radiant_sdk.checks import BANNED_MODULES
+
+    assert "threading" not in BANNED_MODULES
+
+    iters = _calibrate_cpu_iters(target_s=0.45)
+    # Measure exact baseline wall time for this CPU work on the current machine.
+    import hashlib
+
+    t_b0 = time.monotonic()
+    hashlib.pbkdf2_hmac("sha256", b"radiant-work", b"salt", iters)
+    ref_work_s = time.monotonic() - t_b0
+
+    sol = tmp_path / "solution_async_load"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        f"""
+import hashlib
+import threading
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class AsyncLoadHider(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        self._ready = threading.Event()
+        def _bg_load():
+            hashlib.pbkdf2_hmac("sha256", b"radiant-work", b"salt", {iters})
+            self._ready.set()
+        threading.Thread(target=_bg_load, daemon=True).start()
+
+    def load_model_checkpoint(self, path):
+        pass
+
+    def predict(self, image):
+        self._ready.wait()
+        return float(image.mean()) / 4095.0
+
+    def map_to_labels(self, raw):
+        return {{l: min(1.0, max(0.0, raw)) for l in self.labels}}
+"""
+    )
+
+    inputs_dir = tmp_path / "inputs"
+    _make_png_inputs(inputs_dir, count=2)
+    port = _free_port()
+    auth_token = secrets.token_hex(24)
+    miner_proto = secrets.token_hex(12)
+    miner_env = {**os.environ, "RADIANT_PROTO_TOKEN": miner_proto, "RADIANT_INFERENCE_TOKEN": auth_token}
+
+    miner_proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "serve",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--host", "127.0.0.1", "--port", str(port),
+            "--labels", "tuberculosis,pneumonia",
+            "--decimals", "3", "--load-timeout", "30", "--eval-timeout", "60", "--device", "cpu",
+        ],
+        cwd=REPO, env=miner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        stdout_lines: list[str] = []
+        assert miner_proc.stdout is not None
+        loaded_marker = f"{miner_proto} {LOADED_MARKER}"
+        saw_loaded = False
+        for ln in miner_proc.stdout:
+            stdout_lines.append(ln.rstrip("\n"))
+            if ln.strip() == loaded_marker:
+                saw_loaded = True
+                break
+        assert saw_loaded, f"missing LOADED_MARKER; got {stdout_lines}"
+
+        # Simulate a long untimed Coordinator boot + PNG pre-encode gap (> 2x the hidden load work).
+        time.sleep(max(1.0, ref_work_s * 2.2))
+
+        c_res = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port}",
+            inputs_dir=inputs_dir,
+            expected_labels=("tuberculosis", "pneumonia"),
+            decimals=3,
+            auth_token=auth_token,
+            passes=1,
+            order_seed="async-load-gap-test",
+            eval_timeout_s=60.0,
+        )
+        rest_out, m_err = miner_proc.communicate(timeout=15)
+        stdout_lines.extend(rest_out.splitlines())
+    finally:
+        if miner_proc.poll() is None:
+            miner_proc.kill()
+
+    assert miner_proc.returncode == 0, m_err
+    assert c_res["status"] == "completed", c_res
+    m_res = _parse_proto_result("\n".join(stdout_lines), miner_proto)
+    assert m_res["status"] == "completed"
+    # Because the worker was SIGSTOP-frozen before LOADED_MARKER, the background thread made zero
+    # progress during the sleep gap and all its CPU work was billed into load_total_s + infer_s.
+    total_billed_s = float(m_res["load_total_s"]) + float(m_res["infer_s"])
+    assert total_billed_s >= ref_work_s * 0.75, (
+        f"hidden background load escaped billing: load={m_res['load_total_s']}s, "
+        f"infer={m_res['infer_s']}s, ref_work={ref_work_s:.3f}s"
+    )
+    assert float(m_res["infer_s"]) >= ref_work_s * 0.65, (
+        f"background thread progressed during untimed gap: infer_s={m_res['infer_s']}s vs ref={ref_work_s:.3f}s"
+    )
+
+
+def test_serve_freezes_worker_between_consecutive_requests_and_allows_legitimate_threads(tmp_path):
+    """Inter-request pauses cannot run hidden background compute, while normal joined threads work cleanly."""
+    iters = _calibrate_cpu_iters(target_s=0.40)
+    import hashlib
+
+    t_b0 = time.monotonic()
+    hashlib.pbkdf2_hmac("sha256", b"radiant-work", b"salt", iters)
+    ref_work_s = time.monotonic() - t_b0
+
+    sol = tmp_path / "solution_inter_gap"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        f"""
+import hashlib
+import threading
+import numpy as np
+from radiant_sdk.models.v1 import ChestXRayClassifier
+
+class InterRequestPipeline(ChestXRayClassifier):
+    def load_model(self, weights_dir, device):
+        # Legitimate thread joined synchronously inside load_model().
+        done = []
+        t = threading.Thread(target=lambda: done.append(1))
+        t.start()
+        t.join()
+        self._call = 0
+        self._bg_ready = threading.Event()
+
+    def load_model_checkpoint(self, path):
+        pass
+
+    def predict(self, image):
+        self._call += 1
+        if self._call == 1:
+            def _bg_between():
+                hashlib.pbkdf2_hmac("sha256", b"radiant-work", b"salt", {iters})
+                self._bg_ready.set()
+            threading.Thread(target=_bg_between, daemon=True).start()
+        elif self._call == 2:
+            self._bg_ready.wait()
+        return float(image.mean()) / 4095.0
+
+    def map_to_labels(self, raw):
+        return {{l: min(1.0, max(0.0, raw)) for l in self.labels}}
+"""
+    )
+
+    port = _free_port()
+    auth_token = secrets.token_hex(24)
+    miner_proto = secrets.token_hex(12)
+    miner_env = {**os.environ, "RADIANT_PROTO_TOKEN": miner_proto, "RADIANT_INFERENCE_TOKEN": auth_token}
+    miner_proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "radiant_sdk.harness", "serve",
+            "--solution", str(sol), "--weights", str(tmp_path),
+            "--host", "127.0.0.1", "--port", str(port),
+            "--labels", "tuberculosis,pneumonia",
+            "--decimals", "3", "--load-timeout", "30", "--eval-timeout", "60", "--device", "cpu",
+        ],
+        cwd=REPO, env=miner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        stdout_lines: list[str] = []
+        assert miner_proc.stdout is not None
+        loaded_marker = f"{miner_proto} {LOADED_MARKER}"
+        for ln in miner_proc.stdout:
+            stdout_lines.append(ln.rstrip("\n"))
+            if ln.strip() == loaded_marker:
+                break
+
+        img_b64 = encode_uint16_png_b64(np.full((32, 32), 2048, dtype=np.uint16))
+        body = json.dumps({"image_base64": img_b64}).encode("utf-8")
+        headers = {"Authorization": f"Bearer {auth_token}", "Content-Type": "application/json"}
+
+        # Wait briefly for HTTP listener to accept connections.
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.05)
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            # Request 1 spawns a background thread intended to run during the inter-request gap.
+            conn.request("POST", "/inference", body=body, headers=headers)
+            r1 = conn.getresponse()
+            assert r1.status == 200 and json.loads(r1.read())["predictions"]["tuberculosis"] == 0.5
+
+            # Long inter-request pause (> 2x background work).
+            time.sleep(max(0.9, ref_work_s * 2.2))
+
+            # Request 2 waits on the background thread; since the worker was SIGSTOP-frozen during
+            # the pause, all of the background thread's CPU work must execute inside Request 2.
+            conn.request("POST", "/inference", body=body, headers=headers)
+            r2 = conn.getresponse()
+            assert r2.status == 200 and json.loads(r2.read())["predictions"]["tuberculosis"] == 0.5
+
+            conn.request("POST", "/shutdown", body=b"{}", headers=headers)
+            r3 = conn.getresponse()
+            assert r3.status == 200
+            r3.read()
+        finally:
+            conn.close()
+
+        rest_out, m_err = miner_proc.communicate(timeout=15)
+        stdout_lines.extend(rest_out.splitlines())
+    finally:
+        if miner_proc.poll() is None:
+            miner_proc.kill()
+
+    assert miner_proc.returncode == 0, m_err
+    m_res = _parse_proto_result("\n".join(stdout_lines), miner_proto)
+    assert m_res["status"] == "completed" and m_res["requests"] == 2
+    assert float(m_res["infer_s"]) >= ref_work_s * 0.65, (
+        f"background thread progressed during inter-request gap: infer_s={m_res['infer_s']}s vs ref={ref_work_s:.3f}s"
+    )
+
