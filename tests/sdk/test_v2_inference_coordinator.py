@@ -1601,3 +1601,181 @@ def test_modal_runner_cross_checks_miner_failure_when_coordinator_reports_infra_
     assert out_crash_rc.status == "failed" and out_crash_rc.reason_code == R.EVAL_CRASH
 
 
+def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_infra_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """CodeRabbit PR #72 regression:
+    1) Coordinator marks /shutdown delivery failures with failure_phase='shutdown'.
+    2) modal_runner does NOT upgrade a post-inference shutdown outage to failed/EVAL_TIMEOUT
+       even if the miner harness watchdog later expires and exits nonzero.
+    3) When inference itself hits a transport error across multiple passes, a slot with
+       exit_code=None does not hide another slot's known nonzero crash exit (e.g. [None, 137, 0]).
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from sandbox.modal_runner import run_round_entry
+
+    # 1) Verify run_coordinator emits failure_phase='shutdown' when /shutdown fails after inference.
+    inputs = tmp_path / "inputs_shutdown"
+    _make_png_inputs(inputs, count=1)
+
+    class _FailShutdownHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def do_GET(self):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.path == "/shutdown":
+                body = b"bad gateway"
+                self.send_response(502)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps({"predictions": {"tuberculosis": 0.25}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FailShutdownHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        res = drive_inference_round(
+            target_url=f"http://127.0.0.1:{port}",
+            inputs_dir=inputs,
+            expected_labels=("tuberculosis",),
+            decimals=6,
+            passes=1,
+            order_seed="shutdown-seed",
+            eval_timeout_s=10.0,
+            shutdown_after=True,
+        )
+        assert res["status"] == "infra_failed", res
+        assert res["reason_code"] == R.SANDBOX_FAILED
+        assert res.get("failure_phase") == "shutdown", res
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=2)
+
+    # 2) Verify modal_runner preserves infra_failed on shutdown failure even if watchdog emits EVAL_TIMEOUT,
+    #    and catches a nonzero crash in slot 1 even when slot 0's exit_code is None.
+    manifest = load_manifest_file(FIXTURE_002).pinned
+
+    def _run_multi(*, coord_payload: dict, slot_rcs: list[int | None], slot_failed: list[bool]):
+        slot_idx = {"n": 0}
+
+        class _FakeTunnel:
+            url = "https://miner-cr72.modal.host"
+
+        class _FakeSandbox:
+            def __init__(self, *, is_miner: bool, proto: str) -> None:
+                self._is_miner = is_miner
+                self._proto = proto
+                if is_miner:
+                    idx = slot_idx["n"]
+                    slot_idx["n"] += 1
+                    self._rc = slot_rcs[idx]
+                    self._failed = slot_failed[idx]
+                else:
+                    self._rc = 1
+                    self._failed = False
+                self.returncode = self._rc
+
+            @property
+            def stdout(self):
+                pfx = f"{self._proto} "
+                if self._is_miner:
+                    yield pfx + STARTED_MARKER + "\n"
+                    yield pfx + LOADED_MARKER + "\n"
+                    if self._failed:
+                        yield pfx + RESULT_PREFIX + json.dumps({
+                            "status": "failed", "reason_code": R.EVAL_TIMEOUT, "detail": "watchdog",
+                        }) + "\n"
+                    else:
+                        yield pfx + RESULT_PREFIX + json.dumps({
+                            "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
+                        }) + "\n"
+                else:
+                    yield pfx + STARTED_MARKER + "\n"
+                    yield pfx + RESULT_PREFIX + json.dumps(coord_payload) + "\n"
+
+            def tunnels(self, timeout: float = 30.0):
+                return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+            def wait(self, raise_on_termination: bool = False):
+                return None
+
+            def terminate(self):
+                return None
+
+        class _FakeImage:
+            def pip_install(self, *a, **k):
+                return self
+
+            def add_local_python_source(self, *a, **k):
+                return self
+
+        fake_modal = SimpleNamespace(
+            App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+            Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+            Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+            Sandbox=SimpleNamespace(
+                create=lambda *cmd, **kw: _FakeSandbox(is_miner="serve" in cmd, proto=kw["env"]["RADIANT_PROTO_TOKEN"])
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+        return run_round_entry(
+            image_id="im-1",
+            volume_name="vol-1",
+            gpu="T4",
+            cpus=2,
+            manifest=manifest,
+            total_megapixels=1.0,
+            order_seed="cr72-seed",
+            expected_item_count=1,
+            passes=len(slot_rcs),
+        )
+
+    # Shutdown failure + miner watchdog timeout -> MUST stay infra_failed!
+    out_shutdown = _run_multi(
+        coord_payload={
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "failure_phase": "shutdown",
+            "detail": "failed to shut down miner inference server cleanly: HTTP 502",
+        },
+        slot_rcs=[1],
+        slot_failed=[True],
+    )
+    assert out_shutdown.status == "infra_failed", out_shutdown
+    assert out_shutdown.reason_code == R.SANDBOX_FAILED
+
+    # Inference transport failure + slot exit codes [None, 137, 0] -> MUST detect crash 137 -> failed/EVAL_CRASH!
+    out_mixed_rc = _run_multi(
+        coord_payload={
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "detail": "HTTP 502",
+        },
+        slot_rcs=[None, 137, 0],
+        slot_failed=[False, False, False],
+    )
+    assert out_mixed_rc.status == "failed", out_mixed_rc
+    assert out_mixed_rc.reason_code == R.EVAL_CRASH
+
+
+

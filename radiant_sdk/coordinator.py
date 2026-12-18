@@ -545,6 +545,7 @@ def drive_inference_round(
         return {
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
+            "failure_phase": "shutdown",
             "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
         }
 

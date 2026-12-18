@@ -751,7 +751,13 @@ def run_round_entry(
         pricing_version=pricing_version,
     )
 
-    miner_exit_code = next((s["exit_code"] for s in miner_slots if s["exit_code"] != 0), 0)
+    known_nonzero = [s["exit_code"] for s in miner_slots if s["exit_code"] not in (0, None)]
+    if known_nonzero:
+        miner_exit_code = known_nonzero[0]
+    elif any(s["exit_code"] is None for s in miner_slots):
+        miner_exit_code = None
+    else:
+        miner_exit_code = 0
 
     if coord_phase["timed_out"] or coord_phase["result_overflow"]:
         return SandboxEvalOutcome(
@@ -807,7 +813,9 @@ def run_round_entry(
         )
 
     if coord_result.get("status") == "infra_failed":
-        if miner_result.get("status") == "failed" or miner_exit_code not in (0, None):
+        if coord_result.get("failure_phase") != "shutdown" and (
+            miner_result.get("status") == "failed" or miner_exit_code not in (0, None)
+        ):
             miner_reason = R.sanitize_sandbox_reason(miner_result.get("reason_code"), default=R.EVAL_CRASH)
             logger.warning(
                 "coordinator hit transport/proxy error caused by miner sandbox failure (gpu=%s, rc=%r, reason=%s): %s",
