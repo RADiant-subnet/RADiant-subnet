@@ -1568,6 +1568,9 @@ def serve(args) -> None:
 
             watchdog_lock = threading.Lock()
             watchdog_ref: list[threading.Timer | None] = [None]
+            in_flight_lock = threading.Lock()
+            in_flight = 0
+            timed_out_while_idle = False
 
             def _arm_watchdog(delay_s: float) -> None:
                 with watchdog_lock:
@@ -1580,14 +1583,20 @@ def serve(args) -> None:
                     t.start()
 
             def _counting_infer(payload: dict[str, Any]) -> dict[str, Any]:
-                nonlocal req_count, t_first_req
+                nonlocal req_count, t_first_req, in_flight
                 if t_first_req is None:
                     t_first_req = time.monotonic()
                     # Start the full inference budget on the first /inference request so
                     # CPU Coordinator cold-start time never eats into the miner's eval_timeout.
                     _arm_watchdog(float(args.eval_timeout))
                 req_count += 1
-                return base_infer_fn(payload)
+                with in_flight_lock:
+                    in_flight += 1
+                try:
+                    return base_infer_fn(payload)
+                finally:
+                    with in_flight_lock:
+                        in_flight -= 1
 
             server_ref: list[Any] = []
 
@@ -1617,6 +1626,9 @@ def serve(args) -> None:
             server_ref.append(server)
 
             def _on_timeout() -> None:
+                nonlocal timed_out_while_idle
+                with in_flight_lock:
+                    timed_out_while_idle = in_flight == 0
                 timed_out.set()
                 abort_fn = getattr(server, "abort_active_connection", None)
                 if callable(abort_fn):
@@ -1641,7 +1653,12 @@ def serve(args) -> None:
             fail(R.EVAL_CRASH, str(exc), **timing)
         if timed_out.is_set() and not shutdown_requested.is_set():
             _kill_worker(proc)
-            fail(R.EVAL_TIMEOUT, f"serve evaluation exceeded {args.eval_timeout}s", **timing)
+            fail(
+                R.EVAL_TIMEOUT,
+                f"serve evaluation exceeded {args.eval_timeout}s",
+                watchdog_idle=timed_out_while_idle,
+                **timing,
+            )
 
         _finish_worker(proc, req_w, res_r, reader)
     finally:

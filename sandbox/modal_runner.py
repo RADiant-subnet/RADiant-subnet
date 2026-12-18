@@ -665,15 +665,19 @@ def run_round_entry(
 
         for s in miner_slots:
             s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 15.0))
-            s["lines"].extend(s["drain_state"].get("lines") or [])
             m_done, m_wait_exc = _bounded_wait(s["sb"], min(POST_EOF_WAIT_S, 15.0))
             if m_done and m_wait_exc is None:
                 s["exit_code"] = getattr(s["sb"], "returncode", 0)
+                if not s["drain_done"].is_set():
+                    # Process exited during _bounded_wait: let the stdout drain flush its
+                    # final RADIANT_RESULT line so exit_code and parsed result match.
+                    s["drain_done"].wait(timeout=min(POST_EOF_WAIT_S, 5.0))
             elif m_wait_exc is not None:
                 s["wait_error"] = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
                 s["exit_code"] = None
             else:
                 s["exit_code"] = None
+            s["lines"].extend(s["drain_state"].get("lines") or [])
 
         finished_at = coord_phase["finished_at"] or time.monotonic()
     finally:
@@ -814,17 +818,36 @@ def run_round_entry(
 
     if coord_result.get("status") == "infra_failed":
         if coord_result.get("failure_phase") != "shutdown":
-            shutdown_failed = bool(coord_result.get("shutdown_failed"))
+            raw_failed_passes = coord_result.get("shutdown_failed_passes")
+            if isinstance(raw_failed_passes, list):
+                shutdown_failed_passes = {
+                    int(p) for p in raw_failed_passes if isinstance(p, int) and not isinstance(p, bool)
+                }
+            else:
+                shutdown_failed_passes = (
+                    {int(s["pass_idx"]) for s in miner_slots}
+                    if coord_result.get("shutdown_failed")
+                    else set()
+                )
             independent_crash_reason: str | None = None
             independent_crash_rc: int | None = None
             for slot, mres in zip(miner_slots, miner_results):
                 m_status = mres.get("status")
                 m_reason = mres.get("reason_code")
                 slot_rc = slot["exit_code"]
-                # If /shutdown could not be delivered during an infra outage, the harness
-                # serve watchdog may expire and emit failed/EVAL_TIMEOUT (exit 1) even for
-                # an honest miner; do not treat that shutdown-induced timeout as crash evidence.
-                if shutdown_failed and m_status == "failed" and m_reason == R.EVAL_TIMEOUT:
+                slot_shutdown_failed = int(slot["pass_idx"]) in shutdown_failed_passes
+                watchdog_idle = mres.get("watchdog_idle")
+                # If /shutdown could not be delivered to THIS slot during an infra outage
+                # and the harness serve watchdog expired while idle (no in-flight request;
+                # legacy harness images omit watchdog_idle), keep infra_failed rather than
+                # penalizing an honest miner. An active-request timeout (watchdog_idle=False)
+                # or any failure on a slot whose /shutdown succeeded is still penalized.
+                if (
+                    slot_shutdown_failed
+                    and m_status == "failed"
+                    and m_reason == R.EVAL_TIMEOUT
+                    and watchdog_idle is not False
+                ):
                     continue
                 if m_status == "failed" or slot_rc not in (0, None):
                     independent_crash_reason = R.sanitize_sandbox_reason(m_reason, default=R.EVAL_CRASH)

@@ -1676,20 +1676,16 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
     manifest = load_manifest_file(FIXTURE_002).pinned
 
     def _run_multi(*, coord_payload: dict, slot_rcs: list[int | None], slot_failed: list[bool]):
-        slot_idx = {"n": 0}
-
         class _FakeTunnel:
             url = "https://miner-cr72.modal.host"
 
         class _FakeSandbox:
-            def __init__(self, *, is_miner: bool, proto: str) -> None:
+            def __init__(self, *, is_miner: bool, proto: str, pass_idx: int = 0) -> None:
                 self._is_miner = is_miner
                 self._proto = proto
                 if is_miner:
-                    idx = slot_idx["n"]
-                    slot_idx["n"] += 1
-                    self._rc = slot_rcs[idx]
-                    self._failed = slot_failed[idx]
+                    self._rc = slot_rcs[pass_idx]
+                    self._failed = slot_failed[pass_idx]
                 else:
                     self._rc = 1
                     self._failed = False
@@ -1734,7 +1730,11 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
             Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
             Sandbox=SimpleNamespace(
-                create=lambda *cmd, **kw: _FakeSandbox(is_miner="serve" in cmd, proto=kw["env"]["RADIANT_PROTO_TOKEN"])
+                create=lambda *cmd, **kw: _FakeSandbox(
+                    is_miner="serve" in cmd,
+                    proto=kw["env"]["RADIANT_PROTO_TOKEN"],
+                    pass_idx=(int(kw["tags"]["pass"]) - 1) if "serve" in cmd else 0,
+                )
             ),
         )
         monkeypatch.setitem(sys.modules, "modal", fake_modal)
@@ -1821,6 +1821,7 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
         assert res_both["status"] == "infra_failed", res_both
         assert res_both["reason_code"] == R.SANDBOX_FAILED
         assert res_both.get("shutdown_failed") is True, res_both
+        assert res_both.get("shutdown_failed_passes") == [0], res_both
     finally:
         srv2.shutdown()
         srv2.server_close()
@@ -1831,6 +1832,7 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "shutdown_failed": True,
+            "shutdown_failed_passes": [0],
             "detail": "HTTP 502",
         },
         slot_rcs=[1],
@@ -1844,6 +1846,7 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "shutdown_failed": True,
+            "shutdown_failed_passes": [0, 1],
             "detail": "HTTP 502",
         },
         slot_rcs=[1, 137],
@@ -1851,6 +1854,140 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
     )
     assert out_infer_plus_shutdown_independent_oom.status == "failed", out_infer_plus_shutdown_independent_oom
     assert out_infer_plus_shutdown_independent_oom.reason_code == R.EVAL_CRASH
+
+    # 4) Per-pass provenance: pass 0's /shutdown succeeded (only pass 1 failed shutdown) ->
+    #    pass 0's EVAL_TIMEOUT must NOT be excused by pass 1's shutdown failure!
+    out_other_pass_timeout = _run_multi(
+        coord_payload={
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "shutdown_failed": True,
+            "shutdown_failed_passes": [1],
+            "detail": "HTTP 502",
+        },
+        slot_rcs=[1, 0],
+        slot_failed=[True, False],
+    )
+    assert out_other_pass_timeout.status == "failed", out_other_pass_timeout
+    assert out_other_pass_timeout.reason_code == R.EVAL_TIMEOUT
+
+
+def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_request_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CodeRabbit PR #72 regression:
+    1) If an idle miner's watchdog emits failed/EVAL_TIMEOUT (watchdog_idle=True) and exits 1
+       DURING _bounded_wait (after the initial drain_done.wait timed out), modal_runner refreshes
+       the drained lines after _bounded_wait and preserves infra_failed instead of misclassifying
+       exit 1 as failed/EVAL_CRASH.
+    2) If the watchdog fired while an inference request was actively running (watchdog_idle=False),
+       modal_runner still penalizes the miner as failed/EVAL_TIMEOUT even when shutdown_failed=True.
+    """
+    import sandbox.modal_runner as mr
+
+    manifest = load_manifest_file(FIXTURE_002).pinned
+
+    def _run_late_watchdog(*, watchdog_idle: bool):
+        emit_watchdog = threading.Event()
+        monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.25)
+        orig_bounded_wait = mr._bounded_wait
+        monkeypatch.setattr(mr, "_bounded_wait", lambda sb, _timeout_s: orig_bounded_wait(sb, 5.0))
+
+        class _FakeTunnel:
+            url = "https://miner-late-wd.modal.host"
+
+        class _LateWatchdogMiner:
+            def __init__(self, proto: str) -> None:
+                self._proto = proto
+                self.returncode = 1
+
+            @property
+            def stdout(self):
+                pfx = f"{self._proto} "
+                yield pfx + STARTED_MARKER + "\n"
+                yield pfx + LOADED_MARKER + "\n"
+                # Hold open past initial drain_done.wait(0.05), then emit during _bounded_wait().
+                emit_watchdog.wait(timeout=5.0)
+                yield pfx + RESULT_PREFIX + json.dumps({
+                    "status": "failed",
+                    "reason_code": R.EVAL_TIMEOUT,
+                    "watchdog_idle": watchdog_idle,
+                    "detail": "serve evaluation exceeded timeout",
+                }) + "\n"
+
+            def tunnels(self, timeout: float = 30.0):
+                return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+            def wait(self, raise_on_termination: bool = False):
+                emit_watchdog.set()
+                return None
+
+            def terminate(self):
+                emit_watchdog.set()
+
+        class _InfraCoord:
+            def __init__(self, proto: str) -> None:
+                self._proto = proto
+                self.returncode = 1
+
+            @property
+            def stdout(self):
+                pfx = f"{self._proto} "
+                yield pfx + STARTED_MARKER + "\n"
+                yield pfx + RESULT_PREFIX + json.dumps({
+                    "status": "infra_failed",
+                    "reason_code": R.SANDBOX_FAILED,
+                    "shutdown_failed": True,
+                    "shutdown_failed_passes": [0],
+                    "detail": "HTTP 502",
+                }) + "\n"
+
+            def wait(self, raise_on_termination: bool = False):
+                return None
+
+            def terminate(self):
+                return None
+
+        class _FakeImage:
+            def pip_install(self, *a, **k):
+                return self
+
+            def add_local_python_source(self, *a, **k):
+                return self
+
+        fake_modal = SimpleNamespace(
+            App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+            Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
+            Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+            Sandbox=SimpleNamespace(
+                create=lambda *cmd, **kw: (
+                    _LateWatchdogMiner(kw["env"]["RADIANT_PROTO_TOKEN"])
+                    if "serve" in cmd
+                    else _InfraCoord(kw["env"]["RADIANT_PROTO_TOKEN"])
+                )
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+        return mr.run_round_entry(
+            image_id="im-wd",
+            volume_name="vol-wd",
+            gpu="T4",
+            cpus=2,
+            manifest=manifest,
+            total_megapixels=1.0,
+            order_seed="late-wd-seed",
+            expected_item_count=1,
+            passes=1,
+        )
+
+    out_idle = _run_late_watchdog(watchdog_idle=True)
+    assert out_idle.status == "infra_failed", out_idle
+    assert out_idle.reason_code == R.SANDBOX_FAILED
+
+    out_active = _run_late_watchdog(watchdog_idle=False)
+    assert out_active.status == "failed", out_active
+    assert out_active.reason_code == R.EVAL_TIMEOUT
+
 
 
 

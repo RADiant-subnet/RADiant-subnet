@@ -292,6 +292,7 @@ def drive_inference_round(
     abort_event = threading.Event()
     terminal_error: list[dict[str, Any]] = []
     shutdown_failures: list[str] = []
+    shutdown_failed_passes: set[int] = set()
 
     pass0_preds: dict[str, dict[str, float] | None] = {}
     seen_validity: dict[str, bool] = {}  # token -> True if valid dict, False if None
@@ -517,6 +518,7 @@ def drive_inference_round(
                 if not shutdown_ok:
                     with state_lock:
                         shutdown_failures.append(last_shutdown_err or "shutdown request failed")
+                        shutdown_failed_passes.update(p_idx for p_idx, _ in assigned_passes)
             client.close()
 
     deadline_box: dict[str, float] = {}
@@ -542,6 +544,7 @@ def drive_inference_round(
         out = dict(terminal_error[0])
         if out.get("status") == "infra_failed" and shutdown_failures:
             out["shutdown_failed"] = True
+            out["shutdown_failed_passes"] = sorted(shutdown_failed_passes)
         return out
 
     if shutdown_failures:
@@ -550,6 +553,7 @@ def drive_inference_round(
             "reason_code": R.SANDBOX_FAILED,
             "failure_phase": "shutdown",
             "shutdown_failed": True,
+            "shutdown_failed_passes": sorted(shutdown_failed_passes),
             "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
         }
 
