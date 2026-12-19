@@ -560,23 +560,20 @@ def drive_inference_round(
             out["shutdown_failed_passes"] = sorted(shutdown_failed_passes)
         return out
 
-    if shutdown_failures:
-        return {
-            "status": "infra_failed",
-            "reason_code": R.SANDBOX_FAILED,
-            "failure_phase": "shutdown",
-            "shutdown_failed": True,
-            "shutdown_failed_passes": sorted(shutdown_failed_passes),
-            "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
-        }
-
-    # Post-pass H-1 drift checks across all valid studies (only when >= 2 passes ran):
+    # Post-pass H-1 drift checks across all valid studies (only when >= 2 passes ran).
+    # Evaluated BEFORE returning a shutdown-phase infra failure so confirmed drift across
+    # completed inference passes always classifies as score_drift (matching raw-drift priority):
     # 1) Span-normalized (relative) drift catches micro-amplitude transductive calibration
-    #    (e.g. compressing outputs into [0.195, 0.205] so absolute drift stays <= 0.01).
-    # 2) Threshold-flip rate catches order-dependent crossing of the F-beta decision boundary.
+    #    (e.g. compressing outputs into [0.195, 0.205] so absolute drift stays <= 0.01) as well
+    #    as constant-pass-0 baselines (span == 0.0) that drift > max(2*ULP, 0.002) on later passes.
+    # 2) Threshold-flip check catches nontrivial (> 1 ULP) order-dependent crossings of the F-beta
+    #    decision boundary (and 1-ULP collapsed-span binary boundary flips) while allowing benign
+    #    1-ULP rounding jitter on well-spread calibrated models.
     if len(pass_orders) >= 2 and min_preds:
         ulp = 10.0 ** (-max(0, int(decimals)))
-        min_rel_drift = max(2.0 * ulp, 0.002)
+        # Strictly above 1 ULP (so benign 1-ULP rounding jitter never triggers, while >=2-ULP
+        # drift on compressed-span or constant-baseline outputs is caught immediately).
+        min_rel_drift = max(ulp, 0.001)
         valid_tokens = [tok for tok, pred in pass0_preds.items() if pred is not None and tok in min_preds]
         n_valid = len(valid_tokens)
         for label in expected_labels:
@@ -586,17 +583,17 @@ def drive_inference_round(
             label_span = max(p0_vals) - min(p0_vals)
             max_lbl_drift = max(maxs_t[label] - min_preds[tok][label] for tok, maxs_t in max_preds.items() if tok in min_preds)
             if (
-                label_span > 0.0
-                and max_lbl_drift > min_rel_drift + 1e-9
+                max_lbl_drift > min_rel_drift + 1e-9
                 and max_lbl_drift > RELATIVE_DRIFT_MAX_FRAC * label_span + 1e-9
             ):
+                ratio_val = (max_lbl_drift / label_span) if label_span > 0.0 else float("inf")
                 return {
                     "status": "score_drift",
                     "reason_code": R.SCORE_DRIFT,
                     "detail": (
                         f"span-normalized score drift across fresh shuffled passes "
                         f"(label={label!r}, max_drift={max_lbl_drift:.4f}, span={label_span:.4f}, "
-                        f"ratio={max_lbl_drift / label_span:.2f} > {RELATIVE_DRIFT_MAX_FRAC:.2f}): "
+                        f"ratio={ratio_val:.2f} > {RELATIVE_DRIFT_MAX_FRAC:.2f}): "
                         "predictions must be deterministic and independent of study order"
                     ),
                     "passes": len(pass_orders),
@@ -614,7 +611,7 @@ def drive_inference_round(
                         if (hi - lo) > ulp + 1e-9:
                             nontrivial_flips += 1
                 max_allowed_flips = max(THRESHOLD_FLIP_MIN_COUNT, int(THRESHOLD_FLIP_MAX_FRAC * n_valid))
-                if flips > max_allowed_flips or nontrivial_flips >= 2:
+                if nontrivial_flips >= 2 or (label_span <= 2.0 * ulp + 1e-9 and flips > max_allowed_flips):
                     return {
                         "status": "score_drift",
                         "reason_code": R.SCORE_DRIFT,
@@ -627,6 +624,16 @@ def drive_inference_round(
                         "passes": len(pass_orders),
                         "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
                     }
+
+    if shutdown_failures:
+        return {
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "failure_phase": "shutdown",
+            "shutdown_failed": True,
+            "shutdown_failed_passes": sorted(shutdown_failed_passes),
+            "detail": f"failed to shut down miner inference server cleanly: {'; '.join(shutdown_failures)[:500]}",
+        }
 
     eval_s = round(time.monotonic() - deadline_box.get("t0", time.monotonic()), 4)
     failed_items = sum(1 for v in pass0_preds.values() if v is None)

@@ -2237,7 +2237,7 @@ def test_coordinator_h1_catches_micro_amplitude_online_drift_and_allows_benign_u
         arr = np.full((16, 16), 200 + i * 180, dtype=np.uint16)
         (inputs / f"{i + 1:032x}.png").write_bytes(encode_uint16_png(arr))
 
-    def _run_three_servers(make_pred_fn):
+    def _run_three_servers(make_pred_fn, *, shutdown_status: int = 200):
         srvs = []
         targets = []
         for pass_idx in range(3):
@@ -2260,8 +2260,8 @@ def test_coordinator_h1_catches_micro_amplitude_online_drift_and_allows_benign_u
                         n = int(self.headers.get("Content-Length", "0"))
                         raw = self.rfile.read(n) if n else b"{}"
                         if self.path == "/shutdown":
-                            body = b'{"status":"shutting_down"}'
-                            self.send_response(200)
+                            body = b'{"status":"shutting_down"}' if shutdown_status == 200 else b"unavailable"
+                            self.send_response(shutdown_status)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(body)))
                             self.end_headers()
@@ -2313,16 +2313,30 @@ def test_coordinator_h1_catches_micro_amplitude_online_drift_and_allows_benign_u
     assert res_attack["status"] == "score_drift", res_attack
     assert res_attack["reason_code"] == R.SCORE_DRIFT
 
-    # 2) Honest calibrated model with wide dynamic range + 1-ULP (0.001) jitter on 1 boundary study.
-    def _honest_with_tiny_jitter(p_idx: int, _st: dict, mean_val: float) -> float:
-        base = round(min(0.95, max(0.02, mean_val / 4000.0)), 3)
-        # Single boundary study gets 1-ULP jitter across passes.
-        if abs(base - 0.199) < 0.015 and p_idx == 1:
-            return round(base + 0.001, 3)
-        return base
+    # 2) Honest calibrated model with wide dynamic range + several genuine 1-ULP (0.001)
+    #    boundary crossings (0.199 -> 0.200 on 6/20 studies > 5%) must NOT false-positive.
+    def _honest_with_six_ulp_crossings(p_idx: int, _st: dict, mean_val: float) -> float:
+        idx = int(round((mean_val - 200.0) / 180.0))
+        if 2 <= idx <= 7:
+            return 0.199 if p_idx == 0 else 0.200
+        return round(min(0.95, max(0.02, mean_val / 4000.0)), 3)
 
-    res_honest = _run_three_servers(_honest_with_tiny_jitter)
+    res_honest = _run_three_servers(_honest_with_six_ulp_crossings)
     assert res_honest["status"] == "completed", res_honest
+
+    # 3) Constant pass-0 baseline (span == 0.0) drifting by 0.005 away from threshold -> score_drift.
+    def _constant_p0_drifting_later(p_idx: int, _st: dict, _mean_val: float) -> float:
+        return 0.500 if p_idx == 0 else 0.505
+
+    res_zero_span = _run_three_servers(_constant_p0_drifting_later)
+    assert res_zero_span["status"] == "score_drift", res_zero_span
+    assert res_zero_span["reason_code"] == R.SCORE_DRIFT
+    assert "ratio=inf" in res_zero_span["detail"]
+
+    # 4) Relative/threshold drift takes precedence over a subsequent /shutdown HTTP 503 failure.
+    res_drift_with_503 = _run_three_servers(_online_micro_zscore, shutdown_status=503)
+    assert res_drift_with_503["status"] == "score_drift", res_drift_with_503
+    assert res_drift_with_503["reason_code"] == R.SCORE_DRIFT
 
 
 def test_coordinator_m3_skips_post_abort_shutdown_retries(tmp_path: Path):
