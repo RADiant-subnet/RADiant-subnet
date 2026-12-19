@@ -1471,30 +1471,50 @@ def test_post_drain_probe_blocks_deploy_when_gain_campaign_opens_during_drain(tm
 
 def test_rollback_defers_both_workers_when_open_campaign_is_batch_free(tmp_path):
     """M-1 regression: rolling back to a pre-batch-free commit when an active campaign omits
-    harness.max_batch_size must defer BOTH radiant-round-worker and radiant-worker."""
+    harness.max_batch_size must defer BOTH radiant-round-worker and radiant-worker, while
+    matching the REAL campaign/models.py + radiant_sdk/{checks,coordinator}.py layout."""
+    repo_root = Path(__file__).resolve().parents[2]
     _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
     cfg = _make_cfg(tmp_path, host_repo)
 
+    # Pre-PR #63 commit: validate_harness unconditionally required/injected max_batch_size
+    # and radiant_sdk/checks.py indexed harness["max_batch_size"].
     (pusher / "campaign").mkdir(exist_ok=True)
-    (pusher / "campaign" / "models.py").write_text("class HarnessSpec:\n    max_batch_size: int = 8\n", encoding="utf-8")
+    (pusher / "campaign" / "models.py").write_text(
+        'def validate_harness(value):\n    return {"max_batch_size": v.get("max_batch_size", 5)}\n',
+        encoding="utf-8",
+    )
+    (pusher / "radiant_sdk").mkdir(exist_ok=True)
+    (pusher / "radiant_sdk" / "checks.py").write_text(
+        'def check_hw(harness):\n    return harness["max_batch_size"]\n',
+        encoding="utf-8",
+    )
     (pusher / "round").mkdir(exist_ok=True)
     (pusher / "round" / "score.py").write_text(
         'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
         encoding="utf-8",
     )
-    _git(pusher, "add", "campaign/models.py", "round/score.py")
+    _git(pusher, "add", "campaign/models.py", "radiant_sdk/checks.py", "round/score.py")
     _git(pusher, "commit", "-m", "pre batch-free commit")
     _git(pusher, "push", "origin", "main")
     _git(host_repo, "pull", "--ff-only", "origin", "main")
     pre_bf_commit = _git(host_repo, "rev-parse", "HEAD")
 
+    # PR #63+ commit using the REAL source files from this repository.
     (pusher / "campaign" / "models.py").write_text(
-        "class HarnessSpec:\n    max_batch_size: int | None = None\n", encoding="utf-8"
+        (repo_root / "campaign" / "models.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
     )
-    (pusher / "radiant_sdk").mkdir(exist_ok=True)
-    (pusher / "radiant_sdk" / "coordinator.py").write_text("# single-image coordinator\n", encoding="utf-8")
-    _git(pusher, "add", "campaign/models.py", "radiant_sdk/coordinator.py")
-    _git(pusher, "commit", "-m", "batch-free single-image harness")
+    (pusher / "radiant_sdk" / "checks.py").write_text(
+        (repo_root / "radiant_sdk" / "checks.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (pusher / "radiant_sdk" / "coordinator.py").write_text(
+        (repo_root / "radiant_sdk" / "coordinator.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "campaign/models.py", "radiant_sdk/checks.py", "radiant_sdk/coordinator.py")
+    _git(pusher, "commit", "-m", "batch-free single-image harness (real source)")
     _git(pusher, "push", "origin", "main")
     bf_commit = _git(pusher, "rev-parse", "HEAD")
     _git(host_repo, "fetch", "origin")

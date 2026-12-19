@@ -597,11 +597,17 @@ def _incompatible_open_scoring_rules(
                     incompatible.append(feat)
         if harness_features:
             m_proc = ops.run_git(cfg, "show", f"{commit}:campaign/models.py")
+            ch_proc = ops.run_git(cfg, "show", f"{commit}:radiant_sdk/checks.py")
             c_proc = ops.run_git(cfg, "show", f"{commit}:radiant_sdk/coordinator.py")
             batch_free_ok = (
                 m_proc.returncode == 0
+                and ch_proc.returncode == 0
                 and c_proc.returncode == 0
-                and "max_batch_size: int | None" in m_proc.stdout
+                and "def validate_harness" in m_proc.stdout
+                and 'v.get("max_batch_size"' not in m_proc.stdout
+                and "is_inference_base_class" not in m_proc.stdout
+                and "max_batch_size" not in ch_proc.stdout
+                and "drive_inference_round" in c_proc.stdout
             )
             for feat in harness_features:
                 if feat != "harness_batch_free=true" or not batch_free_ok:
