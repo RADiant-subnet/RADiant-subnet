@@ -390,11 +390,12 @@ try:
             "SELECT DISTINCT COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1') AS rule_name, "
             "COALESCE(manifest->'scoring_rule'->>'metric_aggregation', 'arithmetic') AS metric_agg, "
             "COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') AS label_agg, "
+            "COALESCE(manifest->'scoring_rule'->>'efficiency_scaling', 'linear') AS eff_scaling, "
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
             "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
             "THEN 'positive' ELSE 'none' END) AS min_pauroc_gain_mode "
             "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-            "ORDER BY rule_name, metric_agg, label_agg, min_pauroc_gain_mode"
+            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode"
         ).fetchall()
     open_features = sorted({
         f"{k}={r[col]}"
@@ -402,6 +403,7 @@ try:
         for k, col, default_v in (
             ("metric_aggregation", "metric_agg", "arithmetic"),
             ("label_aggregation", "label_agg", "arithmetic"),
+            ("efficiency_scaling", "eff_scaling", "linear"),
             ("min_overtake_pauroc_gain", "min_pauroc_gain_mode", "none"),
         )
         if r.get(col) and str(r[col]) != default_v
@@ -458,6 +460,10 @@ _PSQL_PROBE_SQL = (
     "SELECT 'label_aggregation=' || (manifest->'scoring_rule'->>'label_aggregation') AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
     "AND COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') <> 'arithmetic' "
+    "UNION "
+    "SELECT 'efficiency_scaling=' || (manifest->'scoring_rule'->>'efficiency_scaling') AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND COALESCE(manifest->'scoring_rule'->>'efficiency_scaling', 'linear') <> 'linear' "
     "UNION "
     "SELECT 'min_overtake_pauroc_gain=positive' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
@@ -529,6 +535,14 @@ def _supported_quality_modes(quality_src: str, key: str) -> set[str]:
     return set(_QUOTED_STR_RE.findall(m.group(1))) or {"arithmetic"}
 
 
+def _supported_efficiency_scalings(score_src: str) -> set[str]:
+    """Extract supported ``efficiency_scaling`` values from ``round/score.py``."""
+    m = re.search(r"SUPPORTED_EFFICIENCY_SCALINGS[^{]*\{([^}]*)\}", score_src, re.S)
+    if not m:
+        return {"linear"}
+    return set(_QUOTED_STR_RE.findall(m.group(1))) or {"linear"}
+
+
 def _incompatible_open_scoring_rules(
     cfg: DeployConfig,
     ops: SystemOps,
@@ -542,21 +556,40 @@ def _incompatible_open_scoring_rules(
     implement ``weighted_quality_speed_cost_v1``; v2+ commits list every
     supported rule name verbatim. Non-default quality features (such as
     ``metric_aggregation=geometric`` or ``label_aggregation=geometric``) are
-    verified against ``commit:round/quality.py``. Fails closed if either file
-    cannot be inspected when active campaigns require them.
+    verified against ``commit:round/quality.py``, and ``efficiency_scaling`` is
+    verified against ``commit:round/score.py``. Fails closed if any required
+    file cannot be inspected when active campaigns require them.
     """
     incompatible: list[str] = []
-    if open_scoring_rules:
+    score_src: str | None = None
+    score_needed = bool(open_scoring_rules) or any(f.startswith("efficiency_scaling=") for f in open_scoring_features)
+    if score_needed:
         proc = ops.run_git(cfg, "show", f"{commit}:round/score.py")
-        if proc.returncode != 0:
+        if proc.returncode == 0:
+            score_src = proc.stdout
+    if open_scoring_rules:
+        if score_src is None:
             incompatible.extend(open_scoring_rules)
         else:
-            found = set(_SCORING_RULE_RE.findall(proc.stdout))
+            found = set(_SCORING_RULE_RE.findall(score_src))
             supported = found if found else {"weighted_quality_speed_cost_v1"}
             incompatible.extend(rule for rule in open_scoring_rules if rule not in supported)
     if open_scoring_features:
-        quality_features = [f for f in open_scoring_features if not f.startswith("min_overtake_pauroc_gain=")]
+        efficiency_features = [f for f in open_scoring_features if f.startswith("efficiency_scaling=")]
         ranking_features = [f for f in open_scoring_features if f.startswith("min_overtake_pauroc_gain=")]
+        quality_features = [
+            f for f in open_scoring_features
+            if not f.startswith("min_overtake_pauroc_gain=") and not f.startswith("efficiency_scaling=")
+        ]
+        if efficiency_features:
+            if score_src is None:
+                incompatible.extend(efficiency_features)
+            else:
+                supported_eff = _supported_efficiency_scalings(score_src)
+                for feat in efficiency_features:
+                    _, val = feat.split("=", 1)
+                    if val not in supported_eff:
+                        incompatible.append(feat)
         if quality_features:
             q_proc = ops.run_git(cfg, "show", f"{commit}:round/quality.py")
             if q_proc.returncode != 0:

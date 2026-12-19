@@ -1350,6 +1350,11 @@ def test_rollback_defers_round_worker_when_open_campaign_uses_geometric_metric_a
         cfg, ops, geom_commit, ("weighted_quality_speed_cost_v2",),
         ("metric_aggregation=harmonic",),
     ) == ["metric_aggregation=harmonic"]
+    # Pre-log_ratio commit rejects efficiency_scaling=log_ratio fail-closed.
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, geom_commit, ("weighted_quality_speed_cost_v2",),
+        ("efficiency_scaling=log_ratio",),
+    ) == ["efficiency_scaling=log_ratio"]
     assert _git(host_repo, "rev-parse", "HEAD") == pre_geom_commit
     assert log["states"]["radiant-round-worker"] == "inactive"
     assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == ["radiant-round-worker"]
