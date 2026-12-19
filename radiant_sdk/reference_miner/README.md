@@ -1,40 +1,61 @@
-# RADiant reference miner
+# RADiant reference miner (EmbeddingGemma-Biomed MAVL-lite)
 
-DenseNet-121 from torchxrayvision (`densenet121-res224-all`), wrapped in the
-single-image HTTP `/inference` contract (`radiant_sdk.models.v1:ChestXRayClassifier`).
-It is a working starting point, not a competitive entry: labels DenseNet has no
-output for, such as tuberculosis and silicosis, always get 0.0.
+Multi-aspect vision-language + Tip-Adapter + domain-debiased linear classifier
+built on [`google/embeddinggemma-biomed`](https://huggingface.co/google/embeddinggemma-biomed)
+(440M text+vision backbone, `audio_config=None`, BF16 on Modal `L40S`), wrapped
+in RADiant's single-image HTTP `/inference` contract
+(`radiant_sdk.models.v1:ChestXRayClassifier`).
 
-You need a Modal account: `validate` builds your image and runs a short
-offline qualification there, usually a few cents. Log in once with
-`modal setup`, or set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`.
+Unlike the previous DenseNet-121 skeleton (which returned `0.0` for
+`tuberculosis` and `silicosis`), this reference miner scores all four
+`testnet-cxr-002` pathologies (`tuberculosis`, `silicosis`, `pneumonia`,
+`fibrosis`). See the full experiment report, public benchmark audit, and
+4-disease ROC / confusion-matrix visuals in
+[`../docs/embeddinggemma-mavl-lite-experiment.md`](../docs/embeddinggemma-mavl-lite-experiment.md).
+
+## Quickstart
+
+You need a Modal account (`validate` builds your image and runs a short offline
+qualification there, usually a few cents). Log in once with `modal setup`, or
+set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`.
 
 ```bash
 modal setup
 cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.__file__).parent / "reference_miner")')" my-miner
 cd my-miner
 cp .env.template .env
+# Edit .env with your stripped EmbeddingGemma-Biomed MAVL-lite repo, 40-char commit SHA, and read-only HF_TOKEN
 radiant-sdk prepare . --out build
 radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
 ```
 
-To test or deploy the same solution locally as a production HTTP `/inference` service, first download the pinned weights from `.env` into `./weights` (or pass `--weights` pointing at your local weights directory):
+## Weights preparation & HAI-DEF notice
+
+The upstream `google/embeddinggemma-biomed` repo (~1,526 MB) includes an unused
+300M audio encoder (`audio_tower.*`, `embed_audio.*`) and three files forbidden
+by gate `g5` (`canonical_genes.tsv`, `chat_template.jinja`, `tokenizer.model`).
+Before pinning your repo in `.env`:
+
+1. Accept Google's [HAI-DEF Terms of Use](https://developers.google.com/health-ai-developer-foundations/terms) on Hugging Face (and review public-redistribution requirements before submitting to `public_after_reveal` campaigns).
+2. Strip audio tensors from `model.safetensors`, set `"audio_config": null` in `config.json`, omit non-g5 files (~880 MB BF16 total, well under the 2,048 MB cap), and include `prototypes.safetensors` + `mavl_config.json`.
+3. Push to a private Hugging Face repo, pin the exact 40-character commit SHA in `.env`, and supply a fine-grained read-only `HF_TOKEN` scoped to that repo.
+
+To test or deploy the same solution locally as a production HTTP `/inference`
+service, download your pinned weights into `./weights` and run:
 
 ```bash
-python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/densenet121-res224-all-safetensors", revision="22f17963d9f9f3dc48045cadce33f4a4f41f237b", local_dir="./weights")'
 radiant-sdk serve . --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis --port 8000
 ```
 
-To improve it, fine-tune on your own data, push the weights to a private
-Hugging Face repo, point `.env` at that repo's commit with a fine-grained
-read-only token, and change `map_to_labels`.
+## Hardware & dependency notes
 
-Tune your Modal Sandbox hardware in `radiant_solution.json` (`gpu`, `cpus`,
-`memory_mib`) within the campaign manifest's `hardware` caps. Single-image
-inference campaigns do not use `batch_size` — the round coordinator sends one
-base64-encoded 16-bit PNG at a time to `/inference`. You may also set
-`"gpu": null` for a GPU-less CPU-only submission (always allowed, with `$0` GPU
-cost). The validator harness never pre-imports `torch` on either GPU or CPU
-sandboxes, so you only pay for the frameworks your `model.py` actually imports.
-Round cost accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so keep `cpus`
-and `memory_mib` right-sized for your model.
+- `radiant_solution.json` defaults to `"gpu": "L40S"`, `"cpus": 2`,
+  `"memory_mib": 8192` for native BF16 inference (`~8.1 s` cold load,
+  `~168 ms` median per study, `~$0.019` for a 100-study round).
+- Regenerate `requirements.lock` whenever `requirements.in` changes using
+  `radiant-sdk lock requirements.in --out requirements.lock` (or
+  `scripts/lock_reference_miner.sh`).
+- Single-image inference campaigns do not use `batch_size` — the round
+  coordinator sends one base64-encoded 16-bit PNG at a time to `/inference`.
+  Round cost accounts for GPU + 3× Modal Sandbox CPU and RAM rates, so keep
+  `cpus` and `memory_mib` right-sized for your model.

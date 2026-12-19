@@ -20,8 +20,8 @@ def test_reference_miner_passes_static_checks(miner_dir, manifest, tmp_path):
     p = prepare(miner_dir, tmp_path / "build")
     report = run_static_checks((tmp_path / "build" / "solution.zip").read_bytes(), manifest)
     assert report.sha256 == p.sha256 and report.code_sha256 == p.code_sha256
-    assert report.descriptor["gpu"] == "T4"
-    assert report.env["HF_REPO_ID"] == "radiant-bittensor/densenet121-res224-all-safetensors" and report.env["HF_TOKEN"] == ""
+    assert report.descriptor["gpu"] == "L40S"
+    assert report.env["HF_REPO_ID"] == "radiant-bittensor/embeddinggemma-biomed-mavl-lite" and report.env["HF_TOKEN"] == ""
     assert {"requirements.in", ".env.template", "miner.env.template"} <= set(p.skipped)
 
 
@@ -139,7 +139,7 @@ def test_descriptor_null_gpu_allowed_on_gpu_and_cpu_only_campaigns(miner_dir, ma
     err2, gate_report2 = static_gates(cpu_zip, cpu_only_manifest)
     assert err2 is None and gate_report2.descriptor["gpu"] is None
 
-    gpu_zip = zip_of(files)  # reference_miner requests "T4"
+    gpu_zip = zip_of(files)  # reference_miner requests "L40S"
     assert code_of(run_static_checks, gpu_zip, cpu_only_manifest) == R.GPU_NOT_ALLOWED
     validator_code, _ = static_gates(gpu_zip, cpu_only_manifest)
     assert validator_code == R.GPU_NOT_ALLOWED
@@ -148,7 +148,7 @@ def test_descriptor_null_gpu_allowed_on_gpu_and_cpu_only_campaigns(miner_dir, ma
 def test_descriptor_missing_memory_mib_rejected_and_bounds_accepted(miner_dir, manifest):
     files = reference_files(miner_dir)
     base = json.loads(files["radiant_solution.json"])
-    assert base["memory_mib"] == 4096
+    assert base["memory_mib"] == 8192
 
     missing = {k: v for k, v in base.items() if k != "memory_mib"}
     assert code_of(run_static_checks, zip_of({**files, "radiant_solution.json": json.dumps(missing).encode()}), manifest) == R.DESCRIPTOR_INVALID
