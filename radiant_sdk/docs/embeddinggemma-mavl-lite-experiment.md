@@ -41,13 +41,13 @@ Because public CXR datasets do not cover all four target pathologies in a single
 
 ## 3. Variant Progression (`A -> B -> C`)
 
-We evaluated three progressive MAVL-lite variants on the identical 478-study held-out set using exact `testnet-cxr-002` validator scoring (`round/score.py`, `Audit Match: Verified, Δ = 0.0`):
+We evaluated three progressive MAVL-lite variants on the identical 478-study held-out set using `round/score.py` (`Audit Match: Verified, Δ = 0.0`). Because `testnet-cxr-002` requires `min_positives_per_label = 15` and our public held-out set has only `7` clean silicosis positives, the **normal quota-aware validator round path** skips `silicosis` and scores the geometric mean of the remaining three labels (`tuberculosis`, `pneumonia`, `fibrosis`). Below we report both the **quota-aware 3-label validator score (`Q_3label`)** and the **4-label override / hypothetical benchmark (`Q_4label`)** with the per-label positive quota relaxed so silicosis is included:
 
-| Variant | Description | Overall `Q` | Crown Floor (`>= 0.40`) | Mean `pAUROC(0.30)` | Weighted Full AUC | Healthy False-Referral (`any >= 0.20`) |
+| Variant | Description | Quota-Aware `Q_3label` (`min_pos>=15`) | 4-Label Override `Q_4label` (Hypothetical) | Crown Floor (`>= 0.40`) | Mean `pAUROC(0.30)` (3-lbl / 4-lbl) | Healthy False-Referral (`any >= 0.20`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **A. Zero-Shot Text** | Multi-aspect radiographic prompts only | `0.1031` | FAIL | `0.7296` | `0.7995` | `90 / 200` (`45.0%`) |
-| **B. Tip-Adapter** | Text aspects + few-shot visual prototypes | `0.3479` | FAIL | `0.8251` | `0.8872` | `30 / 200` (`15.0%`) |
-| **C. Hybrid MAVL-lite** | **Text + Tip-Adapter + domain-debiased Ridge + 5%-prior calibration** | **`0.5834`** | **PASS** | **`0.8892`** | **`0.9356`** | **`29 / 200` (`14.5%`)** |
+| **A. Zero-Shot Text** | Multi-aspect radiographic prompts only | `0.0666` | `0.1031` | FAIL | `0.6815` / `0.7296` | `90 / 200` (`45.0%`) |
+| **B. Tip-Adapter** | Text aspects + few-shot visual prototypes | `0.2672` | `0.3479` | FAIL | `0.7846` / `0.8251` | `30 / 200` (`15.0%`) |
+| **C. Hybrid MAVL-lite** | **Text + Tip-Adapter + domain-debiased Ridge + 5%-prior calibration** | **`0.5051`** | **`0.5834`** | **PASS (both)** | **`0.8661` / `0.8892`** | **`29 / 200` (`14.5%`)** |
 
 ![MAVL-lite Variant Progression & Head Independence Forensics](./images/embeddinggemma_variant_and_head_audit.png)
 
@@ -55,7 +55,7 @@ We evaluated three progressive MAVL-lite variants on the identical 478-study hel
 
 ## 4. `testnet-cxr-002` Dashboard-Parity Audit Breakdown (Variant C)
 
-All metrics below match the public audit dashboard (`weighted_quality_speed_cost_v2`, `pAUROC(max_fpr=0.30)`, 55% healthy / 45% other-disease negative weights, `F2` at operating threshold `0.20` under `5%` clinic prevalence prior, geometric metric × geometric label aggregation):
+All per-label metrics below match the public audit dashboard (`weighted_quality_speed_cost_v2`, `pAUROC(max_fpr=0.30)`, 55% healthy / 45% other-disease negative weights, `F2` at operating threshold `0.20` under `5%` clinic prevalence prior, geometric metric × geometric label aggregation). The overall headline numbers in the visual banners show the **4-label override benchmark (`Q_4label = 0.5834`)**, while the cross-label table reports both the **quota-aware 3-label validator score (`Q_3label = 0.5051`, skipping `n=7` silicosis)** and the **4-label override benchmark**:
 
 ### 4.1 Weighted ROC & `pAUROC(0.30)` Curves (All 4 Pathologies)
 
@@ -66,10 +66,11 @@ All metrics below match the public audit dashboard (`weighted_quality_speed_cost
 | Pathology | Pos / Neg | `pAUROC(0.30)` | Full AUC (wt) | `q(AUC)` | `F2 @ 0.20` (5% prior) | `Adj F2` | `q(F2)` | **Label `Q`** | Healthy Spec (55% wt) | Other-Dis Spec (45% wt) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Tuberculosis** | 92 / 386 | `0.9021` | `0.9430` | `0.8722` | `0.6141` | `0.5126` | `0.3284` | **`0.5901`** | `94.0%` | `86.0%` |
-| **Silicosis** | 7 / 471 | `0.9587` | `0.9789` | `0.9773` | `0.8388` | `0.7963` | `0.7927` | **`0.8988`** | `100.0%` | `97.0%` |
+| **Silicosis** *(below 15-pos quota)* | 7 / 471 | `0.9587` | `0.9789` | `0.9773` | `0.8388` | `0.7963` | `0.7927` | **`0.8988`** | `100.0%` | `97.0%` |
 | **Pneumonia** | 91 / 387 | `0.8597` | `0.9172` | `0.7375` | `0.6078` | `0.5046` | `0.3183` | **`0.5270`** | `96.0%` | `90.4%` |
 | **Fibrosis** | 94 / 384 | `0.8365` | `0.9031` | `0.6471` | `0.5347` | `0.4122` | `0.2124` | **`0.4144`** | `94.0%` | `78.3%` |
-| **Overall (`Q`)** | **478 studies** | **`0.8892`** | **`0.9356`** | — | — | — | — | **`0.5834`** | **`85.5%` (all-neg)** | — |
+| **Quota-Aware Validator (`Q_3label`, `min_pos>=15`)** | **3 scored labels** | **`0.8661`** | **`0.9211`** | — | — | — | — | **`0.5051`** | **`85.5%` (all-neg)** | — |
+| **4-Label Override Benchmark (`Q_4label`, hypothetical)** | **478 studies** | **`0.8892`** | **`0.9356`** | — | — | — | — | **`0.5834`** | **`85.5%` (all-neg)** | — |
 
 > **Why is `q(F2)` lower than `q(AUC)`?** Under `testnet-cxr-002`'s `5%` clinic prevalence prior, a positive screening model with `78%` sensitivity and `87%` weighted specificity has `23.8%` clinic PPV (`19` negatives per true positive). After chance adjustment against the always-flag baseline (`F2_chance = 0.2083`) and the `curvature = 2.0` knee at `0.80`, moderate `F2` (`0.53–0.61`) maps to `q(F2) = 0.21–0.33`, whereas pushing `q(F2) > 0.70` requires `>= 85%` sensitivity at `>= 96%` specificity (especially on competing pathologies such as pneumonia vs. fibrosis).
 
@@ -111,8 +112,8 @@ Measured directly on a Modal `L40S` sandbox (`cpus=2`, `memory_mib=8192`, `bfloa
 | Estimated 100-study sandbox cost (`modal-sandbox-v2`, `L40S` + 2 CPU + 8192 MiB) | **`$0.018994`** |
 
 Under `weighted_quality_speed_cost_v2` (`0.70 Q + 0.15 S + 0.15 C` quality-gated as `Q * (0.70 + 0.15*S + 0.15*C)`):
-- As the **sole / fastest & cheapest** model in a round (`S = 1.0`, `C = 1.0`), `Q = 0.5834` achieves final score **`0.5834`**.
-- Against a fast T4 CNN baseline (`~3s` infer, `~$0.002` cost), the `0.70` quality floor guarantees at least **`0.4084`** even under linear `S/C` ratios (`min/x`), and **`~0.464`** under concave `log_ratio` scaling (`1 / (1 + ln(x / min_x))`).
+- As the **sole / fastest & cheapest** model in a round (`S = 1.0`, `C = 1.0`), final score equals `Q` (**`0.5051`** quota-aware 3-label / **`0.5834`** 4-label override).
+- Against a fast T4 CNN baseline (`~3s` infer, `~$0.002` cost), the `0.70` quality floor guarantees at least **`0.3536`** (quota-aware) / **`0.4084`** (4-label override) under linear `S/C` ratios (`min/x`), and **`~0.402`** / **`~0.464`** under concave `log_ratio` scaling (`1 / (1 + ln(x / min_x))`).
 
 ---
 
