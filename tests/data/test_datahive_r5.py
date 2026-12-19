@@ -393,6 +393,7 @@ def test_standin_round_volume_and_breach_audit_end_to_end(tmp_path: Path):
             "multi_label_share": draw.DEFAULT_MULTI_LABEL_SHARE,
             "single_label_share": draw.DEFAULT_SINGLE_LABEL_SHARE,
             "normal_reserve_share": draw.DEFAULT_NORMAL_RESERVE_SHARE,
+            "skip_doomed_labels": True,
         }
         assert draw_row["draw_inputs_json"] == {
             "manifest_labels": manifest["labels"],
@@ -1974,7 +1975,8 @@ def test_draw_m6_skips_doomed_labels_in_steps_1c_and_2() -> None:
             "filename": f"n_{i}.png",
             "findings": [{"condition": "normal", "certainty": "definite", "status": "active"}],
         })
-    sel = draw.select_round_studies(
+    # Historical balanced-v2 replay (skip_doomed_labels=False default) preserves merge-base picks.
+    sel_legacy = draw.select_round_studies(
         listing,
         manifest_labels=["tuberculosis", "silicosis"],
         draw_seed="a" * 64,
@@ -1986,10 +1988,82 @@ def test_draw_m6_skips_doomed_labels_in_steps_1c_and_2() -> None:
         normal_reserve_share=0.4,
         min_normal_studies=10,
     )
+    assert "skip_doomed_labels" not in sel_legacy.policy_params
+    assert sum(1 for c in sel_legacy.candidates if c.entry["filename"].startswith("b_")) == 2
+
+    # With skip_doomed_labels=True (and unweighted), 0 slots are wasted on doomed silicosis.
+    sel = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "silicosis"],
+        draw_seed="a" * 64,
+        sample_size=20,
+        min_positives=5,
+        min_negatives=5,
+        policy="balanced-v2",
+        fill_mode="normal_first",
+        normal_reserve_share=0.4,
+        min_normal_studies=10,
+        skip_doomed_labels=True,
+    )
     assert sel.eligible_labels == ("tuberculosis",)
-    # All 15 pure normals + 5 TB positives fill all 20 slots; 0 slots wasted on doomed silicosis!
+    assert sel.policy_params.get("skip_doomed_labels") is True
     picked_names = {c.entry["filename"] for c in sel.candidates}
     assert not any(name.startswith("b_") for name in picked_names), picked_names
+
+    # With skip_doomed_labels=True AND require_other_negatives=True (stratified weighting),
+    # Step 2a reserves 1 silicosis study as tuberculosis's other-disease negative so the
+    # feasible round stays eligible instead of voiding!
+    sel_strat = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "silicosis"],
+        draw_seed="a" * 64,
+        sample_size=20,
+        min_positives=5,
+        min_negatives=5,
+        policy="balanced-v2",
+        fill_mode="normal_first",
+        normal_reserve_share=0.4,
+        min_normal_studies=10,
+        require_other_negatives=True,
+        skip_doomed_labels=True,
+    )
+    assert sel_strat.eligible_labels == ("tuberculosis",)
+    assert sel_strat.policy_params.get("require_other_negatives") is True
+    assert sel_strat.policy_params.get("skip_doomed_labels") is True
+    assert sum(1 for c in sel_strat.candidates if c.entry["filename"].startswith("b_")) == 1
+    # Replay via persisted policy + policy_params reproduces bit-for-bit.
+    sel_strat_replay = draw.select_round_studies(
+        listing,
+        manifest_labels=["tuberculosis", "silicosis"],
+        draw_seed="a" * 64,
+        sample_size=20,
+        min_positives=5,
+        min_negatives=5,
+        policy=sel_strat.policy,
+        **sel_strat.policy_params,
+    )
+    assert [c.entry["filename"] for c in sel_strat_replay.candidates] == [
+        c.entry["filename"] for c in sel_strat.candidates
+    ]
+
+    # Legacy greedy-v1 also honors require_other_negatives=True and records it in policy_params.
+    legacy_listing = [
+        {"filename": "tb_0.png", "findings": [{"condition": "tuberculosis", "certainty": "definite", "status": "active"}]},
+        {"filename": "n_0.png", "findings": [{"condition": "normal", "certainty": "definite", "status": "active"}]},
+        {"filename": "n_1.png", "findings": [{"condition": "normal", "certainty": "definite", "status": "active"}]},
+    ]
+    sel_g1 = draw.select_round_studies(
+        legacy_listing,
+        manifest_labels=["tuberculosis", "silicosis"],
+        draw_seed="b" * 64,
+        sample_size=3,
+        min_positives=1,
+        min_negatives=2,
+        policy="greedy-v1",
+        require_other_negatives=True,
+    )
+    assert sel_g1.eligible_labels == ()
+    assert sel_g1.policy_params == {"require_other_negatives": True}
 
 
 def test_m7_stratified_negative_weight_requires_other_negatives_pre_and_post_decode(tmp_path: Path) -> None:
@@ -2149,5 +2223,38 @@ def test_m8_transient_5xx_blob_errors_reported_unused_and_served_filenames_recov
     assert by_name["norm_503.png"] == {"filename": "norm_503.png", "status": "unused"}
     assert by_name["tb_ok.png"]["status"] == "used"
     assert by_name["norm_ok.png"]["status"] == "used"
+
+    # 2) Unexpected exception (e.g. AttributeError on null /url JSON) escaping after
+    #    last_url_served=True still records fname in served_filenames -> recovery_feedback!
+    class _FakeAttrErrorClient(_FakeTransientClient):
+        def clone(self):
+            return _FakeAttrErrorClient()
+
+        def download_image(self, filename: str, expected_sha256: str | None = None):
+            self.last_url_served = True
+            if filename == "norm_503.png":
+                raise AttributeError("'NoneType' object has no attribute 'get'")
+            data = good_png if filename == "tb_ok.png" else norm_ok_png
+            return SimpleNamespace(data=data, sha256=hashlib.sha256(data).hexdigest())
+
+    db2 = _FakeDB()
+    cli2 = _FakeAttrErrorClient()
+    with pytest.raises(AttributeError):
+        round_volume.prepare_and_upload_round_volume(
+            db2,
+            cli2,  # type: ignore[arg-type]
+            campaign_id="testnet-cxr-02",
+            manifest=mf,
+            round_ordinal=2,
+            seed_block=11,
+            seed_block_hash="0x2222",
+            scratch_root=tmp_path / "scratch-m8-attr",
+            hmac_secret="sec",
+            volume_backend=backend,
+        )
+    rec = db2.draws[1]["feedback_invalid_json"]
+    assert rec is not None
+    rec_by_name = {item["filename"]: item["status"] for item in rec}
+    assert rec_by_name["norm_503.png"] == "unused"
 
 

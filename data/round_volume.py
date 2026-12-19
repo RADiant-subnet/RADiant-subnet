@@ -305,6 +305,7 @@ def prepare_and_upload_round_volume(
         if min_normals_override is not None
         else int(sampling_cfg.get("min_normal_studies", DEFAULT_MIN_NORMAL_STUDIES))
     )
+    draw_policy = str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY))
     draw_seed = compute_draw_seed(seed_block_hash, campaign_id, round_ordinal)
     selection: DrawSelection = select_round_studies(
         listing,
@@ -316,13 +317,14 @@ def prepare_and_upload_round_volume(
         positive_certainty=pos_cert,
         countries=countries,
         exclude_sha256s=excluded_in_listing,
-        policy=str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY)),
+        policy=draw_policy,
         multi_label_share=float(sampling_cfg.get("multi_label_share", DEFAULT_MULTI_LABEL_SHARE)),
         single_label_share=float(sampling_cfg.get("single_label_share", DEFAULT_SINGLE_LABEL_SHARE)),
         normal_reserve_share=float(sampling_cfg.get("normal_reserve_share", DEFAULT_NORMAL_RESERVE_SHARE)),
         fill_mode=str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)),
         min_normal_studies=min_normals,
         require_other_negatives=require_other_neg,
+        skip_doomed_labels=(draw_policy != "greedy-v1"),
     )
     # Fast-path pre-download void: if zero candidates are available or zero labels met
     # quota at draw time (e.g., empty unserved pool or normal floor unmet), record the
@@ -428,8 +430,10 @@ def prepare_and_upload_round_volume(
             fname = str(cand.entry["filename"])
             exp_sha = cand.entry.get("sha256") or None
             c = client.clone()
+            recorded_served = False
             try:
                 dl = c.download_image(fname, expected_sha256=exp_sha)
+                recorded_served = True
                 with served_lock:
                     served_filenames.add(fname)
                 url_attempts = max(1, getattr(c, "last_url_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
@@ -442,6 +446,7 @@ def prepare_and_upload_round_volume(
                 else:
                     served = bool(url_served)
                 if served:
+                    recorded_served = True
                     with served_lock:
                         served_filenames.add(fname)
                 is_transient_blob = isinstance(exc, requests.RequestException) or (
@@ -453,6 +458,13 @@ def prepare_and_upload_round_volume(
                     getattr(c, "last_blob_http_attempts", 0) or (getattr(c, "last_download_attempts", 1) if served else 0),
                 )
                 return cand, None, None, str(exc), url_attempts, blob_attempts, served, is_transient_blob
+            finally:
+                # Even if an unexpected exception (e.g. AttributeError on null JSON) escapes
+                # download_image after DataHive served the URL, record fname so recovery
+                # feedback returns it as 'unused'.
+                if not recorded_served and bool(getattr(c, "last_url_served", False)):
+                    with served_lock:
+                        served_filenames.add(fname)
 
         with ThreadPoolExecutor(max_workers=min(max(1, concurrency), len(selection.candidates))) as pool:
             for cand, raw_bytes, actual_sha, err, url_attempts, blob_attempts, served, is_transient_blob in pool.map(
