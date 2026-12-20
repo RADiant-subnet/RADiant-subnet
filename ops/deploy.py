@@ -1255,6 +1255,10 @@ def _complete_pending_recovery(
                 )
                 if bad_rec_rules:
                     pending = [u for u in pending if u != "radiant-round-worker"]
+                    persistent["restore_services"] = [
+                        u for u in (persistent.get("restore_services") or [])
+                        if u != "radiant-round-worker"
+                    ]
                     deferred = [
                         u for u in (persistent.get("deferred_services") or [])
                         if u in MANAGED_SERVICES
@@ -1791,6 +1795,10 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
                             rb_blocked_reason = f"unsupported open scoring rule(s) {rb_blocked_rules}"
                     if rb_blocked_reason:
                         rb_services = [u for u in rb_services if u != "radiant-round-worker"]
+                        persistent["restore_services"] = [
+                            u for u in (persistent.get("restore_services") or [])
+                            if u != "radiant-round-worker"
+                        ]
                         deferred = [
                             u for u in (persistent.get("deferred_services") or [])
                             if u in MANAGED_SERVICES

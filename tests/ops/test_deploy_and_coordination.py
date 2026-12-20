@@ -1474,3 +1474,77 @@ def test_post_drain_probe_blocks_deploy_when_gain_campaign_opens_during_drain(tm
     assert deploy.read_json(cfg.persistent_state_path)["last_step"] == "unsupported-scoring-rules"
 
 
+def test_interrupted_rollback_persists_round_worker_exclusion_from_restore_services(tmp_path, monkeypatch):
+    """If rollback fails or is interrupted after the installer downgrades deploy.py,
+    radiant-round-worker must already be removed from persisted restore_services so a
+    downgraded coordinator cannot restart an incompatible worker on the next tick."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v2 linear-only commit")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    pre_log_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n'
+        'SUPPORTED_EFFICIENCY_SCALINGS = frozenset({"linear", "log_ratio"})\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v2 log_ratio commit")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "fetch", "origin")
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=False)
+    log["rollback_health_ok"] = False
+    orig_probe = ops.probe_db
+
+    def _log_ratio_probe(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        res = orig_probe(c)
+        res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+        res.open_scoring_features = ("efficiency_scaling=log_ratio",)
+        return res
+
+    ops.probe_db = _log_ratio_probe
+
+    # Deploy fails health check -> rolls back to pre_log_commit -> rollback installer runs
+    # (downgrading deploy.py) and then rollback health check fails, leaving recovery markers persisted.
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert _git(host_repo, "rev-parse", "HEAD") == pre_log_commit
+    persisted = deploy.read_json(cfg.persistent_state_path)
+    assert persisted["last_step"] == "rollback-failed"
+    assert "radiant-round-worker" not in persisted["restore_services"]
+    assert persisted["deferred_services"] == ["radiant-round-worker"]
+    assert log["states"]["radiant-round-worker"] == "inactive"
+
+    # Simulate the next tick running on a downgraded base coordinator that omits
+    # efficiency_scaling from its compatibility check: recovery must still NOT restart
+    # radiant-round-worker because it was already removed from restore_services.
+    log["health_ok"] = True
+    log["rollback_health_ok"] = True
+    monkeypatch.setattr(deploy, "_incompatible_open_scoring_rules", lambda *_a, **_k: [])
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    assert log["states"]["radiant-api"] == "active"
+    persisted_after = deploy.read_json(cfg.persistent_state_path)
+    assert persisted_after["restore_services"] == []
+    assert persisted_after["deferred_services"] == ["radiant-round-worker"]
+
+    # Pushing a healthy log_ratio commit automatically restores radiant-round-worker from deferred_services.
+    (pusher / "app.py").write_text("HEALTHY_LOG_RATIO = True\n", encoding="utf-8")
+    _git(pusher, "add", "app.py")
+    _git(pusher, "commit", "-m", "healthy log_ratio commit")
+    _git(pusher, "push", "origin", "main")
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["states"]["radiant-round-worker"] == "active"
+    assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == []
+
+
+
