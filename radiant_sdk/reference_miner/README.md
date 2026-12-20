@@ -24,26 +24,29 @@ modal setup
 cp -r "$(python -c 'import radiant_sdk, pathlib; print(pathlib.Path(radiant_sdk.__file__).parent / "reference_miner")')" my-miner
 cd my-miner
 cp .env.template .env
-# Edit .env with your stripped EmbeddingGemma-Biomed MAVL-lite repo, 40-char commit SHA, and read-only HF_TOKEN
 radiant-sdk prepare . --out build
 radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
 ```
 
-## Weights preparation & HAI-DEF notice
+## Weights & HAI-DEF notice
 
-The upstream `google/embeddinggemma-biomed` repo (~1,526 MB) includes an unused
-300M audio encoder (`audio_tower.*`, `embed_audio.*`) and three files forbidden
-by gate `g5` (`canonical_genes.tsv`, `chat_template.jinja`, `tokenizer.model`).
-Before pinning your repo in `.env`:
+The pre-stripped, gate-`g5`-compliant reference weights (~911 MB BF16, with
+the unused 300M audio encoder and non-`g5` files removed, plus
+`prototypes.safetensors` and `mavl_config.json`) are pinned in `.env.template`
+at [`radiant-bittensor/embeddinggemma-biomed-mavl-lite`](https://huggingface.co/radiant-bittensor/embeddinggemma-biomed-mavl-lite)
+(commit `1b1a25effdf11d0d23c1e57020a0df4e77a8c7d3`).
+
+To rebuild or customize the bundle with your own MAVL prototypes or fine-tuned weights:
 
 1. Accept Google's [HAI-DEF Terms of Use](https://developers.google.com/health-ai-developer-foundations/terms) on Hugging Face (and review public-redistribution requirements before submitting to `public_after_reveal` campaigns).
-2. Strip audio tensors from `model.safetensors`, set `"audio_config": null` in `config.json`, omit non-g5 files (~880 MB BF16 total, well under the 2,048 MB cap), and include `prototypes.safetensors` + `mavl_config.json`.
-3. Push to a private Hugging Face repo, pin the exact 40-character commit SHA in `.env`, and supply a fine-grained read-only `HF_TOKEN` scoped to that repo.
+2. Run `scripts/publish_reference_weights.py --artifacts-dir <dir> --out /tmp/ref-weights --repo <your-user>/embeddinggemma-biomed-mavl-lite` to strip audio tensors, set `"audio_config": null`, omit non-`g5` files, verify gate `g5`, and upload.
+3. Pin your repo and exact 40-character commit SHA in `.env` with a fine-grained read-only `HF_TOKEN` scoped to that repo.
 
 To test or deploy the same solution locally as a production HTTP `/inference`
-service, download your pinned weights into `./weights` and run:
+service, download the pinned weights into `./weights` and run:
 
 ```bash
+python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/embeddinggemma-biomed-mavl-lite", revision="1b1a25effdf11d0d23c1e57020a0df4e77a8c7d3", local_dir="./weights")'
 radiant-sdk serve . --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis --port 8000
 ```
 

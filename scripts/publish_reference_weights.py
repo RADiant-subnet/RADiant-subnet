@@ -81,13 +81,17 @@ Upstream weights are governed by Google's Health AI Developer Foundations
 https://developers.google.com/health-ai-developer-foundations/terms
 """
 
-LICENSE_NOTICE = """Derived from google/embeddinggemma-biomed under Google's Health AI Developer
-Foundations (HAI-DEF) Terms of Use:
+LICENSE_NOTICE = """HAI-DEF is provided under and subject to the Health AI Developer Foundations
+Terms of Use found at:
 https://developers.google.com/health-ai-developer-foundations/terms
 
-Modifications: stripped audio_tower/embed_audio tensors and non-g5 files;
-added MAVL-lite prototypes and calibration tensors (prototypes.safetensors,
-mavl_config.json).
+Derived from google/embeddinggemma-biomed@a25d1dc4e8aa30d1c18f0dec5562e8fdeb08ef56.
+Modifications:
+- Stripped unused audio_tower and embed_audio tensors from model.safetensors
+  and set "audio_config": null in config.json.
+- Omitted non-g5 files (canonical_genes.tsv, chat_template.jinja, tokenizer.model).
+- Added MAVL-lite prototypes and calibration tensors (prototypes.safetensors,
+  mavl_config.json).
 """
 
 
@@ -173,6 +177,7 @@ def build_bundle(out_dir: Path, artifacts_dir: Path, token: str | None) -> Path:
     shutil.copy2(proto_src, out_dir / "prototypes.safetensors")
     shutil.copy2(cfg_src, out_dir / "mavl_config.json")
     (out_dir / "LICENSE").write_text(LICENSE_NOTICE, encoding="utf-8")
+    (out_dir / "NOTICE.txt").write_text(LICENSE_NOTICE, encoding="utf-8")
     (out_dir / "README.md").write_text(
         CARD.format(src=SOURCE_REPO, rev=SOURCE_REVISION), encoding="utf-8"
     )
@@ -202,6 +207,7 @@ def main() -> int:
     args = p.parse_args()
 
     token = os.environ.get("HF_TOKEN") or None
+    upload_token = os.environ.get("HF_UPLOAD_TOKEN") or token
     build_bundle(args.out, args.artifacts_dir, token)
     verify_bundle(args.out, skip_inference=args.skip_inference_verify)
 
@@ -210,7 +216,7 @@ def main() -> int:
         from radiant_sdk import reasons as R
         from radiant_sdk.checks import check_weight_files
 
-        api = HfApi(token=token)
+        api = HfApi(token=upload_token)
         api.create_repo(args.repo, repo_type="model", private=not args.public, exist_ok=True)
         commit = api.upload_folder(
             repo_id=args.repo,
