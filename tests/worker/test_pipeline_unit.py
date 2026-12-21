@@ -796,31 +796,68 @@ def test_drain_parallel_connect_release_respects_lease_and_skips_after_process_s
 
 
 def test_claim_sql_serializes_same_code_submissions_in_commit_order() -> None:
-    executed: list[str] = []
+    executed: list[tuple[str, tuple]] = []
 
     class _SqlCaptureConn:
+        def __init__(self) -> None:
+            self.step = 0
+
         @contextlib.contextmanager
         def transaction(self):
             yield
 
         def execute(self, sql, params=()):
-            executed.append(" ".join(sql.split()))
+            norm = " ".join(sql.split())
+            executed.append((norm, tuple(params)))
+            self.step += 1
+            if self.step == 1:
+                # Candidate 1: hk-busy (advisory lock held by another connection)
+                return _FakeCur(row={"id": 1, "hotkey": "hk-busy"})
+            if self.step == 2:
+                return _FakeCur(row={"ok": False})
+            if self.step == 3:
+                # Candidate 2: hk-free (skipped hk-busy via ANY)
+                return _FakeCur(row={"id": 2, "hotkey": "hk-free"})
+            if self.step == 4:
+                return _FakeCur(row={"ok": True})
+            if self.step == 5:
+                return _FakeCur(row={"id": 2, "hotkey": "hk-free", "state": "gating"})
             return _FakeCur(row=None)
 
-    assert pipeline_mod.claim(_SqlCaptureConn()) is None
-    assert len(executed) == 1
-    sql = executed[0]
-    assert "NOT EXISTS" in sql
-    assert "active.hotkey = s.hotkey" in sql
-    assert "active.id <> s.id" in sql
-    assert "active.state = 'gating'" in sql
-    assert "active.lease_until >= now()" in sql
-    assert "earlier.campaign_id = s.campaign_id" in sql
-    assert "earlier.code_sha256 = s.code_sha256" in sql
-    assert "(earlier.commit_block, earlier.id) < (s.commit_block, s.id)" in sql
-    assert "earlier.state IN ('pending', 'gating')" in sql
-    assert "ORDER BY s.commit_block, s.id" in sql
-    assert "FOR UPDATE OF s SKIP LOCKED" in sql
+    claimed = pipeline_mod.claim(_SqlCaptureConn())
+    assert claimed == {"id": 2, "hotkey": "hk-free", "state": "gating"}
+    assert len(executed) == 5
+
+    # Step 1 & 3: candidate selection excludes skipped hotkeys, active hotkeys, and earlier same-code rows.
+    cand1_sql, cand1_params = executed[0]
+    cand2_sql, cand2_params = executed[2]
+    assert cand1_params == ([],)
+    assert cand2_params == (["hk-busy"],)
+    assert "NOT (s.hotkey = ANY(%s::text[]))" in cand1_sql
+    assert "active.hotkey = s.hotkey" in cand1_sql
+    assert "active.id <> s.id" in cand1_sql
+    assert "active.state = 'gating'" in cand1_sql
+    assert "active.lease_until >= now()" in cand1_sql
+
+    # Step 2 & 4: transaction-scoped non-blocking per-hotkey advisory lock.
+    lock_sql, lock_params = executed[3]
+    assert "pg_try_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint))" in lock_sql
+    assert lock_params == ("hk-free",)
+
+    # Step 5: fresh-snapshot UPDATE rechecks eligibility for that hotkey with FOR UPDATE SKIP LOCKED.
+    upd_sql, upd_params = executed[4]
+    assert upd_params == ("hk-free",)
+    assert "UPDATE submissions SET state = 'gating'" in upd_sql
+    assert "WHERE s.hotkey = %s" in upd_sql
+    assert "active.hotkey = s.hotkey" in upd_sql
+    assert "active.state = 'gating'" in upd_sql
+    assert "active.lease_until >= now()" in upd_sql
+    assert "earlier.campaign_id = s.campaign_id" in upd_sql
+    assert "earlier.code_sha256 = s.code_sha256" in upd_sql
+    assert "(earlier.commit_block, earlier.id) < (s.commit_block, s.id)" in upd_sql
+    assert "earlier.state IN ('pending', 'gating')" in upd_sql
+    assert "ORDER BY s.commit_block, s.id" in upd_sql
+    assert "FOR UPDATE OF s SKIP LOCKED" in upd_sql
 
 
 def test_drain_parallel_caps_active_gating_to_one_per_hotkey_while_other_hotkeys_run_concurrently(monkeypatch) -> None:

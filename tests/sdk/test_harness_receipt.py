@@ -1122,10 +1122,147 @@ def test_validate_local_flag_validation_and_local_weights_checks(miner_dir, tmp_
         check_local_weights_dir(bad_dir, 100, ["safetensors"])
     assert exc.value.code == R.HF_WEIGHTS_FORMAT
 
-    # Rejects symlinks in local weights dir.
+    # Rejects symlinks in local weights dir (including inside .cache/).
     sym_dir = tmp_path / "sym_weights"
     sym_dir.mkdir()
     (sym_dir / "model.safetensors").symlink_to(weights_dir / "model.safetensors")
     with pytest.raises(R.SolutionRejected) as exc2:
         check_local_weights_dir(sym_dir, 100, ["safetensors"])
     assert exc2.value.code == R.HF_WEIGHTS_FORMAT
+
+    cache_sym_dir = tmp_path / "cache_sym_weights"
+    (cache_sym_dir / ".cache").mkdir(parents=True)
+    (cache_sym_dir / "model.safetensors").write_bytes(b"ok")
+    (cache_sym_dir / ".cache" / "evil").symlink_to(weights_dir / "model.safetensors")
+    with pytest.raises(R.SolutionRejected) as exc3:
+        check_local_weights_dir(cache_sym_dir, 100, ["safetensors"])
+    assert exc3.value.code == R.HF_WEIGHTS_FORMAT
+
+
+def test_harness_no_drop_privileges_preserves_private_weights_and_rejects_check_isolation(tmp_path, monkeypatch):
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    from radiant_sdk import harness as h
+
+    # Private 0700 weights directory with 0600 file owned by caller.
+    priv_weights = tmp_path / "private_weights"
+    priv_weights.mkdir(mode=0o700)
+    os.chmod(priv_weights, 0o700)
+    wf = priv_weights / "model.safetensors"
+    wf.write_bytes(b"secret-weights")
+    os.chmod(wf, 0o600)
+
+    priv_stage = tmp_path / "private_stage"
+    priv_stage.mkdir(mode=0o700)
+    os.chmod(priv_stage, 0o700)
+    sol_dir = priv_stage / "solution"
+    sol_dir.mkdir()
+    (sol_dir / "model.py").write_text(
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class M(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device):\n"
+        "        assert (weights_dir / 'model.safetensors').read_bytes() == b'secret-weights'\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n"
+    )
+
+    # Even if running as root (_unprivileged_worker_ids returns nobody), --no-drop-privileges
+    # must keep caller UID/GID and NEVER chmod private weights or staging directories.
+    monkeypatch.setattr(h, "_unprivileged_worker_ids", lambda: (65534, 65534))
+    chmod_calls: list[Path] = []
+    monkeypatch.setattr(h, "_ensure_world_readable", lambda p: chmod_calls.append(Path(p)))
+
+    args = SimpleNamespace(
+        mode="qualify",
+        solution=str(sol_dir),
+        weights=str(priv_weights),
+        labels="tuberculosis",
+        device="cpu",
+        load_timeout=15.0,
+        worker_python=sys.executable,
+        check_isolation=False,
+        no_drop_privileges=True,
+    )
+    proc, req_w, res_r, reader, timing = h._spawn_and_load(args)
+    try:
+        assert timing["device"] == "cpu"
+        assert chmod_calls == []
+        assert stat_mod.S_IMODE(priv_weights.stat().st_mode) == 0o700
+        assert stat_mod.S_IMODE(wf.stat().st_mode) == 0o600
+    finally:
+        h._close_worker(proc, req_w, res_r)
+
+    # Combining --no-drop-privileges with --check-isolation must be refused.
+    res = subprocess.run(
+        [
+            sys.executable, "-P", "-m", "radiant_sdk.harness", "qualify",
+            "--solution", str(sol_dir),
+            "--weights", str(priv_weights),
+            "--labels", "tuberculosis",
+            "--load-timeout", "10",
+            "--check-isolation",
+            "--no-drop-privileges",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 2
+    assert "refusing --no-drop-privileges with --check-isolation" in res.stderr
+
+
+def test_run_local_qualification_timeout_terminates_separate_session_worker(tmp_path):
+    import time
+
+    from radiant_sdk import reasons as R
+    from radiant_sdk.validate import run_local_qualification
+
+    pid_file = tmp_path / "worker.pid"
+    sol_dir = tmp_path / "solution"
+    sol_dir.mkdir()
+    (sol_dir / "model.py").write_text(
+        "import os, pathlib, time\n"
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class HangingModel(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device):\n"
+        f"        pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "        time.sleep(30)\n"
+        "    def load_model_checkpoint(self, path): pass\n"
+        "    def predict(self, image): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n"
+    )
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir()
+    (weights_dir / "model.safetensors").write_bytes(b"ok")
+
+    manifest = {
+        "labels": ["tuberculosis"],
+        "hardware": {"allowed_gpus": None, "max_cpus": 4, "max_memory_mib": 4096},
+        "limits": {
+            "model_load_timeout_s": 1,
+            "eval_timeout_min_s": 5,
+            "eval_timeout_per_megapixel_s": 0.05,
+        },
+        "harness": {"prediction_decimals": 3},
+    }
+    descriptor = {"gpu": None, "cpus": 1, "memory_mib": 1024}
+
+    with pytest.raises(R.SolutionRejected) as exc:
+        run_local_qualification(sol_dir, weights_dir, descriptor, manifest, echo=False)
+    assert exc.value.code == R.LOAD_TIMEOUT
+    assert pid_file.is_file(), "worker never reached load_model to write its PID"
+    worker_pid = int(pid_file.read_text().strip())
+
+    # Verify the separate-session worker process was actually terminated and reaped.
+    deadline = time.monotonic() + 3.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(worker_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.05)
+    assert not alive, f"separate-session worker PID {worker_pid} survived local qualification timeout"

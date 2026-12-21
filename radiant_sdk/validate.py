@@ -1262,10 +1262,10 @@ def check_local_weights_dir(
     actual_bytes = 0
     for p in sorted(root.rglob("*")):
         rel = p.relative_to(root)
-        if ".cache" in rel.parts:
-            continue
         if p.is_symlink():
             raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, f"symlink in weights dir: {rel.as_posix()}")
+        if ".cache" in rel.parts:
+            continue
         if p.is_file():
             filenames.append(rel.as_posix())
             actual_bytes += p.stat().st_size
@@ -1318,6 +1318,7 @@ def run_local_qualification(
         "--decimals", str(harness["prediction_decimals"]),
         "--load-timeout", str(limits["model_load_timeout_s"]),
         "--eval-timeout", str(eval_timeout_s),
+        "--no-drop-privileges",
     ]
     if descriptor.get("gpu") is None:
         cmd += ["--device", "cpu"]
@@ -1433,14 +1434,23 @@ def run_local_qualification(
         exit_code = None
     finally:
         if proc.poll() is None:
+            # Signal SIGTERM first so the parent harness terminates and reaps its
+            # separate-session worker cleanly (even if stopped/frozen) before SIGKILL.
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                proc.terminate()
             except ProcessLookupError:
                 pass
             try:
-                proc.wait(timeout=5.0)
+                proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
         err_th.join(timeout=2.0)
 
     if not result_lines:

@@ -455,6 +455,46 @@ def test_parallel_drain_caps_concurrency_to_one_active_gate_per_hotkey(env, tmp_
     assert max_per_hotkey[OTHER] == 1
 
 
+def test_concurrent_two_connection_claims_for_same_hotkey_produce_only_one_lease(env, tmp_path):
+    """Two concurrent connections racing claim() on one hotkey must produce only one active lease,
+    while a distinct hotkey remains immediately claimable without blocking."""
+    from worker.pipeline import claim
+
+    s, fakes = env
+    files = reference_files(tmp_path)
+    s1 = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    s2 = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nsecond\n"}, hotkey=HOTKEY, block=101)
+
+    with connect(s.database_url, autocommit=False) as conn_a, connect(s.database_url, autocommit=True) as conn_b:
+        # Connection A acquires HOTKEY's per-hotkey advisory xact lock and updates s1,
+        # leaving the transaction UNCOMMITTED (replicating a mid-claim race).
+        locked = conn_a.execute(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint)) AS ok",
+            (HOTKEY,),
+        ).fetchone()
+        assert locked["ok"] is True
+        conn_a.execute(
+            "UPDATE submissions SET state = 'gating', lease_until = now() + interval '2 hours' WHERE id = %s",
+            (s1,),
+        )
+
+        # While Connection A is uncommitted, Connection B must NOT claim sibling s2 for HOTKEY.
+        assert claim(conn_b) is None
+
+        # A distinct hotkey must still be claimable immediately without waiting on Connection A.
+        s3 = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nother\n"}, hotkey=OTHER, block=102)
+        claimed_other = claim(conn_b)
+        assert claimed_other is not None and claimed_other["id"] == s3
+
+        # Once Connection A commits, Connection B still sees s1's active lease and cannot claim s2.
+        conn_a.commit()
+        assert claim(conn_b) is None
+
+    assert row(s, s1)["state"] == "gating"
+    assert row(s, s2)["state"] == "pending"
+    assert row(s, s3)["state"] == "gating"
+
+
 def test_parallel_drain_releases_unstarted_claim_on_connect_error_for_immediate_reclaim(env, tmp_path):
     from contextlib import contextmanager
     from dataclasses import replace
