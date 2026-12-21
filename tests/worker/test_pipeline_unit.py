@@ -811,12 +811,69 @@ def test_claim_sql_serializes_same_code_submissions_in_commit_order() -> None:
     assert len(executed) == 1
     sql = executed[0]
     assert "NOT EXISTS" in sql
+    assert "active.hotkey = s.hotkey" in sql
+    assert "active.id <> s.id" in sql
+    assert "active.state = 'gating'" in sql
+    assert "active.lease_until >= now()" in sql
     assert "earlier.campaign_id = s.campaign_id" in sql
     assert "earlier.code_sha256 = s.code_sha256" in sql
     assert "(earlier.commit_block, earlier.id) < (s.commit_block, s.id)" in sql
     assert "earlier.state IN ('pending', 'gating')" in sql
     assert "ORDER BY s.commit_block, s.id" in sql
     assert "FOR UPDATE OF s SKIP LOCKED" in sql
+
+
+def test_drain_parallel_caps_active_gating_to_one_per_hotkey_while_other_hotkeys_run_concurrently(monkeypatch) -> None:
+    import threading
+
+    rows = {
+        1: {"id": 1, "hotkey": "hk-A", "campaign_id": "c1", "commit_block": 100, "code_sha256": "sha256:aaa", "state": "pending"},
+        2: {"id": 2, "hotkey": "hk-A", "campaign_id": "c1", "commit_block": 101, "code_sha256": "sha256:bbb", "state": "pending"},
+        3: {"id": 3, "hotkey": "hk-B", "campaign_id": "c1", "commit_block": 102, "code_sha256": "sha256:ccc", "state": "pending"},
+    }
+    lock = threading.Lock()
+    cross_hotkey_parallel = threading.Barrier(2, timeout=5)
+    same_hotkey_overlap = False
+
+    def fake_claim(_conn):
+        with lock:
+            ordered = sorted(rows.values(), key=lambda r: (r["commit_block"], r["id"]))
+            for r in ordered:
+                if r["state"] != "pending":
+                    continue
+                hotkey_busy = any(
+                    a["hotkey"] == r["hotkey"] and a["id"] != r["id"] and a["state"] == "gating"
+                    for a in rows.values()
+                )
+                if hotkey_busy:
+                    continue
+                r["state"] = "gating"
+                return dict(r)
+        return None
+
+    @contextlib.contextmanager
+    def fake_connect():
+        yield object()
+
+    def fake_process(_conn, sub, _deps, _s):
+        nonlocal same_hotkey_overlap
+        sid = sub["id"]
+        if sid in (1, 3):
+            # Different hotkeys (hk-A sub 1 and hk-B sub 3) must run concurrently.
+            cross_hotkey_parallel.wait()
+        with lock:
+            if sid == 2 and rows[1]["state"] == "gating":
+                same_hotkey_overlap = True
+            rows[sid]["state"] = "queued"
+            return "queued"
+
+    monkeypatch.setattr(pipeline_mod, "claim", fake_claim)
+    monkeypatch.setattr(pipeline_mod, "process", fake_process)
+    s = config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": "3"})
+
+    done = dict(pipeline_mod.drain(object(), _dummy_deps({}), s, connect_fn=fake_connect))
+    assert not same_hotkey_overlap
+    assert done == {1: "queued", 2: "queued", 3: "queued"}
 
 
 def test_drain_parallel_orders_same_code_arbitration_while_keeping_unrelated_parallel(monkeypatch) -> None:

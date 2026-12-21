@@ -176,7 +176,8 @@ def _cached_weights_dir(scratch: Path, weights_repo: str | None, weights_revisio
 # ── claiming ────────────────────────────────────────────────────────────────
 
 def claim(conn) -> dict | None:
-    """Take the earliest claimable submission without racing an earlier same-code commit."""
+    """Take the earliest claimable submission without racing an earlier same-code commit
+    or exceeding one active gating slot per hotkey."""
     with conn.transaction():
         row = conn.execute(f"""
             UPDATE submissions SET state = 'gating', lease_until = now() + interval '{LEASE}', updated_at = now()
@@ -186,6 +187,13 @@ def claim(conn) -> dict | None:
                     (s.state = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= now()))
                     OR (s.state = 'gating' AND s.lease_until < now())
                 )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM submissions active
+                      WHERE active.hotkey = s.hotkey
+                        AND active.id <> s.id
+                        AND active.state = 'gating'
+                        AND active.lease_until >= now()
+                  )
                   AND NOT EXISTS (
                       SELECT 1 FROM submissions earlier
                       WHERE earlier.campaign_id = s.campaign_id

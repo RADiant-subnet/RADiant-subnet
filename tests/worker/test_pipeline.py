@@ -34,6 +34,7 @@ from ..db.test_db import FIXTURE
 REPO = Path(__file__).resolve().parents[2]
 HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"
 OTHER = "5DhV69RTR4yN6onp8cwNu3Mtgr41jXQDy4wjKxEWkhwvTUS6"
+THIRD = "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
 
 
 @dataclass
@@ -97,7 +98,7 @@ def env(db_url, tmp_path, monkeypatch):
     assert mig.main([]) == 0
     assert seed.main(["--manifest", str(FIXTURE), "--status", "open"]) == 0
     with connect(db_url) as conn:
-        store.replace_registered_hotkeys(conn, [(HOTKEY, 44, "5Cold"), (OTHER, 16, "")], 100)
+        store.replace_registered_hotkeys(conn, [(HOTKEY, 44, "5Cold"), (OTHER, 16, ""), (THIRD, 17, "")], 100)
     import config
 
     return config.settings(), Fakes(tmp_path)
@@ -386,10 +387,10 @@ def test_parallel_drain_arbitrates_same_code_duplicates_while_building_unrelated
     s = replace(s, max_modal_builds_parallel=3)
     files = reference_files(tmp_path)
     # Later commit ingested first with same code+weights (different .env comment); earlier commit ingested second;
-    # unrelated third submission has different code_sha256 and should run concurrently with the earlier commit.
+    # unrelated third submission from a distinct hotkey has different code_sha256 and runs concurrently with earlier.
     later = submit(s, fakes, {**files, ".env": files[".env"] + b"# copy\n"}, hotkey=OTHER, block=200)
     earlier = submit(s, fakes, files, hotkey=HOTKEY, block=100)
-    unrelated = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nunrelated\n"}, hotkey=HOTKEY, block=205)
+    unrelated = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nunrelated\n"}, hotkey=THIRD, block=205)
 
     parallel_gate = threading.Barrier(2, timeout=5)
     base_deps = fakes.deps()
@@ -407,6 +408,51 @@ def test_parallel_drain_arbitrates_same_code_duplicates_while_building_unrelated
 
     assert done == {earlier: "queued", later: "rejected_duplicate", unrelated: "queued"}
     assert row(s, later)["reason_code"] == R.DUPLICATE
+
+
+def test_parallel_drain_caps_concurrency_to_one_active_gate_per_hotkey(env, tmp_path):
+    import threading
+    from dataclasses import replace
+
+    s, fakes = env
+    s = replace(s, max_modal_builds_parallel=3)
+    files = reference_files(tmp_path)
+    # Two unrelated submissions from the SAME hotkey (HOTKEY) and one from OTHER.
+    first_hk = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    second_hk = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nsecond\n"}, hotkey=HOTKEY, block=101)
+    other_hk = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nother\n"}, hotkey=OTHER, block=102)
+
+    cross_hotkey_gate = threading.Barrier(2, timeout=5)
+    active_lock = threading.Lock()
+    active_by_hotkey: dict[str, int] = {}
+    max_per_hotkey: dict[str, int] = {}
+    sid_to_hotkey = {first_hk: HOTKEY, second_hk: HOTKEY, other_hk: OTHER}
+
+    base_deps = fakes.deps()
+    real_fetch_weights = base_deps.fetch_weights
+
+    def tracked_fetch_weights(env_vars, max_mb, cache, formats):
+        sid = int(cache.parent.name.removeprefix("sub-"))
+        hk = sid_to_hotkey[sid]
+        with active_lock:
+            active_by_hotkey[hk] = active_by_hotkey.get(hk, 0) + 1
+            max_per_hotkey[hk] = max(max_per_hotkey.get(hk, 0), active_by_hotkey[hk])
+        try:
+            if sid in (first_hk, other_hk):
+                # Distinct hotkeys must still run in parallel while second_hk waits for first_hk.
+                cross_hotkey_gate.wait()
+            return real_fetch_weights(env_vars, max_mb, cache, formats)
+        finally:
+            with active_lock:
+                active_by_hotkey[hk] -= 1
+
+    deps = type(base_deps)(**{**base_deps.__dict__, "fetch_weights": tracked_fetch_weights})
+    with connect(s.database_url, autocommit=True) as conn:
+        done = dict(drain(conn, deps, s, connect_fn=lambda: connect(s.database_url, autocommit=True)))
+
+    assert done == {first_hk: "queued", second_hk: "queued", other_hk: "queued"}
+    assert max_per_hotkey[HOTKEY] == 1
+    assert max_per_hotkey[OTHER] == 1
 
 
 def test_parallel_drain_releases_unstarted_claim_on_connect_error_for_immediate_reclaim(env, tmp_path):

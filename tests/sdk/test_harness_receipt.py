@@ -1052,3 +1052,80 @@ def test_g8_uses_randomized_fixtures_across_runs(tmp_path):
     assert r1["status"] == "passed" and r2["status"] == "passed"
     assert r1["invariance_max_diff"] <= 0.01
     assert r2["invariance_max_diff"] <= 0.01
+
+
+def test_validate_local_mode_runs_harness_without_modal_or_receipt(miner_dir, tmp_path, campaign_file, capsys):
+    from radiant_sdk.validate import receipt_path
+
+    # Use a lightweight pure-numpy model so local qualification finishes in ~1s with dummy safetensors weights.
+    (miner_dir / "model.py").write_text(
+        "import numpy as np\n"
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n\n"
+        "class FastLocal(ChestXRayClassifier):\n"
+        "    def load_model(self, weights_dir, device):\n"
+        "        self.ready = (weights_dir / 'model.safetensors').is_file()\n"
+        "    def load_model_checkpoint(self, path):\n"
+        "        pass\n"
+        "    def predict(self, image):\n"
+        "        return float(np.mean(image) / 65535.0)\n"
+        "    def map_to_labels(self, raw):\n"
+        "        p = min(max(raw, 0.0), 1.0)\n"
+        "        return {lbl: p for lbl in self.labels}\n"
+    )
+    p = prepare(miner_dir, tmp_path / "build")
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir()
+    (weights_dir / "model.safetensors").write_bytes(b"fake-safetensors")
+
+    code = cli.main([
+        "validate",
+        p.zip_path,
+        "--campaign",
+        "testnet-cxr-002",
+        "--manifest",
+        str(campaign_file),
+        "--local",
+        "--weights-dir",
+        str(weights_dir),
+    ])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["status"] == "local_passed"
+    assert payload["qualification"]["status"] == "passed"
+    assert payload["qualification"]["images"] == 8
+    # Local qualification must NOT emit a Modal receipt.json.
+    assert not receipt_path(Path(p.zip_path)).exists()
+    assert "--skip-modal-validate" in captured.err
+
+
+def test_validate_local_flag_validation_and_local_weights_checks(miner_dir, tmp_path, campaign_file):
+    from radiant_sdk import reasons as R
+    from radiant_sdk.validate import ValidateOptions, check_local_weights_dir, validate
+
+    p = prepare(miner_dir, tmp_path / "build")
+    zp = Path(p.zip_path)
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir()
+    (weights_dir / "model.safetensors").write_bytes(b"ok")
+
+    with pytest.raises(ValueError, match="cannot be used together"):
+        validate(zp, ValidateOptions(campaign_id="testnet-cxr-002", manifest_file=campaign_file, static_only=True, local=True))
+    with pytest.raises(ValueError, match="only be used with --local"):
+        validate(zp, ValidateOptions(campaign_id="testnet-cxr-002", manifest_file=campaign_file, weights_dir=weights_dir))
+
+    # Rejects forbidden pickle format in local weights dir.
+    bad_dir = tmp_path / "bad_weights"
+    bad_dir.mkdir()
+    (bad_dir / "model.pt").write_bytes(b"pickle")
+    with pytest.raises(R.SolutionRejected) as exc:
+        check_local_weights_dir(bad_dir, 100, ["safetensors"])
+    assert exc.value.code == R.HF_WEIGHTS_FORMAT
+
+    # Rejects symlinks in local weights dir.
+    sym_dir = tmp_path / "sym_weights"
+    sym_dir.mkdir()
+    (sym_dir / "model.safetensors").symlink_to(weights_dir / "model.safetensors")
+    with pytest.raises(R.SolutionRejected) as exc2:
+        check_local_weights_dir(sym_dir, 100, ["safetensors"])
+    assert exc2.value.code == R.HF_WEIGHTS_FORMAT
