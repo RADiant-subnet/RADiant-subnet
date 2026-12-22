@@ -1547,4 +1547,90 @@ def test_interrupted_rollback_persists_round_worker_exclusion_from_restore_servi
     assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == []
 
 
+def test_pending_recovery_persists_round_worker_exclusion_before_installer(tmp_path, monkeypatch):
+    """During pending recovery to an incompatible commit, radiant-round-worker must be
+    excluded from persisted restore_services BEFORE run_installer can downgrade deploy.py."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v2 linear-only commit")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    pre_log_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n'
+        'SUPPORTED_EFFICIENCY_SCALINGS = frozenset({"linear", "log_ratio"})\n',
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py")
+    _git(pusher, "commit", "-m", "v2 log_ratio commit")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    log_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    # Seed persisted state as if an earlier rollback failed before reset/install completed,
+    # leaving radiant-round-worker in restore_services and recovery_commit pointing at pre_log_commit.
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    deploy._save_persistent(
+        cfg,
+        {
+            **deploy._load_persistent(cfg),
+            "verified_commit": pre_log_commit,
+            "failed_commit": log_commit,
+            "recovery_commit": pre_log_commit,
+            "install_recovery_needed": True,
+            "restore_services": ["radiant-api", "radiant-round-worker"],
+            "deferred_services": [],
+        },
+    )
+
+    ops, log = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=True)
+    orig_probe = ops.probe_db
+
+    def _log_ratio_probe(c: deploy.DeployConfig) -> deploy.DbProbeResult:
+        res = orig_probe(c)
+        res.open_scoring_rules = ("weighted_quality_speed_cost_v2",)
+        res.open_scoring_features = ("efficiency_scaling=log_ratio",)
+        return res
+
+    ops.probe_db = _log_ratio_probe
+
+    # Interrupt pending recovery inside run_installer (simulating a crash right after
+    # the installer replaces deploy.py with the older base coordinator).
+    seen_restore_at_install: list[list[str]] = []
+    orig_installer = ops.run_installer
+
+    def _interrupting_installer(c: deploy.DeployConfig) -> tuple[bool, str]:
+        persisted_now = deploy.read_json(c.persistent_state_path)
+        seen_restore_at_install.append(list(persisted_now["restore_services"]))
+        return False, "interrupted after coordinator downgrade"
+
+    ops.run_installer = _interrupting_installer
+
+    assert deploy.tick(cfg, ops=ops) == 1
+    assert _git(host_repo, "rev-parse", "HEAD") == pre_log_commit
+    assert seen_restore_at_install == [["radiant-api"]]
+    persisted = deploy.read_json(cfg.persistent_state_path)
+    assert "radiant-round-worker" not in persisted["restore_services"]
+    assert persisted["deferred_services"] == ["radiant-round-worker"]
+    assert log["states"]["radiant-round-worker"] == "inactive"
+
+    # Next tick runs as a downgraded base coordinator (ignoring efficiency_scaling):
+    # recovery completes cleanly without ever starting radiant-round-worker.
+    ops.run_installer = orig_installer
+    monkeypatch.setattr(deploy, "_incompatible_open_scoring_rules", lambda *_a, **_k: [])
+    assert deploy.tick(cfg, ops=ops) == 0
+    assert log["states"]["radiant-round-worker"] == "inactive"
+    assert log["states"]["radiant-api"] == "active"
+    assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == ["radiant-round-worker"]
+
+
+
 

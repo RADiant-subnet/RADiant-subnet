@@ -1177,7 +1177,48 @@ def _complete_pending_recovery(
     rec_lock: _FileLock | None = None
 
     try:
+        def _exclude_incompatible_round_worker(
+            probe_result: DbProbeResult | None = None,
+        ) -> tuple[bool, bool, str] | None:
+            nonlocal pending
+            if "radiant-round-worker" not in pending or not effective_commit:
+                return None
+            rec_probe = probe_result if probe_result is not None else ops.probe_db(cfg)
+            if not rec_probe.ok:
+                # Fail closed: never treat a failed recovery DB probe as
+                # compatibility approval for radiant-round-worker. Defer cleanly
+                # and preserve recovery markers until a successful probe runs.
+                return (
+                    False,
+                    True,
+                    f"DB probe failed before restoring radiant-round-worker ({rec_probe.error})",
+                )
+            bad_rec_rules = _incompatible_open_scoring_rules(
+                cfg, ops, effective_commit, rec_probe.open_scoring_rules, rec_probe.open_scoring_features
+            )
+            if bad_rec_rules:
+                pending = [u for u in pending if u != "radiant-round-worker"]
+                persistent["restore_services"] = [
+                    u for u in (persistent.get("restore_services") or [])
+                    if u != "radiant-round-worker"
+                ]
+                deferred = [
+                    u for u in (persistent.get("deferred_services") or [])
+                    if u in MANAGED_SERVICES
+                ]
+                if "radiant-round-worker" not in deferred:
+                    deferred.append("radiant-round-worker")
+                persistent["deferred_services"] = deferred
+                _save_persistent(cfg, persistent)
+                print(
+                    f"radiant-deploy: leaving radiant-round-worker stopped during recovery to "
+                    f"{effective_commit[:12]} (unsupported open scoring rule(s): {bad_rec_rules})",
+                    file=sys.stderr,
+                )
+            return None
+
         if needs_checkout or needs_install:
+            pre_install_probe: DbProbeResult | None = None
             if not already_holds_activity_lock:
                 _set_runtime_phase(cfg, "draining", target_commit=effective_commit, preserve_since_if_same=True)
                 busy_oneshots = [
@@ -1188,16 +1229,16 @@ def _complete_pending_recovery(
                 rec_lock = _FileLock.try_acquire(cfg.activity_lock_path, mode=0o644)
                 if rec_lock is None:
                     return False, True, "activity lock busy while attempting installation recovery"
-                probe = ops.probe_db(cfg)
-                if not probe.ok:
-                    return False, True, f"DB probe failed before installation recovery: {probe.error}"
-                if probe.running_rounds or probe.gating_submissions:
+                pre_install_probe = ops.probe_db(cfg)
+                if not pre_install_probe.ok:
+                    return False, True, f"DB probe failed before installation recovery: {pre_install_probe.error}"
+                if pre_install_probe.running_rounds or pre_install_probe.gating_submissions:
                     return (
                         False,
                         True,
                         "active DB work present before installation recovery: "
-                        f"running_rounds={[r['id'] for r in probe.running_rounds]}, "
-                        f"gating_submissions={[s['id'] for s in probe.gating_submissions]}",
+                        f"running_rounds={[r['id'] for r in pre_install_probe.running_rounds]}, "
+                        f"gating_submissions={[s['id'] for s in pre_install_probe.gating_submissions]}",
                     )
 
             _set_runtime_phase(cfg, "applying", target_commit=effective_commit)
@@ -1217,6 +1258,12 @@ def _complete_pending_recovery(
                 if "radiant-api" in pending:
                     persistent["api_restart_needed"] = True
                 _save_persistent(cfg, persistent)
+
+            # Persist any radiant-round-worker incompatibility BEFORE run_installer can
+            # downgrade the installed coordinator on disk.
+            blocked = _exclude_incompatible_round_worker(pre_install_probe)
+            if blocked is not None:
+                return blocked
 
             ok, err = ops.run_installer(cfg)
             if not ok:
@@ -1239,39 +1286,9 @@ def _complete_pending_recovery(
             _save_persistent(cfg, persistent)
 
         if pending:
-            if "radiant-round-worker" in pending and effective_commit:
-                rec_probe = ops.probe_db(cfg)
-                if not rec_probe.ok:
-                    # Fail closed: never treat a failed recovery DB probe as
-                    # compatibility approval for radiant-round-worker. Defer cleanly
-                    # and preserve recovery markers until a successful probe runs.
-                    return (
-                        False,
-                        True,
-                        f"DB probe failed before restoring radiant-round-worker ({rec_probe.error})",
-                    )
-                bad_rec_rules = _incompatible_open_scoring_rules(
-                    cfg, ops, effective_commit, rec_probe.open_scoring_rules, rec_probe.open_scoring_features
-                )
-                if bad_rec_rules:
-                    pending = [u for u in pending if u != "radiant-round-worker"]
-                    persistent["restore_services"] = [
-                        u for u in (persistent.get("restore_services") or [])
-                        if u != "radiant-round-worker"
-                    ]
-                    deferred = [
-                        u for u in (persistent.get("deferred_services") or [])
-                        if u in MANAGED_SERVICES
-                    ]
-                    if "radiant-round-worker" not in deferred:
-                        deferred.append("radiant-round-worker")
-                    persistent["deferred_services"] = deferred
-                    _save_persistent(cfg, persistent)
-                    print(
-                        f"radiant-deploy: leaving radiant-round-worker stopped during recovery to "
-                        f"{effective_commit[:12]} (unsupported open scoring rule(s): {bad_rec_rules})",
-                        file=sys.stderr,
-                    )
+            blocked = _exclude_incompatible_round_worker()
+            if blocked is not None:
+                return blocked
             missing = [u for u in pending if ops.service_active_state(u) != "active"]
             if missing:
                 ok, err = ops.start_services(missing)
