@@ -143,6 +143,10 @@ class ChestXRayClassifier(ABC):
         auth_token: str = "",
     ) -> HTTPServer:
         """Create the built-in single-concurrency HTTP/1.1 server exposing ``GET /health`` and ``POST /inference``."""
+        verify_reserved_methods(type(self))
+        for _name in ("handle_inference_request", "create_http_server", "serve"):
+            if _name in self.__dict__:
+                raise TypeError(f"{type(self).__name__} instance must not shadow reserved SDK method {_name!r}")
         expected_labels = tuple(self.labels)
         return create_inference_http_server(
             infer_fn=lambda payload: _BASE_HANDLE_INFERENCE_REQUEST(self, payload, decimals=decimals),
@@ -172,16 +176,16 @@ _BASE_HANDLE_INFERENCE_REQUEST = ChestXRayClassifier.handle_inference_request
 _BASE_CREATE_HTTP_SERVER = ChestXRayClassifier.create_http_server
 _BASE_SERVE = ChestXRayClassifier.serve
 _BASE_INIT_SUBCLASS_FUNC = ChestXRayClassifier.__init_subclass__.__func__
-_IMMUTABLE_RESERVED_ATTRS: dict[str, Any] = {
-    "handle_inference_request": _BASE_HANDLE_INFERENCE_REQUEST,
-    "create_http_server": _BASE_CREATE_HTTP_SERVER,
-    "serve": _BASE_SERVE,
-}
+_IMMUTABLE_RESERVED_ATTRS: tuple[tuple[str, Any], ...] = (
+    ("handle_inference_request", _BASE_HANDLE_INFERENCE_REQUEST),
+    ("create_http_server", _BASE_CREATE_HTTP_SERVER),
+    ("serve", _BASE_SERVE),
+)
 
 
 def verify_reserved_methods(cls: type) -> None:
     """Reject any subclass (or monkey-patched base class) that overrides SDK-owned serving methods."""
-    for name, orig in _IMMUTABLE_RESERVED_ATTRS.items():
+    for name, orig in _IMMUTABLE_RESERVED_ATTRS:
         if getattr(ChestXRayClassifier, name, None) is not orig:
             raise TypeError(f"ChestXRayClassifier.{name} was monkey-patched and cannot be trusted")
         if name in cls.__dict__ or getattr(cls, name, None) is not orig:

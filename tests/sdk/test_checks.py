@@ -195,12 +195,13 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     import sys
     import zipfile
 
-    from radiant_sdk.harness import HARNESS_PYTHON, HARNESS_VENV, WORKER_PYTHON
+    from radiant_sdk.harness import HARNESS_PYTHON, HARNESS_VENV, MINER_VENV, WORKER_PYTHON
     from radiant_sdk.validate import HARNESS_REQUIREMENTS, _PIP_INSTALL_CMD, _WHEEL_SCAN_PY
 
     assert HARNESS_REQUIREMENTS.is_file()
     assert "numpy==2.2.6" in HARNESS_REQUIREMENTS.read_text()
     assert HARNESS_PYTHON.startswith(HARNESS_VENV + "/")
+    assert WORKER_PYTHON.startswith(MINER_VENV + "/")
     assert WORKER_PYTHON != HARNESS_PYTHON
     assert "--only-binary=:all:" in _PIP_INSTALL_CMD
     assert "--require-hashes" in _PIP_INSTALL_CMD
@@ -212,13 +213,18 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     assert _WHEEL_SCAN_PY in _PIP_INSTALL_CMD
 
     # Verify the production wheel pre-install scanner accepts benign wheels, including
-    # legitimate PyPI wheels carrying .pth files (e.g. coloredlogs pulled in by onnxruntime)...
+    # legitimate PyPI wheels carrying .pth files (coloredlogs), .data/data/share/man (sympy),
+    # and .data/headers entries...
     ok_dir = tmp_path / "benign"
     ok_dir.mkdir()
     benign_whl = ok_dir / "goodpkg-1.0.0-py3-none-any.whl"
     with zipfile.ZipFile(benign_whl, "w") as zf:
         zf.writestr("goodpkg/__init__.py", "VALUE = 1\n")
         zf.writestr("goodpkg-1.0.0.dist-info/METADATA", "Name: goodpkg\nVersion: 1.0.0\n")
+        zf.writestr("goodpkg-1.0.0.data/", "")
+        zf.writestr("goodpkg-1.0.0.data/data/", "")
+        zf.writestr("goodpkg-1.0.0.data/data/share/man/man1/good.1", "manpage\n")
+        zf.writestr("goodpkg-1.0.0.data/headers/good.h", "/* header */\n")
     pth_whl = ok_dir / "coloredlogs-15.0.1-py2.py3-none-any.whl"
     with zipfile.ZipFile(pth_whl, "w") as zf:
         zf.writestr("coloredlogs/__init__.py", "VALUE = 1\n")
@@ -226,7 +232,8 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     ok_res = subprocess.run([sys.executable, "-S", "-c", _WHEEL_SCAN_PY, str(ok_dir)], capture_output=True, text=True)
     assert ok_res.returncode == 0, ok_res.stderr
 
-    # ...while still rejecting path traversal and radiant_sdk shadowing without site init.
+    # ...while rejecting path traversal, radiant_sdk shadowing, sitecustomize, .data/data/lib
+    # stdlib clobbering, .data/scripts binary shadowing, and symlinks without site init.
     bad_dir = tmp_path / "malicious"
     bad_dir.mkdir()
     trav_whl = bad_dir / "evil-0.0.1-py3-none-any.whl"
@@ -235,8 +242,27 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     sdk_whl = bad_dir / "shadow-0.0.1-py3-none-any.whl"
     with zipfile.ZipFile(sdk_whl, "w") as zf:
         zf.writestr("radiant_sdk/__init__.py", "raise RuntimeError('SHADOWED')\n")
+    data_lib_whl = bad_dir / "pwnlib-0.0.1-py3-none-any.whl"
+    with zipfile.ZipFile(data_lib_whl, "w") as zf:
+        zf.writestr("pwnlib-0.0.1.data/data/lib/python3.12/site.py", "print('PWNED')\n")
+        zf.writestr("pwnlib-0.0.1.data/scripts/python3.12", "#!/bin/sh\n")
+        zf.writestr("sitecustomize.py", "print('SC')\n")
+        zf.writestr("pwnlib-0.0.1.data/purelib/radiant_sdk/__init__.py", "print('PL')\n")
+        zi = zipfile.ZipInfo("evil_link")
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "/etc/passwd")
     res = subprocess.run([sys.executable, "-S", "-c", _WHEEL_SCAN_PY, str(bad_dir)], capture_output=True, text=True)
-    assert res.returncode != 0 and "../escape.py" in res.stderr and "radiant_sdk/__init__.py" in res.stderr
+    assert res.returncode != 0
+    for needle in (
+        "../escape.py",
+        "radiant_sdk/__init__.py",
+        "pwnlib-0.0.1.data/data/lib/python3.12/site.py",
+        "pwnlib-0.0.1.data/scripts/python3.12",
+        "sitecustomize.py",
+        "pwnlib-0.0.1.data/purelib/radiant_sdk/__init__.py",
+        "evil_link",
+    ):
+        assert needle in res.stderr, f"expected {needle!r} in {res.stderr!r}"
     assert "ESCAPED" not in res.stderr and "SHADOWED" not in res.stderr
 
 

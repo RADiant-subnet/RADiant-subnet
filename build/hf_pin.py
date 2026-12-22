@@ -103,9 +103,33 @@ def pin(
 
 
 _PIN_PREFIX = "RADIANT_PINNED "
-_PIN_VENV = "/opt/radiant-pin-venv"
+_PIN_STAGE_PY = """\
+import os, pathlib, shutil, sys
+
+src_root = pathlib.Path("/weights")
+dst_root = pathlib.Path("/pin_stage")
+if src_root.is_symlink() or not src_root.is_dir():
+    sys.exit("missing or symlinked /weights directory in built image")
+dst_root.mkdir(parents=True, exist_ok=True)
+copied = 0
+for p in sorted(src_root.rglob("*")):
+    if ".cache" in p.parts:
+        continue
+    if p.is_symlink():
+        sys.exit(f"refusing symlink in /weights: {p}")
+    if p.is_file():
+        rel = p.relative_to(src_root)
+        dest = dst_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dest)
+        copied += 1
+if copied == 0:
+    sys.exit("no weight files found in /weights")
+os.sync()
+print(f"RADIANT_PIN_STAGED {copied}", flush=True)
+"""
 _PIN_SANDBOX_PY = """\
-import hashlib, json, os, pathlib
+import hashlib, json, os, pathlib, sys
 from huggingface_hub import HfApi
 
 weights_dir = pathlib.Path("/weights")
@@ -121,10 +145,16 @@ def sha256_file(path: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-local_hashes = {
-    p.relative_to(weights_dir).as_posix(): sha256_file(p)
-    for p in sorted(x for x in weights_dir.rglob("*") if x.is_file() and ".cache" not in x.parts)
-}
+local_hashes = {}
+for x in sorted(weights_dir.rglob("*")):
+    if ".cache" in x.parts:
+        continue
+    if x.is_symlink():
+        sys.exit(f"refusing symlink in staged weights: {x}")
+    if x.is_file():
+        local_hashes[x.relative_to(weights_dir).as_posix()] = sha256_file(x)
+if not local_hashes:
+    sys.exit("no weight files found in staged /weights volume")
 api = HfApi(token=token)
 repo = f"{org}/{repo_name}"
 existed = bool(api.repo_exists(repo, repo_type="model"))
@@ -160,6 +190,14 @@ except Exception:
 """
 
 
+def _clean_pin_uploader_image(modal_mod):
+    """Validator-only clean image for uploading staged weights to Hugging Face (zero miner layers)."""
+    return (
+        modal_mod.Image.debian_slim(python_version="3.12")
+        .pip_install("huggingface-hub==2.5.0", extra_options="--only-binary=:all: --no-cache-dir")
+    )
+
+
 def pin_from_image(
     image_id: str,
     *,
@@ -175,10 +213,16 @@ def pin_from_image(
 ) -> Pinned:
     """Pin ``/weights`` directly from a built Modal image to the validator's private HF org.
 
-    Runs inside a Modal CPU sandbox using a hermetic validator-only venv
-    (``/opt/radiant-pin-venv``, never importing miner code or miner site-packages),
-    so zero weight bytes ever touch the validator Hippius CVM.
+    Runs in two strictly isolated Modal CPU sandboxes so ``HF_PIN_TOKEN`` NEVER shares a
+    container or image with miner-built layers:
+      1. Stage 1 (offline ``block_network=True``, ``secrets=[]``, miner ``image_id``):
+         copies regular non-symlink files from ``/weights`` onto an ephemeral Modal Volume v2.
+      2. Stage 2 (clean validator-only ``debian_slim`` + ``huggingface-hub`` image, read-only
+         staging Volume, ``HF_PIN_TOKEN`` secret): verifies files and uploads to the private
+         validator HF org. The ephemeral staging Volume is always deleted in ``finally:``.
     """
+    import secrets
+
     import modal
 
     from radiant_sdk.harness import HARNESS_PYTHON
@@ -188,41 +232,92 @@ def pin_from_image(
         raise RuntimeError("HF_PIN_ORG and HF_PIN_TOKEN must be set for gate g9")
     repo_name = pin_repo_name(campaign_id, hotkey, submission_id, attempt=attempt)
     resolved_app_name = app_name or submission_app_name(campaign_id, submission_id, "build")
-    app = modal.App.lookup(resolved_app_name, create_if_missing=True, environment_name=environment or None)
-    pin_img = modal.Image.from_id(image_id).run_commands(
-        f"{HARNESS_PYTHON} -m venv {_PIN_VENV} && "
-        f"{_PIN_VENV}/bin/pip install --no-cache-dir huggingface-hub==2.5.0"
-    )
+    env_name = environment or None
+    app = modal.App.lookup(resolved_app_name, create_if_missing=True, environment_name=env_name)
     tags = {"purpose": "radiant-hf-pin", "submission_id": str(submission_id)}
     if re.fullmatch(r"[a-zA-Z0-9._-]{1,63}", campaign_id):
         tags["campaign_id"] = campaign_id
-    sb = modal.Sandbox.create(
-        f"{_PIN_VENV}/bin/python", "-P", "-c", _PIN_SANDBOX_PY,
-        app=app,
-        image=pin_img,
-        cpu=2.0,
-        memory=2048,
-        timeout=timeout_s,
-        secrets=[modal.Secret.from_dict({"HF_PIN_TOKEN": token})],
-        env={
-            "RADIANT_PIN_ORG": org,
-            "RADIANT_PIN_REPO_NAME": repo_name,
-            "RADIANT_PIN_SUB_ID": str(submission_id),
-            "RADIANT_PIN_UNIQUE": "1" if attempt else "0",
-        },
-        include_oidc_identity_token=False,
-        tags=tags,
+
+    stage_vol_name = f"rad-pin-{submission_id}-{secrets.token_hex(8)}"
+    stage_vol = modal.Volume.from_name(
+        stage_vol_name,
+        create_if_missing=True,
+        version=2,
+        environment_name=env_name,
     )
+
     try:
-        stdout = sb.stdout.read()
-        stderr = sb.stderr.read()
-        sb.wait(raise_on_termination=False)
-        rc = sb.returncode
+        # Stage 1: extract /weights from miner image strictly offline with zero secrets.
+        stage_sb = modal.Sandbox.create(
+            HARNESS_PYTHON, "-P", "-c", _PIN_STAGE_PY,
+            app=app,
+            image=modal.Image.from_id(image_id),
+            cpu=2.0,
+            memory=2048,
+            timeout=min(timeout_s, 300),
+            block_network=True,
+            secrets=[],
+            volumes={"/pin_stage": stage_vol},
+            include_oidc_identity_token=False,
+            tags={**tags, "phase": "stage"},
+        )
+        try:
+            stage_out = stage_sb.stdout.read()
+            stage_err = stage_sb.stderr.read()
+            stage_sb.wait(raise_on_termination=False)
+            stage_rc = stage_sb.returncode
+        finally:
+            try:
+                stage_sb.terminate()
+            except Exception:
+                pass
+        if stage_rc != 0:
+            tail = "\n".join((stage_err or stage_out or "").splitlines()[-15:])
+            raise RuntimeError(f"Modal HF pin weight staging failed (exit {stage_rc}): {tail[-1000:]}")
+
+        # Stage 2: upload from a 100% validator-owned clean image mounting staged /weights read-only.
+        pin_img = _clean_pin_uploader_image(modal)
+        sb = modal.Sandbox.create(
+            "python", "-P", "-c", _PIN_SANDBOX_PY,
+            app=app,
+            image=pin_img,
+            cpu=2.0,
+            memory=2048,
+            timeout=timeout_s,
+            secrets=[modal.Secret.from_dict({"HF_PIN_TOKEN": token})],
+            volumes={"/weights": stage_vol.read_only()},
+            env={
+                "RADIANT_PIN_ORG": org,
+                "RADIANT_PIN_REPO_NAME": repo_name,
+                "RADIANT_PIN_SUB_ID": str(submission_id),
+                "RADIANT_PIN_UNIQUE": "1" if attempt else "0",
+            },
+            include_oidc_identity_token=False,
+            tags=tags,
+        )
+        try:
+            stdout = sb.stdout.read()
+            stderr = sb.stderr.read()
+            sb.wait(raise_on_termination=False)
+            rc = sb.returncode
+        finally:
+            try:
+                sb.terminate()
+            except Exception:
+                pass
     finally:
         try:
-            sb.terminate()
-        except Exception:
-            pass
+            modal.Volume.objects.delete(stage_vol_name, allow_missing=True, environment_name=env_name)
+        except Exception as exc:
+            import logging
+
+            logging.getLogger("radiant.hf_pin").warning(
+                "failed to delete ephemeral HF pin staging volume %s (env=%s): %s",
+                stage_vol_name,
+                env_name,
+                exc,
+            )
+
     if rc != 0:
         tail = "\n".join((stderr or stdout or "").splitlines()[-15:])
         raise RuntimeError(f"Modal HF pin failed (exit {rc}): {tail[-1000:]}")

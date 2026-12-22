@@ -49,11 +49,13 @@ RESULT_PREFIX = "RADIANT_RESULT "
 STARTED_MARKER = "RADIANT_HARNESS_STARTED"
 # Printed once import + load_model complete, so the host times loading externally.
 LOADED_MARKER = "RADIANT_HARNESS_LOADED"
-# Hermetic trusted parent venv and default miner worker Python inside Modal images.
-# Miner wheels install into WORKER_PYTHON's site-packages and never touch HARNESS_VENV.
+# Hermetic trusted parent venv and dedicated miner worker venv inside Modal images.
+# Miner wheels install exclusively into MINER_VENV (sys.prefix=/opt/miner-venv), never
+# touching /usr/local (shared Python 3.12 stdlib/binary) or HARNESS_VENV (/opt/radiant-venv).
 HARNESS_VENV = "/opt/radiant-venv"
 HARNESS_PYTHON = f"{HARNESS_VENV}/bin/python"
-WORKER_PYTHON = "/usr/local/bin/python"
+MINER_VENV = "/opt/miner-venv"
+WORKER_PYTHON = f"{MINER_VENV}/bin/python"
 
 _PROTO_OUT = None
 _PROTO_PREFIX = ""
@@ -881,20 +883,23 @@ def _freeze_worker(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGSTOP)
     except OSError:
         pass
-    extra_pids = _worker_extra_pids(proc.pid, worker_uid)
-    for pid in extra_pids:
-        try:
-            os.kill(pid, signal.SIGSTOP)
-        except OSError:
-            pass
-    _wait_worker_stopped_linux(proc.pid)
-    # Re-sweep once in case a thread forked a detached child just before SIGSTOP took effect.
-    if sys.platform.startswith("linux"):
-        for pid in _worker_extra_pids(proc.pid, worker_uid):
+    seen_stopped: set[int] = {proc.pid}
+    for _sweep in range(3):
+        extra_pids = _worker_extra_pids(proc.pid, worker_uid)
+        for pid in extra_pids:
             try:
                 os.kill(pid, signal.SIGSTOP)
             except OSError:
                 pass
+        _wait_worker_stopped_linux(proc.pid)
+        for pid in extra_pids:
+            _wait_worker_stopped_linux(pid, timeout_s=0.05)
+        if not sys.platform.startswith("linux"):
+            break
+        after = set(_worker_extra_pids(proc.pid, worker_uid))
+        if after <= seen_stopped:
+            break
+        seen_stopped.update(after)
     setattr(proc, "_radiant_worker_frozen", True)
 
 
@@ -1181,7 +1186,9 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         popen_kwargs["extra_groups"] = []
 
     if isolate_worker_net:
-        ok, probe_err = _probe_worker_netns_available(worker_python=worker_python, unpriv=unpriv)
+        # Always probe with trusted parent Python (sys.executable), NEVER untrusted worker_python,
+        # so miner-installed artifacts cannot execute before STARTED_MARKER or force infra failures.
+        ok, probe_err = _probe_worker_netns_available(unpriv=unpriv)
         if not ok:
             print(f"isolation probe failed: {probe_err}", file=sys.stderr, flush=True)
             os._exit(2)
@@ -1465,12 +1472,19 @@ def _paths_accessible_by_uid(paths: tuple[Path, ...], uid: int, gid: int) -> tup
 
 
 def _configure_stage_dir(stage_tmp: str | Path, proc: subprocess.Popen) -> None:
-    """Restrict the single-image staging directory to parent + worker only (never world-readable)."""
+    """Restrict the single-image staging directory so the unprivileged worker has traverse-only access.
+
+    When privilege drop is active (root parent + nobody worker), keep ownership on ``root:<gid>``
+    with mode ``0o710`` so the worker can open the exact random file path passed over IPC, but
+    cannot list the directory, unlink/rename staged files, or replace ``stage_tmp`` with a symlink.
+    """
     stage_owner = getattr(proc, "_radiant_stage_owner", None)
     if stage_owner is not None:
-        uid, gid = stage_owner
-        os.chown(stage_tmp, uid, gid)
-    os.chmod(stage_tmp, 0o700)
+        _, gid = stage_owner
+        os.chown(stage_tmp, 0, gid)
+        os.chmod(stage_tmp, 0o710)
+    else:
+        os.chmod(stage_tmp, 0o700)
 
 
 def spawn_serving_worker(
@@ -1624,14 +1638,18 @@ def _make_worker_infer_fn(
         tmp_path = stage_dir / f"{secrets.token_hex(16)}.npy"
         stage_owner = getattr(proc, "_radiant_stage_owner", None)
         try:
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_path, open_flags, 0o600)
             with os.fdopen(fd, "wb") as f:
                 np.save(f, pixels, allow_pickle=False)
-            if stage_owner is not None:
-                os.chown(tmp_path, stage_owner[0], stage_owner[1])
-                os.chmod(tmp_path, 0o400)
-            else:
-                os.chmod(tmp_path, 0o600)
+                f.flush()
+                if stage_owner is not None:
+                    # Keep ownership on root:<gid> with mode 0o440 so nobody can read via group
+                    # membership but cannot chmod, overwrite, or extend the staged .npy in /dev/shm.
+                    os.fchown(f.fileno(), 0, stage_owner[1])
+                    os.fchmod(f.fileno(), 0o440)
+                else:
+                    os.fchmod(f.fileno(), 0o600)
             del pixels
             preds, _ = _eval_predict_via_worker(
                 proc, req_w, reader, tmp_path, expected_labels, decimals, per_request_timeout,
@@ -1840,6 +1858,7 @@ def serve(args) -> None:
     timed_out = threading.Event()
     req_count = 0
     total_infer_s = 0.0
+    max_infer_s = 0.0
     t_serve_start = time.monotonic()
     t_first_req: float | None = None
 
@@ -1849,8 +1868,10 @@ def serve(args) -> None:
             stage_dir = Path(stage_tmp)
 
             def _accum_infer(dt: float) -> None:
-                nonlocal total_infer_s
+                nonlocal total_infer_s, max_infer_s
                 total_infer_s += dt
+                if dt > max_infer_s:
+                    max_infer_s = dt
 
             base_infer_fn = _make_worker_infer_fn(
                 proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
@@ -1926,8 +1947,17 @@ def serve(args) -> None:
                     abort_fn()
                 threading.Thread(target=server.shutdown, daemon=True).start()
 
-            # Pre-first-request startup guard (allows Coordinator cold-start without charging eval_timeout).
-            _arm_watchdog(max(180.0, float(args.eval_timeout)))
+            # Pre-first-request startup guard (allows sibling GPU queue wait + Coordinator cold-start
+            # without charging eval_timeout or killing an honest first-booted sandbox prematurely).
+            raw_startup_wait = os.environ.get("RADIANT_STARTUP_WAIT_S", "").strip()
+            try:
+                startup_wait_s = float(raw_startup_wait) if raw_startup_wait else 180.0
+                if not math.isfinite(startup_wait_s):
+                    startup_wait_s = 180.0
+            except ValueError:
+                startup_wait_s = 180.0
+            startup_wait_s = max(180.0, min(7200.0, startup_wait_s))
+            _arm_watchdog(max(startup_wait_s, float(args.eval_timeout)))
             try:
                 server.serve_forever(poll_interval=0.05)
             finally:
@@ -1962,6 +1992,7 @@ def serve(args) -> None:
         **timing,
         "eval_s": eval_s,
         "infer_s": round(total_infer_s, 4),
+        "max_infer_s": round(max_infer_s, 4),
         "requests": req_count,
     })
 
