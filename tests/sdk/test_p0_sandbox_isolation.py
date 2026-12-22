@@ -164,8 +164,8 @@ def test_stage_dir_root_owned_traverse_only_and_fd_permissions(
     assert open_flags and (open_flags[0] & os.O_EXCL) and (open_flags[0] & os.O_CREAT)
     if hasattr(os, "O_NOFOLLOW"):
         assert open_flags[0] & os.O_NOFOLLOW
-    assert len(fchown_calls) == 1 and fchown_calls[0][1:] == (65534, 65534)
-    assert len(fchmod_calls) == 1 and fchmod_calls[0][1] == 0o400
+    assert len(fchown_calls) == 1 and fchown_calls[0][1:] == (0, 65534)
+    assert len(fchmod_calls) == 1 and fchmod_calls[0][1] == 0o440
 
 
 def test_freeze_worker_stops_and_waits_for_descendant_pids(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,3 +311,21 @@ def test_docker_compose_round_scratch_is_tmpfs() -> None:
     compose = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text()
     assert "/round-scratch:mode=0750" in compose
     assert "round_scratch:" not in compose
+
+
+def test_hf_pin_stage_rejects_root_symlink_and_uploader_enforces_binary_wheels() -> None:
+    """P0-1 hardening: Stage 1 rejects symlinked /weights and Stage 2 enforces --only-binary=:all:."""
+    from build import hf_pin
+
+    assert "src_root.is_symlink()" in hf_pin._PIN_STAGE_PY
+    seen_pip: list[tuple[tuple, dict]] = []
+
+    class _Img:
+        def pip_install(self, *args, **kwargs):
+            seen_pip.append((args, kwargs))
+            return self
+
+    hf_pin._clean_pin_uploader_image(SimpleNamespace(Image=SimpleNamespace(debian_slim=lambda **_kw: _Img())))
+    assert len(seen_pip) == 1
+    assert "--only-binary=:all:" in seen_pip[0][1].get("extra_options", "")
+

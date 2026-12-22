@@ -108,8 +108,8 @@ import os, pathlib, shutil, sys
 
 src_root = pathlib.Path("/weights")
 dst_root = pathlib.Path("/pin_stage")
-if not src_root.is_dir():
-    sys.exit("missing /weights directory in built image")
+if src_root.is_symlink() or not src_root.is_dir():
+    sys.exit("missing or symlinked /weights directory in built image")
 dst_root.mkdir(parents=True, exist_ok=True)
 copied = 0
 for p in sorted(src_root.rglob("*")):
@@ -194,7 +194,7 @@ def _clean_pin_uploader_image(modal_mod):
     """Validator-only clean image for uploading staged weights to Hugging Face (zero miner layers)."""
     return (
         modal_mod.Image.debian_slim(python_version="3.12")
-        .pip_install("huggingface-hub==2.5.0")
+        .pip_install("huggingface-hub==2.5.0", extra_options="--only-binary=:all: --no-cache-dir")
     )
 
 

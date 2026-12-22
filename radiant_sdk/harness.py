@@ -1644,8 +1644,10 @@ def _make_worker_infer_fn(
                 np.save(f, pixels, allow_pickle=False)
                 f.flush()
                 if stage_owner is not None:
-                    os.fchown(f.fileno(), stage_owner[0], stage_owner[1])
-                    os.fchmod(f.fileno(), 0o400)
+                    # Keep ownership on root:<gid> with mode 0o440 so nobody can read via group
+                    # membership but cannot chmod, overwrite, or extend the staged .npy in /dev/shm.
+                    os.fchown(f.fileno(), 0, stage_owner[1])
+                    os.fchmod(f.fileno(), 0o440)
                 else:
                     os.fchmod(f.fileno(), 0o600)
             del pixels
@@ -1856,6 +1858,7 @@ def serve(args) -> None:
     timed_out = threading.Event()
     req_count = 0
     total_infer_s = 0.0
+    max_infer_s = 0.0
     t_serve_start = time.monotonic()
     t_first_req: float | None = None
 
@@ -1865,8 +1868,10 @@ def serve(args) -> None:
             stage_dir = Path(stage_tmp)
 
             def _accum_infer(dt: float) -> None:
-                nonlocal total_infer_s
+                nonlocal total_infer_s, max_infer_s
                 total_infer_s += dt
+                if dt > max_infer_s:
+                    max_infer_s = dt
 
             base_infer_fn = _make_worker_infer_fn(
                 proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
@@ -1987,6 +1992,7 @@ def serve(args) -> None:
         **timing,
         "eval_s": eval_s,
         "infer_s": round(total_infer_s, 4),
+        "max_infer_s": round(max_infer_s, 4),
         "requests": req_count,
     })
 
