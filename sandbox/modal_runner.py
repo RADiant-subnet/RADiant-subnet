@@ -37,10 +37,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 from radiant_sdk import reasons as R
-from radiant_sdk.coordinator import DEFAULT_SHUFFLED_PASSES
+from radiant_sdk.coordinator import DEFAULT_SHUFFLED_PASSES, STALLED_PROXY_MIN_ELAPSED_S
 from radiant_sdk.harness import HARNESS_PYTHON, LOADED_MARKER, RESULT_PREFIX, STARTED_MARKER, WORKER_PYTHON
 from radiant_sdk.models.v1 import DEFAULT_INFERENCE_PORT
-from radiant_sdk.validate import eval_timeout_for, parse_result, start_sandbox
+from radiant_sdk.validate import HARNESS_REQUIREMENTS, eval_timeout_for, parse_result, start_sandbox
 
 from . import submission_app_name
 from .pricing import CURRENT_PRICING_VERSION, compute_cost_usd, normalize_observed_gpu
@@ -198,12 +198,18 @@ class SandboxEvalOutcome:
 
 
 def build_coordinator_image(modal_mod: Any) -> Any:
-    """Build the lightweight CPU Modal image for the round Coordinator Sandbox (stdlib + numpy + radiant_sdk)."""
-    return (
-        modal_mod.Image.debian_slim(python_version="3.12")
-        .pip_install("numpy==2.2.6")
-        .add_local_python_source("radiant_sdk")
-    )
+    """Build the lightweight CPU Modal image for the round Coordinator Sandbox (stdlib + hash-pinned numpy + radiant_sdk)."""
+    img = modal_mod.Image.debian_slim(python_version="3.12")
+    if hasattr(img, "add_local_file") and hasattr(img, "run_commands"):
+        return (
+            img.add_local_file(str(HARNESS_REQUIREMENTS), "/tmp/harness-requirements.txt", copy=True)
+            .run_commands(
+                "/usr/local/bin/python -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir "
+                "-r /tmp/harness-requirements.txt && /bin/rm -f /tmp/harness-requirements.txt"
+            )
+            .add_local_python_source("radiant_sdk")
+        )
+    return img.pip_install("numpy==2.2.6").add_local_python_source("radiant_sdk")
 
 
 def _drain_protocol_queue(
@@ -438,6 +444,7 @@ def run_round_entry(
             "terminating": False,
             "exit_code": None,
             "wait_error": None,
+            "wait_timed_out": False,
             "load_failure": None,
             "infra_error": None,
         })
@@ -451,10 +458,13 @@ def run_round_entry(
             memory=(resolved_mem_mib, resolved_mem_mib),
             outbound_cidr_allowlist=[],
             encrypted_ports=[DEFAULT_INFERENCE_PORT],
-            timeout=int(load_limit + eval_timeout_s + 300),
+            # Include gpu_wait_s headroom so an early-scheduled miner sandbox does not hit its
+            # container timeout or pre-first-request watchdog while sibling GPU sandboxes queue.
+            timeout=int(gpu_wait_s + load_limit + eval_timeout_s + 300),
             env={
                 "RADIANT_PROTO_TOKEN": slot["proto_token"],
                 "RADIANT_INFERENCE_TOKEN": slot["infer_auth_token"],
+                "RADIANT_STARTUP_WAIT_S": str(int(max(180.0, gpu_wait_s + 180.0))),
             },
             secrets=[],
             include_oidc_identity_token=False,
@@ -591,7 +601,9 @@ def run_round_entry(
             "--order-seed", order_seed,
             "--passes", str(n_passes),
             "--eval-timeout", str(eval_timeout_s),
-            "--per-request-timeout", str(min(120.0, max(10.0, eval_timeout_s))),
+            # Cap strictly below Modal's tunnel proxy upstream timeout so a sleeping miner hits
+            # EVAL_TIMEOUT (scored 0.0) before the edge proxy can return HTTP 504 (infra_failed).
+            "--per-request-timeout", str(min(45.0, max(10.0, eval_timeout_s))),
         ]
         fbeta_threshold = ((manifest.get("scoring_rule") or {}).get("fbeta") or {}).get("threshold")
         if isinstance(fbeta_threshold, (int, float)) and not isinstance(fbeta_threshold, bool):
@@ -606,7 +618,7 @@ def run_round_entry(
             memory=(COORDINATOR_MEMORY_MIB, COORDINATOR_MEMORY_MIB),
             volumes={"/inputs": vol.read_only()},
             outbound_domain_allowlist=tunnel_hosts,
-            timeout=int(eval_timeout_s + 120),
+            timeout=int(eval_timeout_s + COORDINATOR_TUNNEL_TIMEOUT_S + 180),
             env={
                 "RADIANT_PROTO_TOKEN": coord_proto_token,
                 "RADIANT_INFERENCE_TOKENS": json.dumps(infer_auth_tokens),
@@ -629,7 +641,9 @@ def run_round_entry(
         except R.InfraUnavailable as exc:
             return _infra_fail(exc.code)
 
-        eval_deadline = coord_started + eval_timeout_s + 30.0
+        # Allow headroom for Coordinator volume pre-encoding + 30s /health wait so honest miners
+        # are never falsely killed by the host outer deadline before Coordinator eval finishes.
+        eval_deadline = coord_started + eval_timeout_s + COORDINATOR_TUNNEL_TIMEOUT_S + 120.0
 
         for s in miner_slots:
             def _bg_drain(slot: dict[str, Any] = s) -> None:
@@ -705,6 +719,7 @@ def run_round_entry(
                     s["wait_error"] = f"{type(m_wait_exc).__name__}: {m_wait_exc}"
                     s["exit_code"] = None
                 else:
+                    s["wait_timed_out"] = True
                     s["exit_code"] = None
             # Snapshot lines and pre-termination stream errors across all slots after all
             # miner waits finish and immediately before finally: terminates sandboxes.
@@ -895,6 +910,46 @@ def run_round_entry(
                     independent_crash_reason = R.sanitize_sandbox_reason(m_reason, default=R.EVAL_CRASH)
                     independent_crash_rc = slot_rc
                     break
+            # Defense-in-depth for P0-4: if the Coordinator hit a prolonged (>= 25s) HTTP 504 or
+            # proxy drop on a specific pass AND either:
+            #   (a) that exact slot failed /shutdown and remained wedged (exit_code is None), OR
+            #   (b) that slot's trusted parent harness measured a single-request predict() duration
+            #       >= 25s (closes precision-sleep attacks that finish right after a 30s proxy 504
+            #       and still answer /shutdown cleanly),
+            # attribute as EVAL_TIMEOUT so a malicious miner cannot force infra_failed / void_leader_infra.
+            if independent_crash_reason is None:
+                stalled_pass = coord_result.get("stalled_pass")
+                req_elapsed = coord_result.get("request_elapsed_s")
+                http_status = coord_result.get("http_status")
+                if (
+                    isinstance(stalled_pass, int)
+                    and not isinstance(stalled_pass, bool)
+                    and isinstance(req_elapsed, (int, float))
+                    and not isinstance(req_elapsed, bool)
+                    and float(req_elapsed) >= STALLED_PROXY_MIN_ELAPSED_S
+                    and http_status in (504, None)
+                ):
+                    for slot, mres in zip(miner_slots, miner_results):
+                        if int(slot["pass_idx"]) != stalled_pass:
+                            continue
+                        is_wedged = (
+                            stalled_pass in shutdown_failed_passes
+                            and slot["exit_code"] is None
+                            and mres.get("status") != "completed"
+                        )
+                        raw_max_req = mres.get("max_infer_s")
+                        if raw_max_req is None and mres.get("requests") == 1:
+                            raw_max_req = mres.get("infer_s")
+                        single_req_stalled = (
+                            isinstance(raw_max_req, (int, float))
+                            and not isinstance(raw_max_req, bool)
+                            and math.isfinite(raw_max_req)
+                            and float(raw_max_req) >= STALLED_PROXY_MIN_ELAPSED_S
+                        )
+                        if is_wedged or single_req_stalled:
+                            independent_crash_reason = R.EVAL_TIMEOUT
+                            independent_crash_rc = slot["exit_code"]
+                            break
             if independent_crash_reason is not None:
                 logger.warning(
                     "coordinator hit transport/proxy error caused by miner sandbox failure (gpu=%s, rc=%r, reason=%s): %s",
@@ -954,6 +1009,19 @@ def run_round_entry(
         return _infra_fail(R.SANDBOX_FAILED)
 
     if miner_exit_code != 0:
+        # If the Coordinator already completed all passes cleanly (including HTTP 200 /shutdown)
+        # and every missing exit code was caused by a Modal post-EOF wait() RPC timeout (with no
+        # miner slot reporting a crash), treat as infra_failed rather than falsely scoring 0.0.
+        if (
+            miner_exit_code is None
+            and all(s["wait_timed_out"] for s in miner_slots if s["exit_code"] is None)
+            and not any(m.get("status") == "failed" for m in miner_results)
+        ):
+            logger.warning(
+                "miner sandbox wait timed out after clean coordinator completion (gpu=%s); treating as infra_failed",
+                gpu,
+            )
+            return _infra_fail(R.SANDBOX_FAILED)
         logger.warning(
             "miner inference sandbox exited with non-zero/unavailable returncode=%r after coordinator completion (gpu=%s)",
             miner_exit_code,
