@@ -172,10 +172,13 @@ def test_process_does_not_wipe_scratch_when_lease_is_lost(tmp_path: Path, monkey
         raise R.SolutionRejected(R.NOT_REGISTERED, "gone")
 
     monkeypatch.setattr("worker.pipeline.g0_identity", _lose_lease_then_reject)
-    sub = {"id": 7, "campaign_id": "c1", "state": "gating", "lease_until": lease,
+    sub = {"id": 7, "hotkey": "hk-7", "campaign_id": "c1", "state": "gating", "lease_until": lease,
            "object_key": "k.zip", "infra_failures": 0}
     assert process(conn, sub, _dummy_deps({}), s) == "lease_lost"
     assert sentinel.exists()  # replacement's scratch must NOT be deleted
+    all_sql = "\n".join(" ".join(sql.split()) for sql, _ in conn.queries)
+    assert "pg_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint))" in all_sql
+    assert "active.hotkey = submissions.hotkey" in all_sql
 
 
 def test_strip_stored_zip_retries_original_delete_after_stripped_key_saved(tmp_path: Path):
@@ -796,27 +799,121 @@ def test_drain_parallel_connect_release_respects_lease_and_skips_after_process_s
 
 
 def test_claim_sql_serializes_same_code_submissions_in_commit_order() -> None:
-    executed: list[str] = []
+    executed: list[tuple[str, tuple]] = []
 
     class _SqlCaptureConn:
+        def __init__(self) -> None:
+            self.step = 0
+
         @contextlib.contextmanager
         def transaction(self):
             yield
 
         def execute(self, sql, params=()):
-            executed.append(" ".join(sql.split()))
+            norm = " ".join(sql.split())
+            executed.append((norm, tuple(params)))
+            self.step += 1
+            if self.step == 1:
+                # Candidate 1: hk-busy (advisory lock held by another connection)
+                return _FakeCur(row={"id": 1, "hotkey": "hk-busy"})
+            if self.step == 2:
+                return _FakeCur(row={"ok": False})
+            if self.step == 3:
+                # Candidate 2: hk-free (skipped hk-busy via ANY)
+                return _FakeCur(row={"id": 2, "hotkey": "hk-free"})
+            if self.step == 4:
+                return _FakeCur(row={"ok": True})
+            if self.step == 5:
+                return _FakeCur(row={"id": 2, "hotkey": "hk-free", "state": "gating"})
             return _FakeCur(row=None)
 
-    assert pipeline_mod.claim(_SqlCaptureConn()) is None
-    assert len(executed) == 1
-    sql = executed[0]
-    assert "NOT EXISTS" in sql
-    assert "earlier.campaign_id = s.campaign_id" in sql
-    assert "earlier.code_sha256 = s.code_sha256" in sql
-    assert "(earlier.commit_block, earlier.id) < (s.commit_block, s.id)" in sql
-    assert "earlier.state IN ('pending', 'gating')" in sql
-    assert "ORDER BY s.commit_block, s.id" in sql
-    assert "FOR UPDATE OF s SKIP LOCKED" in sql
+    claimed = pipeline_mod.claim(_SqlCaptureConn())
+    assert claimed == {"id": 2, "hotkey": "hk-free", "state": "gating"}
+    assert len(executed) == 5
+
+    # Step 1 & 3: candidate selection excludes skipped hotkeys, active hotkeys, and earlier same-code rows.
+    cand1_sql, cand1_params = executed[0]
+    cand2_sql, cand2_params = executed[2]
+    assert cand1_params == ([],)
+    assert cand2_params == (["hk-busy"],)
+    assert "NOT (s.hotkey = ANY(%s::text[]))" in cand1_sql
+    assert "active.hotkey = s.hotkey" in cand1_sql
+    assert "active.id <> s.id" in cand1_sql
+    assert "active.state = 'gating'" in cand1_sql
+    assert "active.lease_until >= now()" in cand1_sql
+
+    # Step 2 & 4: transaction-scoped non-blocking per-hotkey advisory lock.
+    lock_sql, lock_params = executed[3]
+    assert "pg_try_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint))" in lock_sql
+    assert lock_params == ("hk-free",)
+
+    # Step 5: fresh-snapshot UPDATE rechecks eligibility for that hotkey with FOR UPDATE SKIP LOCKED.
+    upd_sql, upd_params = executed[4]
+    assert upd_params == ("hk-free",)
+    assert "UPDATE submissions SET state = 'gating'" in upd_sql
+    assert "WHERE s.hotkey = %s" in upd_sql
+    assert "active.hotkey = s.hotkey" in upd_sql
+    assert "active.state = 'gating'" in upd_sql
+    assert "active.lease_until >= now()" in upd_sql
+    assert "earlier.campaign_id = s.campaign_id" in upd_sql
+    assert "earlier.code_sha256 = s.code_sha256" in upd_sql
+    assert "(earlier.commit_block, earlier.id) < (s.commit_block, s.id)" in upd_sql
+    assert "earlier.state IN ('pending', 'gating')" in upd_sql
+    assert "ORDER BY s.commit_block, s.id" in upd_sql
+    assert "FOR UPDATE OF s SKIP LOCKED" in upd_sql
+
+
+def test_drain_parallel_caps_active_gating_to_one_per_hotkey_while_other_hotkeys_run_concurrently(monkeypatch) -> None:
+    import threading
+
+    rows = {
+        1: {"id": 1, "hotkey": "hk-A", "campaign_id": "c1", "commit_block": 100, "code_sha256": "sha256:aaa", "state": "pending"},
+        2: {"id": 2, "hotkey": "hk-A", "campaign_id": "c1", "commit_block": 101, "code_sha256": "sha256:bbb", "state": "pending"},
+        3: {"id": 3, "hotkey": "hk-B", "campaign_id": "c1", "commit_block": 102, "code_sha256": "sha256:ccc", "state": "pending"},
+    }
+    lock = threading.Lock()
+    cross_hotkey_parallel = threading.Barrier(2, timeout=5)
+    same_hotkey_overlap = False
+
+    def fake_claim(_conn):
+        with lock:
+            ordered = sorted(rows.values(), key=lambda r: (r["commit_block"], r["id"]))
+            for r in ordered:
+                if r["state"] != "pending":
+                    continue
+                hotkey_busy = any(
+                    a["hotkey"] == r["hotkey"] and a["id"] != r["id"] and a["state"] == "gating"
+                    for a in rows.values()
+                )
+                if hotkey_busy:
+                    continue
+                r["state"] = "gating"
+                return dict(r)
+        return None
+
+    @contextlib.contextmanager
+    def fake_connect():
+        yield object()
+
+    def fake_process(_conn, sub, _deps, _s):
+        nonlocal same_hotkey_overlap
+        sid = sub["id"]
+        if sid in (1, 3):
+            # Different hotkeys (hk-A sub 1 and hk-B sub 3) must run concurrently.
+            cross_hotkey_parallel.wait()
+        with lock:
+            if sid == 2 and rows[1]["state"] == "gating":
+                same_hotkey_overlap = True
+            rows[sid]["state"] = "queued"
+            return "queued"
+
+    monkeypatch.setattr(pipeline_mod, "claim", fake_claim)
+    monkeypatch.setattr(pipeline_mod, "process", fake_process)
+    s = config.Settings.from_env({"RADIANT_MAX_MODAL_BUILDS_PARALLEL": "3"})
+
+    done = dict(pipeline_mod.drain(object(), _dummy_deps({}), s, connect_fn=fake_connect))
+    assert not same_hotkey_overlap
+    assert done == {1: "queued", 2: "queued", 3: "queued"}
 
 
 def test_drain_parallel_orders_same_code_arbitration_while_keeping_unrelated_parallel(monkeypatch) -> None:

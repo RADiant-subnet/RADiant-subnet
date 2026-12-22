@@ -1,7 +1,7 @@
 {
   "base_class": "radiant_sdk.models.v1:ChestXRayClassifier",
   "sdk_version": "1.0.0",
-  "gpu": "T4",
-  "cpus": 4,
-  "memory_mib": 4096
+  "gpu": "L40S",
+  "cpus": 2,
+  "memory_mib": 8192
 }

@@ -390,14 +390,15 @@ try:
             "SELECT DISTINCT COALESCE(manifest->'scoring_rule'->>'name', 'weighted_quality_speed_cost_v1') AS rule_name, "
             "COALESCE(manifest->'scoring_rule'->>'metric_aggregation', 'arithmetic') AS metric_agg, "
             "COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') AS label_agg, "
+            "COALESCE(manifest->'scoring_rule'->>'efficiency_scaling', 'linear') AS eff_scaling, "
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
             "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
             "THEN 'positive' ELSE 'none' END) AS min_pauroc_gain_mode, "
-            "(CASE WHEN NOT ((manifest->'harness') ? 'max_batch_size') "
+            "(CASE WHEN NOT (COALESCE(manifest->'harness', '{}'::jsonb) ? 'max_batch_size') "
             "OR jsonb_typeof(manifest->'harness'->'max_batch_size') = 'null' "
             "THEN 'true' ELSE 'false' END) AS harness_batch_free "
             "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-            "ORDER BY rule_name, metric_agg, label_agg, min_pauroc_gain_mode, harness_batch_free"
+            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, harness_batch_free"
         ).fetchall()
     open_features = sorted({
         f"{k}={r[col]}"
@@ -405,6 +406,7 @@ try:
         for k, col, default_v in (
             ("metric_aggregation", "metric_agg", "arithmetic"),
             ("label_aggregation", "label_agg", "arithmetic"),
+            ("efficiency_scaling", "eff_scaling", "linear"),
             ("min_overtake_pauroc_gain", "min_pauroc_gain_mode", "none"),
             ("harness_batch_free", "harness_batch_free", "false"),
         )
@@ -463,6 +465,10 @@ _PSQL_PROBE_SQL = (
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
     "AND COALESCE(manifest->'scoring_rule'->>'label_aggregation', 'arithmetic') <> 'arithmetic' "
     "UNION "
+    "SELECT 'efficiency_scaling=' || (manifest->'scoring_rule'->>'efficiency_scaling') AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND COALESCE(manifest->'scoring_rule'->>'efficiency_scaling', 'linear') <> 'linear' "
+    "UNION "
     "SELECT 'min_overtake_pauroc_gain=positive' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
     "AND jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
@@ -470,7 +476,7 @@ _PSQL_PROBE_SQL = (
     "UNION "
     "SELECT 'harness_batch_free=true' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-    "AND (NOT ((manifest->'harness') ? 'max_batch_size') "
+    "AND (NOT (COALESCE(manifest->'harness', '{}'::jsonb) ? 'max_batch_size') "
     "OR jsonb_typeof(manifest->'harness'->'max_batch_size') = 'null')"
     ") AS f), '[]'::json)"
     ")::text;"
@@ -538,6 +544,14 @@ def _supported_quality_modes(quality_src: str, key: str) -> set[str]:
     return set(_QUOTED_STR_RE.findall(m.group(1))) or {"arithmetic"}
 
 
+def _supported_efficiency_scalings(score_src: str) -> set[str]:
+    """Extract supported ``efficiency_scaling`` values from ``round/score.py``."""
+    m = re.search(r"SUPPORTED_EFFICIENCY_SCALINGS[^{]*\{([^}]*)\}", score_src, re.S)
+    if not m:
+        return {"linear"}
+    return set(_QUOTED_STR_RE.findall(m.group(1))) or {"linear"}
+
+
 def _incompatible_open_scoring_rules(
     cfg: DeployConfig,
     ops: SystemOps,
@@ -551,26 +565,44 @@ def _incompatible_open_scoring_rules(
     implement ``weighted_quality_speed_cost_v1``; v2+ commits list every
     supported rule name verbatim. Non-default quality features (such as
     ``metric_aggregation=geometric`` or ``label_aggregation=geometric``) are
-    verified against ``commit:round/quality.py``. Fails closed if either file
-    cannot be inspected when active campaigns require them.
+    verified against ``commit:round/quality.py``, and ``efficiency_scaling`` is
+    verified against ``commit:round/score.py``. Fails closed if any required
+    file cannot be inspected when active campaigns require them.
     """
     incompatible: list[str] = []
-    if open_scoring_rules:
+    score_src: str | None = None
+    score_needed = bool(open_scoring_rules) or any(f.startswith("efficiency_scaling=") for f in open_scoring_features)
+    if score_needed:
         proc = ops.run_git(cfg, "show", f"{commit}:round/score.py")
-        if proc.returncode != 0:
+        if proc.returncode == 0:
+            score_src = proc.stdout
+    if open_scoring_rules:
+        if score_src is None:
             incompatible.extend(open_scoring_rules)
         else:
-            found = set(_SCORING_RULE_RE.findall(proc.stdout))
+            found = set(_SCORING_RULE_RE.findall(score_src))
             supported = found if found else {"weighted_quality_speed_cost_v1"}
             incompatible.extend(rule for rule in open_scoring_rules if rule not in supported)
     if open_scoring_features:
+        efficiency_features = [f for f in open_scoring_features if f.startswith("efficiency_scaling=")]
+        ranking_features = [f for f in open_scoring_features if f.startswith("min_overtake_pauroc_gain=")]
+        harness_features = [f for f in open_scoring_features if f.startswith("harness_batch_free=")]
         quality_features = [
             f
             for f in open_scoring_features
-            if not f.startswith("min_overtake_pauroc_gain=") and not f.startswith("harness_batch_free=")
+            if not f.startswith("min_overtake_pauroc_gain=")
+            and not f.startswith("efficiency_scaling=")
+            and not f.startswith("harness_batch_free=")
         ]
-        ranking_features = [f for f in open_scoring_features if f.startswith("min_overtake_pauroc_gain=")]
-        harness_features = [f for f in open_scoring_features if f.startswith("harness_batch_free=")]
+        if efficiency_features:
+            if score_src is None:
+                incompatible.extend(efficiency_features)
+            else:
+                supported_eff = _supported_efficiency_scalings(score_src)
+                for feat in efficiency_features:
+                    _, val = feat.split("=", 1)
+                    if val not in supported_eff:
+                        incompatible.append(feat)
         if quality_features:
             q_proc = ops.run_git(cfg, "show", f"{commit}:round/quality.py")
             if q_proc.returncode != 0:
@@ -1186,7 +1218,54 @@ def _complete_pending_recovery(
     rec_lock: _FileLock | None = None
 
     try:
+        def _exclude_incompatible_workers(
+            probe_result: DbProbeResult | None = None,
+        ) -> tuple[bool, bool, str] | None:
+            nonlocal pending
+            if (
+                "radiant-round-worker" not in pending and "radiant-worker" not in pending
+            ) or not effective_commit:
+                return None
+            rec_probe = probe_result if probe_result is not None else ops.probe_db(cfg)
+            if not rec_probe.ok:
+                # Fail closed: never treat a failed recovery DB probe as
+                # compatibility approval for worker services. Defer cleanly
+                # and preserve recovery markers until a successful probe runs.
+                return (
+                    False,
+                    True,
+                    f"DB probe failed before restoring worker services ({rec_probe.error})",
+                )
+            bad_rec_rules = _incompatible_open_scoring_rules(
+                cfg, ops, effective_commit, rec_probe.open_scoring_rules, rec_probe.open_scoring_features
+            )
+            if bad_rec_rules:
+                blocked_workers = set(_workers_blocked_by_rules(bad_rec_rules))
+                to_defer = [u for u in pending if u in blocked_workers]
+                if to_defer:
+                    pending = [u for u in pending if u not in blocked_workers]
+                    persistent["restore_services"] = [
+                        u for u in (persistent.get("restore_services") or [])
+                        if u not in blocked_workers
+                    ]
+                    deferred = [
+                        u for u in (persistent.get("deferred_services") or [])
+                        if u in MANAGED_SERVICES
+                    ]
+                    for u in to_defer:
+                        if u not in deferred:
+                            deferred.append(u)
+                    persistent["deferred_services"] = deferred
+                    _save_persistent(cfg, persistent)
+                    print(
+                        f"radiant-deploy: leaving {to_defer} stopped during recovery to "
+                        f"{effective_commit[:12]} (unsupported open scoring/harness feature(s): {bad_rec_rules})",
+                        file=sys.stderr,
+                    )
+            return None
+
         if needs_checkout or needs_install:
+            pre_install_probe: DbProbeResult | None = None
             if not already_holds_activity_lock:
                 _set_runtime_phase(cfg, "draining", target_commit=effective_commit, preserve_since_if_same=True)
                 busy_oneshots = [
@@ -1197,16 +1276,16 @@ def _complete_pending_recovery(
                 rec_lock = _FileLock.try_acquire(cfg.activity_lock_path, mode=0o644)
                 if rec_lock is None:
                     return False, True, "activity lock busy while attempting installation recovery"
-                probe = ops.probe_db(cfg)
-                if not probe.ok:
-                    return False, True, f"DB probe failed before installation recovery: {probe.error}"
-                if probe.running_rounds or probe.gating_submissions:
+                pre_install_probe = ops.probe_db(cfg)
+                if not pre_install_probe.ok:
+                    return False, True, f"DB probe failed before installation recovery: {pre_install_probe.error}"
+                if pre_install_probe.running_rounds or pre_install_probe.gating_submissions:
                     return (
                         False,
                         True,
                         "active DB work present before installation recovery: "
-                        f"running_rounds={[r['id'] for r in probe.running_rounds]}, "
-                        f"gating_submissions={[s['id'] for s in probe.gating_submissions]}",
+                        f"running_rounds={[r['id'] for r in pre_install_probe.running_rounds]}, "
+                        f"gating_submissions={[s['id'] for s in pre_install_probe.gating_submissions]}",
                     )
 
             _set_runtime_phase(cfg, "applying", target_commit=effective_commit)
@@ -1226,6 +1305,12 @@ def _complete_pending_recovery(
                 if "radiant-api" in pending:
                     persistent["api_restart_needed"] = True
                 _save_persistent(cfg, persistent)
+
+            # Persist any incompatible worker exclusion BEFORE run_installer can
+            # downgrade the installed coordinator on disk.
+            blocked = _exclude_incompatible_workers(pre_install_probe)
+            if blocked is not None:
+                return blocked
 
             ok, err = ops.run_installer(cfg)
             if not ok:
@@ -1248,39 +1333,9 @@ def _complete_pending_recovery(
             _save_persistent(cfg, persistent)
 
         if pending:
-            if ("radiant-round-worker" in pending or "radiant-worker" in pending) and effective_commit:
-                rec_probe = ops.probe_db(cfg)
-                if not rec_probe.ok:
-                    # Fail closed: never treat a failed recovery DB probe as
-                    # compatibility approval for worker services. Defer cleanly
-                    # and preserve recovery markers until a successful probe runs.
-                    return (
-                        False,
-                        True,
-                        f"DB probe failed before restoring worker services ({rec_probe.error})",
-                    )
-                bad_rec_rules = _incompatible_open_scoring_rules(
-                    cfg, ops, effective_commit, rec_probe.open_scoring_rules, rec_probe.open_scoring_features
-                )
-                if bad_rec_rules:
-                    blocked_workers = set(_workers_blocked_by_rules(bad_rec_rules))
-                    to_defer = [u for u in pending if u in blocked_workers]
-                    if to_defer:
-                        pending = [u for u in pending if u not in blocked_workers]
-                        deferred = [
-                            u for u in (persistent.get("deferred_services") or [])
-                            if u in MANAGED_SERVICES
-                        ]
-                        for u in to_defer:
-                            if u not in deferred:
-                                deferred.append(u)
-                        persistent["deferred_services"] = deferred
-                        _save_persistent(cfg, persistent)
-                        print(
-                            f"radiant-deploy: leaving {to_defer} stopped during recovery to "
-                            f"{effective_commit[:12]} (unsupported open scoring/harness feature(s): {bad_rec_rules})",
-                            file=sys.stderr,
-                        )
+            blocked = _exclude_incompatible_workers()
+            if blocked is not None:
+                return blocked
             missing = [u for u in pending if ops.service_active_state(u) != "active"]
             if missing:
                 ok, err = ops.start_services(missing)
@@ -1808,6 +1863,10 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
                     if rb_blocked_reason:
                         to_defer = [u for u in rb_services if u in rb_blocked_workers]
                         rb_services = [u for u in rb_services if u not in rb_blocked_workers]
+                        persistent["restore_services"] = [
+                            u for u in (persistent.get("restore_services") or [])
+                            if u not in rb_blocked_workers
+                        ]
                         if to_defer:
                             deferred = [
                                 u for u in (persistent.get("deferred_services") or [])
@@ -1817,7 +1876,7 @@ def tick(cfg: DeployConfig, *, ops: SystemOps | None = None) -> int:
                                 if u not in deferred:
                                     deferred.append(u)
                             persistent["deferred_services"] = deferred
-                            _save_persistent(cfg, persistent)
+                        _save_persistent(cfg, persistent)
                 rb_ok, rb_err = _apply_and_verify(
                     cfg,
                     ops,

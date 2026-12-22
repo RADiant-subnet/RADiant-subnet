@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .validate import check_receipt, fetch_campaign, resolve_api_url
+from .validate import check_receipt, check_weights_metadata, fetch_campaign, resolve_api_url
 
 # Owner addresses this SDK trusts as fee recipients, per network. A campaign
 # sets its own recipient in its manifest (submission_fee.recipient, outside
@@ -183,22 +183,50 @@ def _check_fee_at_block(
 def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, network: str, netuid: int, wallet_name: str,
            wallet_hotkey: str, yes: bool = False, dry_run: bool = False, max_fee_tao: str | None = None,
            payment_block: int | None = None, payment_tx: int | None = None,
-           wait_s: float = 0) -> dict[str, Any]:
+           wait_s: float = 0, skip_modal_validate: bool = False, skip_hf: bool = False) -> dict[str, Any]:
     if (payment_block is None) != (payment_tx is None):
         raise ValueError("--payment-block and --payment-tx must be provided together")
+    if skip_hf and not skip_modal_validate:
+        raise ValueError("--skip-hf can only be used with --skip-modal-validate")
 
     import bittensor as bt
 
     from .checks import code_sha256 as code_hash
-    from .checks import read_zip
+    from .checks import read_zip, run_static_checks
     from .commitment import encode, plaintext_fields
     from .upload import upload_message
 
     base = resolve_api_url(api_url)
     campaign = _fetch_campaign_fresh(campaign_id, api_url=base)
     _require_accepting_submissions(campaign, campaign_id, detail="nothing was uploaded or paid")
-    receipt = check_receipt(zip_path, campaign_id, campaign["manifest_hash"])  # before anything else
-    say(f"receipt OK ({receipt['validated_at']})")
+    if skip_modal_validate:
+        checked_bytes = zip_path.read_bytes()
+        report = run_static_checks(checked_bytes, campaign["manifest"])
+        say(f"static checks OK ({len(report.files)} files, {report.sha256})")
+        if not skip_hf:
+            limits_cfg = campaign["manifest"]["limits"]
+            formats = (campaign["manifest"].get("gates") or {}).get("weights_formats", ["safetensors"])
+            weights_meta = check_weights_metadata(report.env, limits_cfg["max_weights_mb"], formats)
+            say(
+                f"HF weights metadata OK ({weights_meta['repo']}@{weights_meta['revision'][:12]}, "
+                f"{weights_meta['bytes'] / 1e6:.1f} MB)"
+            )
+        else:
+            say(
+                "WARNING: skipping Hugging Face metadata check (--skip-hf); validator gate g5 will verify "
+                "HF_REPO_ID, HF_REVISION, HF_TOKEN, and weight files"
+            )
+        say(
+            "WARNING: --skip-modal-validate set; Modal image build (g7) and qualification (g8) were NOT run locally. "
+            "The validator will run all gates (g0-g9) after intake. If any gate rejects your solution, the submission "
+            f"fee is NON-REFUNDABLE. Inspect build/qualification logs at {base}/v1/submissions/{report.sha256}/logs "
+            "(note: gate logs are public)."
+        )
+        expected_sha = report.sha256
+    else:
+        receipt = check_receipt(zip_path, campaign_id, campaign["manifest_hash"])  # before anything else
+        say(f"receipt OK ({receipt['validated_at']})")
+        expected_sha = receipt["sha256"]
 
     info = _http("GET", f"{base}/v1/info")
     if (info["network"], info["netuid"]) != (network, netuid):
@@ -224,7 +252,9 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
 
     data = zip_path.read_bytes()
     sha = "sha256:" + hashlib.sha256(data).hexdigest()
-    if sha != receipt["sha256"]:
+    if sha != expected_sha:
+        if skip_modal_validate:
+            raise ValueError("the zip changed while preparing submission; rerun submit")
         raise ValueError("the zip changed since it was validated; run `radiant-sdk validate` again")
     limits = campaign["manifest"]["limits"]
     code = code_hash(read_zip(data, max_zip_mb=limits["max_solution_zip_mb"],
@@ -243,7 +273,8 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
 
     if dry_run:
         say(f"dry run: would upload {len(data)} bytes, pay {fee['amount_tao']} {currency}, then commit. Nothing sent.")
-        return {"status": "dry_run", "sha256": sha, "code_sha256": code, "hotkey": hotkey}
+        return {"status": "dry_run", "sha256": sha, "code_sha256": code, "hotkey": hotkey,
+                "modal_validated": not skip_modal_validate}
 
     signed = {**fields, "signature": wallet.hotkey.sign(upload_message(fields)).hex()}
     presigned = _http("POST", f"{base}/v1/uploads/solution", signed)
@@ -283,7 +314,12 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
             raise ValueError(f"the campaign fee changed to {fresh['amount_tao']} {currency} to {fresh['recipient']} "
                              "while uploading; rerun submit to see and confirm the new fee (nothing was paid)")
         if not yes:
-            print(f"Pay {fee['amount_tao']} {currency} to {fee['recipient']} from coldkey {wallet_name}? [y/N] ",
+            warn_suffix = (
+                " [Modal validation skipped; fee is NON-REFUNDABLE if validator gates reject]"
+                if skip_modal_validate
+                else ""
+            )
+            print(f"Pay {fee['amount_tao']} {currency} to {fee['recipient']} from coldkey {wallet_name}{warn_suffix}? [y/N] ",
                   end="", file=sys.stderr, flush=True)  # stderr: stdout stays one JSON document
             answer = input()
             if answer.strip().lower() not in ("y", "yes"):
@@ -322,7 +358,9 @@ def submit(zip_path: Path, campaign_id: str, *, api_url: str | None = None, netw
     intake = wait_for_intake(base, sha, wait_s) if wait_s > 0 else None
     return {"status": "committed", "intake": intake, "sha256": sha, "code_sha256": code, "object_key": key,
             "payment": None if block is None else f"{block}-{index}", "commitment": payload,
-            "status_url": f"{base}/v1/submissions/{sha}"}
+            "modal_validated": not skip_modal_validate,
+            "status_url": f"{base}/v1/submissions/{sha}",
+            "logs_url": f"{base}/v1/submissions/{sha}/logs"}
 
 
 def wait_for_intake(base: str, sha: str, wait_s: float, every_s: float = 12.0) -> dict[str, Any] | None:

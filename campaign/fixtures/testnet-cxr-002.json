@@ -42,6 +42,7 @@
     "metric": "auroc_fbeta",
     "metric_aggregation": "geometric",
     "label_aggregation": "geometric",
+    "efficiency_scaling": "log_ratio",
     "healthy_negative_weight": 0.55,
     "pricing_version": "modal-sandbox-v2",
     "auroc": {

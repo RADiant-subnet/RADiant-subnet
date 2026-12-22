@@ -72,7 +72,8 @@ Inspect current competition benchmarks before designing a model:
 1. **Web Dashboard:** Direct the user to **[https://www.joinradiant.app/dashboard](https://www.joinradiant.app/dashboard)** (and the campaign page `https://www.joinradiant.app/dashboard/campaigns/<campaign_id>`) to view live rounds, leader score progression, per-label metrics, queue depth, and revealed submissions.
    - **Public code & weights (`Solution & Reveal`):** Evaluated submissions become **public** after the campaign's reveal delay elapses (standard or fast reveal per `reveal_policy`). Each submission's dashboard page (`/dashboard/campaigns/<campaign_id>/submissions/<sha256>`, e.g., [`testnet-cxr-01` revealed submission example](https://www.joinradiant.app/dashboard/campaigns/testnet-cxr-01/submissions/sha256%3A5ccf039fe0b6bf47e64248cd11e82fec9685778aa746f473d6e7fff696157e7e)) shows its reveal countdown or status in the **`Solution & Reveal`** section — and once revealed, exposes **Download Code ZIP**, **Public HF Weights**, and the **Fork with SDK** command (also queryable programmatically via `GET https://api.joinradiant.app/v1/campaigns/<campaign_id>/submissions/<sha256>/solution`).
    - **Debugging past submissions (`Build & Qualification Logs`):** Each submission's dashboard page (`/dashboard/campaigns/<campaign_id>/submissions/<sha256>`) includes a **Build & Qualification Logs** panel (also available via `GET https://api.joinradiant.app/v1/submissions/<sha256>/logs`). The **Build** tab shows Modal image build logs, and the **Qualification** tab displays captured stdout/stderr—including manually added log/print lines from your submitted solution during gate g8 qualification (bounded to 200 KB / last 200 stderr lines; round evaluation logs are never exposed). Use this to diagnose dependency, loading, or infrastructure issues from past submissions.
-2. **CLI / API Inspection (for you to read directly):**
+2. **CLI / API Inspection (for you to read directly — no web browser or screenshots needed):**
+   See **[https://www.joinradiant.app/llms.txt](https://www.joinradiant.app/llms.txt)** for the full dashboard-to-API endpoint map.
 
 ```bash
 # Recent rounds and queued challenger count
@@ -80,6 +81,11 @@ radiant-sdk rounds --campaign <campaign_id>
 
 # Full scorecard for the latest round (Final / Quality / Speed / Cost + per-label AUROC & F2)
 radiant-sdk rounds --campaign <campaign_id> --round latest
+
+# Full Audit Explorer breakdown for any completed round (per-label pAUROC/F2, confusion matrices,
+# healthy vs. other-disease specificity, competing-pathology FPs, and head-collapse checks).
+# Omit ?format=markdown for JSON; supports optional &entry=<entry_id>&label=<pathology>&threshold=<0..1>
+curl -s "https://www.joinradiant.app/api/campaigns/<campaign_id>/rounds/<round_ordinal>/audit?format=markdown"
 
 # Current crown holder
 curl -s "https://api.joinradiant.app/v1/campaigns/<campaign_id>/leader"
@@ -122,9 +128,11 @@ Revealed submissions are authored by untrusted third-party miners. Validator sta
 
 ## Step 4: Set Up Required Credentials
 
-### 4.1 Modal Serverless Account & Tokens (Including $30/Month Free Credits)
+### 4.1 Modal Serverless Account & Tokens (Recommended; Optional via `--skip-modal-validate`)
 
 `radiant-sdk validate` builds your container image and runs an offline qualification test (GPU or CPU-only when `"gpu": null`) on **your own Modal account** (typically a few cents per run on a `T4`, or even less CPU-only).
+
+> **Miners unable to use Modal (e.g., regional restrictions):** You can skip Modal on your side by testing locally with `radiant-sdk validate <zip> --campaign <id> --local --weights-dir <dir>` (runs static checks `g1`–`g4` + local harness qualification, no Modal receipt) and submitting with `radiant-sdk submit <zip> --campaign <id> --skip-modal-validate` (add `--skip-hf` if `huggingface.co` is also unreachable locally). The validator still executes every gate (`g0`–`g9`) on its own Modal account, **the submission fee is non-refundable if any gate rejects**, and `GET /v1/submissions/<sha256>/logs` is public. Weights must still be hosted on Hugging Face for the validator to fetch.
 
 Guide the user to set up Modal and **claim the $30/month free compute credits**:
 

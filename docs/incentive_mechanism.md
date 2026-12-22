@@ -58,6 +58,7 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 | `healthy_negative_weight` | **`0.55`** (`55%` healthy / `45%` other-disease) | Unweighted | Unweighted |
 | Lower curve shape (`lower_curvature`) | **`2.0`** (parabolic S-curve) | `1.0` (linear below knee) | `1.0` (linear below knee) |
 | `label_aggregation` | **`geometric`** | `arithmetic` | `arithmetic` |
+| `efficiency_scaling` | **`log_ratio`** (`1 / (1 + ln(x / min_x))`) | `linear` (`min_x / x`) | `linear` (`min_x / x`) |
 | Round normal floor (`min_normal_studies`) | **`35`** (`normal_reserve_share = 0.40`, `normal_first`) | `0` (`normal_reserve_share = 0.15`, `uniform`) | `0` |
 
 ---
@@ -134,12 +135,17 @@ Within each settled round, `S_i` and `C_i` are normalized relative to the fastes
    - `qualified = {j in survivors : Q_j >= min_crown_quality}`
    - `anchor_pool A = qualified` if `qualified` is non-empty, otherwise fallback to all `survivors`.
 3. Compute `min_t = min(t_j for j in A if t_j > 0)` and `min_c = min(c_j for j in A if c_j > 0)` (falling back to positive `survivors` if `A` has none).
-4. For each surviving entry `i`:
+4. For each surviving entry `i`, controlled by `scoring_rule.efficiency_scaling` (default `"linear"`, omitted from canonical manifests when `"linear"`; **`"log_ratio"`** on `testnet-cxr-002`):
    ```text
+   # linear (legacy default):
    S_i = clamp(min_t / t_i, 0.0, 1.0)
    C_i = clamp(min_c / c_i, 0.0, 1.0)
+
+   # log_ratio (concave/log scaling on testnet-cxr-002):
+   S_i = 1.0 if t_i <= min_t else 1.0 / (1.0 + ln(t_i / min_t))
+   C_i = 1.0 if c_i <= min_c else 1.0 / (1.0 + ln(c_i / min_c))
    ```
-   Clamping at `1.0` ensures a sub-floor entry (`Q_i < min_crown_quality`) that happens to be faster than every qualified entry never exceeds `S_i = 1.0` or `C_i = 1.0`, while qualified entries remain insulated from sub-floor speed/cost spoilers.
+   Clamping at `1.0` ensures a sub-floor entry (`Q_i < min_crown_quality`) that happens to be faster than every qualified entry never exceeds `S_i = 1.0` or `C_i = 1.0`, while `"log_ratio"` prevents a low-cost CPU anchor from crushing clinically superior GPU contenders down to near-zero `C_i` (e.g., an 80× cost gap retains `C = 0.186` instead of `0.012`).
 
 ---
 
