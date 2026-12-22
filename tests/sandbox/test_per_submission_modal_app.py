@@ -415,6 +415,8 @@ def test_inspect_zip_in_modal_uses_submission_unzip_app_and_tags_with_fallback()
 def test_pin_from_image_uses_submission_build_app_and_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     seen_lookup: list[tuple[str, bool, str | None]] = []
     seen_sandbox_kw: list[dict] = []
+    seen_vol_created: list[tuple[str, bool, int, str | None]] = []
+    seen_vol_deleted: list[tuple[str, str | None]] = []
 
     class _FakeStream:
         def __init__(self, text: str) -> None:
@@ -423,7 +425,18 @@ def test_pin_from_image_uses_submission_build_app_and_tags(monkeypatch: pytest.M
         def read(self) -> str:
             return self._text
 
-    class _FakeSandbox:
+    class _FakeStageSandbox:
+        returncode = 0
+        stdout = _FakeStream('RADIANT_STAGED {"files": 1}\n')
+        stderr = _FakeStream("")
+
+        def wait(self, raise_on_termination: bool = False) -> None:
+            pass
+
+        def terminate(self) -> None:
+            pass
+
+    class _FakeUploadSandbox:
         returncode = 0
         stdout = _FakeStream(
             'RADIANT_PINNED {"files": {"model.safetensors": "abc"}, "repo": "org/repo", "revision": "'
@@ -439,8 +452,26 @@ def test_pin_from_image_uses_submission_build_app_and_tags(monkeypatch: pytest.M
             pass
 
     class _FakeImage:
+        def __init__(self, kind: str) -> None:
+            self.kind = kind
+
         def run_commands(self, _cmd: str):
             return self
+
+        def pip_install(self, *_args, **_kw):
+            return self
+
+    class _FakeVolume:
+        def __init__(self, name: str, *, ro: bool = False) -> None:
+            self.name = name
+            self.ro = ro
+
+        def read_only(self) -> "_FakeVolume":
+            return _FakeVolume(self.name, ro=True)
+
+    def _create_sb(*args, **kw):
+        seen_sandbox_kw.append(kw)
+        return _FakeStageSandbox() if len(seen_sandbox_kw) == 1 else _FakeUploadSandbox()
 
     fake_modal = types.ModuleType("modal")
     fake_modal.App = SimpleNamespace(
@@ -449,11 +480,23 @@ def test_pin_from_image_uses_submission_build_app_and_tags(monkeypatch: pytest.M
         )
         or f"app:{name}"
     )
-    fake_modal.Image = SimpleNamespace(from_id=lambda _id: _FakeImage())
-    fake_modal.Secret = SimpleNamespace(from_dict=lambda d: d)
-    fake_modal.Sandbox = SimpleNamespace(
-        create=lambda *args, **kw: seen_sandbox_kw.append(kw) or _FakeSandbox()
+    fake_modal.Image = SimpleNamespace(
+        from_id=lambda _id: _FakeImage(f"miner:{_id}"),
+        debian_slim=lambda **_kw: _FakeImage("clean-debian"),
     )
+    fake_modal.Secret = SimpleNamespace(from_dict=lambda d: d)
+    fake_modal.Volume = SimpleNamespace(
+        from_name=lambda name, *, create_if_missing=False, version=1, environment_name=None: (
+            seen_vol_created.append((name, create_if_missing, version, environment_name))
+            or _FakeVolume(name)
+        ),
+        objects=SimpleNamespace(
+            delete=lambda name, *, allow_missing=False, environment_name=None: seen_vol_deleted.append(
+                (name, allow_missing, environment_name)
+            )
+        ),
+    )
+    fake_modal.Sandbox = SimpleNamespace(create=_create_sb)
     monkeypatch.setitem(sys.modules, "modal", fake_modal)
 
     pinned = pin_from_image(
@@ -467,14 +510,45 @@ def test_pin_from_image_uses_submission_build_app_and_tags(monkeypatch: pytest.M
     )
     assert pinned.repo == "org/repo"
     assert seen_lookup == [("radiant-testnet-cxr-001-s42-build", True, "prod")]
-    assert seen_sandbox_kw[0]["app"] == "app:radiant-testnet-cxr-001-s42-build"
-    tags = seen_sandbox_kw[0]["tags"]
-    assert tags == {
+    assert len(seen_sandbox_kw) == 2
+
+    # Stage 1: miner image runs strictly offline with ZERO secrets.
+    stage1_kw = seen_sandbox_kw[0]
+    assert stage1_kw["app"] == "app:radiant-testnet-cxr-001-s42-build"
+    assert stage1_kw["image"].kind == "miner:im-42"
+    assert stage1_kw["block_network"] is True
+    assert stage1_kw["secrets"] == []
+    assert stage1_kw["include_oidc_identity_token"] is False
+    assert stage1_kw["volumes"]["/pin_stage"].ro is False
+
+    # Stage 2: clean validator-only image mounts staging volume read-only and holds HF_PIN_TOKEN.
+    stage2_kw = seen_sandbox_kw[1]
+    assert stage2_kw["app"] == "app:radiant-testnet-cxr-001-s42-build"
+    assert stage2_kw["image"].kind == "clean-debian"
+    assert stage2_kw["volumes"]["/weights"].ro is True
+    assert stage2_kw["secrets"] == [{"HF_PIN_TOKEN": "hf_secret"}]
+    assert stage2_kw["include_oidc_identity_token"] is False
+
+    # Ephemeral staging volume is v2 and always cleaned up.
+    assert len(seen_vol_created) == 1
+    vol_name, created_missing, vol_ver, vol_env = seen_vol_created[0]
+    assert vol_name.startswith("rad-pin-42-")
+    assert created_missing is True and vol_ver == 2 and vol_env == "prod"
+    assert seen_vol_deleted == [(vol_name, True, "prod")]
+
+    assert stage1_kw["tags"] == {
+        "purpose": "radiant-hf-pin",
+        "campaign_id": "testnet-cxr-001",
+        "submission_id": "42",
+        "phase": "stage",
+    }
+    assert stage2_kw["tags"] == {
         "purpose": "radiant-hf-pin",
         "campaign_id": "testnet-cxr-001",
         "submission_id": "42",
     }
-    check_tag_dict(tags)
+    check_tag_dict(stage1_kw["tags"])
+    check_tag_dict(stage2_kw["tags"])
 
 
 def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

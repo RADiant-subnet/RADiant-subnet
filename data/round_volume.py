@@ -665,7 +665,7 @@ def prepare_and_upload_round_volume(
             skipped_labels=tuple(skipped_labels),
             scratch_dir=round_scratch,
         )
-    except Exception as exc:
+    except BaseException as exc:
         if upload_attempted:
             try:
                 backend.delete_volume(volume_name)

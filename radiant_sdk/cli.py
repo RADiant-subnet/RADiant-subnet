@@ -298,7 +298,7 @@ def cmd_status(args) -> int:
 
 
 def _strip_auth_token_from_argv(argv: list[str]) -> list[str]:
-    """Remove ``--auth-token <val>`` / ``--auth-token=<val>`` from CLI argv before re-exec."""
+    """Remove ``--auth-token`` / ``--auth-token-file`` flags from CLI argv before re-exec."""
     out: list[str] = []
     i = 0
     while i < len(argv):
@@ -306,10 +306,10 @@ def _strip_auth_token_from_argv(argv: list[str]) -> list[str]:
         if arg == "--":
             out.extend(argv[i:])
             break
-        if arg == "--auth-token":
+        if arg in ("--auth-token", "--auth-token-file"):
             i += 2
             continue
-        if arg.startswith("--auth-token="):
+        if arg.startswith("--auth-token=") or arg.startswith("--auth-token-file="):
             i += 1
             continue
         out.append(arg)
@@ -388,9 +388,20 @@ def cmd_serve(args) -> int:
         token_path = Path(args.auth_token_file)
         if not token_path.is_file():
             raise ValueError(f"auth token file does not exist: {token_path}")
+        if os.geteuid() == 0 and (token_path.stat().st_mode & 0o077) != 0:
+            raise ValueError(
+                f"auth token file {token_path} must not be group/world-accessible when running as root "
+                "(fix with: chmod 600)"
+            )
         auth_token = token_path.read_text(encoding="utf-8").strip()
         if not auth_token:
             raise ValueError(f"auth token file is empty: {token_path}")
+        raw_os_argv = getattr(args, "_raw_os_argv", None)
+        if raw_os_argv is not None:
+            reexec_env = dict(os.environ)
+            reexec_env["RADIANT_INFERENCE_TOKEN"] = auth_token
+            stripped = _strip_auth_token_from_argv(list(raw_os_argv))
+            os.execve(sys.executable, [sys.executable, "-m", "radiant_sdk.cli", *stripped], reexec_env)
     elif args.auth_token is not None:
         auth_token = args.auth_token
     else:

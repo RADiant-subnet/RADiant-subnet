@@ -200,8 +200,8 @@ services:
       MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:-}
       MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
       RADIANT_MODAL_ENVIRONMENT: ${RADIANT_MODAL_ENVIRONMENT:-}
-    volumes:
-      - round_scratch:/round-scratch
+    tmpfs:
+      - /round-scratch:mode=0750,size=2G
     depends_on:
       init:
         condition: service_completed_successfully
@@ -252,7 +252,6 @@ services:
 volumes:
   pgdata:
   worker_scratch:
-  round_scratch:
   miniodata:
   caddy_data:
   caddy_config:

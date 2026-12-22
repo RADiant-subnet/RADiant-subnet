@@ -49,6 +49,7 @@ from .harness import (
     HARNESS_PYTHON,
     HARNESS_VENV,
     LOADED_MARKER,
+    MINER_VENV,
     RESULT_PREFIX,
     STARTED_MARKER,
     WORKER_PYTHON,
@@ -316,52 +317,78 @@ def fetch_weights(env: dict[str, str], max_weights_mb: int, cache: Path,
 
 
 def base_image(modal):
-    """The SDK version's base image (Python 3.12, torch, torchvision, numpy) plus hermetic harness venv.
+    """The SDK version's base image with separate hermetic harness and miner venvs.
 
     The trusted parent harness runs from ``HARNESS_VENV`` (``/opt/radiant-venv``),
-    which contains only our hash-pinned NumPy and never reads system site-packages.
-    Miner wheels install into the default Python environment (``WORKER_PYTHON``) so
-    miners can freely install or upgrade torch/numpy/custom wheels without ever
-    touching the trusted parent harness.
+    which contains only our hash-pinned NumPy and never reads miner site-packages.
+    Base ML packages and miner wheels install exclusively into ``MINER_VENV``
+    (``/opt/miner-venv``, ``sys.prefix=/opt/miner-venv``) so miner wheels can never
+    overwrite ``/usr/local/lib/python3.12/*`` (the stdlib shared by ``HARNESS_VENV``)
+    or ``/usr/local/bin/*``.
     """
     return (
         modal.Image.debian_slim(python_version="3.12")
-        .pip_install_from_requirements(str(BASE_REQUIREMENTS))
+        .add_local_file(str(BASE_REQUIREMENTS), "/tmp/base-requirements.txt", copy=True)
         .add_local_file(str(HARNESS_REQUIREMENTS), "/tmp/harness-requirements.txt", copy=True)
         .run_commands(
-            f"python -m venv {HARNESS_VENV} && "
+            f"/usr/local/bin/python -m venv {HARNESS_VENV} && "
             f"{HARNESS_PYTHON} -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir "
             "-r /tmp/harness-requirements.txt && "
-            "rm -f /tmp/harness-requirements.txt"
+            f"/usr/local/bin/python -m venv {MINER_VENV} && "
+            f"{WORKER_PYTHON} -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir "
+            "-r /tmp/base-requirements.txt && "
+            "/bin/rm -f /tmp/base-requirements.txt /tmp/harness-requirements.txt"
         )
     )
 
 
-# Refuse any non-wheel artifact, unsafe archive path, or attempt to shadow
-# radiant_sdk when installing miner dependencies. Legitimate PyPI wheels such as
-# coloredlogs (pulled in by onnxruntime) ship .pth hooks; those only ever load
-# inside the default miner Python environment (WORKER_PYTHON), while all
-# networked/secret-bearing build/pin steps and the trusted parent harness run in
-# hermetic venvs (/opt/radiant-venv, /opt/radiant-pin-venv) and miner sandboxes
-# execute offline with block_network=True and secrets=[].
+# Refuse any non-wheel artifact, symlink, unsafe archive path, .data/scripts or
+# non-share .data/data target, sitecustomize/usercustomize hook, or attempt to
+# shadow radiant_sdk when installing miner dependencies. Legitimate PyPI wheels
+# such as coloredlogs (pulled in by onnxruntime) ship .pth hooks and sympy ships
+# .data/data/share/man; those only ever install inside MINER_VENV (/opt/miner-venv),
+# while all networked/secret-bearing steps and the trusted parent harness run from
+# HARNESS_VENV (/opt/radiant-venv) and clean validator-only images.
 _WHEEL_SCAN_PY = (
-    'import glob, posixpath, sys, zipfile; '
-    'd = sys.argv[1]; '
-    'non_whl = [p for p in sorted(glob.glob(d + "/*")) if not p.endswith(".whl")]; '
-    'sys.exit(f"refusing non-wheel artifacts: {non_whl}") if non_whl else None; '
-    'bad = [f"{w}:{n}" for w in sorted(glob.glob(d + "/*.whl")) '
-    'for n in zipfile.ZipFile(w).namelist() '
-    'if n.startswith("/") or "\\\\" in n or ".." in n.split("/") '
-    'or posixpath.normpath(n).lstrip("/").split("/", 1)[0] in ("radiant_sdk", "radiant_sdk.py")]; '
+    'import glob, posixpath, stat, sys, zipfile\n'
+    'd = sys.argv[1]\n'
+    'non_whl = [p for p in sorted(glob.glob(d + "/*")) if not p.endswith(".whl")]\n'
+    'sys.exit(f"refusing non-wheel artifacts: {non_whl}") if non_whl else None\n'
+    'bad = []\n'
+    'for w in sorted(glob.glob(d + "/*.whl")):\n'
+    '    with zipfile.ZipFile(w) as zf:\n'
+    '        for zi in zf.infolist():\n'
+    '            n = zi.filename\n'
+    '            norm = posixpath.normpath(n).lstrip("/")\n'
+    '            parts = norm.split("/")\n'
+    '            top = parts[0] if parts else ""\n'
+    '            is_bad = (stat.S_ISLNK(zi.external_attr >> 16) or n.startswith("/") or "\\\\" in n or ".." in n.split("/") '
+    'or top in ("radiant_sdk", "radiant_sdk.py", "sitecustomize.py", "usercustomize.py"))\n'
+    '            if not is_bad and top.endswith(".data"):\n'
+    '                if zi.is_dir() and len(parts) == 1:\n'
+    '                    is_bad = False\n'
+    '                else:\n'
+    '                    sub = parts[1] if len(parts) > 1 else ""\n'
+    '                    if sub in ("purelib", "platlib"):\n'
+    '                        target = parts[2] if len(parts) > 2 else ""\n'
+    '                        is_bad = target in ("radiant_sdk", "radiant_sdk.py", "sitecustomize.py", "usercustomize.py")\n'
+    '                    elif sub == "headers":\n'
+    '                        is_bad = False\n'
+    '                    elif sub == "data":\n'
+    '                        is_bad = not (zi.is_dir() and len(parts) == 2) and (len(parts) < 3 or parts[2] != "share")\n'
+    '                    else:\n'
+    '                        is_bad = True\n'
+    '            if is_bad:\n'
+    '                bad.append(f"{w}:{n}")\n'
     'sys.exit(f"refusing unsafe wheel entries: {bad}") if bad else None'
 )
 
 _PIP_INSTALL_CMD = (
-    "rm -rf /tmp/wheels && mkdir -p /tmp/wheels && "
-    "pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock && "
-    f"python -S -c '{_WHEEL_SCAN_PY}' /tmp/wheels && "
-    "pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
-    "rm -rf /tmp/wheels"
+    "/bin/rm -rf /tmp/wheels && /bin/mkdir -p /tmp/wheels && "
+    f"{WORKER_PYTHON} -m pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock && "
+    f"{HARNESS_PYTHON} -S -P -c '{_WHEEL_SCAN_PY}' /tmp/wheels && "
+    f"{WORKER_PYTHON} -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
+    "/bin/rm -rf /tmp/wheels"
 )
 
 
@@ -506,22 +533,8 @@ def solution_image(
     if code_zip is None and code_dir is None:
         raise ValueError("solution_image requires either code_dir or code_zip")
     image = base_image(modal)
-    if any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines()):
-        if code_dir is not None:
-            lock_file = code_dir / "requirements.lock"
-        elif spec_dir is not None:
-            spec_dir.mkdir(parents=True, exist_ok=True)
-            lock_file = spec_dir / "requirements.lock"
-            lock_file.write_text(lock_text)
-        else:
-            fd, tmp_lock = tempfile.mkstemp(prefix="radiant-lock-", suffix=".txt")
-            os.chmod(tmp_lock, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(lock_text)
-            lock_file = Path(tmp_lock)
-            atexit.register(lock_file.unlink, missing_ok=True)
-        image = image.add_local_file(str(lock_file), "/tmp/requirements.lock", copy=True) \
-            .run_commands(_PIP_INSTALL_CMD)
+    # Fetch weights BEFORE installing untrusted miner wheels so build-time HF_TOKEN
+    # never runs in an image layer that already contains miner-supplied packages.
     if weights_spec is not None:
         spec_payload = json.dumps(
             {
@@ -553,13 +566,29 @@ def solution_image(
         image = (
             image.add_local_file(str(spec_file), "/tmp/radiant_weights_spec.json", copy=True)
             .run_commands(
-                f"{HARNESS_PYTHON} -P -c 'import base64; exec(base64.b64decode(\"{_HF_WEIGHTS_FETCH_B64}\"))' && chmod -R a+rX /weights",
+                f"{HARNESS_PYTHON} -P -c 'import base64; exec(base64.b64decode(\"{_HF_WEIGHTS_FETCH_B64}\"))' && /bin/chmod -R a+rX /weights",
                 secrets=build_secrets,
             )
         )
     else:
         if weights_dir is None:
             raise ValueError("solution_image requires either weights_dir or weights_spec")
+    if any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines()):
+        if code_dir is not None:
+            lock_file = code_dir / "requirements.lock"
+        elif spec_dir is not None:
+            spec_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = spec_dir / "requirements.lock"
+            lock_file.write_text(lock_text)
+        else:
+            fd, tmp_lock = tempfile.mkstemp(prefix="radiant-lock-", suffix=".txt")
+            os.chmod(tmp_lock, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(lock_text)
+            lock_file = Path(tmp_lock)
+            atexit.register(lock_file.unlink, missing_ok=True)
+        image = image.add_local_file(str(lock_file), "/tmp/requirements.lock", copy=True) \
+            .run_commands(_PIP_INSTALL_CMD)
     image = (
         image.env({"PYTHONPATH": "/opt/radiant", "PYTHONDONTWRITEBYTECODE": "1"})
         .add_local_dir(str(SDK_DIR), "/opt/radiant/radiant_sdk", copy=True,
@@ -572,7 +601,7 @@ def solution_image(
             image.add_local_file(str(code_zip), "/tmp/radiant_code.zip", copy=True)
             .run_commands(
                 f"{HARNESS_PYTHON} -P -c 'import base64; exec(base64.b64decode(\"{_CODE_UNPACK_B64}\"))' "
-                f"{expected_code_sha256} {int(max_zip_mb)} {int(max_unzipped_mb)} && chmod -R a+rX /solution"
+                f"{expected_code_sha256} {int(max_zip_mb)} {int(max_unzipped_mb)} && /bin/chmod -R a+rX /solution"
             )
         )
     else:
