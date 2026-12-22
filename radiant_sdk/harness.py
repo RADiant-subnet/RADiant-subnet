@@ -920,13 +920,31 @@ def _thaw_worker(proc: subprocess.Popen) -> None:
             pass
 
 
+_ACTIVE_WORKER: subprocess.Popen | None = None
+
+
+def _install_worker_sigterm_handler() -> None:
+    """Ensure SIGTERM to the parent harness terminates and reaps the separate-session worker."""
+    def _on_sigterm(_signum, _frame) -> None:
+        proc = _ACTIVE_WORKER
+        if proc is not None:
+            _kill_worker(proc)
+        os._exit(143)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def _kill_worker(proc: subprocess.Popen) -> None:
+    global _ACTIVE_WORKER
     worker_uid = getattr(proc, "_radiant_worker_uid", None)
+    # Snapshot descendants BEFORE killing the worker so helpers started in a new
+    # session are captured before reparenting to PID 1, then sweep again after.
+    extra_before = _worker_extra_pids(proc.pid, worker_uid)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
         pass
-    for pid in _worker_extra_pids(proc.pid, worker_uid):
+    for pid in dict.fromkeys(extra_before + _worker_extra_pids(proc.pid, worker_uid)):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
@@ -937,6 +955,8 @@ def _kill_worker(proc: subprocess.Popen) -> None:
         pass
     setattr(proc, "_radiant_worker_frozen", False)
     _cleanup_worker_home(proc)
+    if _ACTIVE_WORKER is proc:
+        _ACTIVE_WORKER = None
 
 
 def _worker_main(argv: list[str]) -> int:
@@ -1141,7 +1161,8 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         # unshare(CLONE_NEWUSER) returns EINVAL once OpenBLAS/NumPy spawn threads.
         popen_kwargs["preexec_fn"] = _isolate_worker_netns
     worker_home: str | None = None
-    unpriv = _unprivileged_worker_ids()
+    no_drop = bool(getattr(args, "no_drop_privileges", False)) and not bool(getattr(args, "check_isolation", False))
+    unpriv = None if no_drop else _unprivileged_worker_ids()
     if unpriv is not None:
         uid, gid = unpriv
         _harden_parent_process()
@@ -1172,7 +1193,10 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
     t0 = time.monotonic()
     load_deadline = t0 + args.load_timeout
 
+    global _ACTIVE_WORKER
+    _install_worker_sigterm_handler()
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    _ACTIVE_WORKER = proc
     setattr(proc, "_radiant_worker_home", worker_home)
     setattr(proc, "_radiant_worker_frozen", False)
     # Only sweep same-UID processes in single-tenant isolated containers (root + --check-isolation)
@@ -1255,6 +1279,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
 
 
 def _close_worker(proc: subprocess.Popen, req_w: int, res_r: int) -> None:
+    global _ACTIVE_WORKER
     if getattr(proc, "_radiant_worker_closed", False):
         return
     setattr(proc, "_radiant_worker_closed", True)
@@ -1273,10 +1298,13 @@ def _close_worker(proc: subprocess.Popen, req_w: int, res_r: int) -> None:
     except Exception:
         _kill_worker(proc)
     _cleanup_worker_home(proc)
+    if _ACTIVE_WORKER is proc:
+        _ACTIVE_WORKER = None
 
 
 def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcReader) -> None:
     """Require an authenticated clean exit handshake before emitting a passing result."""
+    global _ACTIVE_WORKER
     if reader.has_pending():
         _kill_worker(proc)
         fail(R.SANDBOX_FAILED, "unexpected trailing worker IPC message before exit")
@@ -1304,6 +1332,8 @@ def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcR
         fail(R.SANDBOX_FAILED, "worker did not exit after exit acknowledgement")
     # Sweep any background helpers left in the worker's process group (also cleans worker_home).
     _kill_worker(proc)
+    if _ACTIVE_WORKER is proc:
+        _ACTIVE_WORKER = None
     if rc != 0:
         fail(R.SANDBOX_FAILED, f"worker exited with non-zero status {rc}")
 
@@ -1955,7 +1985,15 @@ def main(argv: list[str] | None = None) -> None:
                    help="device passed to load_model ('auto' probes GPU via NVML/nvidia-smi before STARTED_MARKER without importing torch)")
     p.add_argument("--token", default="")
     p.add_argument("--check-isolation", action="store_true")
+    p.add_argument(
+        "--no-drop-privileges",
+        action="store_true",
+        help="keep caller UID/GID and skip in-place chmods (local qualification only; forbidden with --check-isolation)",
+    )
     args = p.parse_args(argv)
+    if args.check_isolation and args.no_drop_privileges:
+        print("refusing --no-drop-privileges with --check-isolation", file=sys.stderr, flush=True)
+        os._exit(2)
     env_token = os.environ.pop(_PROTO_TOKEN_ENV, "")
     args._inference_token = os.environ.pop(_INFERENCE_TOKEN_ENV, "")
     token = args.token or env_token

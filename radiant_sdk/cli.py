@@ -80,20 +80,43 @@ def cmd_lock(args) -> int:
 def cmd_validate(args) -> int:
     from .validate import ValidateOptions, validate
 
-    opts = ValidateOptions(campaign_id=args.campaign, api_url=args.api_url,
-                           manifest_file=Path(args.manifest) if args.manifest else None,
-                           modal_environment=args.modal_environment, static_only=args.static_only,
-                           gpu_wait_s=args.gpu_wait)
+    opts = ValidateOptions(
+        campaign_id=args.campaign,
+        api_url=args.api_url,
+        manifest_file=Path(args.manifest) if args.manifest else None,
+        modal_environment=args.modal_environment,
+        static_only=args.static_only,
+        local=args.local,
+        weights_dir=Path(args.weights_dir) if args.weights_dir else None,
+        gpu_wait_s=args.gpu_wait,
+    )
     result = validate(Path(args.zip), opts)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
 
 def cmd_submit(args) -> int:
-    from .validate import check_receipt, fetch_campaign
+    from .checks import run_static_checks
+    from .validate import check_receipt, check_weights_metadata, fetch_campaign
 
-    if args.manifest:  # offline check only: is there a receipt for this zip?
+    if args.skip_hf and not args.skip_modal_validate:
+        print("radiant-sdk submit: refused: --skip-hf can only be used with --skip-modal-validate", file=sys.stderr)
+        return 2
+
+    if args.manifest:  # offline check only: receipt or local static checks
         campaign = fetch_campaign(args.campaign, manifest_file=Path(args.manifest))
+        if args.skip_modal_validate:
+            report = run_static_checks(Path(args.zip).read_bytes(), campaign["manifest"])
+            if not args.skip_hf:
+                limits = campaign["manifest"]["limits"]
+                formats = (campaign["manifest"].get("gates") or {}).get("weights_formats", ["safetensors"])
+                check_weights_metadata(report.env, limits["max_weights_mb"], formats)
+            print(
+                f"radiant-sdk submit: static checks OK ({report.sha256}, --skip-modal-validate); "
+                "submitting needs --api-url, not --manifest. Nothing was sent.",
+                file=sys.stderr,
+            )
+            return 3
         try:
             receipt = check_receipt(Path(args.zip), args.campaign, campaign["manifest_hash"])
         except ValueError as exc:
@@ -110,12 +133,23 @@ def cmd_submit(args) -> int:
         if not raw_netuid:
             raise ValueError(f"--netuid or RADIANT_NETUID must be set for network {network!r}")
         netuid = int(raw_netuid)
-        result = submit(Path(args.zip), args.campaign, api_url=args.api_url,
-                        network=network, netuid=netuid,
-                        wallet_name=args.wallet_name or os.environ.get("WALLET_NAME", "default"),
-                        wallet_hotkey=args.wallet_hotkey or os.environ.get("WALLET_HOTKEY", "default"),
-                        yes=args.yes, dry_run=args.dry_run, max_fee_tao=args.max_fee_tao,
-                        payment_block=args.payment_block, payment_tx=args.payment_tx, wait_s=args.wait)
+        result = submit(
+            Path(args.zip),
+            args.campaign,
+            api_url=args.api_url,
+            network=network,
+            netuid=netuid,
+            wallet_name=args.wallet_name or os.environ.get("WALLET_NAME", "default"),
+            wallet_hotkey=args.wallet_hotkey or os.environ.get("WALLET_HOTKEY", "default"),
+            yes=args.yes,
+            dry_run=args.dry_run,
+            max_fee_tao=args.max_fee_tao,
+            payment_block=args.payment_block,
+            payment_tx=args.payment_tx,
+            wait_s=args.wait,
+            skip_modal_validate=args.skip_modal_validate,
+            skip_hf=args.skip_hf,
+        )
     except ValueError as exc:
         print(f"radiant-sdk submit: refused: {exc}", file=sys.stderr)
         return 2
@@ -452,8 +486,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--out", default="requirements.lock")
     sp.set_defaults(fn=cmd_lock)
 
-    for name, fn, helptext in (("validate", cmd_validate, "run the validator's checks and an offline Modal self-test"),
-                               ("submit", cmd_submit, "upload, pay and commit (needs a fresh receipt)")):
+    for name, fn, helptext in (("validate", cmd_validate, "run the validator's checks and an offline Modal (or --local) self-test"),
+                               ("submit", cmd_submit, "upload, pay and commit (needs a fresh receipt, or --skip-modal-validate)")):
         sp = sub.add_parser(name, help=helptext)
         sp.add_argument("zip")
         sp.add_argument("--campaign", required=True)
@@ -471,9 +505,18 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--payment-tx", type=int)
             sp.add_argument("--wait", type=float, default=0, metavar="SECONDS",
                             help="after committing, wait this long for the validator to queue or reject it")
+            sp.add_argument("--skip-modal-validate", action="store_true",
+                            help="skip the Modal validation receipt requirement (still runs local static + HF checks; "
+                                 "validator runs all gates g0-g9 and fee is non-refundable if any gate rejects)")
+            sp.add_argument("--skip-hf", action="store_true",
+                            help="with --skip-modal-validate, also skip local Hugging Face metadata check (g5)")
         if name == "validate":
             sp.add_argument("--modal-environment", default=None)
             sp.add_argument("--static-only", action="store_true", help="skip Hugging Face and Modal")
+            sp.add_argument("--local", action="store_true",
+                            help="run harness qualification locally without Modal (does not write a Modal receipt)")
+            sp.add_argument("--weights-dir", default=None,
+                            help="with --local, use a local weights directory instead of downloading from Hugging Face")
             sp.add_argument("--gpu-wait", type=float, default=900.0,
                             help="seconds to wait for Modal GPU capacity before giving up (default 900)")
         sp.set_defaults(fn=fn)

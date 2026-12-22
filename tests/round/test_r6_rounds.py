@@ -1136,3 +1136,47 @@ def test_min_overtake_pauroc_gain_blocks_threshold_clone_without_shadowing_genui
     assert dec_crash.overtaken is True
     assert dec_crash.winner_submission_id == 2
 
+
+def test_log_ratio_efficiency_scaling_compresses_extreme_cost_gaps_and_guards_unknown():
+    import math
+    from round.score import ensure_supported_scoring_rule
+
+    rule_log = {
+        "name": "weighted_quality_speed_cost_v2",
+        "efficiency_scaling": "log_ratio",
+        "min_crown_quality": 0.4,
+        "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15},
+    }
+    rule_lin = {
+        "name": "weighted_quality_speed_cost_v2",
+        "min_crown_quality": 0.4,
+        "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15},
+    }
+
+    # Fast CPU model (Q=0.48, 4.8s, $0.00022) vs much stronger GPU model (Q=0.65, 25s, $0.017)
+    cpu_entry = EntryMetrics(submission_id=1, role="leader", status="scored", quality=0.48, eval_s=4.8, cost_usd=0.00022)
+    gpu_entry = EntryMetrics(submission_id=2, role="challenger", status="scored", quality=0.65, eval_s=25.0, cost_usd=0.017)
+    # Sub-floor fast entry (Q=0.20 < 0.40) faster than anchor should clamp to S=1.0, C=1.0 without becoming anchor
+    sub_floor = EntryMetrics(submission_id=3, role="challenger", status="scored", quality=0.20, eval_s=1.0, cost_usd=0.00005)
+
+    scored_log = score_round_entries([cpu_entry, gpu_entry, sub_floor], rule_log)
+    scored_lin = score_round_entries([cpu_entry, gpu_entry, sub_floor], rule_lin)
+
+    # Anchor gets S=1.0, C=1.0; sub-floor faster entry clamps at 1.0
+    assert scored_log[1].speed == 1.0 and scored_log[1].cost == 1.0
+    assert scored_log[3].speed == 1.0 and scored_log[3].cost == 1.0
+
+    expected_s = 1.0 / (1.0 + math.log(25.0 / 4.8))
+    expected_c = 1.0 / (1.0 + math.log(0.017 / 0.00022))
+    assert scored_log[2].speed == pytest.approx(expected_s, abs=1e-5)
+    assert scored_log[2].cost == pytest.approx(expected_c, abs=1e-5)
+
+    # Under linear scaling, CPU (0.480) beats GPU (0.475); under log_ratio, GPU (0.511) cleanly beats CPU (0.480)
+    assert scored_lin[2].final_score < scored_lin[1].final_score
+    assert scored_log[2].final_score > scored_log[1].final_score * 1.05
+
+    # Unknown efficiency_scaling fails closed
+    assert ensure_supported_scoring_rule(rule_log) == "weighted_quality_speed_cost_v2"
+    with pytest.raises(ValueError, match="unsupported efficiency_scaling"):
+        ensure_supported_scoring_rule({**rule_log, "efficiency_scaling": "harmonic"})
+

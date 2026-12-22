@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 18 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, overtake_epsilon=0.05, min_overtake_pauroc_gain=0.01, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:4d59102a370871a191d70c2d3abcda891924b82385dd2324d9a1285cad7d9b04"
+# Pinned on 19 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, overtake_epsilon=0.05, min_overtake_pauroc_gain=0.01, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:ad1b8799ea2d17c48b0a559e33f7f4949b2ca1ee19d5984a3d161267c92bb54d"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -463,3 +463,24 @@ def test_quality_curve_clamps_floating_point_overshoot_and_rejects_dup_label_wei
     r["scoring_rule"] = {"label_weights": {"TB": 1.0, "tb": 2.0, "pneumonia": 1.0}}
     with pytest.raises(ManifestError, match="label_weights"):
         build_manifest(r)
+
+
+def test_efficiency_scaling_omits_linear_default_and_pins_log_ratio_on_002():
+    # Default 'linear' is omitted so historical manifests keep identical hashes.
+    m_default = build_manifest(raw())
+    assert "efficiency_scaling" not in m_default.pinned["scoring_rule"]
+    assert m_default.manifest_hash == FIXTURE_HASH
+
+    r_lin = raw()
+    r_lin["scoring_rule"]["efficiency_scaling"] = "linear"
+    assert build_manifest(r_lin).manifest_hash == FIXTURE_HASH
+
+    # testnet-cxr-002 explicitly pins efficiency_scaling='log_ratio'.
+    m_002 = build_manifest(raw_002())
+    assert m_002.pinned["scoring_rule"]["efficiency_scaling"] == "log_ratio"
+
+    # Invalid value fails closed.
+    r_bad = raw_002()
+    r_bad["scoring_rule"]["efficiency_scaling"] = "sqrt_ratio"
+    with pytest.raises(ManifestError, match="efficiency_scaling"):
+        build_manifest(r_bad)
