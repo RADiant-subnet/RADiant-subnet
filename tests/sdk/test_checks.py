@@ -210,6 +210,7 @@ def test_solution_image_enforces_binary_wheels_and_pth_guard(tmp_path):
     assert "radiant_sdk" in _PIP_INSTALL_CMD
     assert "python -S" in _PIP_INSTALL_CMD
     assert "python -c" not in _PIP_INSTALL_CMD
+    assert "\n" not in _PIP_INSTALL_CMD, "Modal Dockerfile RUN splits on literal newlines"
     assert _WHEEL_SCAN_PY in _PIP_INSTALL_CMD
 
     # Verify the production wheel pre-install scanner accepts benign wheels, including
