@@ -138,6 +138,7 @@ class _KeepAliveClient:
         path: str,
         *,
         body: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
         retry_once: bool = True,
     ) -> tuple[int, dict[str, Any]]:
@@ -153,6 +154,8 @@ class _KeepAliveClient:
             headers["Content-Length"] = str(len(body))
         if self._auth_header:
             headers["Authorization"] = self._auth_header
+        if extra_headers:
+            headers.update(extra_headers)
 
         attempts = 2 if retry_once else 1
         last_exc: Exception | None = None
@@ -198,9 +201,14 @@ class _KeepAliveClient:
                 if total_read > MAX_RESPONSE_BYTES:
                     self.close()
                     raise ValueError(f"miner HTTP response exceeded {MAX_RESPONSE_BYTES} byte cap")
-                raw = b"".join(chunks)
                 status = int(resp.status)
-                if (resp.getheader("Connection") or "").lower() == "close":
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                # Explicitly close the completed HTTPResponse (leaving the TCP socket open for
+                # Keep-Alive reuse) to avoid ResponseNotReady on older Python 3.12 patch releases
+                # where HTTPResponse.read1() did not auto-close on Content-Length EOF (gh-113199).
+                resp.close()
+                raw = b"".join(chunks)
+                if conn_hdr == "close":
                     self.close()
                 try:
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
@@ -481,12 +489,15 @@ def drive_inference_round(
                         })
                         return
                     req_timeout = min(float(per_request_timeout_s), max(0.1, left))
+                    tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+                    req_id = f"p{pass_idx}-{tok_digest}"
                     req_t0 = time.monotonic()
                     try:
                         status, payload = client.request_raw(
                             "POST",
                             "/inference",
                             body=body,
+                            extra_headers={"X-Radiant-Request-Id": req_id},
                             timeout=req_timeout,
                         )
                     except _ConnectTimeoutError as exc:
@@ -521,6 +532,7 @@ def drive_inference_round(
                             "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
                             "request_elapsed_s": round(req_elapsed_s, 3),
                             "stalled_pass": pass_idx,
+                            "stalled_request_id": req_id,
                         })
                         return
                     req_elapsed_s = time.monotonic() - req_t0
@@ -549,7 +561,7 @@ def drive_inference_round(
                         return
                     if status in (502, 503, 504):
                         # Modal tunnel/edge proxy errors (trusted parent v1.py only emits 500 on crash).
-                        # Record elapsed time & pass so modal_runner can attribute prolonged 504 miner stalls.
+                        # Record elapsed time, pass, & request ID so modal_runner can attribute prolonged 504 miner stalls.
                         _set_terminal({
                             "status": "infra_failed",
                             "reason_code": R.SANDBOX_FAILED,
@@ -557,6 +569,7 @@ def drive_inference_round(
                             "http_status": status,
                             "request_elapsed_s": round(req_elapsed_s, 3),
                             "stalled_pass": pass_idx,
+                            "stalled_request_id": req_id,
                         })
                         return
 
@@ -655,35 +668,53 @@ def drive_inference_round(
         for label in expected_labels:
             if n_valid == 0:
                 break
-            p0_vals = [float(pass0_preds[tok][label]) for tok in valid_tokens]  # type: ignore[index]
-            p0_sorted = sorted(p0_vals)
+            ranked = sorted((float(pass0_preds[tok][label]), tok) for tok in valid_tokens)  # type: ignore[index]
+            p0_sorted = [v for v, _ in ranked]
             label_span = p0_sorted[-1] - p0_sorted[0]
-            # Trim extreme tails (up to 4 anchors per end on 100 studies, 1 per end on 10-49) so
-            # planting dummy 0.0 / 1.0 anchor studies cannot inflate label_span to hide micro-band drift,
-            # while sparse-positive honest models (e.g. 8 positives / 100 studies) retain full spread.
-            if n_valid >= 10:
-                trim_k = max(1, min(4, n_valid // 25))
-                robust_span = min(label_span, p0_sorted[-1 - trim_k] - p0_sorted[trim_k])
-            else:
-                robust_span = label_span
-            max_lbl_drift = max(maxs_t[label] - min_preds[tok][label] for tok, maxs_t in max_preds.items() if tok in min_preds)
+            max_lbl_drift = max(max_preds[tok][label] - min_preds[tok][label] for _, tok in ranked)
+            # Full-span check (covers discarded tail extremes and constant-baseline drift).
             if (
                 max_lbl_drift > min_rel_drift + 1e-9
-                and max_lbl_drift > RELATIVE_DRIFT_MAX_FRAC * robust_span + 1e-9
+                and max_lbl_drift > RELATIVE_DRIFT_MAX_FRAC * label_span + 1e-9
             ):
-                ratio_val = (max_lbl_drift / robust_span) if robust_span > 0.0 else float("inf")
+                ratio_val = (max_lbl_drift / label_span) if label_span > 0.0 else float("inf")
                 return {
                     "status": "score_drift",
                     "reason_code": R.SCORE_DRIFT,
                     "detail": (
                         f"span-normalized score drift across fresh shuffled passes "
-                        f"(label={label!r}, max_drift={max_lbl_drift:.4f}, span={robust_span:.4f}, "
+                        f"(label={label!r}, max_drift={max_lbl_drift:.4f}, span={label_span:.4f}, "
                         f"ratio={ratio_val:.2f} > {RELATIVE_DRIFT_MAX_FRAC:.2f}): "
                         "predictions must be deterministic and independent of study order"
                     ),
                     "passes": len(pass_orders),
                     "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
                 }
+            # Trimmed-span check: match drift strictly to the retained non-trimmed studies so
+            # planting extreme 0.0/1.0 anchors cannot hide central micro-band drift, while
+            # ultra-sparse honest extremes (e.g. 2 positives jittering by 0.002) never false-positive.
+            if n_valid >= 10:
+                trim_k = max(1, min(4, n_valid // 25))
+                retained = ranked[trim_k : n_valid - trim_k]
+                robust_span = retained[-1][0] - retained[0][0]
+                trimmed_max_drift = max(max_preds[tok][label] - min_preds[tok][label] for _, tok in retained)
+                if (
+                    trimmed_max_drift > min_rel_drift + 1e-9
+                    and trimmed_max_drift > RELATIVE_DRIFT_MAX_FRAC * robust_span + 1e-9
+                ):
+                    ratio_val = (trimmed_max_drift / robust_span) if robust_span > 0.0 else float("inf")
+                    return {
+                        "status": "score_drift",
+                        "reason_code": R.SCORE_DRIFT,
+                        "detail": (
+                            f"span-normalized score drift across fresh shuffled passes "
+                            f"(label={label!r}, max_drift={trimmed_max_drift:.4f}, span={robust_span:.4f}, "
+                            f"ratio={ratio_val:.2f} > {RELATIVE_DRIFT_MAX_FRAC:.2f}): "
+                            "predictions must be deterministic and independent of study order"
+                        ),
+                        "passes": len(pass_orders),
+                        "invariance_max_diff": round(max(drift_box["max_drift"], trimmed_max_drift), 6),
+                    }
             # Catch anchored micro-band drift even when >4 extreme anchors are planted at each tail:
             # examine the span of the drifting studies themselves when max drift is >= 2 ULP
             # across a substantial cluster (>= 15% with >= 2-ULP drift, or >= 25% with any >= 1-ULP drift).

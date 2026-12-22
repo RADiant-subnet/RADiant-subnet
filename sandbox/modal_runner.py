@@ -617,6 +617,7 @@ def run_round_entry(
             cpu=(COORDINATOR_CPUS, COORDINATOR_CPUS),
             memory=(COORDINATOR_MEMORY_MIB, COORDINATOR_MEMORY_MIB),
             volumes={"/inputs": vol.read_only()},
+            outbound_cidr_allowlist=[],
             outbound_domain_allowlist=tunnel_hosts,
             timeout=int(eval_timeout_s + COORDINATOR_TUNNEL_TIMEOUT_S + 180),
             env={
@@ -919,6 +920,7 @@ def run_round_entry(
             # attribute as EVAL_TIMEOUT so a malicious miner cannot force infra_failed / void_leader_infra.
             if independent_crash_reason is None:
                 stalled_pass = coord_result.get("stalled_pass")
+                stalled_req_id = coord_result.get("stalled_request_id")
                 req_elapsed = coord_result.get("request_elapsed_s")
                 http_status = coord_result.get("http_status")
                 if (
@@ -937,14 +939,17 @@ def run_round_entry(
                             and slot["exit_code"] is None
                             and mres.get("status") != "completed"
                         )
-                        raw_max_req = mres.get("max_infer_s")
-                        if raw_max_req is None and mres.get("requests") == 1:
-                            raw_max_req = mres.get("infer_s")
+                        slow_reqs = mres.get("slow_requests")
+                        raw_req_s = (
+                            slow_reqs.get(stalled_req_id)
+                            if (isinstance(slow_reqs, dict) and isinstance(stalled_req_id, str) and stalled_req_id)
+                            else None
+                        )
                         single_req_stalled = (
-                            isinstance(raw_max_req, (int, float))
-                            and not isinstance(raw_max_req, bool)
-                            and math.isfinite(raw_max_req)
-                            and float(raw_max_req) >= STALLED_PROXY_MIN_ELAPSED_S
+                            isinstance(raw_req_s, (int, float))
+                            and not isinstance(raw_req_s, bool)
+                            and math.isfinite(raw_req_s)
+                            and float(raw_req_s) >= STALLED_PROXY_MIN_ELAPSED_S
                         )
                         if is_wedged or single_req_stalled:
                             independent_crash_reason = R.EVAL_TIMEOUT
