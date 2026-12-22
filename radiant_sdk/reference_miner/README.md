@@ -34,19 +34,19 @@ The pre-stripped, gate-`g5`-compliant reference weights (~911 MB BF16, with
 the unused 300M audio encoder and non-`g5` files removed, plus
 `prototypes.safetensors` and `mavl_config.json`) are pinned in `.env.template`
 at [`radiant-bittensor/embeddinggemma-biomed-mavl-lite`](https://huggingface.co/radiant-bittensor/embeddinggemma-biomed-mavl-lite)
-(commit `1b1a25effdf11d0d23c1e57020a0df4e77a8c7d3`).
+(commit `43fb682593fbadbdff98d6755e1b0f802972d920`).
 
-To rebuild or customize the bundle with your own MAVL prototypes or fine-tuned weights:
+To rebuild the bundle with customized MAVL prototypes (`prototypes.safetensors` and `mavl_config.json`) on top of the pinned upstream encoder:
 
 1. Accept Google's [HAI-DEF Terms of Use](https://developers.google.com/health-ai-developer-foundations/terms) on Hugging Face (and review public-redistribution requirements before submitting to `public_after_reveal` campaigns).
-2. Run `scripts/publish_reference_weights.py --artifacts-dir <dir> --out /tmp/ref-weights --repo <your-user>/embeddinggemma-biomed-mavl-lite` to strip audio tensors, set `"audio_config": null`, omit non-`g5` files, verify gate `g5`, and upload.
+2. From the repository root, run `python scripts/publish_reference_weights.py --artifacts-dir <dir> --out /tmp/ref-weights --repo <your-user>/embeddinggemma-biomed-mavl-lite` (with `torch`, `pillow`, `transformers>=5.27.0`, `sentence-transformers[image]>=6.3.0`, and `accelerate` installed) to strip audio tensors, set `"audio_config": null`, omit non-`g5` files, verify gate `g5`, and upload.
 3. Pin your repo and exact 40-character commit SHA in `.env` with a fine-grained read-only `HF_TOKEN` scoped to that repo.
 
 To test or deploy the same solution locally as a production HTTP `/inference`
 service, download the pinned weights into `./weights` and run:
 
 ```bash
-python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/embeddinggemma-biomed-mavl-lite", revision="1b1a25effdf11d0d23c1e57020a0df4e77a8c7d3", local_dir="./weights")'
+python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/embeddinggemma-biomed-mavl-lite", revision="43fb682593fbadbdff98d6755e1b0f802972d920", local_dir="./weights")'
 radiant-sdk serve . --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis --port 8000
 ```
 

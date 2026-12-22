@@ -1,8 +1,15 @@
 """Build, verify, and optionally publish the EmbeddingGemma-Biomed MAVL-lite
 reference miner weights bundle on Hugging Face.
 
-    HF_TOKEN=<gated-read/write token> uv run --extra sdk python scripts/publish_reference_weights.py \
-        --artifacts-dir <dir-with-prototypes> --out /tmp/ref-weights \
+Run from the repository root with build + inference dependencies installed:
+
+    HF_TOKEN=<gated-read-token> [HF_UPLOAD_TOKEN=<org-write-token>] \\
+      uv run --extra sdk \\
+        --with torch --with pillow \\
+        --with "transformers>=5.27.0" --with "sentence-transformers[image]>=6.3.0" \\
+        --with accelerate \\
+        python scripts/publish_reference_weights.py \\
+        --artifacts-dir <dir-with-prototypes> --out /tmp/ref-weights \\
         [--repo <user-or-org>/embeddinggemma-biomed-mavl-lite] [--public]
 
 What this script does:
@@ -13,14 +20,15 @@ What this script does:
    sets ``audio_config: null`` in ``config.json``, and omits gate-g5-forbidden
    files (``canonical_genes.tsv``, ``chat_template.jinja``, ``tokenizer.model``).
 3. Copies ``prototypes.safetensors`` and ``mavl_config.json`` from
-   ``--artifacts-dir`` and writes ``LICENSE`` + ``README.md``.
-4. Checks the bundle against ``radiant_sdk.checks.check_weight_files`` and
-   verifies offline loading + deterministic warmup inference using the
-   reference miner's own ``EmbeddingGemmaMAVLLite`` loader.
-5. With ``--repo``, uploads the folder (private by default because upstream
-   weights are governed by Google's HAI-DEF Terms of Use; pass ``--public``
-   only after verifying redistribution rights), re-checks remote files against
-   gate g5, and prints the exact ``HF_REPO_ID`` / ``HF_REVISION`` to pin in
+   ``--artifacts-dir`` and writes ``LICENSE``, ``NOTICE.txt``, and ``README.md``.
+4. Checks the bundle against ``radiant_sdk.checks.check_weight_files`` and the
+   ``2048 MB`` weight cap, then verifies offline loading + label coverage +
+   deterministic warmup inference using the reference miner's own
+   ``EmbeddingGemmaMAVLLite`` loader.
+5. With ``--repo``, verifies destination visibility (refusing to upload to an
+   existing public repo unless ``--public`` is passed) and pre-existing repo
+   files before uploading, re-checks remote files against gate g5 on the new
+   commit, and prints the exact ``HF_REPO_ID`` / ``HF_REVISION`` to pin in
    ``radiant_sdk/reference_miner/.env``.
 """
 
@@ -40,6 +48,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 SOURCE_REPO = "google/embeddinggemma-biomed"
 SOURCE_REVISION = "a25d1dc4e8aa30d1c18f0dec5562e8fdeb08ef56"
+MAX_WEIGHTS_MB = 2048
 
 # Gate g5 allows only .safetensors, .json, .txt, .md, .yaml, .yml, LICENSE,
 # README, and .gitattributes. Explicitly exclude canonical_genes.tsv,
@@ -113,7 +122,9 @@ def verify_bundle(out_dir: Path, *, skip_inference: bool = False) -> None:
     )
     check_weight_files(all_files, ["safetensors"])
     total_mb = sum((out_dir / rel).stat().st_size for rel in all_files) / 1e6
-    print(f"gate g5 local check passed: {len(all_files)} files, {total_mb:.1f} MB (cap: 2048 MB)")
+    if total_mb > MAX_WEIGHTS_MB:
+        raise RuntimeError(f"bundle is {total_mb:.1f} MB; cap is {MAX_WEIGHTS_MB} MB")
+    print(f"gate g5 local check passed: {len(all_files)} files, {total_mb:.1f} MB (cap: {MAX_WEIGHTS_MB} MB)")
 
     if skip_inference:
         return
@@ -123,6 +134,9 @@ def verify_bundle(out_dir: Path, *, skip_inference: bool = False) -> None:
     cls = _load_reference_miner_cls()
     ref = cls()
     ref.load_model(out_dir, "cpu")
+    missing = set(ref.labels) - set(ref._model_labels)
+    if missing:
+        raise RuntimeError(f"mavl_config.json omits labels: {sorted(missing)}")
     for idx, img in enumerate(warmup_images(2)):
         out = ref.map_to_labels(ref.predict(img))
         if set(out.keys()) != set(ref.labels):
@@ -133,10 +147,25 @@ def verify_bundle(out_dir: Path, *, skip_inference: bool = False) -> None:
     print("offline EmbeddingGemmaMAVLLite warmup verification passed")
 
 
+def _validate_non_overlapping_dirs(out_dir: Path, artifacts_dir: Path) -> None:
+    out_resolved = out_dir.resolve()
+    art_resolved = artifacts_dir.resolve()
+    if (
+        out_resolved == art_resolved
+        or out_resolved in art_resolved.parents
+        or art_resolved in out_resolved.parents
+    ):
+        raise ValueError(
+            f"--out ({out_resolved}) and --artifacts-dir ({art_resolved}) must not overlap"
+        )
+
+
 def build_bundle(out_dir: Path, artifacts_dir: Path, token: str | None) -> Path:
     from huggingface_hub import HfApi
     from safetensors import safe_open
     from safetensors.torch import save_file
+
+    _validate_non_overlapping_dirs(out_dir, artifacts_dir)
 
     proto_src = artifacts_dir / "prototypes.safetensors"
     cfg_src = artifacts_dir / "mavl_config.json"
@@ -154,6 +183,16 @@ def build_bundle(out_dir: Path, artifacts_dir: Path, token: str | None) -> Path:
         dst = out_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+
+    # Gate g5 forbids raw .jinja files, but transformers ProcessorMixin natively loads
+    # legacy chat_template.json ({"chat_template": ...}), which is g5-compliant.
+    chat_tmpl_src = Path(
+        api.hf_hub_download(SOURCE_REPO, "chat_template.jinja", revision=SOURCE_REVISION)
+    )
+    (out_dir / "chat_template.json").write_text(
+        json.dumps({"chat_template": chat_tmpl_src.read_text(encoding="utf-8")}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     cfg_path = out_dir / "config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -218,6 +257,27 @@ def main() -> int:
 
         api = HfApi(token=upload_token)
         api.create_repo(args.repo, repo_type="model", private=not args.public, exist_ok=True)
+        if not args.public and not api.repo_info(repo_id=args.repo, repo_type="model").private:
+            print(
+                f"refusing to upload to public repository {args.repo}; "
+                "pass --public only after verifying redistribution rights",
+                file=sys.stderr,
+            )
+            return 1
+
+        # Reject forbidden pre-existing files in the target repo before creating an upload commit.
+        existing_files = api.list_repo_files(repo_id=args.repo, repo_type="model")
+        if existing_files:
+            try:
+                check_weight_files([*existing_files, "model.safetensors"], ["safetensors"])
+            except R.SolutionRejected as exc:
+                print(
+                    f"refusing to upload to {args.repo}: existing repository files fail gate g5 "
+                    f"({exc}). Publish to a clean repository instead.",
+                    file=sys.stderr,
+                )
+                return 1
+
         commit = api.upload_folder(
             repo_id=args.repo,
             folder_path=str(args.out),

@@ -151,7 +151,7 @@ Confirm environment settings before starting `radiant-round-worker.service` and 
    - Check `GET /v1/campaigns/<campaign-id>` matches the `manifest_hash` printed by `scripts/campaign_draw_uac.py`.
 3. **Seed leader (optional):**
    - Submit a baseline miner from a fee-exempt hotkey (`RADIANT_FEE_EXEMPT_HOTKEYS`), verify it qualifies (`queued`), and confirm its baseline quality on a live round.
-   - **Note for `testnet-cxr-002` (dual geometric aggregation):** The bundled 2-label DenseNet reference miner outputs `0.0` for `tuberculosis` and `silicosis`, so it scores exact **`Q = 0.0`** on `testnet-cxr-002` (useful only as an end-to-end pipeline smoke check). Any seed leader intended to hold the crown must output calibrated discriminative probabilities crossing `fbeta.threshold = 0.20` on all 4 labels.
+   - **Note for `testnet-cxr-002` (dual geometric aggregation):** The bundled `EmbeddingGemma-Biomed MAVL-lite` reference miner (`radiant_sdk/reference_miner/`) outputs calibrated scores across all 4 target labels (`tuberculosis`, `silicosis`, `pneumonia`, `fibrosis`) rather than `0.0` placeholders. Any custom seed leader intended to hold the crown must similarly output calibrated discriminative probabilities crossing `fbeta.threshold = 0.20` on all 4 labels.
 4. **Post-first-round audit:**
    - Confirm `POST /feedback` succeeded (`round_data_draws.feedback_sent_at IS NOT NULL`) and the ephemeral Modal Volume v2 was deleted (`volume_state = 'deleted'`).
    - Run `uv run --extra validator python -m data.usage_audit --hours 24` and verify exit code `0` (0 breach findings).
