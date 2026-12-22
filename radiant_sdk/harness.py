@@ -1859,6 +1859,8 @@ def serve(args) -> None:
     req_count = 0
     total_infer_s = 0.0
     max_infer_s = 0.0
+    active_req_id = ""
+    slow_requests: dict[str, float] = {}
     t_serve_start = time.monotonic()
     t_first_req: float | None = None
 
@@ -1867,11 +1869,17 @@ def serve(args) -> None:
             _configure_stage_dir(stage_tmp, proc)
             stage_dir = Path(stage_tmp)
 
+            def _set_request_id(req_id: str) -> None:
+                nonlocal active_req_id
+                active_req_id = req_id
+
             def _accum_infer(dt: float) -> None:
                 nonlocal total_infer_s, max_infer_s
                 total_infer_s += dt
                 if dt > max_infer_s:
                     max_infer_s = dt
+                if active_req_id and dt >= 10.0 and len(slow_requests) < 32:
+                    slow_requests[active_req_id] = round(dt, 4)
 
             base_infer_fn = _make_worker_infer_fn(
                 proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
@@ -1933,6 +1941,7 @@ def serve(args) -> None:
                 auth_token=auth_token,
                 shutdown_fn=_trigger_shutdown,
                 fatal_error_fn=_on_fatal,
+                request_id_fn=_set_request_id,
                 socket_timeout_s=min(120.0, max(30.0, float(args.eval_timeout))),
             )
             server_ref.append(server)
@@ -1986,7 +1995,7 @@ def serve(args) -> None:
         _close_worker(proc, req_w, res_r)
 
     eval_s = round(time.monotonic() - (t_first_req if t_first_req is not None else t_serve_start), 4)
-    emit({
+    serve_result: dict[str, Any] = {
         "status": "completed",
         "mode": "serve",
         **timing,
@@ -1994,7 +2003,10 @@ def serve(args) -> None:
         "infer_s": round(total_infer_s, 4),
         "max_infer_s": round(max_infer_s, 4),
         "requests": req_count,
-    })
+    }
+    if slow_requests:
+        serve_result["slow_requests"] = slow_requests
+    emit(serve_result)
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -286,6 +286,31 @@ def test_p0_3_allows_honest_sparse_positive_model_with_minor_cudnn_jitter(tmp_pa
     assert res["status"] == "completed", res
 
 
+def test_p0_3_allows_ultra_sparse_two_positive_jitter_without_false_positive(tmp_path: Path) -> None:
+    """CodeRabbit #85 regression: 98 constant 0.010 negatives + 2 positives at 0.800->0.802 must NOT false-positive."""
+    _write_png_inputs(tmp_path, 100)
+
+    def _ultra_sparse(pidx: int, study_idx: int, _pos: int) -> dict[str, float]:
+        if study_idx < 2:
+            return {"tb": 0.802 if pidx == 1 else 0.800}
+        return {"tb": 0.010}
+
+    targets, close_fn = _serve_custom_passes([_ultra_sparse, _ultra_sparse, _ultra_sparse])
+    try:
+        res = coord.drive_inference_round(
+            targets=targets,
+            inputs_dir=tmp_path / "inputs",
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="ultra-sparse-seed",
+            passes=3,
+            decision_threshold=0.20,
+        )
+    finally:
+        close_fn()
+    assert res["status"] == "completed", res
+
+
 def test_p0_m3_keepalive_enforces_wall_clock_deadline_against_slowloris() -> None:
     """P0-M3: A trickle/slowloris peer sending 1 byte per 0.05s must time out within req_timeout."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -392,6 +417,7 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
     ):
         seen_miner_kwargs: list[dict] = []
         seen_coord_cmds: list[list[str]] = []
+        seen_coord_kwargs: list[dict] = []
 
         class _FakeTunnel:
             url = "https://miner-test.modal.host"
@@ -447,6 +473,7 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
                 seen_miner_kwargs.append(kw)
                 return _FakeMinerSb(tok)
             seen_coord_cmds.append(list(cmd))
+            seen_coord_kwargs.append(kw)
             return _FakeCoordSb(tok)
 
         class _SimpleFakeImg:
@@ -477,16 +504,17 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
             gpu_wait_s=gpu_wait_s,
             passes=2,
         )
-        return out, seen_miner_kwargs, seen_coord_cmds
+        return out, seen_miner_kwargs, seen_coord_cmds, seen_coord_kwargs
 
     # Case 1 (P0-4): Prolonged 504 (>= 25s) on pass 1 + shutdown failed + wedged miner -> EVAL_TIMEOUT (0.0).
-    out1, miner_kws, coord_cmds = _run_case(
+    out1, miner_kws, coord_cmds, coord_kws = _run_case(
         coord_payload={
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "http_status": 504,
             "request_elapsed_s": 32.5,
             "stalled_pass": 1,
+            "stalled_request_id": "p1-req0",
             "shutdown_failed": True,
             "shutdown_failed_passes": [1],
             "detail": "miner tunnel proxy returned HTTP 504",
@@ -494,6 +522,8 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
         miner_wait_times_out=True,
     )
     assert out1.status == "failed" and out1.reason_code == R.EVAL_TIMEOUT
+    # Verify Coordinator sets explicit outbound_cidr_allowlist=[] alongside outbound_domain_allowlist.
+    assert coord_kws[0]["outbound_cidr_allowlist"] == []
     # Verify --per-request-timeout is capped at 45s (< Modal proxy timeout) and miner timeout includes gpu_wait_s.
     pr_idx = coord_cmds[0].index("--per-request-timeout")
     assert float(coord_cmds[0][pr_idx + 1]) <= 45.0
@@ -501,13 +531,14 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
     assert int(miner_kws[0]["env"]["RADIANT_STARTUP_WAIT_S"]) >= 600 + 180
 
     # Case 2 (P0-4 safety): Fast 504 (1.2s) stays infra_failed (honest miner not penalized).
-    out2, _, _ = _run_case(
+    out2, _, _, _ = _run_case(
         coord_payload={
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "http_status": 504,
             "request_elapsed_s": 1.2,
             "stalled_pass": 1,
+            "stalled_request_id": "p1-req0",
             "shutdown_failed": True,
             "shutdown_failed_passes": [1],
             "detail": "fast proxy 504",
@@ -516,41 +547,43 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
     )
     assert out2.status == "infra_failed"
 
-    # Case 2b (P0-4 precision-sleep): miner sleeps 31s triggering 30s proxy 504 then handles /shutdown
-    # cleanly (exit_code=0, shutdown_failed=False), but trusted parent reports max_infer_s=31.0 -> EVAL_TIMEOUT.
-    out2b, _, _ = _run_case(
+    # Case 2b (P0-4 precision-sleep): miner sleeps 31s on exact stalled_request_id triggering 30s proxy 504
+    # then handles /shutdown cleanly, but trusted parent records slow_requests[stalled_request_id]=31.0 -> EVAL_TIMEOUT.
+    out2b, _, _, _ = _run_case(
         coord_payload={
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "http_status": 504,
             "request_elapsed_s": 30.1,
             "stalled_pass": 1,
+            "stalled_request_id": "p1-deadbeef",
             "detail": "precision sleep 504",
         },
         miner_wait_times_out=False,
-        miner_result_extra={"requests": 5, "infer_s": 32.0, "max_infer_s": 31.0},
+        miner_result_extra={"requests": 5, "infer_s": 32.0, "slow_requests": {"p1-deadbeef": 31.0}},
     )
     assert out2b.status == "failed" and out2b.reason_code == R.EVAL_TIMEOUT
 
-    # Case 2c (P0-4 safety): honest miner processed 80 fast studies (cumulative infer_s=28s, max_infer_s=0.35s)
-    # when proxy hung for 30s on study 81 -> MUST remain infra_failed, never blamed.
-    out2c, _, _ = _run_case(
+    # Case 2c (P0-4 CodeRabbit regression): request #1 took 26s, then request #2 dropped in transport before
+    # reaching the miner (stalled_request_id='p1-req2' not in slow_requests) -> MUST remain infra_failed.
+    out2c, _, _, _ = _run_case(
         coord_payload={
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
             "http_status": 504,
             "request_elapsed_s": 30.1,
             "stalled_pass": 1,
-            "detail": "stuck proxy on study 81",
+            "stalled_request_id": "p1-req2",
+            "detail": "transport drop before reaching miner on req2",
         },
         miner_wait_times_out=False,
-        miner_result_extra={"requests": 80, "infer_s": 28.0, "max_infer_s": 0.35},
+        miner_result_extra={"requests": 1, "infer_s": 26.0, "slow_requests": {"p1-req1": 26.0}},
     )
     assert out2c.status == "infra_failed"
 
     # Case 3 (P0-5): Clean Coordinator completion + post-EOF miner wait() RPC stall -> infra_failed, NOT 0.0.
     preds = {"0" * 32: {lbl: 0.1 for lbl in manifest["labels"]}}
-    out3, _, _ = _run_case(
+    out3, _, _, _ = _run_case(
         coord_payload={
             "status": "completed",
             "mode": "coordinator",

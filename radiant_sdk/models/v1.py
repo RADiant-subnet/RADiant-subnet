@@ -266,6 +266,7 @@ def create_inference_http_server(
     auth_token: str = "",
     shutdown_fn: Callable[[], None] | None = None,
     fatal_error_fn: Callable[[BaseException], None] | None = None,
+    request_id_fn: Callable[[str], None] | None = None,
     socket_timeout_s: float = DEFAULT_SOCKET_TIMEOUT_S,
 ) -> HTTPServer:
     """Build a hardened, single-request-at-a-time HTTP/1.1 Keep-Alive server for ``/health`` and ``/inference``.
@@ -388,6 +389,9 @@ def create_inference_http_server(
             if not isinstance(payload, dict):
                 self._send_json(400, {"error": "request body must be a JSON object"}, keep_alive=False)
                 return
+            if request_id_fn is not None:
+                req_id = (self.headers.get("X-Radiant-Request-Id") or "").strip()[:64]
+                request_id_fn(req_id)
             try:
                 result = infer_fn(payload)
             except ValueError as exc:
