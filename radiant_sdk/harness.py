@@ -881,11 +881,14 @@ def _install_worker_sigterm_handler() -> None:
 def _kill_worker(proc: subprocess.Popen) -> None:
     global _ACTIVE_WORKER
     worker_uid = getattr(proc, "_radiant_worker_uid", None)
+    # Snapshot descendants BEFORE killing the worker so helpers started in a new
+    # session are captured before reparenting to PID 1, then sweep again after.
+    extra_before = _worker_extra_pids(proc.pid, worker_uid)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
         pass
-    for pid in _worker_extra_pids(proc.pid, worker_uid):
+    for pid in dict.fromkeys(extra_before + _worker_extra_pids(proc.pid, worker_uid)):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:

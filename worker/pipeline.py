@@ -695,22 +695,43 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
     limits = campaign["manifest"]["limits"]
     lease_s = max(7200, int(limits["modal_build_timeout_s"] + s.sandbox_gpu_wait_s
                             + limits["model_load_timeout_s"] + limits["eval_timeout_min_s"] + 1800))
-    if sub.get("lease_until") is not None:
-        lease_row = conn.execute(
-            """UPDATE submissions
-               SET lease_until = now() + make_interval(secs => %s), updated_at = now()
-               WHERE id = %s AND state = 'gating' AND lease_until = %s
-               RETURNING lease_until""",
-            (lease_s, sub["id"], sub["lease_until"]),
-        ).fetchone()
-    else:
-        lease_row = conn.execute(
-            """UPDATE submissions
-               SET state = 'gating', lease_until = now() + make_interval(secs => %s), updated_at = now()
-               WHERE id = %s AND state = %s AND lease_until IS NULL
-               RETURNING lease_until""",
-            (lease_s, sub["id"], sub["state"]),
-        ).fetchone()
+    with conn.transaction():
+        hotkey = sub.get("hotkey")
+        if hotkey:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint))",
+                (hotkey,),
+            )
+        if sub.get("lease_until") is not None:
+            lease_row = conn.execute(
+                """UPDATE submissions
+                   SET lease_until = now() + make_interval(secs => %s), updated_at = now()
+                   WHERE id = %s AND state = 'gating' AND lease_until = %s
+                     AND NOT EXISTS (
+                         SELECT 1 FROM submissions active
+                         WHERE active.hotkey = submissions.hotkey
+                           AND active.id <> submissions.id
+                           AND active.state = 'gating'
+                           AND active.lease_until >= now()
+                     )
+                   RETURNING lease_until""",
+                (lease_s, sub["id"], sub["lease_until"]),
+            ).fetchone()
+        else:
+            lease_row = conn.execute(
+                """UPDATE submissions
+                   SET state = 'gating', lease_until = now() + make_interval(secs => %s), updated_at = now()
+                   WHERE id = %s AND state = %s AND lease_until IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM submissions active
+                         WHERE active.hotkey = submissions.hotkey
+                           AND active.id <> submissions.id
+                           AND active.state = 'gating'
+                           AND active.lease_until >= now()
+                     )
+                   RETURNING lease_until""",
+                (lease_s, sub["id"], sub["state"]),
+            ).fetchone()
     if lease_row is None:
         logger.warning("submission %s: lease lost before processing started", sub["id"])
         return "lease_lost"

@@ -1379,6 +1379,14 @@ def run_local_qualification(
     result_bytes = 0
     exit_code: int | None = None
 
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        def _on_sigterm(_signum, _frame) -> None:
+            raise KeyboardInterrupt("terminated by SIGTERM")
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
         while True:
             now = time.monotonic()
@@ -1452,6 +1460,8 @@ def run_local_qualification(
                 except subprocess.TimeoutExpired:
                     pass
         err_th.join(timeout=2.0)
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     if not result_lines:
         phase = "after load_model (during warmup/eval)" if loaded_at is not None else "during import/load_model"
@@ -1560,8 +1570,9 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
                 p.write_bytes(content)
             log(
                 "qualify",
-                "running local qualification without Modal (Modal image build, wheel install, "
-                "and cgroup memory limits are NOT tested)",
+                "running local qualification without Modal (runs with your OS account permissions — "
+                "use only on trusted code/weights or in an isolated container; Modal image build, "
+                "wheel install, and cgroup memory limits are NOT tested)",
             )
             qual = run_local_qualification(code_dir, weights_dir, descriptor, manifest, echo=True)
         inv_msg = (

@@ -62,6 +62,7 @@ radiant-sdk submit build/solution.zip --campaign testnet-cxr-002 --skip-modal-va
 ```
 
 > **Caveats when skipping Modal validation:**
+> - **Trusted code only for `--local`:** `validate --local` executes `model.py` directly under your OS user permissions without Modal's network/filesystem sandbox — run it only on your own/audited code and weights, or inside an isolated container with no wallets or secrets mounted.
 > - **Non-refundable fee:** Your submission fee is consumed at intake. If Modal image build (`g7`, e.g. missing binary wheel or build timeout) or Modal qualification (`g8`, e.g. cgroup OOM at `memory_mib`, CUDA mismatch, or `model_load_timeout_s`) fails on the validator, the fee is not refunded.
 > - **Public gate logs:** Build and qualification logs are served at `GET /v1/submissions/<sha256>/logs` (unauthenticated) so you can debug rejections — avoid printing proprietary details to stdout/stderr.
 > - **Hugging Face still required server-side:** The validator's Modal builder downloads weights from `https://huggingface.co/<HF_REPO_ID>/resolve/<HF_REVISION>/...`, so your weights must still be pushed to Hugging Face.

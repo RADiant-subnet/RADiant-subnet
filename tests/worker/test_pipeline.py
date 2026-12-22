@@ -495,6 +495,36 @@ def test_concurrent_two_connection_claims_for_same_hotkey_produce_only_one_lease
     assert row(s, s3)["state"] == "gating"
 
 
+def test_process_refuses_expired_lease_renewal_when_sibling_hotkey_is_actively_gating(env, tmp_path):
+    """If submission A's lease expired and sibling B on the same hotkey now holds an active
+    gating lease, A's process() renewal must return lease_lost rather than creating two active leases."""
+    from worker.pipeline import claim, process
+
+    s, fakes = env
+    files = reference_files(tmp_path)
+    s1 = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    s2 = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nsibling\n"}, hotkey=HOTKEY, block=101)
+
+    with connect(s.database_url, autocommit=True) as conn:
+        sub1 = claim(conn)
+        assert sub1 is not None and sub1["id"] == s1
+        # Expire s1's lease while preserving its exact lease_until token in sub1.
+        expired_row = conn.execute(
+            "UPDATE submissions SET lease_until = now() - interval '1 minute' WHERE id = %s RETURNING lease_until",
+            (s1,),
+        ).fetchone()
+        sub1["lease_until"] = expired_row["lease_until"]
+        # Give sibling s2 an active unexpired gating lease on the same hotkey.
+        conn.execute(
+            "UPDATE submissions SET state = 'gating', lease_until = now() + interval '2 hours' WHERE id = %s",
+            (s2,),
+        )
+        assert process(conn, sub1, fakes.deps(), s) == "lease_lost"
+
+    assert row(s, s1)["lease_until"] == expired_row["lease_until"]
+    assert row(s, s2)["state"] == "gating"
+
+
 def test_parallel_drain_releases_unstarted_claim_on_connect_error_for_immediate_reclaim(env, tmp_path):
     from contextlib import contextmanager
     from dataclasses import replace

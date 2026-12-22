@@ -172,10 +172,13 @@ def test_process_does_not_wipe_scratch_when_lease_is_lost(tmp_path: Path, monkey
         raise R.SolutionRejected(R.NOT_REGISTERED, "gone")
 
     monkeypatch.setattr("worker.pipeline.g0_identity", _lose_lease_then_reject)
-    sub = {"id": 7, "campaign_id": "c1", "state": "gating", "lease_until": lease,
+    sub = {"id": 7, "hotkey": "hk-7", "campaign_id": "c1", "state": "gating", "lease_until": lease,
            "object_key": "k.zip", "infra_failures": 0}
     assert process(conn, sub, _dummy_deps({}), s) == "lease_lost"
     assert sentinel.exists()  # replacement's scratch must NOT be deleted
+    all_sql = "\n".join(" ".join(sql.split()) for sql, _ in conn.queries)
+    assert "pg_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint))" in all_sql
+    assert "active.hotkey = submissions.hotkey" in all_sql
 
 
 def test_strip_stored_zip_retries_original_delete_after_stripped_key_saved(tmp_path: Path):

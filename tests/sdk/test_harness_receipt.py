@@ -1241,7 +1241,7 @@ def test_run_local_qualification_timeout_terminates_separate_session_worker(tmp_
         "labels": ["tuberculosis"],
         "hardware": {"allowed_gpus": None, "max_cpus": 4, "max_memory_mib": 4096},
         "limits": {
-            "model_load_timeout_s": 1,
+            "model_load_timeout_s": 5,
             "eval_timeout_min_s": 5,
             "eval_timeout_per_megapixel_s": 0.05,
         },
