@@ -34,6 +34,7 @@ from ..db.test_db import FIXTURE
 REPO = Path(__file__).resolve().parents[2]
 HOTKEY = "5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi"
 OTHER = "5DhV69RTR4yN6onp8cwNu3Mtgr41jXQDy4wjKxEWkhwvTUS6"
+THIRD = "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
 
 
 @dataclass
@@ -97,7 +98,7 @@ def env(db_url, tmp_path, monkeypatch):
     assert mig.main([]) == 0
     assert seed.main(["--manifest", str(FIXTURE), "--status", "open"]) == 0
     with connect(db_url) as conn:
-        store.replace_registered_hotkeys(conn, [(HOTKEY, 44, "5Cold"), (OTHER, 16, "")], 100)
+        store.replace_registered_hotkeys(conn, [(HOTKEY, 44, "5Cold"), (OTHER, 16, ""), (THIRD, 17, "")], 100)
     import config
 
     return config.settings(), Fakes(tmp_path)
@@ -386,10 +387,10 @@ def test_parallel_drain_arbitrates_same_code_duplicates_while_building_unrelated
     s = replace(s, max_modal_builds_parallel=3)
     files = reference_files(tmp_path)
     # Later commit ingested first with same code+weights (different .env comment); earlier commit ingested second;
-    # unrelated third submission has different code_sha256 and should run concurrently with the earlier commit.
+    # unrelated third submission from a distinct hotkey has different code_sha256 and runs concurrently with earlier.
     later = submit(s, fakes, {**files, ".env": files[".env"] + b"# copy\n"}, hotkey=OTHER, block=200)
     earlier = submit(s, fakes, files, hotkey=HOTKEY, block=100)
-    unrelated = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nunrelated\n"}, hotkey=HOTKEY, block=205)
+    unrelated = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nunrelated\n"}, hotkey=THIRD, block=205)
 
     parallel_gate = threading.Barrier(2, timeout=5)
     base_deps = fakes.deps()
@@ -407,6 +408,121 @@ def test_parallel_drain_arbitrates_same_code_duplicates_while_building_unrelated
 
     assert done == {earlier: "queued", later: "rejected_duplicate", unrelated: "queued"}
     assert row(s, later)["reason_code"] == R.DUPLICATE
+
+
+def test_parallel_drain_caps_concurrency_to_one_active_gate_per_hotkey(env, tmp_path):
+    import threading
+    from dataclasses import replace
+
+    s, fakes = env
+    s = replace(s, max_modal_builds_parallel=3)
+    files = reference_files(tmp_path)
+    # Two unrelated submissions from the SAME hotkey (HOTKEY) and one from OTHER.
+    first_hk = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    second_hk = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nsecond\n"}, hotkey=HOTKEY, block=101)
+    other_hk = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nother\n"}, hotkey=OTHER, block=102)
+
+    cross_hotkey_gate = threading.Barrier(2, timeout=5)
+    active_lock = threading.Lock()
+    active_by_hotkey: dict[str, int] = {}
+    max_per_hotkey: dict[str, int] = {}
+    sid_to_hotkey = {first_hk: HOTKEY, second_hk: HOTKEY, other_hk: OTHER}
+
+    base_deps = fakes.deps()
+    real_fetch_weights = base_deps.fetch_weights
+
+    def tracked_fetch_weights(env_vars, max_mb, cache, formats):
+        sid = int(cache.parent.name.removeprefix("sub-"))
+        hk = sid_to_hotkey[sid]
+        with active_lock:
+            active_by_hotkey[hk] = active_by_hotkey.get(hk, 0) + 1
+            max_per_hotkey[hk] = max(max_per_hotkey.get(hk, 0), active_by_hotkey[hk])
+        try:
+            if sid in (first_hk, other_hk):
+                # Distinct hotkeys must still run in parallel while second_hk waits for first_hk.
+                cross_hotkey_gate.wait()
+            return real_fetch_weights(env_vars, max_mb, cache, formats)
+        finally:
+            with active_lock:
+                active_by_hotkey[hk] -= 1
+
+    deps = type(base_deps)(**{**base_deps.__dict__, "fetch_weights": tracked_fetch_weights})
+    with connect(s.database_url, autocommit=True) as conn:
+        done = dict(drain(conn, deps, s, connect_fn=lambda: connect(s.database_url, autocommit=True)))
+
+    assert done == {first_hk: "queued", second_hk: "queued", other_hk: "queued"}
+    assert max_per_hotkey[HOTKEY] == 1
+    assert max_per_hotkey[OTHER] == 1
+
+
+def test_concurrent_two_connection_claims_for_same_hotkey_produce_only_one_lease(env, tmp_path):
+    """Two concurrent connections racing claim() on one hotkey must produce only one active lease,
+    while a distinct hotkey remains immediately claimable without blocking."""
+    from worker.pipeline import claim
+
+    s, fakes = env
+    files = reference_files(tmp_path)
+    s1 = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    s2 = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nsecond\n"}, hotkey=HOTKEY, block=101)
+
+    with connect(s.database_url, autocommit=False) as conn_a, connect(s.database_url, autocommit=True) as conn_b:
+        # Connection A acquires HOTKEY's per-hotkey advisory xact lock and updates s1,
+        # leaving the transaction UNCOMMITTED (replicating a mid-claim race).
+        locked = conn_a.execute(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint)) AS ok",
+            (HOTKEY,),
+        ).fetchone()
+        assert locked["ok"] is True
+        conn_a.execute(
+            "UPDATE submissions SET state = 'gating', lease_until = now() + interval '2 hours' WHERE id = %s",
+            (s1,),
+        )
+
+        # While Connection A is uncommitted, Connection B must NOT claim sibling s2 for HOTKEY.
+        assert claim(conn_b) is None
+
+        # A distinct hotkey must still be claimable immediately without waiting on Connection A.
+        s3 = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nother\n"}, hotkey=OTHER, block=102)
+        claimed_other = claim(conn_b)
+        assert claimed_other is not None and claimed_other["id"] == s3
+
+        # Once Connection A commits, Connection B still sees s1's active lease and cannot claim s2.
+        conn_a.commit()
+        assert claim(conn_b) is None
+
+    assert row(s, s1)["state"] == "gating"
+    assert row(s, s2)["state"] == "pending"
+    assert row(s, s3)["state"] == "gating"
+
+
+def test_process_refuses_expired_lease_renewal_when_sibling_hotkey_is_actively_gating(env, tmp_path):
+    """If submission A's lease expired and sibling B on the same hotkey now holds an active
+    gating lease, A's process() renewal must return lease_lost rather than creating two active leases."""
+    from worker.pipeline import claim, process
+
+    s, fakes = env
+    files = reference_files(tmp_path)
+    s1 = submit(s, fakes, files, hotkey=HOTKEY, block=100)
+    s2 = submit(s, fakes, {**files, "README.md": files["README.md"] + b"\nsibling\n"}, hotkey=HOTKEY, block=101)
+
+    with connect(s.database_url, autocommit=True) as conn:
+        sub1 = claim(conn)
+        assert sub1 is not None and sub1["id"] == s1
+        # Expire s1's lease while preserving its exact lease_until token in sub1.
+        expired_row = conn.execute(
+            "UPDATE submissions SET lease_until = now() - interval '1 minute' WHERE id = %s RETURNING lease_until",
+            (s1,),
+        ).fetchone()
+        sub1["lease_until"] = expired_row["lease_until"]
+        # Give sibling s2 an active unexpired gating lease on the same hotkey.
+        conn.execute(
+            "UPDATE submissions SET state = 'gating', lease_until = now() + interval '2 hours' WHERE id = %s",
+            (s2,),
+        )
+        assert process(conn, sub1, fakes.deps(), s) == "lease_lost"
+
+    assert row(s, s1)["lease_until"] == expired_row["lease_until"]
+    assert row(s, s2)["state"] == "gating"
 
 
 def test_parallel_drain_releases_unstarted_claim_on_connect_error_for_immediate_reclaim(env, tmp_path):

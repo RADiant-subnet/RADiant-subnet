@@ -40,7 +40,7 @@ def lock(requirements_in: Path, output: Path) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "requirements.lock"
         cmd = [uv, "pip", "compile", str(requirements_in), "-c", str(BASE), *PLATFORM,
-               "--generate-hashes", "--no-header", "-q", "-o", str(out), *excluded]
+               "--only-binary", ":all:", "--generate-hashes", "--no-header", "-q", "-o", str(out), *excluded]
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             raise ValueError(f"uv pip compile failed:\n{result.stderr.strip()[-2000:]}")

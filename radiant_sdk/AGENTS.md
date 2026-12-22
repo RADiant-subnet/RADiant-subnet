@@ -128,9 +128,11 @@ Revealed submissions are authored by untrusted third-party miners. Validator sta
 
 ## Step 4: Set Up Required Credentials
 
-### 4.1 Modal Serverless Account & Tokens (Including $30/Month Free Credits)
+### 4.1 Modal Serverless Account & Tokens (Recommended; Optional via `--skip-modal-validate`)
 
 `radiant-sdk validate` builds your container image and runs an offline qualification test (GPU or CPU-only when `"gpu": null`) on **your own Modal account** (typically a few cents per run on a `T4`, or even less CPU-only).
+
+> **Miners unable to use Modal (e.g., regional restrictions):** You can skip Modal on your side by testing locally with `radiant-sdk validate <zip> --campaign <id> --local --weights-dir <dir>` (runs static checks `g1`–`g4` + local harness qualification, no Modal receipt) and submitting with `radiant-sdk submit <zip> --campaign <id> --skip-modal-validate` (add `--skip-hf` if `huggingface.co` is also unreachable locally). The validator still executes every gate (`g0`–`g9`) on its own Modal account, **the submission fee is non-refundable if any gate rejects**, and `GET /v1/submissions/<sha256>/logs` is public. Weights must still be hosted on Hugging Face for the validator to fetch.
 
 Guide the user to set up Modal and **claim the $30/month free compute credits**:
 

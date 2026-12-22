@@ -176,16 +176,26 @@ def _cached_weights_dir(scratch: Path, weights_repo: str | None, weights_revisio
 # ── claiming ────────────────────────────────────────────────────────────────
 
 def claim(conn) -> dict | None:
-    """Take the earliest claimable submission without racing an earlier same-code commit."""
+    """Take the earliest claimable submission without racing an earlier same-code commit
+    or exceeding one active gating slot per hotkey."""
     with conn.transaction():
-        row = conn.execute(f"""
-            UPDATE submissions SET state = 'gating', lease_until = now() + interval '{LEASE}', updated_at = now()
-            WHERE id = (
-                SELECT s.id FROM submissions s
+        skipped_hotkeys: list[str] = []
+        while True:
+            cand = conn.execute(
+                """
+                SELECT s.id, s.hotkey FROM submissions s
                 WHERE (
                     (s.state = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= now()))
                     OR (s.state = 'gating' AND s.lease_until < now())
                 )
+                  AND NOT (s.hotkey = ANY(%s::text[]))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM submissions active
+                      WHERE active.hotkey = s.hotkey
+                        AND active.id <> s.id
+                        AND active.state = 'gating'
+                        AND active.lease_until >= now()
+                  )
                   AND NOT EXISTS (
                       SELECT 1 FROM submissions earlier
                       WHERE earlier.campaign_id = s.campaign_id
@@ -194,11 +204,60 @@ def claim(conn) -> dict | None:
                         AND earlier.state IN ('pending', 'gating')
                   )
                 ORDER BY s.commit_block, s.id
-                FOR UPDATE OF s SKIP LOCKED
                 LIMIT 1
-            )
-            RETURNING *""").fetchone()
-    return row
+                """,
+                (list(skipped_hotkeys),),
+            ).fetchone()
+            if cand is None:
+                return None
+            hotkey = str(cand["hotkey"])
+            # Serialize claims per hotkey across concurrent connections under READ COMMITTED:
+            # SKIP LOCKED skips only the locked row (not sibling rows for the same hotkey), so
+            # acquire a non-blocking transaction-scoped advisory lock per hotkey and recheck
+            # eligibility with a fresh statement snapshot before updating. Distinct hotkeys
+            # stay completely independent and never block on each other.
+            lock_row = conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint)) AS ok",
+                (hotkey,),
+            ).fetchone()
+            if not lock_row or not lock_row["ok"]:
+                skipped_hotkeys.append(hotkey)
+                continue
+            row = conn.execute(
+                f"""
+                UPDATE submissions SET state = 'gating', lease_until = now() + interval '{LEASE}', updated_at = now()
+                WHERE id = (
+                    SELECT s.id FROM submissions s
+                    WHERE s.hotkey = %s
+                      AND (
+                          (s.state = 'pending' AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= now()))
+                          OR (s.state = 'gating' AND s.lease_until < now())
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM submissions active
+                          WHERE active.hotkey = s.hotkey
+                            AND active.id <> s.id
+                            AND active.state = 'gating'
+                            AND active.lease_until >= now()
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM submissions earlier
+                          WHERE earlier.campaign_id = s.campaign_id
+                            AND earlier.code_sha256 = s.code_sha256
+                            AND (earlier.commit_block, earlier.id) < (s.commit_block, s.id)
+                            AND earlier.state IN ('pending', 'gating')
+                      )
+                    ORDER BY s.commit_block, s.id
+                    FOR UPDATE OF s SKIP LOCKED
+                    LIMIT 1
+                )
+                RETURNING *
+                """,
+                (hotkey,),
+            ).fetchone()
+            if row is not None:
+                return row
+            skipped_hotkeys.append(hotkey)
 
 
 def _release_unstarted_claim(conn, sub: dict) -> bool:
@@ -636,22 +695,43 @@ def process(conn, sub: dict, deps: Deps, s: config.Settings) -> str:
     limits = campaign["manifest"]["limits"]
     lease_s = max(7200, int(limits["modal_build_timeout_s"] + s.sandbox_gpu_wait_s
                             + limits["model_load_timeout_s"] + limits["eval_timeout_min_s"] + 1800))
-    if sub.get("lease_until") is not None:
-        lease_row = conn.execute(
-            """UPDATE submissions
-               SET lease_until = now() + make_interval(secs => %s), updated_at = now()
-               WHERE id = %s AND state = 'gating' AND lease_until = %s
-               RETURNING lease_until""",
-            (lease_s, sub["id"], sub["lease_until"]),
-        ).fetchone()
-    else:
-        lease_row = conn.execute(
-            """UPDATE submissions
-               SET state = 'gating', lease_until = now() + make_interval(secs => %s), updated_at = now()
-               WHERE id = %s AND state = %s AND lease_until IS NULL
-               RETURNING lease_until""",
-            (lease_s, sub["id"], sub["state"]),
-        ).fetchone()
+    with conn.transaction():
+        hotkey = sub.get("hotkey")
+        if hotkey:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('radiant_claim_hotkey:' || %s, 0::bigint))",
+                (hotkey,),
+            )
+        if sub.get("lease_until") is not None:
+            lease_row = conn.execute(
+                """UPDATE submissions
+                   SET lease_until = now() + make_interval(secs => %s), updated_at = now()
+                   WHERE id = %s AND state = 'gating' AND lease_until = %s
+                     AND NOT EXISTS (
+                         SELECT 1 FROM submissions active
+                         WHERE active.hotkey = submissions.hotkey
+                           AND active.id <> submissions.id
+                           AND active.state = 'gating'
+                           AND active.lease_until >= now()
+                     )
+                   RETURNING lease_until""",
+                (lease_s, sub["id"], sub["lease_until"]),
+            ).fetchone()
+        else:
+            lease_row = conn.execute(
+                """UPDATE submissions
+                   SET state = 'gating', lease_until = now() + make_interval(secs => %s), updated_at = now()
+                   WHERE id = %s AND state = %s AND lease_until IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM submissions active
+                         WHERE active.hotkey = submissions.hotkey
+                           AND active.id <> submissions.id
+                           AND active.state = 'gating'
+                           AND active.lease_until >= now()
+                     )
+                   RETURNING lease_until""",
+                (lease_s, sub["id"], sub["state"]),
+            ).fetchone()
     if lease_row is None:
         logger.warning("submission %s: lease lost before processing started", sub["id"])
         return "lease_lost"
