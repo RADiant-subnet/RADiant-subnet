@@ -177,12 +177,17 @@ def _decode_png_pure_python(raw_png: bytes) -> np.ndarray:
 
     decomp = zlib.decompressobj()
     buf = bytearray()
-    for part in idat_parts:
-        chunk = decomp.decompress(part, expected_decompressed + 1 - len(buf))
-        buf.extend(chunk)
-        if len(buf) > expected_decompressed:
-            raise ValueError("decompressed PNG exceeds expected dimensions")
-    buf.extend(decomp.flush())
+    try:
+        for part in idat_parts:
+            chunk = decomp.decompress(part, expected_decompressed + 1 - len(buf))
+            buf.extend(chunk)
+            if len(buf) > expected_decompressed:
+                raise ValueError("decompressed PNG exceeds expected dimensions")
+        buf.extend(decomp.flush())
+    except zlib.error as exc:
+        raise ValueError(f"corrupt PNG zlib stream: {exc}") from None
+    if not decomp.eof:
+        raise ValueError("truncated PNG zlib stream: missing end-of-stream marker")
     if len(buf) != expected_decompressed:
         raise ValueError(f"decompressed PNG size mismatch ({len(buf)} != {expected_decompressed})")
 

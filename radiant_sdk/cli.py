@@ -297,12 +297,66 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _strip_auth_token_from_argv(argv: list[str]) -> list[str]:
+    """Remove ``--auth-token <val>`` / ``--auth-token=<val>`` from CLI argv before re-exec."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            out.extend(argv[i:])
+            break
+        if arg == "--auth-token":
+            i += 2
+            continue
+        if arg.startswith("--auth-token="):
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
 def cmd_serve(args) -> int:
-    """Run a ``ChestXRayClassifier`` solution as a production HTTP ``/inference`` server."""
-    from .harness import _device_info, import_solution
-    from .models.v1 import create_inference_http_server, validate_predictions, verify_reserved_methods
-    from .png_codec import decode_png_b64_uint16
+    """Run a ``ChestXRayClassifier`` solution as a production HTTP ``/inference`` server.
+
+    Executes untrusted ``model.py`` code inside an isolated child worker subprocess
+    (same process boundary as ``harness.py serve``) so ``model.py`` cannot tamper with
+    the parent HTTP server, bypass Bearer auth, or read ``RADIANT_INFERENCE_TOKEN``.
+    """
+    import tempfile
+    import threading
+
+    from .harness import (
+        _close_worker,
+        _configure_stage_dir,
+        _make_worker_infer_fn,
+        _stage_tmp_root,
+        spawn_serving_worker,
+    )
+    from .models.v1 import create_inference_http_server
     from .validate import fetch_campaign
+
+    if args.auth_token is not None and getattr(args, "auth_token_file", None):
+        raise ValueError("pass at most one of --auth-token or --auth-token-file")
+
+    if args.auth_token:
+        print(
+            "[radiant-sdk:serve] warning: --auth-token exposes credentials in process argv; "
+            "prefer RADIANT_INFERENCE_TOKEN or --auth-token-file",
+            file=sys.stderr,
+            flush=True,
+        )
+        raw_os_argv = getattr(args, "_raw_os_argv", None)
+        if raw_os_argv is not None:
+            # Re-exec without --auth-token in OS argv so /proc/{ppid}/cmdline never exposes
+            # the Bearer token to the isolated worker subprocess (or local users). The token
+            # travels via RADIANT_INFERENCE_TOKEN, which PR_SET_DUMPABLE=0 protects in the
+            # parent and spawn_serving_worker strips from child_env.
+            reexec_env = dict(os.environ)
+            reexec_env["RADIANT_INFERENCE_TOKEN"] = str(args.auth_token)
+            stripped = _strip_auth_token_from_argv(list(raw_os_argv))
+            os.execve(sys.executable, [sys.executable, "-m", "radiant_sdk.cli", *stripped], reexec_env)
 
     labels: tuple[str, ...]
     decimals = int(args.decimals)
@@ -330,55 +384,83 @@ def cmd_serve(args) -> int:
     if not weights_dir.is_dir():
         raise ValueError(f"weights directory does not exist: {weights_dir}")
 
-    cls = import_solution(solution_dir)
-    verify_reserved_methods(cls)
-    cls.labels = labels
-    device, _ = _device_info(args.device)
-    model = cls()
-    model.load_model(weights_dir, device)
+    if getattr(args, "auth_token_file", None):
+        token_path = Path(args.auth_token_file)
+        if not token_path.is_file():
+            raise ValueError(f"auth token file does not exist: {token_path}")
+        auth_token = token_path.read_text(encoding="utf-8").strip()
+        if not auth_token:
+            raise ValueError(f"auth token file is empty: {token_path}")
+    elif args.auth_token is not None:
+        auth_token = args.auth_token
+    else:
+        auth_token = os.environ.get("RADIANT_INFERENCE_TOKEN", "")
 
-    auth_token = args.auth_token if args.auth_token is not None else os.environ.get("RADIANT_INFERENCE_TOKEN", "")
     bind_host = str(args.host).strip()
     is_loopback = bind_host.lower() in ("127.0.0.1", "localhost", "::1")
     if not is_loopback and not auth_token:
         raise ValueError(
             f"refusing to bind {bind_host!r} without authentication; "
-            "set RADIANT_INFERENCE_TOKEN / --auth-token or bind to 127.0.0.1 for local testing"
+            "set RADIANT_INFERENCE_TOKEN / --auth-token-file or bind to 127.0.0.1 for local testing"
         )
+
+    proc, req_w, res_r, reader, device, cls_name = spawn_serving_worker(
+        solution_dir=solution_dir,
+        weights_dir=weights_dir,
+        labels=labels,
+        device=args.device,
+    )
     print(
-        f"[radiant-sdk:serve] serving {cls.__name__} on http://{bind_host}:{args.port} "
-        f"(device={device}, labels={list(labels)}, auth={'bearer' if auth_token else 'none'})",
+        f"[radiant-sdk:serve] serving {cls_name} on http://{bind_host}:{args.port} "
+        f"(device={device}, labels={list(labels)}, auth={'bearer' if auth_token else 'none'}, isolated=worker)",
         file=sys.stderr,
         flush=True,
     )
 
-    # Dispatch through the SDK's own server and trusted `labels` tuple directly so even
-    # instance-attribute monkey-patching inside load_model() (e.g. `self.serve = ...` or
-    # `self.labels = ...`) cannot alter production /inference behavior.
-    def _prod_infer(payload: dict) -> dict:
-        if not isinstance(payload, dict):
-            raise ValueError("request body must be a JSON object")
-        image_b64 = payload.get("image_base64")
-        if not isinstance(image_b64, str) or not image_b64.strip():
-            raise ValueError("request body must contain a non-empty 'image_base64' string")
-        pixels = decode_png_b64_uint16(image_b64)
-        raw = model.predict(pixels)
-        preds = validate_predictions(model.map_to_labels(raw), labels, decimals=decimals)
-        return {"predictions": preds, "labels": list(labels)}
+    fatal_box: list[BaseException] = []
+    server_ref: list[Any] = []
 
-    server = create_inference_http_server(
-        infer_fn=_prod_infer,
-        labels=labels,
-        host=args.host,
-        port=int(args.port),
-        auth_token=auth_token,
-    )
+    def _on_fatal(exc: BaseException) -> None:
+        if not fatal_box:
+            fatal_box.append(exc)
+        srv = server_ref[0] if server_ref else None
+        if srv is not None:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        return 0
+        with tempfile.TemporaryDirectory(prefix="radiant-serve-stage-", dir=_stage_tmp_root()) as stage_tmp:
+            _configure_stage_dir(stage_tmp, proc)
+            infer_fn = _make_worker_infer_fn(
+                proc,
+                req_w,
+                reader,
+                labels,
+                decimals,
+                300.0,
+                Path(stage_tmp),
+                freeze=False,
+            )
+            server = create_inference_http_server(
+                infer_fn=infer_fn,
+                labels=labels,
+                host=args.host,
+                port=int(args.port),
+                auth_token=auth_token,
+                fatal_error_fn=_on_fatal,
+            )
+            server_ref.append(server)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                server.server_close()
     finally:
-        server.server_close()
+        _close_worker(proc, req_w, res_r)
+
+    if fatal_box:
+        print(f"radiant-sdk serve: worker failed: {fatal_box[0]}", file=sys.stderr, flush=True)
+        return 1
     return 0
 
 
@@ -459,14 +541,16 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--campaign", default=None, help="campaign id to load labels and prediction_decimals from")
     sp.add_argument("--manifest", default=None, help="saved GET /v1/campaigns/{id} response (used with --campaign)")
     sp.add_argument("--api-url", default=None, help=f"default: RADIANT_API_URL or {DEFAULT_API_URL}")
-    sp.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1; non-loopback requires --auth-token or RADIANT_INFERENCE_TOKEN)")
+    sp.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1; non-loopback requires RADIANT_INFERENCE_TOKEN or --auth-token-file)")
     sp.add_argument("--port", type=int, default=8000, help="bind port (default 8000)")
     sp.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="device passed to load_model")
     sp.add_argument("--decimals", type=int, default=3, help="prediction rounding decimals (default 3)")
-    sp.add_argument("--auth-token", default=None, help="optional Bearer token (default: RADIANT_INFERENCE_TOKEN env)")
+    sp.add_argument("--auth-token-file", default=None, help="path to file containing Bearer token (preferred over --auth-token)")
+    sp.add_argument("--auth-token", default=None, help="Bearer token (discouraged: prefer RADIANT_INFERENCE_TOKEN or --auth-token-file)")
     sp.set_defaults(fn=cmd_serve)
 
     args = p.parse_args(argv)
+    args._raw_os_argv = list(sys.argv[1:]) if argv is None else None
     _miner_env(args.miner_env)
     try:
         return args.fn(args)
