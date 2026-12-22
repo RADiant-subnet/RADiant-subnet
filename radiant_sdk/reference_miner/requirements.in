@@ -1,4 +1,7 @@
-# The reference miner's extra dependencies. Base image packages
-# (radiant_sdk/base_image/requirements.txt) are left out of the lock and
-# installed from the base image. Regenerate with scripts/lock_reference_miner.sh.
-torchxrayvision==1.5.7
+# Packages installed on top of radiant_sdk/base_image/requirements.txt (which
+# already provides torch, torchvision, numpy, pillow, and safetensors).
+# Regenerate requirements.lock with: scripts/lock_reference_miner.sh
+# (or: radiant-sdk lock requirements.in --out requirements.lock).
+transformers>=5.27.0
+sentence-transformers[image]>=6.3.0
+accelerate

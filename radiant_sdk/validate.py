@@ -586,7 +586,9 @@ def solution_image(
 MODAL_SETUP_HINT = (
     "Modal isn't set up on this machine. Run `modal setup` (opens a browser to log in), or set "
     "MODAL_TOKEN_ID and MODAL_TOKEN_SECRET from https://modal.com/settings/tokens. validate runs one short "
-    "sandbox on your own Modal account, usually a few cents. `--static-only` skips Modal.")
+    "sandbox on your own Modal account, usually a few cents. If you cannot use Modal, run "
+    "`--local` (local qualification) or `--static-only`, then submit with "
+    "`radiant-sdk submit ... --skip-modal-validate` (the validator will run all gates after intake).")
 
 
 def require_modal_credentials() -> None:
@@ -1243,6 +1245,262 @@ def check_receipt(zip_path: Path, campaign_id: str, manifest_hash_now: str | Non
     return r
 
 
+# ── local non-Modal qualification ───────────────────────────────────────────
+
+
+def check_local_weights_dir(
+    weights_dir: Path,
+    max_weights_mb: int,
+    formats: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a local weights directory against format, symlink, and size rules (no HF network access)."""
+    root = Path(weights_dir).resolve()
+    if not root.is_dir():
+        raise ValueError(f"weights directory does not exist: {weights_dir}")
+    cap_bytes = max_weights_mb * 1_000_000
+    filenames: list[str] = []
+    actual_bytes = 0
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root)
+        if p.is_symlink():
+            raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, f"symlink in weights dir: {rel.as_posix()}")
+        if ".cache" in rel.parts:
+            continue
+        if p.is_file():
+            filenames.append(rel.as_posix())
+            actual_bytes += p.stat().st_size
+    check_weight_files(filenames, formats or ["safetensors"])
+    if actual_bytes > cap_bytes:
+        raise R.SolutionRejected(R.HF_WEIGHTS_TOO_LARGE, f"{actual_bytes / 1e6:.0f} MB on disk, over {max_weights_mb} MB")
+    return {
+        "repo": str(root),
+        "revision": "local",
+        "bytes": actual_bytes,
+        "files": len(filenames),
+    }
+
+
+def run_local_qualification(
+    code_dir: Path,
+    weights_dir: Path,
+    descriptor: dict,
+    manifest: dict,
+    *,
+    eval_timeout_s: float | None = None,
+    sink: list[str] | None = None,
+    echo: bool = True,
+) -> dict[str, Any]:
+    """Run the harness's ``qualify`` mode locally in a subprocess (no Modal account required).
+
+    Enforces the same load/eval timeouts, output validation, and stateless invariance
+    checks as Modal qualification, using the local Python environment and hardware.
+    """
+    limits, harness = manifest["limits"], manifest["harness"]
+    if eval_timeout_s is None:
+        from .harness import WARMUP_SHAPES
+
+        warmup_mp = sum(h * w for h, w in WARMUP_SHAPES) / 1e6
+        invariance_mp = 9 * (896 * 896) / 1e6
+        eval_timeout_s = eval_timeout_for(limits, warmup_mp + invariance_mp)
+
+    token = secrets.token_hex(16)
+    prefix = f"{token} "
+    started_marker = prefix + STARTED_MARKER
+    loaded_marker = prefix + LOADED_MARKER
+    result_prefix = prefix + RESULT_PREFIX
+
+    cmd = [
+        sys.executable, "-P", "-m", "radiant_sdk.harness", "qualify",
+        "--solution", str(code_dir),
+        "--weights", str(weights_dir),
+        "--worker-python", sys.executable,
+        "--labels", ",".join(manifest["labels"]),
+        "--decimals", str(harness["prediction_decimals"]),
+        "--load-timeout", str(limits["model_load_timeout_s"]),
+        "--eval-timeout", str(eval_timeout_s),
+        "--no-drop-privileges",
+    ]
+    if descriptor.get("gpu") is None:
+        cmd += ["--device", "cpu"]
+
+    env = dict(os.environ)
+    env["RADIANT_PROTO_TOKEN"] = token
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    sdk_root = str(SDK_DIR.parent)
+    existing_pp = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if sdk_root not in existing_pp:
+        existing_pp.insert(0, sdk_root)
+    env["PYTHONPATH"] = os.pathsep.join(existing_pp)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        env=env,
+        cwd=str(code_dir),
+    )
+
+    q: queue.Queue[str | None] = queue.Queue()
+    stderr_lines: list[str] = []
+
+    def _pump_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        finally:
+            q.put(None)
+
+    def _pump_stderr() -> None:
+        assert proc.stderr is not None
+        for line in _read_stderr_bounded(proc.stderr):
+            stderr_lines.append(line)
+            if sink is not None:
+                sink.append("! " + line)
+            if echo:
+                print(f"  ! {line}", file=sys.stderr, flush=True)
+
+    out_th = threading.Thread(target=_pump_stdout, daemon=True)
+    err_th = threading.Thread(target=_pump_stderr, daemon=True)
+    out_th.start()
+    err_th.start()
+
+    load_limit = float(limits["model_load_timeout_s"])
+    t0 = time.monotonic()
+    start_deadline = t0 + max(30.0, load_limit)
+    started_at: float | None = None
+    loaded_at: float | None = None
+    load_deadline = start_deadline
+    total_deadline = start_deadline + float(eval_timeout_s) + 30.0
+    eval_deadline = total_deadline
+    result_lines: list[str] = []
+    result_bytes = 0
+    exit_code: int | None = None
+
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread:
+        def _on_sigterm(_signum, _frame) -> None:
+            raise KeyboardInterrupt("terminated by SIGTERM")
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        while True:
+            now = time.monotonic()
+            if started_at is None:
+                active_deadline = start_deadline
+            elif loaded_at is None:
+                active_deadline = load_deadline
+            else:
+                active_deadline = eval_deadline
+            left = active_deadline - now
+            if left <= 0:
+                if started_at is None:
+                    raise R.SolutionRejected(R.SANDBOX_FAILED, "local harness did not start in time")
+                if loaded_at is None:
+                    raise R.SolutionRejected(R.LOAD_TIMEOUT, f"import + load_model exceeded {load_limit:.0f}s (host clock)")
+                raise R.SolutionRejected(R.EVAL_TIMEOUT, f"evaluation exceeded {eval_timeout_s:.0f}s (host clock)")
+            try:
+                line = q.get(timeout=left)
+            except queue.Empty:
+                if started_at is None:
+                    raise R.SolutionRejected(R.SANDBOX_FAILED, "local harness did not start in time")
+                if loaded_at is None:
+                    raise R.SolutionRejected(R.LOAD_TIMEOUT, f"import + load_model exceeded {load_limit:.0f}s (host clock)")
+                raise R.SolutionRejected(R.EVAL_TIMEOUT, f"evaluation exceeded {eval_timeout_s:.0f}s (host clock)")
+            if line is None:
+                break
+            stripped = line.strip()
+            if stripped == started_marker:
+                if started_at is None:
+                    started_at = time.monotonic()
+                    load_deadline = started_at + load_limit + LOAD_MARKER_SKEW_GRACE_S
+                    total_deadline = started_at + load_limit + float(eval_timeout_s) + 30.0
+                    eval_deadline = total_deadline
+                continue
+            if stripped == loaded_marker:
+                if loaded_at is None:
+                    loaded_at = time.monotonic()
+                    eval_deadline = min(total_deadline, loaded_at + float(eval_timeout_s) + 30.0)
+                continue
+            if line.startswith(result_prefix):
+                if len(result_lines) < MAX_QUAL_RESULT_LINES and (result_bytes + len(line)) <= MAX_QUAL_RESULT_BYTES:
+                    result_lines.append(line)
+                    result_bytes += len(line)
+                    continue
+                raise R.SolutionRejected(R.BAD_OUTPUT, "harness emitted oversized or excessive result lines")
+            clean = line.rstrip("\r\n")
+            if sink is not None:
+                sink.append(clean)
+            if echo:
+                print(f"  | {clean}", file=sys.stderr, flush=True)
+        exit_code = proc.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        exit_code = None
+    finally:
+        if proc.poll() is None:
+            # Signal SIGTERM first so the parent harness terminates and reaps its
+            # separate-session worker cleanly (even if stopped/frozen) before SIGKILL.
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        err_th.join(timeout=2.0)
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if not result_lines:
+        phase = "after load_model (during warmup/eval)" if loaded_at is not None else "during import/load_model"
+        detail = (
+            f"local harness exited with status {exit_code} without a harness result ({phase})"
+            if exit_code is not None and exit_code != 0
+            else f"local harness ended without a harness result ({phase})"
+        )
+        raise R.SolutionRejected(R.SANDBOX_FAILED, detail)
+
+    result = parse_result("".join(result_lines), prefix=prefix)
+    wall = time.monotonic() - (started_at if started_at is not None else t0)
+    host_load_s = round(loaded_at - started_at, 3) if (loaded_at is not None and started_at is not None) else None
+    result["cpus"] = int(descriptor["cpus"])
+    result["memory_mib"] = int(descriptor.get("memory_mib") or min(4096, int(manifest["hardware"]["max_memory_mib"])))
+    result["sandbox_wall_s"] = round(wall, 1)
+    if host_load_s is not None:
+        result["host_load_s"] = host_load_s
+    if result.get("status") != "passed":
+        code = R.sanitize_sandbox_reason(result.get("reason_code"), default=R.SANDBOX_FAILED)
+        detail = str(result.get("detail", ""))[:2000]
+        raise R.SolutionRejected(code, detail)
+    if loaded_at is None:
+        raise R.SolutionRejected(R.SANDBOX_FAILED, "local harness ended without completing model load")
+    reported_load = result.get("load_total_s")
+    if (isinstance(reported_load, bool) or not isinstance(reported_load, (int, float))
+            or not math.isfinite(reported_load) or reported_load < 0):
+        raise R.SolutionRejected(R.SANDBOX_FAILED, "harness result missing valid load_total_s")
+    skew_grace = min(LOAD_MARKER_SKEW_GRACE_S, load_limit * 0.05)
+    if reported_load > load_limit or (
+        host_load_s is not None
+        and (host_load_s > load_limit + skew_grace
+             or (host_load_s > load_limit and host_load_s - float(reported_load) > skew_grace))
+    ):
+        actual = max(float(reported_load), host_load_s or 0.0)
+        raise R.SolutionRejected(R.LOAD_TIMEOUT, f"load took {actual:.1f}s (limit {load_limit:.0f}s)")
+    return result
+
+
 # ── the whole thing ─────────────────────────────────────────────────────────
 
 
@@ -1254,10 +1512,17 @@ class ValidateOptions:
     modal_environment: str | None = None
     cache_dir: Path = Path.home() / ".cache" / "radiant-sdk"
     static_only: bool = False
+    local: bool = False
+    weights_dir: Path | None = None
     gpu_wait_s: float = 900.0
 
 
 def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
+    if opts.static_only and opts.local:
+        raise ValueError("--static-only and --local cannot be used together")
+    if opts.weights_dir is not None and not opts.local:
+        raise ValueError("--weights-dir can only be used with --local")
+
     campaign = fetch_campaign(opts.campaign_id, api_url=opts.api_url, manifest_file=opts.manifest_file)
     manifest = campaign["manifest"]
     log("campaign", f"{campaign['campaign_id']} ({campaign.get('status')}) {campaign['manifest_hash']}")
@@ -1271,26 +1536,67 @@ def validate(zip_path: Path, opts: ValidateOptions) -> dict[str, Any]:
     if opts.static_only:
         return {"status": "static_passed", "sha256": report.sha256, "code_sha256": report.code_sha256}
 
-    hf_cache = opts.cache_dir / "hf"
-    cached_target = hf_cache / report.env["HF_REPO_ID"].replace("/", "--") / report.env["HF_REVISION"]
-    had_cached_target = cached_target.exists()
     formats = manifest["gates"].get("weights_formats", ["safetensors"])
-    try:
-        weights_dir, weights = fetch_weights(report.env, manifest["limits"]["max_weights_mb"], hf_cache, formats)
-    except R.SolutionRejected as exc:
-        if had_cached_target and exc.code == R.HF_WEIGHTS_FORMAT and "does not match pinned revision" in exc.detail:
-            shutil.rmtree(cached_target, ignore_errors=True)
+    if opts.local and opts.weights_dir is not None:
+        weights_dir = Path(opts.weights_dir).resolve()
+        weights = check_local_weights_dir(weights_dir, manifest["limits"]["max_weights_mb"], formats)
+        log("weights", f"local dir {weights_dir}: {weights['files']} files, "
+                       f"{weights['bytes'] / 1e6:.1f} MB (HF check skipped locally)")
+    else:
+        hf_cache = opts.cache_dir / "hf"
+        cached_target = hf_cache / report.env["HF_REPO_ID"].replace("/", "--") / report.env["HF_REVISION"]
+        had_cached_target = cached_target.exists()
+        try:
             weights_dir, weights = fetch_weights(report.env, manifest["limits"]["max_weights_mb"], hf_cache, formats)
-        else:
-            raise
-    log("weights", f"{weights['repo']}@{weights['revision'][:12]}: {weights['files']} files, "
-                   f"{weights['bytes'] / 1e6:.1f} MB, hashes match")
+        except R.SolutionRejected as exc:
+            if had_cached_target and exc.code == R.HF_WEIGHTS_FORMAT and "does not match pinned revision" in exc.detail:
+                shutil.rmtree(cached_target, ignore_errors=True)
+                weights_dir, weights = fetch_weights(report.env, manifest["limits"]["max_weights_mb"], hf_cache, formats)
+            else:
+                raise
+        log("weights", f"{weights['repo']}@{weights['revision'][:12]}: {weights['files']} files, "
+                       f"{weights['bytes'] / 1e6:.1f} MB, hashes match")
+
+    files = read_zip(data, max_zip_mb=manifest["limits"]["max_solution_zip_mb"],
+                     max_unzipped_mb=manifest["limits"]["max_solution_unzipped_mb"])
+    if opts.local:
+        with tempfile.TemporaryDirectory(prefix="radiant-sdk-") as tmp:
+            code_dir = Path(tmp) / "solution"
+            for name, content in files.items():
+                if name == ".env":
+                    continue
+                p = code_dir / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+            log(
+                "qualify",
+                "running local qualification without Modal (runs with your OS account permissions — "
+                "use only on trusted code/weights or in an isolated container; Modal image build, "
+                "wheel install, and cgroup memory limits are NOT tested)",
+            )
+            qual = run_local_qualification(code_dir, weights_dir, descriptor, manifest, echo=True)
+        inv_msg = (
+            f", invariance max_diff {qual['invariance_max_diff']:.4f} (limit {BATCH_INVARIANCE_TOL:.2f})"
+            if isinstance(qual.get("invariance_max_diff"), (int, float))
+            else ""
+        )
+        eval_time = qual.get("eval_s", qual.get("batch_s"))
+        log("qualify", f"local passed (device={qual.get('device')}): load {qual['load_total_s']}s "
+                       f"(limit {manifest['limits']['model_load_timeout_s']}s), single {qual['single_s']}s, "
+                       f"{qual['images']} images in {eval_time}s{inv_msg}")
+        log("receipt", f"no Modal receipt written; submit with `radiant-sdk submit {zip_path} "
+                       f"--campaign {opts.campaign_id} --skip-modal-validate`")
+        return {
+            "status": "local_passed",
+            "sha256": report.sha256,
+            "code_sha256": report.code_sha256,
+            "weights": weights,
+            "qualification": qual,
+        }
 
     import modal
 
     require_modal_credentials()
-    files = read_zip(data, max_zip_mb=manifest["limits"]["max_solution_zip_mb"],
-                     max_unzipped_mb=manifest["limits"]["max_solution_unzipped_mb"])
     with tempfile.TemporaryDirectory(prefix="radiant-sdk-") as tmp:
         code_dir = Path(tmp) / "solution"
         for name, content in files.items():

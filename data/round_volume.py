@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -297,11 +298,14 @@ def prepare_and_upload_round_volume(
 
     # 3. Deterministic seeded stratified draw (honoring manifest rounds.sampling when pinned).
     sampling_cfg = rounds_cfg.get("sampling") or {}
+    scoring_cfg = manifest.get("scoring_rule") or {}
+    require_other_neg = len(labels) > 1 and scoring_cfg.get("healthy_negative_weight") is not None
     min_normals = (
         int(min_normals_override)
         if min_normals_override is not None
         else int(sampling_cfg.get("min_normal_studies", DEFAULT_MIN_NORMAL_STUDIES))
     )
+    draw_policy = str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY))
     draw_seed = compute_draw_seed(seed_block_hash, campaign_id, round_ordinal)
     selection: DrawSelection = select_round_studies(
         listing,
@@ -313,12 +317,14 @@ def prepare_and_upload_round_volume(
         positive_certainty=pos_cert,
         countries=countries,
         exclude_sha256s=excluded_in_listing,
-        policy=str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY)),
+        policy=draw_policy,
         multi_label_share=float(sampling_cfg.get("multi_label_share", DEFAULT_MULTI_LABEL_SHARE)),
         single_label_share=float(sampling_cfg.get("single_label_share", DEFAULT_SINGLE_LABEL_SHARE)),
         normal_reserve_share=float(sampling_cfg.get("normal_reserve_share", DEFAULT_NORMAL_RESERVE_SHARE)),
         fill_mode=str(sampling_cfg.get("fill_mode", DEFAULT_FILL_MODE)),
         min_normal_studies=min_normals,
+        require_other_negatives=require_other_neg,
+        skip_doomed_labels=(draw_policy != "greedy-v1"),
     )
     # Fast-path pre-download void: if zero candidates are available or zero labels met
     # quota at draw time (e.g., empty unserved pool or normal floor unmet), record the
@@ -405,6 +411,8 @@ def prepare_and_upload_round_volume(
     staged_files: dict[str, Path] = {}
     valid_items: list[dict[str, Any]] = []
     invalid_files: list[dict[str, str]] = []
+    served_filenames: set[str] = set()
+    served_lock = threading.Lock()
     seen_in_round: set[str] = set()
     used_tokens: set[str] = set()
     upload_attempted = False
@@ -418,30 +426,48 @@ def prepare_and_upload_round_volume(
                 _log_fetch(conn, "url_issued", filename=fname, draw_id=draw_id)
             _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"intent": True})
 
-        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None, int, int, bool]:
+        def _download_one(cand) -> tuple[Any, bytes | None, str | None, str | None, int, int, bool, bool]:
             fname = str(cand.entry["filename"])
             exp_sha = cand.entry.get("sha256") or None
             c = client.clone()
+            recorded_served = False
             try:
                 dl = c.download_image(fname, expected_sha256=exp_sha)
+                recorded_served = True
+                with served_lock:
+                    served_filenames.add(fname)
                 url_attempts = max(1, getattr(c, "last_url_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
                 blob_attempts = max(1, getattr(c, "last_blob_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
-                return cand, dl.data, dl.sha256, None, url_attempts, blob_attempts, True
+                return cand, dl.data, dl.sha256, None, url_attempts, blob_attempts, True, False
             except (ChecksumMismatchError, DataHiveError, requests.RequestException, KeyError, ValueError) as exc:
                 url_served = getattr(c, "last_url_served", None)
                 if url_served is None:
                     served = not (isinstance(exc, DataHiveError) and exc.status in _UNSERVED_HTTP_STATUSES)
                 else:
                     served = bool(url_served)
+                if served:
+                    recorded_served = True
+                    with served_lock:
+                        served_filenames.add(fname)
+                is_transient_blob = isinstance(exc, requests.RequestException) or (
+                    isinstance(exc, DataHiveError) and (exc.status == 429 or exc.status >= 500)
+                )
                 url_attempts = max(1, getattr(c, "last_url_http_attempts", 0) or getattr(c, "last_download_attempts", 1))
                 blob_attempts = max(
                     0 if not served else 1,
                     getattr(c, "last_blob_http_attempts", 0) or (getattr(c, "last_download_attempts", 1) if served else 0),
                 )
-                return cand, None, None, str(exc), url_attempts, blob_attempts, served
+                return cand, None, None, str(exc), url_attempts, blob_attempts, served, is_transient_blob
+            finally:
+                # Even if an unexpected exception (e.g. AttributeError on null JSON) escapes
+                # download_image after DataHive served the URL, record fname so recovery
+                # feedback returns it as 'unused'.
+                if not recorded_served and bool(getattr(c, "last_url_served", False)):
+                    with served_lock:
+                        served_filenames.add(fname)
 
         with ThreadPoolExecutor(max_workers=min(max(1, concurrency), len(selection.candidates))) as pool:
-            for cand, raw_bytes, actual_sha, err, url_attempts, blob_attempts, served in pool.map(
+            for cand, raw_bytes, actual_sha, err, url_attempts, blob_attempts, served, is_transient_blob in pool.map(
                 _download_one, selection.candidates
             ):
                 fname = str(cand.entry["filename"])
@@ -452,8 +478,13 @@ def prepare_and_upload_round_volume(
                     _log_fetch(conn, "downloaded", filename=fname, draw_id=draw_id, detail={"retry": True})
                 if err or raw_bytes is None or actual_sha is None:
                     if served:
-                        reason = ((err or "").strip() or "download failed")[:FEEDBACK_REASON_MAX_LEN]
-                        invalid_files.append({"filename": fname, "status": "invalid", "reason": reason})
+                        if is_transient_blob:
+                            # Transient CDN/S3 5xx/429/timeout after URL issuance is NOT a corrupt study:
+                            # report status='unused' so DataHive does not permanently quarantine a healthy scan.
+                            invalid_files.append({"filename": fname, "status": "unused"})
+                        else:
+                            reason = ((err or "").strip() or "download failed")[:FEEDBACK_REASON_MAX_LEN]
+                            invalid_files.append({"filename": fname, "status": "invalid", "reason": reason})
                     else:
                         logger.warning(
                             "skipping unserved DataHive image %s for draw %d (omitted from /feedback): %s",
@@ -530,7 +561,16 @@ def prepare_and_upload_round_volume(
             for lbl in labels:
                 pos_cnt = sum(1 for it in valid_items if int(it["labels"].get(lbl, 0)) == 1)
                 neg_cnt = len(valid_items) - pos_cnt
-                if pos_cnt >= min_pos and neg_cnt >= min_neg:
+                strat_ok = True
+                if require_other_neg:
+                    other_neg_cnt = sum(
+                        1
+                        for it in valid_items
+                        if int(it["labels"].get(lbl, 0)) == 0
+                        and any(int(it["labels"].get(other, 0)) == 1 for other in labels if other != lbl)
+                    )
+                    strat_ok = valid_normals >= 1 and other_neg_cnt >= 1
+                if pos_cnt >= min_pos and neg_cnt >= min_neg and strat_ok:
                     eligible_labels.append(lbl)
                 else:
                     skipped_labels.append(lbl)
@@ -633,6 +673,11 @@ def prepare_and_upload_round_volume(
                 logger.exception("failed to delete round volume %s", volume_name)
         recovery_feedback = [{"filename": it["filename"], "status": "unused"} for it in valid_items]
         recovery_feedback.extend(dict(item) for item in invalid_files)
+        accounted = {item["filename"] for item in recovery_feedback}
+        with served_lock:
+            extra_served = sorted(served_filenames - accounted)
+        for fname in extra_served:
+            recovery_feedback.append({"filename": fname, "status": "unused"})
         try:
             if isinstance(exc, _DrawTornDownError):
                 # Draw was already reaped (volume_state='deleted') and the atomic

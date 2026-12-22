@@ -16,7 +16,7 @@ Project MONAI / 16-bit preprocessing notes, and public CXR datasets, see
 | --- | --- | --- |
 | Python 3.12 or newer | The SDK targets the sandbox's Python | `uv python install 3.12` |
 | [uv](https://docs.astral.sh/uv/) | `radiant-sdk lock` uses it to build the hash-locked lockfile | see uv's install page |
-| A Modal account | `validate` builds your image and runs a short offline qualification there, on your account (usually a few cents) | `modal setup`, or set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` |
+| A Modal account *(optional)* | Recommended: `validate` builds your image and runs a short offline qualification on your account (usually a few cents) before you pay a submission fee. Miners unable to use Modal can test with `validate --local` and submit with `--skip-modal-validate` (see below). | `modal setup`, or set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` |
 | A Hugging Face account | Your weights live in a repo there, pinned by commit | huggingface.co |
 | A Bittensor wallet on testnet (R3) | Signing, the fee (testTAO on testnet, netuid 706) and the commitment | `btcli wallet create`, then register a hotkey with `btcli subnet register --netuid 706 --network test` |
 
@@ -42,8 +42,30 @@ radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
 ```
 
 `validate` prints every gate as it runs and ends with a receipt next to the
-zip. `submit` will refuse anything without a passing receipt under 24 hours
-old, for that exact zip and campaign.
+zip. By default, `submit` refuses anything without a passing receipt under 24
+hours old, for that exact zip and campaign.
+
+### Submitting without Modal (optional)
+
+If you cannot run Modal locally (for example, due to regional billing or
+connectivity restrictions), you can validate locally and let the validator run
+Modal image build (`g7`) and qualification (`g8`) after intake:
+
+```bash
+# 1. Run static checks + local harness qualification (no Modal required; pass --weights-dir to avoid downloading from HF)
+radiant-sdk validate build/solution.zip --campaign testnet-cxr-002 --local --weights-dir ./weights
+
+# 2. Submit with --skip-modal-validate (still runs local static checks g1-g4 and HF metadata check g5 before paying)
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-002 --skip-modal-validate --dry-run
+radiant-sdk submit build/solution.zip --campaign testnet-cxr-002 --skip-modal-validate --wait 300
+# Add --skip-hf if huggingface.co is also unreachable from your local machine (validator g5 will still pull from HF).
+```
+
+> **Caveats when skipping Modal validation:**
+> - **Trusted code only for `--local`:** `validate --local` executes `model.py` directly under your OS user permissions without Modal's network/filesystem sandbox — run it only on your own/audited code and weights, or inside an isolated container with no wallets or secrets mounted.
+> - **Non-refundable fee:** Your submission fee is consumed at intake. If Modal image build (`g7`, e.g. missing binary wheel or build timeout) or Modal qualification (`g8`, e.g. cgroup OOM at `memory_mib`, CUDA mismatch, or `model_load_timeout_s`) fails on the validator, the fee is not refunded.
+> - **Public gate logs:** Build and qualification logs are served at `GET /v1/submissions/<sha256>/logs` (unauthenticated) so you can debug rejections — avoid printing proprietary details to stdout/stderr.
+> - **Hugging Face still required server-side:** The validator's Modal builder downloads weights from `https://huggingface.co/<HF_REPO_ID>/resolve/<HF_REVISION>/...`, so your weights must still be pushed to Hugging Face.
 
 ## Submit (testnet)
 

@@ -19,6 +19,7 @@ for surviving entries.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -58,6 +59,10 @@ SUPPORTED_LABEL_AGGREGATIONS: frozenset[str] = frozenset({
     "arithmetic",
     "geometric",
 })
+SUPPORTED_EFFICIENCY_SCALINGS: frozenset[str] = frozenset({
+    "linear",
+    "log_ratio",
+})
 
 
 def ensure_supported_scoring_rule(scoring_rule: Mapping[str, object]) -> str:
@@ -71,7 +76,22 @@ def ensure_supported_scoring_rule(scoring_rule: Mapping[str, object]) -> str:
     label_agg = str(scoring_rule.get("label_aggregation") or "arithmetic")
     if label_agg not in SUPPORTED_LABEL_AGGREGATIONS:
         raise ValueError(f"unsupported label_aggregation: {label_agg!r}")
+    eff_scaling = str(scoring_rule.get("efficiency_scaling") or "linear")
+    if eff_scaling not in SUPPORTED_EFFICIENCY_SCALINGS:
+        raise ValueError(f"unsupported efficiency_scaling: {eff_scaling!r}")
     return rule_name
+
+
+def _efficiency_score(value: float, anchor: float | None, scaling: str) -> float:
+    """Map an entry's time or cost relative to ``anchor`` into ``[0, 1]``."""
+    if anchor is None or value <= 0.0 or anchor <= 0.0:
+        return 1.0
+    if scaling == "log_ratio":
+        ratio = value / anchor
+        if ratio <= 1.0:
+            return 1.0
+        return max(0.0, min(1.0, 1.0 / (1.0 + math.log(ratio))))
+    return max(0.0, min(1.0, anchor / value))
 
 
 def min_crown_quality_for(scoring_rule: Mapping[str, object]) -> float:
@@ -124,6 +144,7 @@ def score_round_entries(
     """Compute relative speed, relative cost, and composite final_score for every entry."""
     rule_name = ensure_supported_scoring_rule(scoring_rule)
     is_v2 = rule_name == "weighted_quality_speed_cost_v2"
+    eff_scaling = str(scoring_rule.get("efficiency_scaling") or "linear")
     min_crown_q = min_crown_quality_for(scoring_rule)
 
     weights = scoring_rule["weights"]  # type: ignore[index]
@@ -160,11 +181,9 @@ def score_round_entries(
             )
             continue
 
-        s_val = (min_t / e.eval_s) if (min_t is not None and e.eval_s > 0) else 1.0
-        c_val = (min_c / e.cost_usd) if (min_c is not None and e.cost_usd > 0) else 1.0
+        s_val = _efficiency_score(e.eval_s, min_t, eff_scaling)
+        c_val = _efficiency_score(e.cost_usd, min_c, eff_scaling)
         q_val = max(0.0, min(1.0, float(e.quality)))
-        s_val = max(0.0, min(1.0, float(s_val)))
-        c_val = max(0.0, min(1.0, float(c_val)))
         if is_v2:
             final = wq * q_val + q_val * (ws * s_val + wc * c_val)
         else:
