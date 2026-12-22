@@ -685,17 +685,31 @@ def drive_inference_round(
                     "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
                 }
             # Catch anchored micro-band drift even when >4 extreme anchors are planted at each tail:
-            # examine the span of the drifting studies themselves when drift is strictly above 2 ULP.
+            # examine the span of the drifting studies themselves when max drift is >= 2 ULP
+            # across a substantial cluster (>= 15% with >= 2-ULP drift, or >= 25% with any >= 1-ULP drift).
             drifting_p0 = [
                 float(pass0_preds[tok][label])  # type: ignore[index]
                 for tok in valid_tokens
                 if (max_preds[tok][label] - min_preds[tok][label]) > min_rel_drift + 1e-9
             ]
+            drifting_any_p0 = [
+                float(pass0_preds[tok][label])  # type: ignore[index]
+                for tok in valid_tokens
+                if (max_preds[tok][label] - min_preds[tok][label]) >= ulp - 1e-9
+            ]
+            cluster_p0: list[float] | None = None
             if (
                 max_lbl_drift > 2.0 * min_rel_drift + 1e-9
                 and len(drifting_p0) >= max(5, int(0.15 * n_valid))
             ):
-                drifting_span = max(drifting_p0) - min(drifting_p0)
+                cluster_p0 = drifting_p0
+            elif (
+                max_lbl_drift > min_rel_drift + 1e-9
+                and len(drifting_any_p0) >= max(8, int(0.25 * n_valid))
+            ):
+                cluster_p0 = drifting_any_p0
+            if cluster_p0 is not None:
+                drifting_span = max(cluster_p0) - min(cluster_p0)
                 if max_lbl_drift > 0.25 * drifting_span + 1e-9:
                     return {
                         "status": "score_drift",
@@ -703,7 +717,7 @@ def drive_inference_round(
                         "detail": (
                             f"clustered micro-band score drift across fresh shuffled passes "
                             f"(label={label!r}, max_drift={max_lbl_drift:.4f}, "
-                            f"drifting_count={len(drifting_p0)}/{n_valid}, drifting_span={drifting_span:.4f}): "
+                            f"drifting_count={len(cluster_p0)}/{n_valid}, drifting_span={drifting_span:.4f}): "
                             "predictions must be deterministic and independent of study order"
                         ),
                         "passes": len(pass_orders),

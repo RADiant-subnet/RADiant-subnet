@@ -911,9 +911,12 @@ def run_round_entry(
                     independent_crash_rc = slot_rc
                     break
             # Defense-in-depth for P0-4: if the Coordinator hit a prolonged (>= 25s) HTTP 504 or
-            # proxy drop on a specific pass AND that exact slot failed /shutdown AND remained wedged
-            # (exit_code is None — worker never returned from predict()), attribute as EVAL_TIMEOUT
-            # so a malicious miner cannot force infra_failed / void_leader_infra by sleeping.
+            # proxy drop on a specific pass AND either:
+            #   (a) that exact slot failed /shutdown and remained wedged (exit_code is None), OR
+            #   (b) that slot's trusted parent harness measured a single-request predict() duration
+            #       >= 25s (closes precision-sleep attacks that finish right after a 30s proxy 504
+            #       and still answer /shutdown cleanly),
+            # attribute as EVAL_TIMEOUT so a malicious miner cannot force infra_failed / void_leader_infra.
             if independent_crash_reason is None:
                 stalled_pass = coord_result.get("stalled_pass")
                 req_elapsed = coord_result.get("request_elapsed_s")
@@ -925,12 +928,27 @@ def run_round_entry(
                     and not isinstance(req_elapsed, bool)
                     and float(req_elapsed) >= STALLED_PROXY_MIN_ELAPSED_S
                     and http_status in (504, None)
-                    and stalled_pass in shutdown_failed_passes
                 ):
                     for slot, mres in zip(miner_slots, miner_results):
-                        if int(slot["pass_idx"]) == stalled_pass and slot["exit_code"] is None and mres.get("status") != "completed":
+                        if int(slot["pass_idx"]) != stalled_pass:
+                            continue
+                        is_wedged = (
+                            stalled_pass in shutdown_failed_passes
+                            and slot["exit_code"] is None
+                            and mres.get("status") != "completed"
+                        )
+                        raw_max_req = mres.get("max_infer_s")
+                        if raw_max_req is None and mres.get("requests") == 1:
+                            raw_max_req = mres.get("infer_s")
+                        single_req_stalled = (
+                            isinstance(raw_max_req, (int, float))
+                            and not isinstance(raw_max_req, bool)
+                            and math.isfinite(raw_max_req)
+                            and float(raw_max_req) >= STALLED_PROXY_MIN_ELAPSED_S
+                        )
+                        if is_wedged or single_req_stalled:
                             independent_crash_reason = R.EVAL_TIMEOUT
-                            independent_crash_rc = None
+                            independent_crash_rc = slot["exit_code"]
                             break
             if independent_crash_reason is not None:
                 logger.warning(
