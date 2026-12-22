@@ -63,10 +63,29 @@ THRESHOLD_FLIP_MIN_COUNT = 2
 MAX_RESPONSE_BYTES = 65_536
 # Cap on Coordinator RAM payload cache inside the 4 GiB CPU sandbox.
 MAX_PAYLOAD_CACHE_BYTES = 1536 * 1024 * 1024
+# Minimum request duration (s) before an edge 504 or transport drop can be attributed
+# to a miner-induced stall when the target slot also fails /shutdown and refuses to exit.
+STALLED_PROXY_MIN_ELAPSED_S = 25.0
+
+
+class _ConnectTimeoutError(TimeoutError):
+    """TCP/TLS connect timeout before any HTTP request bytes were sent to the miner."""
+
+
+def _quantile(sorted_vals: list[float], q: float) -> float:
+    """Linear-interpolated quantile on a non-empty pre-sorted list (stdlib-only)."""
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    pos = max(0.0, min(1.0, q)) * (n - 1)
+    lo = int(pos)
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
 
 
 class _KeepAliveClient:
-    """Persistent HTTP/1.1 Keep-Alive client with bounded response reads."""
+    """Persistent HTTP/1.1 Keep-Alive client with bounded response reads and wall-clock deadlines."""
 
     def __init__(self, base_url: str, *, auth_token: str = "", timeout: float = 30.0) -> None:
         parsed = urlparse(base_url.rstrip("/"))
@@ -89,7 +108,14 @@ class _KeepAliveClient:
             )
         else:
             conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
-        conn.connect()
+        try:
+            conn.connect()
+        except (TimeoutError, socket.timeout) as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise _ConnectTimeoutError(f"connect timed out: {exc}") from exc
         if conn.sock is not None:
             try:
                 conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -115,7 +141,8 @@ class _KeepAliveClient:
         timeout: float | None = None,
         retry_once: bool = True,
     ) -> tuple[int, dict[str, Any]]:
-        req_timeout = float(timeout if timeout is not None else self._timeout)
+        req_timeout = max(0.1, float(timeout if timeout is not None else self._timeout))
+        req_deadline = time.monotonic() + req_timeout
         full_path = self._base_path + path
         headers = {
             "Accept": "application/json",
@@ -132,17 +159,46 @@ class _KeepAliveClient:
         for attempt in range(attempts):
             conn = self._conn
             reused = conn is not None
+            rem = req_deadline - time.monotonic()
+            if rem <= 0:
+                self.close()
+                raise TimeoutError("HTTP request exceeded wall-clock timeout")
             try:
                 if conn is None:
-                    conn = self._connect(req_timeout)
+                    conn = self._connect(rem)
                 elif conn.sock is not None:
-                    conn.sock.settimeout(req_timeout)
+                    conn.sock.settimeout(rem)
+                rem = req_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("HTTP request exceeded wall-clock timeout")
+                if conn.sock is not None:
+                    conn.sock.settimeout(rem)
                 conn.request(method, full_path, body=body, headers=headers)
+                rem = req_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("HTTP response headers exceeded wall-clock timeout")
+                if conn.sock is not None:
+                    conn.sock.settimeout(rem)
                 resp = conn.getresponse()
-                raw = resp.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
+                chunks: list[bytes] = []
+                total_read = 0
+                read_fn = getattr(resp, "read1", resp.read)
+                while total_read <= MAX_RESPONSE_BYTES:
+                    rem = req_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("HTTP response body exceeded wall-clock timeout")
+                    if conn.sock is not None:
+                        conn.sock.settimeout(rem)
+                    to_read = min(4096, MAX_RESPONSE_BYTES + 1 - total_read)
+                    chunk = read_fn(to_read)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total_read += len(chunk)
+                if total_read > MAX_RESPONSE_BYTES:
                     self.close()
                     raise ValueError(f"miner HTTP response exceeded {MAX_RESPONSE_BYTES} byte cap")
+                raw = b"".join(chunks)
                 status = int(resp.status)
                 if (resp.getheader("Connection") or "").lower() == "close":
                     self.close()
@@ -156,7 +212,7 @@ class _KeepAliveClient:
             except (http.client.RemoteDisconnected, http.client.CannotSendRequest, BrokenPipeError, ConnectionResetError) as exc:
                 self.close()
                 last_exc = exc
-                if reused and attempt + 1 < attempts:
+                if reused and attempt + 1 < attempts and time.monotonic() < req_deadline:
                     continue
                 raise
             except Exception:
@@ -301,6 +357,7 @@ def drive_inference_round(
     shutdown_failed_passes: set[int] = set()
 
     pass0_preds: dict[str, dict[str, float] | None] = {}
+    per_pass_preds: list[dict[str, dict[str, float]]] = [{} for _ in range(len(pass_orders))]
     seen_validity: dict[str, bool] = {}  # token -> True if valid dict, False if None
     min_preds: dict[str, dict[str, float]] = {}
     max_preds: dict[str, dict[str, float]] = {}
@@ -325,6 +382,8 @@ def drive_inference_round(
                 return False
             if pass_idx == 0:
                 pass0_preds[token] = parsed_pred
+            if parsed_pred is not None and 0 <= pass_idx < len(per_pass_preds):
+                per_pass_preds[pass_idx][token] = dict(parsed_pred)
 
             is_valid = parsed_pred is not None
             prev_valid = seen_validity.get(token)
@@ -422,6 +481,7 @@ def drive_inference_round(
                         })
                         return
                     req_timeout = min(float(per_request_timeout_s), max(0.1, left))
+                    req_t0 = time.monotonic()
                     try:
                         status, payload = client.request_raw(
                             "POST",
@@ -429,6 +489,14 @@ def drive_inference_round(
                             body=body,
                             timeout=req_timeout,
                         )
+                    except _ConnectTimeoutError as exc:
+                        # TCP/TLS connect timed out before sending /inference: tunnel/network infra, not miner compute.
+                        _set_terminal({
+                            "status": "infra_failed",
+                            "reason_code": R.SANDBOX_FAILED,
+                            "detail": f"connection to miner inference server timed out (pass {pass_idx + 1}): {exc}",
+                        })
+                        return
                     except (TimeoutError, socket.timeout):
                         _set_terminal({
                             "status": "failed",
@@ -445,13 +513,17 @@ def drive_inference_round(
                         })
                         return
                     except Exception as exc:
-                        # Transport/TLS/DNS/tunnel drops are infra unless modal_runner observes a miner crash.
+                        # Transport/TLS/DNS/tunnel drops are infra unless modal_runner observes a miner crash or stall.
+                        req_elapsed_s = time.monotonic() - req_t0
                         _set_terminal({
                             "status": "infra_failed",
                             "reason_code": R.SANDBOX_FAILED,
                             "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
+                            "request_elapsed_s": round(req_elapsed_s, 3),
+                            "stalled_pass": pass_idx,
                         })
                         return
+                    req_elapsed_s = time.monotonic() - req_t0
                     if time.monotonic() > deadline:
                         _set_terminal({
                             "status": "failed",
@@ -477,10 +549,14 @@ def drive_inference_round(
                         return
                     if status in (502, 503, 504):
                         # Modal tunnel/edge proxy errors (trusted parent v1.py only emits 500 on crash).
+                        # Record elapsed time & pass so modal_runner can attribute prolonged 504 miner stalls.
                         _set_terminal({
                             "status": "infra_failed",
                             "reason_code": R.SANDBOX_FAILED,
                             "detail": str(payload.get("error") or f"miner tunnel proxy returned HTTP {status}")[:1000],
+                            "http_status": status,
+                            "request_elapsed_s": round(req_elapsed_s, 3),
+                            "stalled_pass": pass_idx,
                         })
                         return
 
@@ -580,25 +656,59 @@ def drive_inference_round(
             if n_valid == 0:
                 break
             p0_vals = [float(pass0_preds[tok][label]) for tok in valid_tokens]  # type: ignore[index]
-            label_span = max(p0_vals) - min(p0_vals)
+            p0_sorted = sorted(p0_vals)
+            label_span = p0_sorted[-1] - p0_sorted[0]
+            # Trim extreme tails (up to 4 anchors per end on 100 studies, 1 per end on 10-49) so
+            # planting dummy 0.0 / 1.0 anchor studies cannot inflate label_span to hide micro-band drift,
+            # while sparse-positive honest models (e.g. 8 positives / 100 studies) retain full spread.
+            if n_valid >= 10:
+                trim_k = max(1, min(4, n_valid // 25))
+                robust_span = min(label_span, p0_sorted[-1 - trim_k] - p0_sorted[trim_k])
+            else:
+                robust_span = label_span
             max_lbl_drift = max(maxs_t[label] - min_preds[tok][label] for tok, maxs_t in max_preds.items() if tok in min_preds)
             if (
                 max_lbl_drift > min_rel_drift + 1e-9
-                and max_lbl_drift > RELATIVE_DRIFT_MAX_FRAC * label_span + 1e-9
+                and max_lbl_drift > RELATIVE_DRIFT_MAX_FRAC * robust_span + 1e-9
             ):
-                ratio_val = (max_lbl_drift / label_span) if label_span > 0.0 else float("inf")
+                ratio_val = (max_lbl_drift / robust_span) if robust_span > 0.0 else float("inf")
                 return {
                     "status": "score_drift",
                     "reason_code": R.SCORE_DRIFT,
                     "detail": (
                         f"span-normalized score drift across fresh shuffled passes "
-                        f"(label={label!r}, max_drift={max_lbl_drift:.4f}, span={label_span:.4f}, "
+                        f"(label={label!r}, max_drift={max_lbl_drift:.4f}, span={robust_span:.4f}, "
                         f"ratio={ratio_val:.2f} > {RELATIVE_DRIFT_MAX_FRAC:.2f}): "
                         "predictions must be deterministic and independent of study order"
                     ),
                     "passes": len(pass_orders),
                     "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
                 }
+            # Catch anchored micro-band drift even when >4 extreme anchors are planted at each tail:
+            # examine the span of the drifting studies themselves when drift is strictly above 2 ULP.
+            drifting_p0 = [
+                float(pass0_preds[tok][label])  # type: ignore[index]
+                for tok in valid_tokens
+                if (max_preds[tok][label] - min_preds[tok][label]) > min_rel_drift + 1e-9
+            ]
+            if (
+                max_lbl_drift > 2.0 * min_rel_drift + 1e-9
+                and len(drifting_p0) >= max(5, int(0.15 * n_valid))
+            ):
+                drifting_span = max(drifting_p0) - min(drifting_p0)
+                if max_lbl_drift > 0.25 * drifting_span + 1e-9:
+                    return {
+                        "status": "score_drift",
+                        "reason_code": R.SCORE_DRIFT,
+                        "detail": (
+                            f"clustered micro-band score drift across fresh shuffled passes "
+                            f"(label={label!r}, max_drift={max_lbl_drift:.4f}, "
+                            f"drifting_count={len(drifting_p0)}/{n_valid}, drifting_span={drifting_span:.4f}): "
+                            "predictions must be deterministic and independent of study order"
+                        ),
+                        "passes": len(pass_orders),
+                        "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
+                    }
             if decision_threshold is not None:
                 thr = float(decision_threshold)
                 flips = 0
@@ -610,15 +720,46 @@ def drive_inference_round(
                         flips += 1
                         if (hi - lo) > ulp + 1e-9:
                             nontrivial_flips += 1
+                iqr_span = (
+                    _quantile(p0_sorted, 0.75) - _quantile(p0_sorted, 0.25)
+                    if n_valid >= 8
+                    else label_span
+                )
+                max_bidir_flips = 0
+                for a in range(len(per_pass_preds)):
+                    preds_a = per_pass_preds[a]
+                    for b in range(a + 1, len(per_pass_preds)):
+                        preds_b = per_pass_preds[b]
+                        up_flips = 0
+                        down_flips = 0
+                        for tok in valid_tokens:
+                            pa_d = preds_a.get(tok)
+                            pb_d = preds_b.get(tok)
+                            if pa_d is None or pb_d is None:
+                                continue
+                            va = pa_d[label]
+                            vb = pb_d[label]
+                            if va < thr <= vb:
+                                up_flips += 1
+                            elif vb < thr <= va:
+                                down_flips += 1
+                        bidir = min(up_flips, down_flips)
+                        if bidir > max_bidir_flips:
+                            max_bidir_flips = bidir
                 max_allowed_flips = max(THRESHOLD_FLIP_MIN_COUNT, int(THRESHOLD_FLIP_MAX_FRAC * n_valid))
-                if nontrivial_flips >= 2 or (label_span <= 2.0 * ulp + 1e-9 and flips > max_allowed_flips):
+                bidir_limit = max(3, int(THRESHOLD_FLIP_MAX_FRAC * n_valid))
+                if (
+                    nontrivial_flips >= 2
+                    or (min(label_span, iqr_span) <= 2.0 * ulp + 1e-9 and flips > max_allowed_flips)
+                    or max_bidir_flips >= bidir_limit
+                ):
                     return {
                         "status": "score_drift",
                         "reason_code": R.SCORE_DRIFT,
                         "detail": (
                             f"threshold-flip score drift across fresh shuffled passes "
                             f"(label={label!r}, threshold={thr:g}, flips={flips}/{n_valid}, "
-                            f"nontrivial_flips={nontrivial_flips}): "
+                            f"nontrivial_flips={nontrivial_flips}, bidir_flips={max_bidir_flips}): "
                             "predictions must be deterministic and independent of study order"
                         ),
                         "passes": len(pass_orders),
