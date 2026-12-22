@@ -54,6 +54,11 @@ _INFERENCE_TOKENS_ENV = "RADIANT_INFERENCE_TOKENS"
 _PROTO_TOKEN_ENV = "RADIANT_PROTO_TOKEN"
 DEFAULT_SHUFFLED_PASSES = 3
 DEFAULT_PER_REQUEST_TIMEOUT_S = 60.0
+# Relative drift & threshold-flip guards (H-1): close micro-amplitude online calibration
+# bypasses (e.g. compressing all scores into [0.195, 0.205] so raw drift stays <= 0.01).
+RELATIVE_DRIFT_MAX_FRAC = 0.15
+THRESHOLD_FLIP_MAX_FRAC = 0.05
+THRESHOLD_FLIP_MIN_COUNT = 2
 # Hard cap on any HTTP response body read from a miner sandbox (prevents response-bomb OOM).
 MAX_RESPONSE_BYTES = 65_536
 # Cap on Coordinator RAM payload cache inside the 4 GiB CPU sandbox.
@@ -221,6 +226,7 @@ def drive_inference_round(
     health_timeout_s: float = 30.0,
     passes: int = DEFAULT_SHUFFLED_PASSES,
     per_request_timeout_s: float = DEFAULT_PER_REQUEST_TIMEOUT_S,
+    decision_threshold: float | None = None,
     require_hex_filenames: bool = True,
     shutdown_after: bool = True,
 ) -> dict[str, Any]:
@@ -502,10 +508,17 @@ def drive_inference_round(
             if shutdown_after:
                 last_shutdown_err: str | None = None
                 shutdown_ok = False
-                for attempt in range(3):
+                aborted = abort_event.is_set()
+                max_attempts = 1 if aborted else 3
+                shutdown_timeout = 2.0 if aborted else 5.0
+                for attempt in range(max_attempts):
                     try:
                         s_status, _ = client.request_raw(
-                            "POST", "/shutdown", body=b"{}", timeout=5.0, retry_once=True
+                            "POST",
+                            "/shutdown",
+                            body=b"{}",
+                            timeout=shutdown_timeout,
+                            retry_once=not aborted,
                         )
                         if s_status == 200:
                             shutdown_ok = True
@@ -513,7 +526,7 @@ def drive_inference_round(
                         last_shutdown_err = f"HTTP {s_status}"
                     except Exception as exc:
                         last_shutdown_err = f"{type(exc).__name__}: {exc}"
-                    if attempt < 2:
+                    if attempt + 1 < max_attempts:
                         time.sleep(0.25 * (attempt + 1))
                 if not shutdown_ok:
                     with state_lock:
@@ -546,6 +559,71 @@ def drive_inference_round(
             out["shutdown_failed"] = True
             out["shutdown_failed_passes"] = sorted(shutdown_failed_passes)
         return out
+
+    # Post-pass H-1 drift checks across all valid studies (only when >= 2 passes ran).
+    # Evaluated BEFORE returning a shutdown-phase infra failure so confirmed drift across
+    # completed inference passes always classifies as score_drift (matching raw-drift priority):
+    # 1) Span-normalized (relative) drift catches micro-amplitude transductive calibration
+    #    (e.g. compressing outputs into [0.195, 0.205] so absolute drift stays <= 0.01) as well
+    #    as constant-pass-0 baselines (span == 0.0) that drift > max(2*ULP, 0.002) on later passes.
+    # 2) Threshold-flip check catches nontrivial (> 1 ULP) order-dependent crossings of the F-beta
+    #    decision boundary (and 1-ULP collapsed-span binary boundary flips) while allowing benign
+    #    1-ULP rounding jitter on well-spread calibrated models.
+    if len(pass_orders) >= 2 and min_preds:
+        ulp = 10.0 ** (-max(0, int(decimals)))
+        # Strictly above 1 ULP (so benign 1-ULP rounding jitter never triggers, while >=2-ULP
+        # drift on compressed-span or constant-baseline outputs is caught immediately).
+        min_rel_drift = max(ulp, 0.001)
+        valid_tokens = [tok for tok, pred in pass0_preds.items() if pred is not None and tok in min_preds]
+        n_valid = len(valid_tokens)
+        for label in expected_labels:
+            if n_valid == 0:
+                break
+            p0_vals = [float(pass0_preds[tok][label]) for tok in valid_tokens]  # type: ignore[index]
+            label_span = max(p0_vals) - min(p0_vals)
+            max_lbl_drift = max(maxs_t[label] - min_preds[tok][label] for tok, maxs_t in max_preds.items() if tok in min_preds)
+            if (
+                max_lbl_drift > min_rel_drift + 1e-9
+                and max_lbl_drift > RELATIVE_DRIFT_MAX_FRAC * label_span + 1e-9
+            ):
+                ratio_val = (max_lbl_drift / label_span) if label_span > 0.0 else float("inf")
+                return {
+                    "status": "score_drift",
+                    "reason_code": R.SCORE_DRIFT,
+                    "detail": (
+                        f"span-normalized score drift across fresh shuffled passes "
+                        f"(label={label!r}, max_drift={max_lbl_drift:.4f}, span={label_span:.4f}, "
+                        f"ratio={ratio_val:.2f} > {RELATIVE_DRIFT_MAX_FRAC:.2f}): "
+                        "predictions must be deterministic and independent of study order"
+                    ),
+                    "passes": len(pass_orders),
+                    "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
+                }
+            if decision_threshold is not None:
+                thr = float(decision_threshold)
+                flips = 0
+                nontrivial_flips = 0
+                for tok in valid_tokens:
+                    lo = min_preds[tok][label]
+                    hi = max_preds[tok][label]
+                    if lo < thr <= hi:
+                        flips += 1
+                        if (hi - lo) > ulp + 1e-9:
+                            nontrivial_flips += 1
+                max_allowed_flips = max(THRESHOLD_FLIP_MIN_COUNT, int(THRESHOLD_FLIP_MAX_FRAC * n_valid))
+                if nontrivial_flips >= 2 or (label_span <= 2.0 * ulp + 1e-9 and flips > max_allowed_flips):
+                    return {
+                        "status": "score_drift",
+                        "reason_code": R.SCORE_DRIFT,
+                        "detail": (
+                            f"threshold-flip score drift across fresh shuffled passes "
+                            f"(label={label!r}, threshold={thr:g}, flips={flips}/{n_valid}, "
+                            f"nontrivial_flips={nontrivial_flips}): "
+                            "predictions must be deterministic and independent of study order"
+                        ),
+                        "passes": len(pass_orders),
+                        "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
+                    }
 
     if shutdown_failures:
         return {
@@ -584,6 +662,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--eval-timeout", type=float, default=600.0)
     p.add_argument("--health-timeout", type=float, default=30.0)
     p.add_argument("--per-request-timeout", type=float, default=DEFAULT_PER_REQUEST_TIMEOUT_S)
+    p.add_argument("--decision-threshold", type=float, default=None)
     p.add_argument("--no-shutdown", action="store_true")
     args = p.parse_args(argv)
 
@@ -625,6 +704,7 @@ def main(argv: list[str] | None = None) -> None:
             health_timeout_s=args.health_timeout,
             passes=args.passes,
             per_request_timeout_s=args.per_request_timeout,
+            decision_threshold=args.decision_threshold,
             shutdown_after=not args.no_shutdown,
         )
     sys.stdout.flush()
