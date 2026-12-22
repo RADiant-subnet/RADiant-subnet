@@ -18,7 +18,7 @@ Rules:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .score import EntryMetrics, ScoredEntry
 
@@ -39,6 +39,7 @@ def rank_round(
     overtake_epsilon: float = 0.01,
     min_crown_quality: float = 0.0,
     min_overtake_pauroc_gain: float = 0.0,
+    efficiency_overtake: Mapping[str, Any] | None = None,
 ) -> RankDecision:
     leader_entry = next((e for e in entries if e.role == "leader"), None)
     challengers = [e for e in entries if e.role == "challenger"]
@@ -66,26 +67,65 @@ def rank_round(
             leader_quality=scored[leader_entry.submission_id].quality if leader_entry else None,
         )
 
-    # 3. Pick best surviving challenger meeting min_crown_quality (and min_overtake_pauroc_gain against
-    #    a surviving leader when configured). Deterministic tie-break: higher score, earlier commit_block, lower id.
+    # 3. Pick best surviving challenger meeting min_crown_quality and (against a surviving leader
+    #    when min_overtake_pauroc_gain > 0) at least one of the two overtake paths:
+    #      Path 1 (Clinical Upgrade): non-regressing quality (Q >= leader.Q) AND
+    #          mean AUROC/pAUROC gain >= min_overtake_pauroc_gain (strictly > 0).
+    #      Path 2 (Quantization / Efficiency Upgrade, when efficiency_overtake is configured):
+    #          quality drop <= max_quality_drop AND mean pAUROC drop <= max_pauroc_drop AND
+    #          (>= min_speedup_ratio faster OR >= min_cost_reduction_ratio cheaper).
+    #    Deterministic tie-break: higher final_score, earlier commit_block, lower submission_id.
     enforce_pauroc_gain = (
         leader_entry is not None
         and leader_entry.status == "scored"
         and min_pauroc_gain > 0.0
         and leader_entry.mean_auroc is not None
     )
+
+    def _passes_overtake_gate(e: EntryMetrics) -> bool:
+        if not enforce_pauroc_gain:
+            return True
+        assert leader_entry is not None and leader_entry.mean_auroc is not None
+        if e.mean_auroc is None:
+            return False
+        leader_q = scored[leader_entry.submission_id].quality
+        cand_q = scored[e.submission_id].quality
+        delta_auroc = e.mean_auroc - leader_entry.mean_auroc
+
+        # Path 1: Clinical Upgrade (zero Q regression + required pAUROC gain).
+        if (
+            cand_q >= leader_q - 1e-9
+            and delta_auroc > 0.0
+            and delta_auroc >= (min_pauroc_gain - 1e-9)
+        ):
+            return True
+
+        # Path 2: Quantization / Inference Efficiency Upgrade (when configured).
+        if efficiency_overtake is not None:
+            min_speedup = float(efficiency_overtake["min_speedup_ratio"])
+            min_cost_red = float(efficiency_overtake["min_cost_reduction_ratio"])
+            max_q_drop = max(0.0, float(efficiency_overtake.get("max_quality_drop", 0.0)))
+            max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
+            if cand_q >= leader_q - max_q_drop - 1e-9 and delta_auroc >= -max_pauroc_drop - 1e-9:
+                speedup_ok = (
+                    leader_entry.eval_s > 0.0
+                    and e.eval_s > 0.0
+                    and e.eval_s <= (leader_entry.eval_s / min_speedup) + 1e-9
+                )
+                cost_ok = (
+                    leader_entry.cost_usd > 0.0
+                    and e.cost_usd > 0.0
+                    and e.cost_usd <= (leader_entry.cost_usd / min_cost_red) + 1e-9
+                )
+                if speedup_ok or cost_ok:
+                    return True
+        return False
+
     surviving_challengers = [
         e for e in challengers
         if e.status == "scored"
         and scored[e.submission_id].quality >= min_crown_q
-        and (
-            not enforce_pauroc_gain
-            or (
-                e.mean_auroc is not None
-                and (e.mean_auroc - leader_entry.mean_auroc) > 0.0  # type: ignore[operator]
-                and (e.mean_auroc - leader_entry.mean_auroc) >= (min_pauroc_gain - 1e-9)  # type: ignore[operator]
-            )
-        )
+        and _passes_overtake_gate(e)
     ]
     best_challenger = (
         min(

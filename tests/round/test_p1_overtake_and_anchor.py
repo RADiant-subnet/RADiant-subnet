@@ -1,0 +1,393 @@
+"""P1 clinical overtake hardening, dynamic anchor pool, and manifest validation tests."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from campaign.manifest import build_manifest, load_manifest_file
+from campaign.models import ManifestError
+from round.quality import compute_entry_quality
+from round.rank import rank_round
+from round.score import (
+    EntryMetrics,
+    anchor_quality_margin_for,
+    efficiency_overtake_for,
+    mean_eligible_auroc,
+    min_crown_quality_for,
+    min_overtake_pauroc_gain_for,
+    score_round_entries,
+)
+from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
+from scripts import auditor
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
+
+
+def _minimal_manifest(**scoring_overrides: Any) -> dict[str, Any]:
+    return {
+        "campaign_id": "cxr-p1-test",
+        "labels": ["tuberculosis", "pneumonia"],
+        "scoring_rule": scoring_overrides,
+        "submission_fee": {"amount_tao": "0.01", "recipient": "5Dest"},
+    }
+
+
+def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake():
+    # Omitted by default on v2 so legacy hashes stay intact.
+    base = build_manifest(_minimal_manifest())
+    assert "anchor_quality_margin" not in base.pinned["scoring_rule"]
+    assert "efficiency_overtake" not in base.pinned["scoring_rule"]
+    assert anchor_quality_margin_for(base.pinned["scoring_rule"]) is None
+    assert efficiency_overtake_for(base.pinned["scoring_rule"]) is None
+
+    # Valid v2 configuration with both options.
+    built = build_manifest(
+        _minimal_manifest(
+            min_overtake_pauroc_gain=0.025,
+            anchor_quality_margin=0.05,
+            efficiency_overtake={
+                "min_speedup_ratio": 2.0,
+                "min_cost_reduction_ratio": 2.0,
+                "max_quality_drop": 0.003,
+                "max_pauroc_drop": 0.003,
+            },
+        )
+    )
+    sr = built.pinned["scoring_rule"]
+    assert sr["anchor_quality_margin"] == 0.05
+    assert sr["efficiency_overtake"] == {
+        "min_speedup_ratio": 2.0,
+        "min_cost_reduction_ratio": 2.0,
+        "max_quality_drop": 0.003,
+        "max_pauroc_drop": 0.003,
+    }
+    assert built.manifest_hash != base.manifest_hash
+
+    # Rejected on v1.
+    with pytest.raises(ManifestError, match="anchor_quality_margin"):
+        build_manifest(_minimal_manifest(name="weighted_quality_speed_cost_v1", anchor_quality_margin=0.05))
+    with pytest.raises(ManifestError, match="efficiency_overtake"):
+        build_manifest(
+            _minimal_manifest(
+                name="weighted_quality_speed_cost_v1",
+                min_overtake_pauroc_gain=0.025,
+                efficiency_overtake={"min_speedup_ratio": 2.0, "min_cost_reduction_ratio": 2.0},
+            )
+        )
+
+    # efficiency_overtake requires min_overtake_pauroc_gain > 0 and both ratios > 1.
+    with pytest.raises(ManifestError, match="min_overtake_pauroc_gain"):
+        build_manifest(
+            _minimal_manifest(
+                efficiency_overtake={"min_speedup_ratio": 2.0, "min_cost_reduction_ratio": 2.0}
+            )
+        )
+    with pytest.raises(ManifestError, match="requires both"):
+        build_manifest(
+            _minimal_manifest(
+                min_overtake_pauroc_gain=0.025,
+                efficiency_overtake={"min_speedup_ratio": 2.0},
+            )
+        )
+    for bad_ratio in (1.0, 0.5, 101.0, True):
+        with pytest.raises(ManifestError, match="min_speedup_ratio"):
+            build_manifest(
+                _minimal_manifest(
+                    min_overtake_pauroc_gain=0.025,
+                    efficiency_overtake={"min_speedup_ratio": bad_ratio, "min_cost_reduction_ratio": 2.0},
+                )
+            )
+    for bad_drop in (-0.001, 0.06, True):
+        with pytest.raises(ManifestError, match="max_quality_drop"):
+            build_manifest(
+                _minimal_manifest(
+                    min_overtake_pauroc_gain=0.025,
+                    efficiency_overtake={
+                        "min_speedup_ratio": 2.0,
+                        "min_cost_reduction_ratio": 2.0,
+                        "max_quality_drop": bad_drop,
+                    },
+                )
+            )
+    for bad_margin in (-0.01, 1.01, True, "0.05"):
+        with pytest.raises(ManifestError, match="anchor_quality_margin"):
+            build_manifest(_minimal_manifest(anchor_quality_margin=bad_margin))
+
+
+def test_dynamic_anchor_pool_blocks_low_quality_fast_cpu_decoy():
+    rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
+    assert rule["anchor_quality_margin"] == 0.05
+    assert rule["weights"] == {"quality": 0.85, "speed": 0.075, "cost": 0.075}
+
+    # Case 1: Active leader (Q=0.72, L40S 25s, $0.017) + decoy fast CPU (Q=0.405, 1.5s, $0.0001).
+    # Anchor floor = max(0.40, 0.72 - 0.05) = 0.67 -> decoy is excluded from anchor pool!
+    leader = EntryMetrics(1, "leader", "scored", quality=0.72, eval_s=25.0, cost_usd=0.017, commit_block=100, mean_auroc=0.86)
+    decoy = EntryMetrics(2, "challenger", "scored", quality=0.405, eval_s=1.5, cost_usd=0.0001, commit_block=110, mean_auroc=0.75)
+    scored = score_round_entries([leader, decoy], rule)
+    assert scored[1].speed == pytest.approx(1.0)
+    assert scored[1].cost == pytest.approx(1.0)
+    assert scored[1].final_score == pytest.approx(0.72)
+    # Decoy is faster than anchor, so S and C clamp at 1.0 rather than >1.0.
+    assert scored[2].speed == pytest.approx(1.0)
+    assert scored[2].cost == pytest.approx(1.0)
+    assert scored[2].final_score == pytest.approx(0.405)
+
+    # Case 2: Vacant crown — strong L40S (Q=0.72, 25s, $0.017) vs weaker fast CPU (Q=0.58, 2s, $0.0002).
+    # ref_Q = max(qualified Q) = 0.72 -> anchor_floor = 0.67 -> Q=0.58 is excluded from anchor pool,
+    # AND even if margin were wide (0.20), 0.85/0.075/0.075 + log_ratio ensures Q=0.72 still wins!
+    c_strong = EntryMetrics(10, "challenger", "scored", quality=0.72, eval_s=25.0, cost_usd=0.017, commit_block=200, mean_auroc=0.86)
+    c_fast_weak = EntryMetrics(11, "challenger", "scored", quality=0.58, eval_s=2.0, cost_usd=0.0002, commit_block=201, mean_auroc=0.81)
+    vacant_scored = score_round_entries([c_strong, c_fast_weak], rule)
+    assert vacant_scored[10].speed == pytest.approx(1.0)
+    assert vacant_scored[10].cost == pytest.approx(1.0)
+    assert vacant_scored[10].final_score == pytest.approx(0.72)
+    vacant_dec = rank_round(
+        [c_strong, c_fast_weak],
+        vacant_scored,
+        overtake_epsilon=rule["overtake_epsilon"],
+        min_crown_quality=min_crown_quality_for(rule),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(rule),
+        efficiency_overtake=efficiency_overtake_for(rule),
+    )
+    assert vacant_dec.overtaken is True
+    assert vacant_dec.winner_submission_id == 10
+
+    # Even with a wide margin that includes c_fast_weak in the anchor pool, 0.85/0.075/0.075 keeps Q=0.72 ahead.
+    wide_rule = {**rule, "anchor_quality_margin": 0.20}
+    wide_scored = score_round_entries([c_strong, c_fast_weak], wide_rule)
+    assert wide_scored[10].final_score > wide_scored[11].final_score
+
+
+def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_or_quantized():
+    rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
+    eps = float(rule["overtake_epsilon"])
+    min_q = min_crown_quality_for(rule)
+    min_pauroc = min_overtake_pauroc_gain_for(rule)
+    eff_ot = efficiency_overtake_for(rule)
+    assert min_pauroc == 0.025
+    assert eff_ot is not None
+
+    leader = EntryMetrics(
+        submission_id=1,
+        role="leader",
+        status="scored",
+        quality=0.72,
+        eval_s=30.0,
+        cost_usd=0.020,
+        commit_block=100,
+        mean_auroc=0.86,
+    )
+
+    # 1. Broken-F2 fast challenger: higher pAUROC (+0.04 >= 0.025) and 10x faster/100x cheaper,
+    #    but regresses overall clinical quality Q (0.68 < 0.72). MUST be blocked on BOTH paths!
+    broken_f2 = EntryMetrics(
+        submission_id=2,
+        role="challenger",
+        status="scored",
+        quality=0.68,
+        eval_s=3.0,
+        cost_usd=0.0002,
+        commit_block=110,
+        mean_auroc=0.90,
+    )
+    # Even under aggressive v2 weights where broken_f2's final_score would beat leader by >5%,
+    # Path 1 rejects because Q < leader.Q and Path 2 rejects because Q < leader.Q - 0.003.
+    agg_rule = {**rule, "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15}, "anchor_quality_margin": 0.10}
+    sc_broken = score_round_entries([leader, broken_f2], agg_rule)
+    assert sc_broken[2].final_score > sc_broken[1].final_score * (1.0 + eps)
+    dec_broken = rank_round(
+        [leader, broken_f2],
+        sc_broken,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_broken.overtaken is False
+    assert dec_broken.winner_submission_id == 1
+
+    # 2. Path 1 — Clinical Upgrade: delta pAUROC = +0.024 (< 0.025) is blocked; +0.025 with Q >= leader.Q overtakes!
+    near_miss = EntryMetrics(3, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=111, mean_auroc=0.884)
+    sc_near = score_round_entries([leader, near_miss], rule)
+    dec_near = rank_round(
+        [leader, near_miss],
+        sc_near,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_near.overtaken is False
+
+    genuine = EntryMetrics(4, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=112, mean_auroc=0.885)
+    sc_gen = score_round_entries([leader, genuine], rule)
+    dec_gen = rank_round(
+        [leader, genuine],
+        sc_gen,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_gen.overtaken is True
+    assert dec_gen.winner_submission_id == 4
+
+    # 3. Path 2 — Quantization / Efficiency Upgrade:
+    #    FP8/TensorRT optimized leader: 3x faster (10s vs 30s) & 6.7x cheaper ($0.003 vs $0.020),
+    #    tiny quantization noise (delta Q = -0.002, delta pAUROC = -0.002, both within 0.003 tolerance).
+    quantized = EntryMetrics(5, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=115, mean_auroc=0.858)
+    sc_quant = score_round_entries([leader, quantized], rule)
+    assert sc_quant[5].final_score > sc_quant[1].final_score * (1.0 + eps)
+    dec_quant = rank_round(
+        [leader, quantized],
+        sc_quant,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_quant.overtaken is True
+    assert dec_quant.winner_submission_id == 5
+
+    # Path 2 must reject if speedup & cost reduction are < 2.0x (e.g. 1.8x faster, 1.8x cheaper).
+    too_small_speedup = EntryMetrics(6, "challenger", "scored", quality=0.72, eval_s=16.7, cost_usd=0.0112, commit_block=116, mean_auroc=0.86)
+    sc_small = score_round_entries([leader, too_small_speedup], rule)
+    dec_small = rank_round(
+        [leader, too_small_speedup],
+        sc_small,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_small.overtaken is False
+
+    # Path 2 must reject if quality drops beyond max_quality_drop (0.005 > 0.003) even with 5x speedup.
+    too_much_drop = EntryMetrics(7, "challenger", "scored", quality=0.715, eval_s=6.0, cost_usd=0.002, commit_block=117, mean_auroc=0.859)
+    sc_drop = score_round_entries([leader, too_much_drop], rule)
+    dec_drop = rank_round(
+        [leader, too_much_drop],
+        sc_drop,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_drop.overtaken is False
+
+    # Path 2 must reject if pAUROC drops beyond max_pauroc_drop (0.005 > 0.003) even if Q stayed equal.
+    pauroc_drop = EntryMetrics(8, "challenger", "scored", quality=0.72, eval_s=6.0, cost_usd=0.002, commit_block=118, mean_auroc=0.855)
+    sc_pdrop = score_round_entries([leader, pauroc_drop], rule)
+    dec_pdrop = rank_round(
+        [leader, pauroc_drop],
+        sc_pdrop,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_pdrop.overtaken is False
+
+
+def test_auditor_verifies_path2_quantized_overtake_and_dynamic_anchor_on_testnet_002():
+    """R8 auditor reproduces Path 2 efficiency overtake and dynamic anchor pool bit-for-bit."""
+    built = load_manifest_file(FIXTURE_002)
+    manifest, mhash = built.pinned, built.manifest_hash
+    labels = tuple(manifest["labels"])
+
+    items_db: list[dict[str, Any]] = []
+    idx = 0
+    for _ in range(50):
+        items_db.append({"opaque_item_id": hashlib.sha256(f"p1-q-{idx}".encode()).hexdigest(), "labels": {l: 0 for l in labels}})
+        idx += 1
+    for lbl in labels:
+        for _ in range(15):
+            items_db.append({"opaque_item_id": hashlib.sha256(f"p1-q-{idx}".encode()).hexdigest(), "labels": {l: (1 if l == lbl else 0) for l in labels}})
+            idx += 1
+
+    # Identical high-quality predictions for leader (L40S 30s) and quantized challenger (T4 10s -> 3x faster & >8x cheaper).
+    preds: dict[str, dict[str, float]] = {}
+    for it in items_db:
+        oid = it["opaque_item_id"]
+        preds[oid] = {l: (0.85 if it["labels"][l] else 0.05) for l in labels}
+
+    q_rep = compute_entry_quality(items=items_db, predictions_by_key=preds, key_field="opaque_item_id", manifest=manifest)
+    assert q_rep.quality > 0.90
+
+    lead_cost = compute_cost_usd("L40S", 30.0, cpus=4, memory_mib=16384, pricing_version=CURRENT_PRICING_VERSION)
+    quant_cost = compute_cost_usd("T4", 10.0, cpus=2, memory_mib=4096, pricing_version=CURRENT_PRICING_VERSION)
+    mean_auroc = mean_eligible_auroc(q_rep.per_label)
+
+    em_lead = EntryMetrics(501, "leader", "scored", q_rep.quality, 30.0, lead_cost, 9500, mean_auroc=mean_auroc)
+    em_quant = EntryMetrics(502, "challenger", "scored", q_rep.quality, 10.0, quant_cost, 9510, mean_auroc=mean_auroc)
+    scored = score_round_entries([em_lead, em_quant], manifest["scoring_rule"])
+    dec = rank_round(
+        [em_lead, em_quant],
+        scored,
+        overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
+        min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+        efficiency_overtake=efficiency_overtake_for(manifest["scoring_rule"]),
+    )
+    assert dec.overtaken is True
+    assert dec.winner_submission_id == 502
+
+    evidence = {
+        "evidence_version": 1,
+        "round_id": 209,
+        "campaign_id": manifest["campaign_id"],
+        "round_ordinal": 3,
+        "status": dec.status,
+        "seed_block": 9600,
+        "manifest_hash": mhash,
+        "labels": list(labels),
+        "prediction_decimals": 3,
+        "overtake_epsilon": float(manifest["scoring_rule"]["overtake_epsilon"]),
+        "min_overtake_pauroc_gain": float(manifest["scoring_rule"]["min_overtake_pauroc_gain"]),
+        "scoring_rule": manifest["scoring_rule"],
+        "leader_submission_id": 501,
+        "winner_submission_id": dec.winner_submission_id,
+        "leader_quality": dec.leader_quality,
+        "overtaken": dec.overtaken,
+        "eligible_labels": list(labels),
+        "skipped_labels": [],
+        "items": items_db,
+        "entries": [
+            {
+                "entry_id": 1, "round_id": 209, "submission_id": 501, "hotkey": "5LeaderL40S",
+                "commit_block": 9500, "role": "leader", "status": "scored",
+                "gpu_requested": "L40S", "cpus_requested": 4, "memory_mib_requested": 16384,
+                "pricing_version": CURRENT_PRICING_VERSION, "sandbox_wall_s": 30.0, "cost_usd": lead_cost,
+                "quality_score": scored[501].quality, "speed_score": scored[501].speed,
+                "cost_score": scored[501].cost, "final_score": scored[501].final_score,
+                "per_label_metrics": q_rep.per_label, "failed_items": q_rep.failed_items,
+                "predictions": preds,
+            },
+            {
+                "entry_id": 2, "round_id": 209, "submission_id": 502, "hotkey": "5QuantizedT4",
+                "commit_block": 9510, "role": "challenger", "status": "scored",
+                "gpu_requested": "T4", "cpus_requested": 2, "memory_mib_requested": 4096,
+                "pricing_version": CURRENT_PRICING_VERSION, "sandbox_wall_s": 10.0, "cost_usd": quant_cost,
+                "quality_score": scored[502].quality, "speed_score": scored[502].speed,
+                "cost_score": scored[502].cost, "final_score": scored[502].final_score,
+                "per_label_metrics": q_rep.per_label, "failed_items": q_rep.failed_items,
+                "predictions": preds,
+            },
+        ],
+    }
+
+    verified = auditor.verify_round_evidence(evidence, manifest, expected_manifest_hash=mhash)
+    assert verified["winner_submission_id"] == 502
+    assert verified["overtaken"] is True
+
+    tampered = copy.deepcopy(evidence)
+    tampered["winner_submission_id"] = 501
+    tampered["overtaken"] = False
+    with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
+        auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)

@@ -47,10 +47,12 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 | Parameter | `testnet-cxr-002` (new clinical profile) | `testnet-cxr-001` (frozen `v2` profile) | Legacy `v1` (audit replay only) |
 | :--- | :--- | :--- | :--- |
 | `scoring_rule.name` | `weighted_quality_speed_cost_v2` | `weighted_quality_speed_cost_v2` | `weighted_quality_speed_cost_v1` |
-| Composite formula | `Q * (0.70 + 0.15*S + 0.15*C)` | `Q * (0.70 + 0.15*S + 0.15*C)` | `0.70*Q + 0.15*S + 0.15*C` |
+| Composite formula | **`Q * (0.85 + 0.075*S + 0.075*C)`** | `Q * (0.70 + 0.15*S + 0.15*C)` | `0.70*Q + 0.15*S + 0.15*C` |
 | `min_crown_quality` | **`0.40`** | `0.25` | `0.00` (none) |
+| `anchor_quality_margin` | **`0.05`** (`Q >= max(0.40, ref_Q - 0.05)`) | Omitted (`Q >= min_crown_quality`) | N/A |
 | `overtake_epsilon` | **`0.05`** (`+5%` relative) | `0.01` (`+1%`) | `0.01` (`+1%`) |
-| `min_overtake_pauroc_gain` | **`0.01`** (strictly `> 0` & `≥ +0.01` mean `pAUROC`) | Omitted (`0.0`) | Omitted (`0.0`) |
+| `min_overtake_pauroc_gain` | **`0.025`** (Path 1: `Q >= leader.Q` & `ΔpAUROC >= +0.025`) | Omitted (`0.0`) | Omitted (`0.0`) |
+| `efficiency_overtake` (Path 2) | **`>= 2.0×` faster OR `>= 2.0×` cheaper**, `ΔQ >= -0.003`, `ΔpAUROC >= -0.003` | Omitted | N/A |
 | Quality blend (`auroc_fbeta`) | **`60/40` geometric: `q_pAUROC(0.30)^0.60 × q_F2@0.20^0.40`** | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` |
 | `metric_aggregation` | **`geometric`** | `arithmetic` | `arithmetic` |
 | `auroc.max_fpr` | **`0.30`** (`Spec >= 70%`) | `1.00` (full ROC) | `1.00` (full ROC) |
@@ -131,9 +133,11 @@ cost_usd = sandbox_wall_s * (
 Within each settled round, `S_i` and `C_i` are normalized relative to the fastest and cheapest contender in the round's **anchor pool** `A` ([`round/score.py`](../round/score.py)):
 
 1. Let `survivors = {j : status_j == "scored"}`.
-2. Under `weighted_quality_speed_cost_v2` with `min_crown_quality > 0`:
+2. Under `weighted_quality_speed_cost_v2` with `min_crown_quality > 0` (or `anchor_quality_margin` set):
    - `qualified = {j in survivors : Q_j >= min_crown_quality}`
-   - `anchor_pool A = qualified` if `qualified` is non-empty, otherwise fallback to all `survivors`.
+   - When `scoring_rule.anchor_quality_margin` is configured (**`0.05`** on `testnet-cxr-002`; omitted on legacy manifests), compute the dynamic competitive reference quality `ref_Q = leader.Q` if a surviving qualified leader is present, else `max(Q_j for j in qualified)`, and set `anchor_floor = max(min_crown_quality, ref_Q - anchor_quality_margin)`:
+     `anchor_pool A = {j in qualified : Q_j >= anchor_floor}` (falling back to `qualified`, then all `survivors`, if empty). This prevents low-quality fast CPU decoys just above `min_crown_quality` (e.g., `Q = 0.405` against a `Q = 0.72` leader) from dragging `min_t`/`min_c` for clinically competitive models.
+   - When `anchor_quality_margin` is omitted (e.g. `testnet-cxr-001`), `anchor_pool A = qualified` if `qualified` is non-empty, otherwise fallback to all `survivors`.
 3. Compute `min_t = min(t_j for j in A if t_j > 0)` and `min_c = min(c_j for j in A if c_j > 0)` (falling back to positive `survivors` if `A` has none).
 4. For each surviving entry `i`, controlled by `scoring_rule.efficiency_scaling` (default `"linear"`, omitted from canonical manifests when `"linear"`; **`"log_ratio"`** on `testnet-cxr-002`):
    ```text
@@ -356,11 +360,14 @@ Every round evaluates queued challengers head-to-head alongside the incumbent cr
    - Miner crashes (`status == "failed"`) score `0.0` and do **not** void the round.
 2. **Qualifying challengers:** Only surviving challengers with **`Q >= min_crown_quality`** (`0.40` on `testnet-cxr-002`, `0.25` on `testnet-cxr-001`) are eligible for the crown. Ties in `final_score` break deterministically by earlier on-chain `commit_block`, then lower `submission_id`.
 3. **Vacant crown (or crashed leader with `final_score = 0.0`):** The highest-scoring qualifying challenger (`Q >= min_crown_quality` and `final_score > 0`) takes the crown. If none qualify, a vacant crown stays vacant and a seated incumbent retains the crown without resetting its emission-decay clock.
-4. **Seated leader overtake:** The best qualifying challenger overtakes a surviving leader if and only if:
+4. **Seated leader overtake (two-path rule when `min_overtake_pauroc_gain > 0`):** The best qualifying challenger overtakes a surviving leader if and only if:
    ```text
    challenger.final_score > leader.final_score * (1 + overtake_epsilon)
    ```
-   (`overtake_epsilon = 0.05` on `testnet-cxr-002`, `+5%` relative; default `0.01`, `+1%`), **and** — when the campaign pins `min_overtake_pauroc_gain > 0` (`0.01` on `testnet-cxr-002`) — the challenger's label-weighted mean AUROC/`pAUROC` across eligible labels beats the surviving leader's by at least `min_overtake_pauroc_gain` (strictly `> 0`, blocking equal-ranking threshold-jitter clones without letting a blocked clone shadow a qualifying challenger in the same round). Vacant-crown and crashed-leader overtakes are unaffected.
+   (`overtake_epsilon = 0.05` on `testnet-cxr-002`, `+5%` relative; default `0.01`, `+1%`), **and** — when the campaign pins `min_overtake_pauroc_gain > 0` (**`0.025`** on `testnet-cxr-002`) — the challenger clears at least one of two explicit paths (without letting a blocked entry shadow a qualifying challenger in the same round):
+   - **Path 1 — Clinical Upgrade:** Non-regressing overall clinical quality (`challenger.Q >= leader.Q`) **and** label-weighted mean AUROC/`pAUROC` across eligible labels improves over the surviving leader by at least `min_overtake_pauroc_gain` (strictly `> 0`, blocking both equal-ranking threshold-jitter clones and broken-`F2` fast challengers that trade away calibration for speed/cost).
+   - **Path 2 — Quantization / Inference Efficiency Upgrade (when `scoring_rule.efficiency_overtake` is configured):** On `testnet-cxr-002`, a quantized or inference-optimized version of the leader can still overtake if it preserves clinical quality within `max_quality_drop = 0.003` (`challenger.Q >= leader.Q - 0.003`) **and** preserves mean `pAUROC` within `max_pauroc_drop = 0.003` (`ΔpAUROC >= -0.003`) **and** achieves either **`>= 2.0×` lower `sandbox_wall_s`** (`min_speedup_ratio = 2.0`) **or** **`>= 2.0×` lower `cost_usd`** (`min_cost_reduction_ratio = 2.0`), while still clearing `overtake_epsilon`.
+   Vacant-crown and crashed-leader overtakes are unaffected.
 
 ### 4.2 Linear emission decay & burn residual ([`weights/build.py`](../weights/build.py))
 
