@@ -253,6 +253,9 @@ def run_campaign_draw_uac(
         else int(min_normal_studies)
     )
     draw_policy = str(sampling_cfg.get("policy", DEFAULT_DRAW_POLICY))
+    scoring_cfg = pinned.get("scoring_rule") or {}
+    require_other_neg = len(labels) > 1 and scoring_cfg.get("healthy_negative_weight") is not None
+    skip_doomed = draw_policy != "greedy-v1"
     sample_size = int(rounds_cfg["round_sample_size"])
     min_pos = int(rounds_cfg["min_positives_per_label"])
     min_neg = int(rounds_cfg["min_negatives_per_label"])
@@ -341,6 +344,8 @@ def run_campaign_draw_uac(
             normal_reserve_share=normal_reserve_share,
             fill_mode=fill_mode,
             min_normal_studies=min_normal_studies,
+            require_other_negatives=require_other_neg,
+            skip_doomed_labels=skip_doomed,
         )
         sel1_rev = select_round_studies(
             list(reversed(listing)),
@@ -357,6 +362,8 @@ def run_campaign_draw_uac(
             normal_reserve_share=normal_reserve_share,
             fill_mode=fill_mode,
             min_normal_studies=min_normal_studies,
+            require_other_negatives=require_other_neg,
+            skip_doomed_labels=skip_doomed,
         )
         same_order = [c.entry["filename"] for c in sel1.candidates] == [c.entry["filename"] for c in sel1_rev.candidates]
         same_hash = sel1.listing_sha256 == sel1_rev.listing_sha256
@@ -399,6 +406,8 @@ def run_campaign_draw_uac(
                     normal_reserve_share=normal_reserve_share,
                     fill_mode=fill_mode,
                     min_normal_studies=min_normal_studies,
+                    require_other_negatives=require_other_neg,
+                    skip_doomed_labels=skip_doomed,
                 )
             rs = _round_summary(
                 sel,
