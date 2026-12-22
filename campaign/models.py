@@ -357,12 +357,13 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 # ── scoring ─────────────────────────────────────────────────────────────────
 
 SCORING_KEYS = {
-    "name", "metric", "metric_aggregation", "label_aggregation", "healthy_negative_weight", "max_fpr", "auroc",
-    "fbeta", "curve", "weights", "label_weights", "overtake_epsilon", "min_overtake_pauroc_gain",
-    "pricing_version", "min_crown_quality",
+    "name", "metric", "metric_aggregation", "label_aggregation", "efficiency_scaling", "healthy_negative_weight",
+    "max_fpr", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon",
+    "min_overtake_pauroc_gain", "pricing_version", "min_crown_quality",
 }
 METRIC_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
+EFFICIENCY_SCALINGS = frozenset({"linear", "log_ratio"})
 CURVE_KEYS = {"chance", "knee", "knee_value", "lower_curvature", "curvature"}
 WEIGHT_KEYS = ("quality", "speed", "cost")
 
@@ -441,6 +442,11 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     if not isinstance(label_aggregation, str) or label_aggregation not in LABEL_AGGREGATIONS:
         raise ManifestError(
             f"scoring_rule.label_aggregation must be one of {sorted(LABEL_AGGREGATIONS)}"
+        )
+    efficiency_scaling = v.get("efficiency_scaling", "linear")
+    if not isinstance(efficiency_scaling, str) or efficiency_scaling not in EFFICIENCY_SCALINGS:
+        raise ManifestError(
+            f"scoring_rule.efficiency_scaling must be one of {sorted(EFFICIENCY_SCALINGS)}"
         )
     raw_hnw = v.get("healthy_negative_weight")
     healthy_negative_weight: float | None = None
@@ -583,11 +589,14 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     # Omit default min_overtake_pauroc_gain=0.0 so historical manifests keep identical hashes.
     if min_overtake_pauroc_gain > 0.0:
         out["min_overtake_pauroc_gain"] = min_overtake_pauroc_gain
-    # Omit default metric_aggregation/label_aggregation='arithmetic' so historical manifests keep identical hashes.
+    # Omit default metric_aggregation/label_aggregation='arithmetic' and efficiency_scaling='linear'
+    # so historical manifests keep identical hashes.
     if metric_aggregation != "arithmetic":
         out["metric_aggregation"] = metric_aggregation
     if label_aggregation != "arithmetic":
         out["label_aggregation"] = label_aggregation
+    if efficiency_scaling != "linear":
+        out["efficiency_scaling"] = efficiency_scaling
     if healthy_negative_weight is not None:
         out["healthy_negative_weight"] = healthy_negative_weight
     if name == SCORING_RULE_V2:
