@@ -308,8 +308,15 @@ def pin_from_image(
     finally:
         try:
             modal.Volume.objects.delete(stage_vol_name, allow_missing=True, environment_name=env_name)
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+
+            logging.getLogger("radiant.hf_pin").warning(
+                "failed to delete ephemeral HF pin staging volume %s (env=%s): %s",
+                stage_vol_name,
+                env_name,
+                exc,
+            )
 
     if rc != 0:
         tail = "\n".join((stderr or stdout or "").splitlines()[-15:])

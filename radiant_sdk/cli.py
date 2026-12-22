@@ -298,7 +298,7 @@ def cmd_status(args) -> int:
 
 
 def _strip_auth_token_from_argv(argv: list[str]) -> list[str]:
-    """Remove ``--auth-token`` / ``--auth-token-file`` flags from CLI argv before re-exec."""
+    """Remove ``--auth-token`` / ``--auth-token-file`` (and unambiguous abbreviations) from argv."""
     out: list[str] = []
     i = 0
     while i < len(argv):
@@ -306,11 +306,11 @@ def _strip_auth_token_from_argv(argv: list[str]) -> list[str]:
         if arg == "--":
             out.extend(argv[i:])
             break
-        if arg in ("--auth-token", "--auth-token-file"):
-            i += 2
-            continue
-        if arg.startswith("--auth-token=") or arg.startswith("--auth-token-file="):
-            i += 1
+        name, sep, _ = arg.partition("=")
+        if name == "--auth-token" or (
+            len(name) > len("--auth-token") and "--auth-token-file".startswith(name)
+        ):
+            i += 1 if sep else 2
             continue
         out.append(arg)
         i += 1
@@ -356,7 +356,8 @@ def cmd_serve(args) -> int:
             reexec_env = dict(os.environ)
             reexec_env["RADIANT_INFERENCE_TOKEN"] = str(args.auth_token)
             stripped = _strip_auth_token_from_argv(list(raw_os_argv))
-            os.execve(sys.executable, [sys.executable, "-m", "radiant_sdk.cli", *stripped], reexec_env)
+            if stripped != list(raw_os_argv):
+                os.execve(sys.executable, [sys.executable, "-P", "-m", "radiant_sdk.cli", *stripped], reexec_env)
 
     labels: tuple[str, ...]
     decimals = int(args.decimals)
@@ -401,7 +402,8 @@ def cmd_serve(args) -> int:
             reexec_env = dict(os.environ)
             reexec_env["RADIANT_INFERENCE_TOKEN"] = auth_token
             stripped = _strip_auth_token_from_argv(list(raw_os_argv))
-            os.execve(sys.executable, [sys.executable, "-m", "radiant_sdk.cli", *stripped], reexec_env)
+            if stripped != list(raw_os_argv):
+                os.execve(sys.executable, [sys.executable, "-P", "-m", "radiant_sdk.cli", *stripped], reexec_env)
     elif args.auth_token is not None:
         auth_token = args.auth_token
     else:

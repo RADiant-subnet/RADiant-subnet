@@ -233,6 +233,12 @@ def test_cli_auth_token_file_root_permission_and_argv_stripping(
     assert cli._strip_auth_token_from_argv(
         ["serve", "--auth-token-file=/root/tok", "/sol"]
     ) == ["serve", "/sol"]
+    assert cli._strip_auth_token_from_argv(
+        ["serve", "--auth-token-f", "/root/tok", "/sol"]
+    ) == ["serve", "/sol"]
+    assert cli._strip_auth_token_from_argv(
+        ["serve", "--auth-token-fi=/root/tok", "/sol"]
+    ) == ["serve", "/sol"]
 
     sol = tmp_path / "sol"
     sol.mkdir()
@@ -288,6 +294,7 @@ def test_cli_auth_token_file_root_permission_and_argv_stripping(
             )
         )
     assert len(reexec_seen) == 1
+    assert "-P" in reexec_seen[0][1]
     assert "--auth-token-file" not in reexec_seen[0][1]
     assert reexec_seen[0][2]["RADIANT_INFERENCE_TOKEN"] == "secret-token"
 
@@ -307,9 +314,9 @@ def test_round_volume_cleanup_catches_base_exception() -> None:
 
 
 def test_docker_compose_round_scratch_is_tmpfs() -> None:
-    """P0-M1/DataHive: round-worker mounts /round-scratch on RAM-only tmpfs, not a persistent volume."""
+    """P0-M1/DataHive: round-worker mounts /round-scratch on RAM-only tmpfs owned by UID 10001."""
     compose = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text()
-    assert "/round-scratch:mode=0750" in compose
+    assert "/round-scratch:uid=10001,mode=0750" in compose
     assert "round_scratch:" not in compose
 
 

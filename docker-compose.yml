@@ -201,7 +201,7 @@ services:
       MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
       RADIANT_MODAL_ENVIRONMENT: ${RADIANT_MODAL_ENVIRONMENT:-}
     tmpfs:
-      - /round-scratch:mode=0750,size=2G
+      - /round-scratch:uid=10001,mode=0750,size=2G
     depends_on:
       init:
         condition: service_completed_successfully
