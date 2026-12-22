@@ -1881,7 +1881,8 @@ def serve(args) -> None:
                 if active_req_id and dt >= 10.0:
                     if active_req_id not in slow_requests and len(slow_requests) >= 32:
                         slow_requests.pop(next(iter(slow_requests)))
-                    slow_requests[active_req_id] = round(dt, 4)
+                    prev_dt = slow_requests.get(active_req_id, 0.0)
+                    slow_requests[active_req_id] = max(prev_dt, round(dt, 4))
 
             base_infer_fn = _make_worker_infer_fn(
                 proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,

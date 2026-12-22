@@ -489,7 +489,8 @@ def drive_inference_round(
                         })
                         return
                     req_timeout = min(float(per_request_timeout_s), max(0.1, left))
-                    req_id = f"p{pass_idx}-{token}"
+                    tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+                    req_id = f"p{pass_idx}-{tok_digest}"
                     req_t0 = time.monotonic()
                     try:
                         status, payload = client.request_raw(
