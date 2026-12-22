@@ -157,26 +157,37 @@ def _make_dry_eval_fn(backend: round_volume.VolumeBackend) -> EvalEntryFn:
     return _eval
 
 
+def _reference_descriptor() -> dict[str, Any]:
+    return json.loads(Path("radiant_sdk/reference_miner/radiant_solution.json").read_text(encoding="utf-8"))
+
+
 def _insert_queued_submission(
     conn,
     campaign_id: str,
     hotkey: str,
     image_id: str,
     *,
-    gpu: str = "T4",
+    gpu: str | None = None,
+    cpus: int | None = None,
+    memory_mib: int | None = None,
     commit_block: int = 1000,
 ) -> int:
+    desc = _reference_descriptor()
+    eff_gpu = desc.get("gpu") if gpu is None else gpu
+    eff_cpus = int(desc["cpus"]) if cpus is None else int(cpus)
+    eff_mem = int(desc["memory_mib"]) if memory_mib is None else int(memory_mib)
     sha = "sha256:" + hashlib.sha256(f"r81-zip-{secrets.token_hex(8)}".encode()).hexdigest()
     csha = "sha256:" + hashlib.sha256(f"r81-code-{secrets.token_hex(8)}".encode()).hexdigest()
+    qual_json = json.dumps({"cpus": eff_cpus, "memory_mib": eff_mem})
     row = conn.execute(
         """
         INSERT INTO submissions
           (campaign_id, hotkey, coldkey, sha256, code_sha256, object_key, size_bytes,
            commit_block, fee_exempt, state, gpu, cpus, memory_mib, image_id, qualification)
-        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', %s, 4, 4096, %s, '{"cpus":4,"memory_mib":4096}'::jsonb)
+        VALUES (%s, %s, '', %s, %s, %s, 1024, %s, true, 'queued', %s, %s, %s, %s, %s::jsonb)
         RETURNING id
         """,
-        (campaign_id, hotkey, sha, csha, "r81/ref.code.zip", commit_block, gpu, image_id),
+        (campaign_id, hotkey, sha, csha, "r81/ref.code.zip", commit_block, eff_gpu, eff_cpus, eff_mem, image_id, qual_json),
     ).fetchone()
     return int(row["id"])
 
@@ -197,7 +208,7 @@ def run_r8_1_gate(
     simulate_rounds: int = 3,
     fetch_concurrency: int = 8,
     max_rpm: int = 0,
-    gpu: str = "T4",
+    gpu: str | None = None,
     modal_environment: str = "",
     image_id: str | None = None,
     skip_probe: bool = False,
@@ -616,7 +627,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--simulate-rounds", type=int, default=3, help="Consecutive disjoint rounds in Stage 2 UAC (default: 3)")
     p.add_argument("--concurrency", type=int, default=int(os.getenv("DATAHIVE_FETCH_CONCURRENCY", "8")))
     p.add_argument("--max-rpm", type=int, default=int(os.getenv("DATAHIVE_MAX_RPM", "0")))
-    p.add_argument("--gpu", default="T4", help="Modal GPU for Stage 3 sandbox (default: T4)")
+    p.add_argument(
+        "--gpu",
+        default=None,
+        help="Modal GPU for Stage 3 sandbox (defaults to radiant_sdk/reference_miner/radiant_solution.json)",
+    )
     p.add_argument("--image-id", default=None, help="Reuse an existing Modal image ID instead of building reference miner")
     p.add_argument("--skip-probe", action="store_true", help="Skip Stage 1 R0 probe")
     p.add_argument("--no-reset", action="store_true", help="Skip Stage 5 POST /reset")

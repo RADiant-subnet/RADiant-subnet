@@ -193,7 +193,7 @@ def test_inspect_zip_in_modal_end_to_end_and_zero_host_unzip(tmp_path, monkeypat
 
     assert res.ok is True
     assert res.stage == "static_ok"
-    assert res.descriptor["gpu"] == "T4"
+    assert res.descriptor["gpu"] == "L40S"
     assert res.env["HF_REPO_ID"] == "radiant-bittensor/densenet121-res224-all-safetensors"
     assert res.env["HF_TOKEN"] == secret_hf_token
     assert res.stripped_bytes is not None
