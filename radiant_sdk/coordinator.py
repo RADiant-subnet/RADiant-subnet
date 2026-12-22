@@ -489,7 +489,7 @@ def drive_inference_round(
                         })
                         return
                     req_timeout = min(float(per_request_timeout_s), max(0.1, left))
-                    req_id = f"p{pass_idx}-{token[:16]}"
+                    req_id = f"p{pass_idx}-{token}"
                     req_t0 = time.monotonic()
                     try:
                         status, payload = client.request_raw(

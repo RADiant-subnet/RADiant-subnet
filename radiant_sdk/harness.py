@@ -1878,7 +1878,9 @@ def serve(args) -> None:
                 total_infer_s += dt
                 if dt > max_infer_s:
                     max_infer_s = dt
-                if active_req_id and dt >= 10.0 and len(slow_requests) < 32:
+                if active_req_id and dt >= 10.0:
+                    if active_req_id not in slow_requests and len(slow_requests) >= 32:
+                        slow_requests.pop(next(iter(slow_requests)))
                     slow_requests[active_req_id] = round(dt, 4)
 
             base_infer_fn = _make_worker_infer_fn(
