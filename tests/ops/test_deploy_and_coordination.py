@@ -1711,4 +1711,63 @@ def test_pending_recovery_persists_round_worker_exclusion_before_installer(tmp_p
     assert deploy.read_json(cfg.persistent_state_path)["deferred_services"] == ["radiant-round-worker"]
 
 
+def test_rollback_guards_anchor_quality_margin_and_efficiency_overtake(tmp_path):
+    """Commits lacking anchor_quality_margin or efficiency_overtake must be flagged incompatible."""
+    _, pusher, host_repo, mig1_sha = _init_origin_and_clone(tmp_path)
+    cfg = _make_cfg(tmp_path, host_repo)
+
+    (pusher / "round").mkdir(exist_ok=True)
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n',
+        encoding="utf-8",
+    )
+    (pusher / "round" / "rank.py").write_text(
+        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0): pass\n",
+        encoding="utf-8",
+    )
+    (pusher / "round" / "runner.py").write_text(
+        "def execute_round(): rank_round([], {}, min_overtake_pauroc_gain=0.01)\n",
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py", "round/rank.py", "round/runner.py")
+    _git(pusher, "commit", "-m", "before p1 anchor_quality_margin and efficiency_overtake")
+    _git(pusher, "push", "origin", "main")
+    _git(host_repo, "pull", "--ff-only", "origin", "main")
+    old_commit = _git(host_repo, "rev-parse", "HEAD")
+
+    (pusher / "round" / "score.py").write_text(
+        'SUPPORTED_SCORING_RULES = frozenset({"weighted_quality_speed_cost_v1", "weighted_quality_speed_cost_v2"})\n'
+        "def anchor_quality_margin_for(rule): return rule.get('anchor_quality_margin')\n",
+        encoding="utf-8",
+    )
+    (pusher / "round" / "rank.py").write_text(
+        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0, require_non_regressing_quality=False, efficiency_overtake=None): pass\n",
+        encoding="utf-8",
+    )
+    (pusher / "round" / "runner.py").write_text(
+        "def execute_round(): rank_round([], {}, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=True, efficiency_overtake=None)\n",
+        encoding="utf-8",
+    )
+    _git(pusher, "add", "round/score.py", "round/rank.py", "round/runner.py")
+    _git(pusher, "commit", "-m", "add anchor_quality_margin, require_non_regressing_quality, and efficiency_overtake")
+    _git(pusher, "push", "origin", "main")
+    new_commit = _git(pusher, "rev-parse", "HEAD")
+    _git(host_repo, "fetch", "origin")
+
+    ops, _ = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=True)
+    features = (
+        "anchor_quality_margin=set",
+        "efficiency_overtake=enabled",
+        "min_overtake_pauroc_gain=positive",
+        "require_non_regressing_quality=true",
+    )
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, old_commit, ("weighted_quality_speed_cost_v2",), features
+    ) == ["anchor_quality_margin=set", "efficiency_overtake=enabled", "require_non_regressing_quality=true"]
+    assert deploy._incompatible_open_scoring_rules(
+        cfg, ops, new_commit, ("weighted_quality_speed_cost_v2",), features
+    ) == []
+
+
+
 

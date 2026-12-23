@@ -25,10 +25,12 @@ from .rank import RankDecision, rank_round
 from .score import (
     EntryMetrics,
     ScoredEntry,
+    efficiency_overtake_for,
     ensure_supported_scoring_rule,
     mean_eligible_auroc,
     min_crown_quality_for,
     min_overtake_pauroc_gain_for,
+    require_non_regressing_quality_for,
     score_round_entries,
 )
 
@@ -669,6 +671,8 @@ def execute_round(
             overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
             min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
             min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+            require_non_regressing_quality=require_non_regressing_quality_for(manifest["scoring_rule"]),
+            efficiency_overtake=efficiency_overtake_for(manifest["scoring_rule"]),
         )
 
         # 6. Atomically commit terminal round status, entry scores, submission transitions,

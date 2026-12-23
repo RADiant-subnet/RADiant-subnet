@@ -44,7 +44,15 @@ from typing import Any
 from campaign.manifest import compute_manifest_hash, normalise_pins
 from round.quality import compute_entry_quality
 from round.rank import rank_round
-from round.score import EntryMetrics, min_crown_quality_for, score_round_entries
+from round.score import (
+    EntryMetrics,
+    efficiency_overtake_for,
+    mean_eligible_auroc,
+    min_crown_quality_for,
+    min_overtake_pauroc_gain_for,
+    require_non_regressing_quality_for,
+    score_round_entries,
+)
 from sandbox.pricing import compute_cost_usd
 from scripts import auditor
 from weights.build import _allocate_weights, linear_decay_share
@@ -128,8 +136,26 @@ def _synthetic_round(
     leader_cost = compute_cost_usd("T4", 14.0, cpus=4, memory_mib=4096)
     challenger_cost = compute_cost_usd("T4", 11.0, cpus=2, memory_mib=4096)
     metrics = [
-        EntryMetrics(leader_sub, "leader", "scored", q_leader.quality, 14.0, leader_cost, seed_block - 200),
-        EntryMetrics(challenger_sub, "challenger", "scored", q_challenger.quality, 11.0, challenger_cost, seed_block - 100),
+        EntryMetrics(
+            leader_sub,
+            "leader",
+            "scored",
+            q_leader.quality,
+            14.0,
+            leader_cost,
+            seed_block - 200,
+            mean_auroc=mean_eligible_auroc(q_leader.per_label),
+        ),
+        EntryMetrics(
+            challenger_sub,
+            "challenger",
+            "scored",
+            q_challenger.quality,
+            11.0,
+            challenger_cost,
+            seed_block - 100,
+            mean_auroc=mean_eligible_auroc(q_challenger.per_label),
+        ),
     ]
     scored = score_round_entries(metrics, manifest["scoring_rule"])
     decision = rank_round(
@@ -137,6 +163,9 @@ def _synthetic_round(
         scored,
         overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
         min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+        require_non_regressing_quality=require_non_regressing_quality_for(manifest["scoring_rule"]),
+        efficiency_overtake=efficiency_overtake_for(manifest["scoring_rule"]),
     )
     t0 = datetime(2026, 12, 12, 12, round_ordinal, 0, tzinfo=timezone.utc)
     entries = [

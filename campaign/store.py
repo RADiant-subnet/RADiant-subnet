@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from .fees import append_fee as _append_fee
 from .fees import genesis_history
-from .manifest import CampaignManifest, compute_manifest_hash, normalise_pins
+from .manifest import PINNED_KEYS, CampaignManifest, compute_manifest_hash, normalise_pins
 from .models import ACTIVE_CAMPAIGN_STATUSES, CAMPAIGN_STATUSES, SUBMISSION_ACCEPTING_STATUSES
 
 COLUMNS = "id, title, status, manifest_version, manifest, manifest_hash, submission_fee_history, visibility, " \
@@ -49,6 +49,28 @@ def replace_draft_manifest(conn, m: CampaignManifest) -> dict[str, Any]:
 
 
 def set_status(conn, campaign_id: str, status: str, *, opened_at_block: int | None = None) -> dict[str, Any]:
+    if status in ACTIVE_CAMPAIGN_STATUSES:
+        existing = conn.execute(
+            "SELECT manifest FROM campaigns WHERE id = %s FOR UPDATE",
+            (campaign_id,),
+        ).fetchone()
+        if existing is None:
+            raise ValueError(f"no campaign {campaign_id}")
+        manifest = existing["manifest"]
+        if not isinstance(manifest, dict):
+            raise ValueError(f"campaign {campaign_id} has malformed manifest")
+        unknown_top = set(manifest) - set(PINNED_KEYS)
+        if unknown_top:
+            raise ValueError(
+                f"campaign {campaign_id} manifest has unsupported keys for this runtime: {sorted(unknown_top)}"
+            )
+        # Validate every pinned section (including scoring_rule keys) and verify runtime support
+        # before making a draft or closed campaign eligible for worker execution.
+        normalise_pins(manifest)
+        from round.score import ensure_supported_scoring_rule
+
+        ensure_supported_scoring_rule(manifest.get("scoring_rule") or {})
+
     if status == "open" and opened_at_block is not None:
         row = conn.execute(
             f"UPDATE campaigns SET status = %s, opened_at_block = COALESCE(opened_at_block, %s) "

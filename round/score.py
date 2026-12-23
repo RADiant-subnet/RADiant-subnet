@@ -112,6 +112,41 @@ def min_overtake_pauroc_gain_for(scoring_rule: Mapping[str, object]) -> float:
     return max(0.0, float(raw))  # type: ignore[arg-type]
 
 
+def require_non_regressing_quality_for(scoring_rule: Mapping[str, object]) -> bool:
+    """Return whether Path-1 overtakes require ``challenger.quality >= leader.quality`` on ``v2``."""
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
+    if rule_name != "weighted_quality_speed_cost_v2":
+        return False
+    return bool(scoring_rule.get("require_non_regressing_quality", False))
+
+
+def anchor_quality_margin_for(scoring_rule: Mapping[str, object]) -> float | None:
+    """Return the manifest-pinned dynamic anchor quality margin (``None`` when unset or ``v1``)."""
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
+    if rule_name != "weighted_quality_speed_cost_v2":
+        return None
+    raw = scoring_rule.get("anchor_quality_margin")
+    if raw is None:
+        return None
+    return max(0.0, min(1.0, float(raw)))  # type: ignore[arg-type]
+
+
+def efficiency_overtake_for(scoring_rule: Mapping[str, object]) -> dict[str, float] | None:
+    """Return Path-2 efficiency-overtake thresholds when configured on ``v2``, else ``None``."""
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
+    if rule_name != "weighted_quality_speed_cost_v2":
+        return None
+    raw = scoring_rule.get("efficiency_overtake")
+    if not isinstance(raw, Mapping):
+        return None
+    return {
+        "min_speedup_ratio": float(raw["min_speedup_ratio"]),  # type: ignore[arg-type]
+        "min_cost_reduction_ratio": float(raw["min_cost_reduction_ratio"]),  # type: ignore[arg-type]
+        "max_quality_drop": max(0.0, float(raw.get("max_quality_drop", 0.0))),  # type: ignore[arg-type]
+        "max_pauroc_drop": max(0.0, float(raw.get("max_pauroc_drop", 0.0))),  # type: ignore[arg-type]
+    }
+
+
 def mean_eligible_auroc(per_label_metrics: Mapping[str, Mapping[str, object]] | None) -> float | None:
     """Compute label-weighted mean AUROC/pAUROC across included labels from ``per_label_metrics``."""
     if not per_label_metrics:
@@ -146,6 +181,7 @@ def score_round_entries(
     is_v2 = rule_name == "weighted_quality_speed_cost_v2"
     eff_scaling = str(scoring_rule.get("efficiency_scaling") or "linear")
     min_crown_q = min_crown_quality_for(scoring_rule)
+    anchor_margin = anchor_quality_margin_for(scoring_rule)
 
     weights = scoring_rule["weights"]  # type: ignore[index]
     wq = float(weights["quality"])  # type: ignore[index]
@@ -153,9 +189,21 @@ def score_round_entries(
     wc = float(weights["cost"])  # type: ignore[index]
 
     survivors = [e for e in entries if e.status == "scored"]
-    if is_v2 and min_crown_q > 0.0:
+    if is_v2 and (min_crown_q > 0.0 or anchor_margin is not None):
         qualified = [e for e in survivors if max(0.0, min(1.0, float(e.quality))) >= min_crown_q]
-        anchor_pool = qualified if qualified else survivors
+        if qualified and anchor_margin is not None:
+            leader_q_entry = next((e for e in qualified if e.role == "leader"), None)
+            if leader_q_entry is not None:
+                ref_q = max(0.0, min(1.0, float(leader_q_entry.quality)))
+            else:
+                ref_q = max(max(0.0, min(1.0, float(e.quality))) for e in qualified)
+            anchor_floor = max(min_crown_q, ref_q - anchor_margin)
+            competitive = [
+                e for e in qualified if max(0.0, min(1.0, float(e.quality))) >= anchor_floor - 1e-12
+            ]
+            anchor_pool = competitive if competitive else qualified
+        else:
+            anchor_pool = qualified if qualified else survivors
     else:
         anchor_pool = survivors
     pos_times = [e.eval_s for e in anchor_pool if e.eval_s > 0]

@@ -359,8 +359,10 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 SCORING_KEYS = {
     "name", "metric", "metric_aggregation", "label_aggregation", "efficiency_scaling", "healthy_negative_weight",
     "max_fpr", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon",
-    "min_overtake_pauroc_gain", "pricing_version", "min_crown_quality",
+    "min_overtake_pauroc_gain", "require_non_regressing_quality", "anchor_quality_margin",
+    "efficiency_overtake", "pricing_version", "min_crown_quality",
 }
+EFFICIENCY_OVERTAKE_KEYS = {"min_speedup_ratio", "min_cost_reduction_ratio", "max_quality_drop", "max_pauroc_drop"}
 METRIC_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 EFFICIENCY_SCALINGS = frozenset({"linear", "log_ratio"})
@@ -425,6 +427,12 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         raise ManifestError(f"scoring_rule.name must be one of {sorted(SCORING_RULE_NAMES)}")
     if name == SCORING_RULE_V1 and "min_crown_quality" in v:
         raise ManifestError(f"scoring_rule.min_crown_quality applies only to {SCORING_RULE_V2}")
+    if name == SCORING_RULE_V1 and "require_non_regressing_quality" in v:
+        raise ManifestError(f"scoring_rule.require_non_regressing_quality applies only to {SCORING_RULE_V2}")
+    if name == SCORING_RULE_V1 and "anchor_quality_margin" in v:
+        raise ManifestError(f"scoring_rule.anchor_quality_margin applies only to {SCORING_RULE_V2}")
+    if name == SCORING_RULE_V1 and "efficiency_overtake" in v:
+        raise ManifestError(f"scoring_rule.efficiency_overtake applies only to {SCORING_RULE_V2}")
     metric = v.get("metric", "auroc_fbeta")
     if metric not in METRICS:
         raise ManifestError(f"scoring_rule.metric must be one of {sorted(METRICS)}")
@@ -578,6 +586,65 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
             hi=0.5,
         )
 
+    raw_require_non_regressing_q = v.get("require_non_regressing_quality")
+    require_non_regressing_quality = False
+    if raw_require_non_regressing_q is not None:
+        if not isinstance(raw_require_non_regressing_q, bool):
+            raise ManifestError("scoring_rule.require_non_regressing_quality must be a boolean")
+        require_non_regressing_quality = raw_require_non_regressing_q
+
+    raw_anchor_margin = v.get("anchor_quality_margin")
+    anchor_quality_margin: float | None = None
+    if raw_anchor_margin is not None:
+        anchor_quality_margin = _num(
+            raw_anchor_margin,
+            "scoring_rule.anchor_quality_margin",
+            lo=0.0,
+            hi=1.0,
+        )
+
+    raw_efficiency_overtake = v.get("efficiency_overtake")
+    efficiency_overtake: dict[str, float] | None = None
+    if raw_efficiency_overtake is not None:
+        if min_overtake_pauroc_gain <= 0.0 and not require_non_regressing_quality:
+            raise ManifestError(
+                "scoring_rule.efficiency_overtake requires scoring_rule.min_overtake_pauroc_gain > 0 "
+                "or scoring_rule.require_non_regressing_quality = true"
+            )
+        eo = _section(raw_efficiency_overtake, "scoring_rule.efficiency_overtake", EFFICIENCY_OVERTAKE_KEYS)
+        if "min_speedup_ratio" not in eo or "min_cost_reduction_ratio" not in eo:
+            raise ManifestError(
+                "scoring_rule.efficiency_overtake requires both min_speedup_ratio and min_cost_reduction_ratio"
+            )
+        efficiency_overtake = {
+            "min_speedup_ratio": _num(
+                eo["min_speedup_ratio"],
+                "scoring_rule.efficiency_overtake.min_speedup_ratio",
+                lo=1.0,
+                hi=100.0,
+                lo_open=True,
+            ),
+            "min_cost_reduction_ratio": _num(
+                eo["min_cost_reduction_ratio"],
+                "scoring_rule.efficiency_overtake.min_cost_reduction_ratio",
+                lo=1.0,
+                hi=100.0,
+                lo_open=True,
+            ),
+            "max_quality_drop": _num(
+                eo.get("max_quality_drop", 0.0),
+                "scoring_rule.efficiency_overtake.max_quality_drop",
+                lo=0.0,
+                hi=0.05,
+            ),
+            "max_pauroc_drop": _num(
+                eo.get("max_pauroc_drop", 0.0),
+                "scoring_rule.efficiency_overtake.max_pauroc_drop",
+                lo=0.0,
+                hi=0.05,
+            ),
+        }
+
     out: dict[str, Any] = {
         "name": name,
         "metric": metric,
@@ -589,6 +656,13 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     # Omit default min_overtake_pauroc_gain=0.0 so historical manifests keep identical hashes.
     if min_overtake_pauroc_gain > 0.0:
         out["min_overtake_pauroc_gain"] = min_overtake_pauroc_gain
+    # Omit optional v2 overtake/anchor pins when unset/false so historical manifests keep identical hashes.
+    if require_non_regressing_quality:
+        out["require_non_regressing_quality"] = True
+    if anchor_quality_margin is not None:
+        out["anchor_quality_margin"] = anchor_quality_margin
+    if efficiency_overtake is not None:
+        out["efficiency_overtake"] = efficiency_overtake
     # Omit default metric_aggregation/label_aggregation='arithmetic' and efficiency_scaling='linear'
     # so historical manifests keep identical hashes.
     if metric_aggregation != "arithmetic":
