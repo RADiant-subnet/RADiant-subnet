@@ -117,8 +117,13 @@ def rank_round(
             max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
             raw_max_lbl_q_drop = efficiency_overtake.get("max_label_q_drop")
             raw_max_lbl_pauroc_drop = efficiency_overtake.get("max_label_pauroc_drop")
+            has_any_auroc = (
+                enforce_pauroc_gain
+                or leader_entry.mean_auroc is not None
+                or e.mean_auroc is not None
+            )
             eff_q_ok = cand_q >= leader_q - max_q_drop - 1e-9
-            eff_pauroc_ok = (delta_auroc is None and not enforce_pauroc_gain) or (
+            eff_pauroc_ok = (delta_auroc is None and not has_any_auroc) or (
                 delta_auroc is not None and delta_auroc >= -max_pauroc_drop - 1e-9
             )
             eff_lbl_q_ok = True
@@ -138,7 +143,7 @@ def rank_round(
                 max_lbl_pauroc_drop = max(0.0, float(raw_max_lbl_pauroc_drop))
                 l_aucs = leader_entry.label_aurocs
                 c_aucs = e.label_aurocs
-                if l_aucs is None and c_aucs is None and not enforce_pauroc_gain:
+                if l_aucs is None and c_aucs is None and not has_any_auroc:
                     eff_lbl_pauroc_ok = True
                 elif not l_aucs or not c_aucs:
                     eff_lbl_pauroc_ok = False

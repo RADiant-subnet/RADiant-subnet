@@ -476,6 +476,28 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     )
     assert dec_pdrop_ng.overtaken is False
 
+    # Missing per-label aurocs when mean_auroc IS present must fail closed on Path 2
+    # even if min_overtake_pauroc_gain == 0.0 (quality=0.718 < 0.72 blocks Path 1).
+    l_no_lbl_auc = EntryMetrics(
+        54, "leader", "scored", quality=0.72, eval_s=30.0, cost_usd=0.020, commit_block=100,
+        mean_auroc=0.86, label_qualities=base_lbl_qs,
+    )
+    c_no_lbl_auc = EntryMetrics(
+        55, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=115,
+        mean_auroc=0.86, label_qualities={k: 0.718 for k in base_lbl_qs},
+    )
+    sc_nla = score_round_entries([l_no_lbl_auc, c_no_lbl_auc], rule)
+    dec_nla = rank_round(
+        [l_no_lbl_auc, c_no_lbl_auc],
+        sc_nla,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=0.0,
+        require_non_regressing_quality=True,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_nla.overtaken is False
+
     # And on an fbeta-only campaign (mean_auroc=None and label_aurocs=None on both entries, min_overtake_pauroc_gain=0.0),
     # Path 2 skips the unmeasurable pAUROC drop checks while still honoring per-label q_drop.
     leader_fb = EntryMetrics(
