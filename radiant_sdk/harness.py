@@ -61,6 +61,7 @@ _PROTO_OUT = None
 _PROTO_PREFIX = ""
 _PROTO_TOKEN_ENV = "RADIANT_PROTO_TOKEN"
 _INFERENCE_TOKEN_ENV = "RADIANT_INFERENCE_TOKEN"
+_STARTUP_WAIT_ENV = "RADIANT_STARTUP_WAIT_S"
 _FORBIDDEN_ENV = (
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "MODAL_IDENTITY_TOKEN",
     "HF_TOKEN", "HF_PIN_TOKEN", "AWS_SECRET_ACCESS_KEY",
@@ -754,14 +755,67 @@ def _cleanup_worker_home(proc: subprocess.Popen) -> None:
     if log_thread is not None:
         setattr(proc, "_radiant_log_thread", None)
         log_thread.join(timeout=2.0)
+    if getattr(proc, "_radiant_defer_home_cleanup", False):
+        return
     worker_home = getattr(proc, "_radiant_worker_home", None)
     if worker_home:
         setattr(proc, "_radiant_worker_home", None)
-        shutil.rmtree(worker_home, ignore_errors=True)
+        if not getattr(proc, "_radiant_skip_home_cleanup", False):
+            shutil.rmtree(worker_home, ignore_errors=True)
+
+
+def _find_mapped_libcuda_linux() -> str | None:
+    """Return the path of an already-mapped ``libcuda.so*`` driver library, or ``None``."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "libcuda.so" not in line:
+                    continue
+                parts = line.strip().split(None, 5)
+                if len(parts) < 6:
+                    continue
+                path = parts[5].strip()
+                base = os.path.basename(path)
+                if base == "libcuda.so" or base.startswith("libcuda.so."):
+                    return path
+    except OSError:
+        return None
+    return None
+
+
+def _sync_cuda_driver_if_active() -> bool:
+    """Synchronize the active CUDA driver context directly via ``libcuda`` without creating one.
+
+    Runs at the C ABI level so monkey-patching ``torch.cuda.synchronize`` or using non-PyTorch
+    GPU runtimes (ONNX Runtime GPU, CuPy, TensorRT) cannot leave asynchronous kernels running
+    across a ``SIGSTOP`` freeze window. Returns ``True`` iff an active context was synchronized.
+    """
+    lib_path = _find_mapped_libcuda_linux()
+    if not lib_path:
+        return False
+    try:
+        libcuda = ctypes.CDLL(lib_path)
+        get_ctx = getattr(libcuda, "cuCtxGetCurrent", None)
+        sync_ctx = getattr(libcuda, "cuCtxSynchronize", None)
+        if get_ctx is None or sync_ctx is None:
+            return False
+        ctx = ctypes.c_void_p()
+        get_ctx.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        get_ctx.restype = ctypes.c_int
+        if get_ctx(ctypes.byref(ctx)) != 0 or not ctx.value:
+            return False
+        sync_ctx.argtypes = []
+        sync_ctx.restype = ctypes.c_int
+        return sync_ctx() == 0
+    except Exception:
+        return False
 
 
 def _sync_cuda_if_loaded() -> None:
     """Flush any queued CUDA work without importing torch for torchless miners."""
+    _sync_cuda_driver_if_active()
     torch_mod = sys.modules.get("torch")
     if torch_mod is None:
         return
@@ -1116,7 +1170,7 @@ def _ensure_world_readable(root: Path) -> None:
                     pass
 
 
-def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[str, Any]]:
+def _spawn_and_load(args, *, emit_loaded_marker: bool = True) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[str, Any]]:
     """Probe device before STARTED_MARKER, spawn the isolated miner worker, and supervise import + load_model."""
     # Probe GPU device info in the trusted parent BEFORE STARTED_MARKER so:
     #  1. it adds 0s to miner host_load_s / sandbox_wall_s / cost_usd,
@@ -1144,7 +1198,7 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
         cmd.append("--check-worker-isolation")
     child_env = {
         k: v for k, v in os.environ.items()
-        if k not in (_PROTO_TOKEN_ENV, _INFERENCE_TOKEN_ENV) and k not in _FORBIDDEN_ENV
+        if k not in (_PROTO_TOKEN_ENV, _INFERENCE_TOKEN_ENV, _STARTUP_WAIT_ENV) and k not in _FORBIDDEN_ENV
     }
     sdk_root = str(Path(__file__).resolve().parents[1])
     existing_pp = [p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p]
@@ -1205,6 +1259,10 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
     proc = subprocess.Popen(cmd, **popen_kwargs)
     _ACTIVE_WORKER = proc
     setattr(proc, "_radiant_worker_home", worker_home)
+    # In ephemeral isolated Modal sandboxes (--check-isolation), container teardown destroys
+    # the overlayfs on exit; skipping shutil.rmtree prevents an inode-flood DoS from stalling
+    # harness exit past Modal's post-EOF wait timeout.
+    setattr(proc, "_radiant_skip_home_cleanup", bool(getattr(args, "check_isolation", False)))
     setattr(proc, "_radiant_worker_frozen", False)
     # Only sweep same-UID processes in single-tenant isolated containers (root + --check-isolation)
     # so parallel local/CI runs never interfere with sibling processes.
@@ -1281,7 +1339,8 @@ def _spawn_and_load(args) -> tuple[subprocess.Popen, int, int, _IpcReader, dict[
     }
     if isinstance(observed_gpu, str) and observed_gpu:
         timing["observed_gpu"] = observed_gpu
-    _proto_write(LOADED_MARKER)
+    if emit_loaded_marker:
+        _proto_write(LOADED_MARKER)
     return proc, req_w, res_r, reader, timing
 
 
@@ -1337,7 +1396,7 @@ def _finish_worker(proc: subprocess.Popen, req_w: int, res_r: int, reader: _IpcR
     except Exception:
         _kill_worker(proc)
         fail(R.SANDBOX_FAILED, "worker did not exit after exit acknowledgement")
-    # Sweep any background helpers left in the worker's process group (also cleans worker_home).
+    # Sweep any background helpers left in the worker's process group (also cleans worker_home unless deferred).
     _kill_worker(proc)
     if _ACTIVE_WORKER is proc:
         _ACTIVE_WORKER = None
@@ -1441,6 +1500,17 @@ def _stage_tmp_root() -> str | None:
     return None
 
 
+def _make_stage_tempdir() -> tempfile.TemporaryDirectory[str]:
+    """Create the single-image staging directory, falling back to default tempdir if ``/dev/shm`` fails."""
+    root = _stage_tmp_root()
+    if root is not None:
+        try:
+            return tempfile.TemporaryDirectory(prefix="radiant-infer-stage-", dir=root)
+        except OSError:
+            pass
+    return tempfile.TemporaryDirectory(prefix="radiant-infer-stage-")
+
+
 def _paths_accessible_by_uid(paths: tuple[Path, ...], uid: int, gid: int) -> tuple[bool, str]:
     """Return ``(True, '')`` iff every ancestor directory of each path is traversable by ``(uid, gid)``.
 
@@ -1519,7 +1589,7 @@ def spawn_serving_worker(
     ]
     child_env = {
         k: v for k, v in os.environ.items()
-        if k not in (_PROTO_TOKEN_ENV, _INFERENCE_TOKEN_ENV) and k not in _FORBIDDEN_ENV
+        if k not in (_PROTO_TOKEN_ENV, _INFERENCE_TOKEN_ENV, _STARTUP_WAIT_ENV) and k not in _FORBIDDEN_ENV
     }
     sdk_root = str(Path(__file__).resolve().parents[1])
     existing_pp = [p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p]
@@ -1638,18 +1708,24 @@ def _make_worker_infer_fn(
         tmp_path = stage_dir / f"{secrets.token_hex(16)}.npy"
         stage_owner = getattr(proc, "_radiant_stage_owner", None)
         try:
-            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(tmp_path, open_flags, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                np.save(f, pixels, allow_pickle=False)
-                f.flush()
-                if stage_owner is not None:
-                    # Keep ownership on root:<gid> with mode 0o440 so nobody can read via group
-                    # membership but cannot chmod, overwrite, or extend the staged .npy in /dev/shm.
-                    os.fchown(f.fileno(), 0, stage_owner[1])
-                    os.fchmod(f.fileno(), 0o440)
-                else:
-                    os.fchmod(f.fileno(), 0o600)
+            try:
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(tmp_path, open_flags, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    np.save(f, pixels, allow_pickle=False)
+                    f.flush()
+                    if stage_owner is not None:
+                        # Keep ownership on root:<gid> with mode 0o440 so nobody can read via group
+                        # membership but cannot chmod, overwrite, or extend the staged .npy in /dev/shm.
+                        os.fchown(f.fileno(), 0, stage_owner[1])
+                        os.fchmod(f.fileno(), 0o440)
+                    else:
+                        os.fchmod(f.fileno(), 0o600)
+            except OSError as exc:
+                _kill_worker(proc)
+                raise _WorkerFatalError(
+                    R.EVAL_CRASH, f"failed to stage inference image: {exc}"
+                ) from None
             del pixels
             preds, _ = _eval_predict_via_worker(
                 proc, req_w, reader, tmp_path, expected_labels, decimals, per_request_timeout,
@@ -1693,7 +1769,7 @@ def qualify(args) -> None:
                 return int(exc.code), {"error": raw[:500]}
 
     try:
-        with tempfile.TemporaryDirectory(prefix="radiant-infer-stage-", dir=_stage_tmp_root()) as stage_tmp:
+        with _make_stage_tempdir() as stage_tmp:
             _configure_stage_dir(stage_tmp, proc)
             stage_dir = Path(stage_tmp)
             warmup_infer_s = 0.0
@@ -1852,124 +1928,139 @@ def serve(args) -> None:
     if not auth_token and not getattr(args, "allow_unauthenticated", False):
         fail(R.SANDBOX_FAILED, f"serve mode requires {_INFERENCE_TOKEN_ENV} to be set")
 
-    proc, req_w, res_r, reader, timing = _spawn_and_load(args)
-    fatal_box: list[BaseException] = []
-    shutdown_requested = threading.Event()
-    timed_out = threading.Event()
-    req_count = 0
-    total_infer_s = 0.0
-    max_infer_s = 0.0
-    active_req_id = ""
-    slow_requests: dict[str, float] = {}
-    t_serve_start = time.monotonic()
-    t_first_req: float | None = None
+    # Pre-create the single-image staging directory BEFORE spawning untrusted load_model()
+    # so miner code cannot exhaust /dev/shm during load_model() to crash parent setup.
+    with _make_stage_tempdir() as stage_tmp:
+        stage_dir = Path(stage_tmp)
+        proc, req_w, res_r, reader, timing = _spawn_and_load(args, emit_loaded_marker=False)
+        fatal_box: list[BaseException] = []
+        shutdown_requested = threading.Event()
+        timed_out = threading.Event()
+        req_count = 0
+        total_infer_s = 0.0
+        max_infer_s = 0.0
+        active_req_id = ""
+        slow_requests: dict[str, float] = {}
+        t_serve_start = time.monotonic()
+        t_first_req: float | None = None
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="radiant-infer-stage-", dir=_stage_tmp_root()) as stage_tmp:
-            _configure_stage_dir(stage_tmp, proc)
-            stage_dir = Path(stage_tmp)
-
-            def _set_request_id(req_id: str) -> None:
-                nonlocal active_req_id
-                active_req_id = req_id
-
-            def _accum_infer(dt: float) -> None:
-                nonlocal total_infer_s, max_infer_s
-                total_infer_s += dt
-                if dt > max_infer_s:
-                    max_infer_s = dt
-                if active_req_id and dt >= 10.0:
-                    if active_req_id not in slow_requests and len(slow_requests) >= 32:
-                        slow_requests.pop(next(iter(slow_requests)))
-                    prev_dt = slow_requests.get(active_req_id, 0.0)
-                    slow_requests[active_req_id] = max(prev_dt, round(dt, 4))
-
-            base_infer_fn = _make_worker_infer_fn(
-                proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
-                on_infer_s=_accum_infer,
-            )
-
-            watchdog_lock = threading.Lock()
-            watchdog_ref: list[threading.Timer | None] = [None]
-            in_flight_lock = threading.Lock()
-            in_flight = 0
-            timed_out_while_idle = False
-
-            def _arm_watchdog(delay_s: float) -> None:
-                with watchdog_lock:
-                    prev = watchdog_ref[0]
-                    if prev is not None:
-                        prev.cancel()
-                    t = threading.Timer(max(1.0, float(delay_s)), _on_timeout)
-                    t.daemon = True
-                    watchdog_ref[0] = t
-                    t.start()
-
-            def _counting_infer(payload: dict[str, Any]) -> dict[str, Any]:
-                nonlocal req_count, t_first_req, in_flight
-                if t_first_req is None:
-                    t_first_req = time.monotonic()
-                    # Start the full inference budget on the first /inference request so
-                    # CPU Coordinator cold-start time never eats into the miner's eval_timeout.
-                    _arm_watchdog(float(args.eval_timeout))
-                req_count += 1
-                with in_flight_lock:
-                    in_flight += 1
-                try:
-                    return base_infer_fn(payload)
-                finally:
-                    with in_flight_lock:
-                        in_flight -= 1
-
-            server_ref: list[Any] = []
-
-            def _trigger_shutdown() -> None:
-                shutdown_requested.set()
-                srv = server_ref[0] if server_ref else None
-                if srv is not None:
-                    threading.Thread(target=srv.shutdown, daemon=True).start()
-
-            def _on_fatal(exc: BaseException) -> None:
-                if not fatal_box:
-                    fatal_box.append(exc)
-                srv = server_ref[0] if server_ref else None
-                if srv is not None:
-                    threading.Thread(target=srv.shutdown, daemon=True).start()
-
-            server = create_inference_http_server(
-                infer_fn=_counting_infer,
-                labels=expected_labels,
-                host=str(args.host),
-                port=int(args.port),
-                auth_token=auth_token,
-                shutdown_fn=_trigger_shutdown,
-                fatal_error_fn=_on_fatal,
-                request_id_fn=_set_request_id,
-                socket_timeout_s=min(120.0, max(30.0, float(args.eval_timeout))),
-            )
-            server_ref.append(server)
-
-            def _on_timeout() -> None:
-                nonlocal timed_out_while_idle
-                with in_flight_lock:
-                    timed_out_while_idle = in_flight == 0
-                timed_out.set()
-                abort_fn = getattr(server, "abort_active_connection", None)
-                if callable(abort_fn):
-                    abort_fn()
-                threading.Thread(target=server.shutdown, daemon=True).start()
-
-            # Pre-first-request startup guard (allows sibling GPU queue wait + Coordinator cold-start
-            # without charging eval_timeout or killing an honest first-booted sandbox prematurely).
-            raw_startup_wait = os.environ.get("RADIANT_STARTUP_WAIT_S", "").strip()
+        try:
             try:
-                startup_wait_s = float(raw_startup_wait) if raw_startup_wait else 180.0
-                if not math.isfinite(startup_wait_s):
+                _configure_stage_dir(stage_tmp, proc)
+
+                def _set_request_id(req_id: str) -> None:
+                    nonlocal active_req_id
+                    active_req_id = req_id
+
+                def _accum_infer(dt: float) -> None:
+                    nonlocal total_infer_s, max_infer_s
+                    total_infer_s += dt
+                    if dt > max_infer_s:
+                        max_infer_s = dt
+                    if active_req_id and dt >= 10.0:
+                        if active_req_id not in slow_requests and len(slow_requests) >= 32:
+                            slow_requests.pop(next(iter(slow_requests)))
+                        prev_dt = slow_requests.get(active_req_id, 0.0)
+                        slow_requests[active_req_id] = max(prev_dt, round(dt, 4))
+
+                base_infer_fn = _make_worker_infer_fn(
+                    proc, req_w, reader, expected_labels, args.decimals, float(args.eval_timeout), stage_dir,
+                    on_infer_s=_accum_infer,
+                )
+
+                watchdog_lock = threading.Lock()
+                watchdog_ref: list[threading.Timer | None] = [None]
+                in_flight_lock = threading.Lock()
+                in_flight = 0
+                timed_out_while_idle = False
+
+                def _arm_watchdog(delay_s: float) -> None:
+                    with watchdog_lock:
+                        prev = watchdog_ref[0]
+                        if prev is not None:
+                            prev.cancel()
+                        t = threading.Timer(max(1.0, float(delay_s)), _on_timeout)
+                        t.daemon = True
+                        watchdog_ref[0] = t
+                        t.start()
+
+                def _counting_infer(payload: dict[str, Any]) -> dict[str, Any]:
+                    nonlocal req_count, t_first_req, in_flight
+                    if t_first_req is None:
+                        t_first_req = time.monotonic()
+                        # Start the full inference budget on the first /inference request so
+                        # CPU Coordinator cold-start time never eats into the miner's eval_timeout.
+                        _arm_watchdog(float(args.eval_timeout))
+                    req_count += 1
+                    with in_flight_lock:
+                        in_flight += 1
+                    try:
+                        return base_infer_fn(payload)
+                    finally:
+                        with in_flight_lock:
+                            in_flight -= 1
+
+                server_ref: list[Any] = []
+
+                def _trigger_shutdown() -> None:
+                    shutdown_requested.set()
+                    srv = server_ref[0] if server_ref else None
+                    if srv is not None:
+                        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+                def _on_fatal(exc: BaseException) -> None:
+                    if not fatal_box:
+                        fatal_box.append(exc)
+                    srv = server_ref[0] if server_ref else None
+                    if srv is not None:
+                        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+                server = create_inference_http_server(
+                    infer_fn=_counting_infer,
+                    labels=expected_labels,
+                    host=str(args.host),
+                    port=int(args.port),
+                    auth_token=auth_token,
+                    shutdown_fn=_trigger_shutdown,
+                    fatal_error_fn=_on_fatal,
+                    request_id_fn=_set_request_id,
+                    socket_timeout_s=min(120.0, max(30.0, float(args.eval_timeout))),
+                )
+                server_ref.append(server)
+
+                def _on_timeout() -> None:
+                    nonlocal timed_out_while_idle
+                    with in_flight_lock:
+                        timed_out_while_idle = in_flight == 0
+                    timed_out.set()
+                    abort_fn = getattr(server, "abort_active_connection", None)
+                    if callable(abort_fn):
+                        abort_fn()
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+
+                # Pre-first-request startup guard (allows sibling GPU queue wait + Coordinator cold-start
+                # without charging eval_timeout or killing an honest first-booted sandbox prematurely).
+                raw_startup_wait = os.environ.get(_STARTUP_WAIT_ENV, "").strip()
+                try:
+                    startup_wait_s = float(raw_startup_wait) if raw_startup_wait else 180.0
+                    if not math.isfinite(startup_wait_s):
+                        startup_wait_s = 180.0
+                except ValueError:
                     startup_wait_s = 180.0
-            except ValueError:
-                startup_wait_s = 180.0
-            startup_wait_s = max(180.0, min(7200.0, startup_wait_s))
-            _arm_watchdog(max(startup_wait_s, float(args.eval_timeout)))
+                startup_wait_s = max(180.0, min(7200.0, startup_wait_s))
+                _arm_watchdog(max(startup_wait_s, float(args.eval_timeout)))
+            except Exception as exc:
+                if server_ref:
+                    try:
+                        server_ref[0].server_close()
+                    except Exception:
+                        pass
+                _kill_worker(proc)
+                fail(R.EVAL_CRASH, f"serve setup failed after load: {exc}", **timing)
+
+            # Emit LOADED_MARKER only AFTER stage_dir is configured and the HTTP server socket
+            # is bound and listening, eliminating any post-load crash window before tunnel bind.
+            _proto_write(LOADED_MARKER)
             try:
                 server.serve_forever(poll_interval=0.05)
             finally:
@@ -1978,38 +2069,41 @@ def serve(args) -> None:
                         watchdog_ref[0].cancel()
                 server.server_close()
 
-        if fatal_box:
-            exc = fatal_box[0]
-            _kill_worker(proc)
-            if isinstance(exc, _WorkerFatalError):
-                fail(exc.code, exc.detail, **timing)
-            fail(R.EVAL_CRASH, str(exc), **timing)
-        if timed_out.is_set() and not shutdown_requested.is_set():
-            _kill_worker(proc)
-            fail(
-                R.EVAL_TIMEOUT,
-                f"serve evaluation exceeded {args.eval_timeout}s",
-                watchdog_idle=timed_out_while_idle,
+            if fatal_box:
+                exc = fatal_box[0]
+                _kill_worker(proc)
+                if isinstance(exc, _WorkerFatalError):
+                    fail(exc.code, exc.detail, **timing)
+                fail(R.EVAL_CRASH, str(exc), **timing)
+            if timed_out.is_set() and not shutdown_requested.is_set():
+                _kill_worker(proc)
+                fail(
+                    R.EVAL_TIMEOUT,
+                    f"serve evaluation exceeded {args.eval_timeout}s",
+                    watchdog_idle=timed_out_while_idle,
+                    **timing,
+                )
+
+            setattr(proc, "_radiant_defer_home_cleanup", True)
+            _finish_worker(proc, req_w, res_r, reader)
+
+            eval_s = round(time.monotonic() - (t_first_req if t_first_req is not None else t_serve_start), 4)
+            serve_result: dict[str, Any] = {
+                "status": "completed",
+                "mode": "serve",
                 **timing,
-            )
-
-        _finish_worker(proc, req_w, res_r, reader)
-    finally:
-        _close_worker(proc, req_w, res_r)
-
-    eval_s = round(time.monotonic() - (t_first_req if t_first_req is not None else t_serve_start), 4)
-    serve_result: dict[str, Any] = {
-        "status": "completed",
-        "mode": "serve",
-        **timing,
-        "eval_s": eval_s,
-        "infer_s": round(total_infer_s, 4),
-        "max_infer_s": round(max_infer_s, 4),
-        "requests": req_count,
-    }
-    if slow_requests:
-        serve_result["slow_requests"] = slow_requests
-    emit(serve_result)
+                "eval_s": eval_s,
+                "infer_s": round(total_infer_s, 4),
+                "max_infer_s": round(max_infer_s, 4),
+                "requests": req_count,
+            }
+            if slow_requests:
+                serve_result["slow_requests"] = slow_requests
+            emit(serve_result)
+        finally:
+            setattr(proc, "_radiant_defer_home_cleanup", False)
+            _close_worker(proc, req_w, res_r)
+            _cleanup_worker_home(proc)
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -336,3 +336,183 @@ def test_hf_pin_stage_rejects_root_symlink_and_uploader_enforces_binary_wheels()
     assert len(seen_pip) == 1
     assert "--only-binary=:all:" in seen_pip[0][1].get("extra_options", "")
 
+
+def test_p0_1_serve_precreates_stage_binds_before_loaded_and_maps_enospc_to_eval_crash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P0-1: serve() creates stage_tmp before load, binds HTTP before LOADED_MARKER, strips RADIANT_STARTUP_WAIT_S, and maps staging ENOSPC to EVAL_CRASH."""
+    import errno
+    import sys
+
+    # 1. Verify _make_worker_infer_fn converts staging OSError(ENOSPC) into _WorkerFatalError(EVAL_CRASH) and kills worker.
+    killed: list[object] = []
+    monkeypatch.setattr(h, "_kill_worker", lambda proc, **_kw: killed.append(proc))
+    monkeypatch.setattr(h.os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
+
+    fake_proc = SimpleNamespace(pid=42, _radiant_stage_owner=None)
+    infer_fn = h._make_worker_infer_fn(
+        proc=fake_proc,
+        req_w=1,
+        reader=SimpleNamespace(),
+        expected_labels=("tuberculosis",),
+        decimals=3,
+        per_request_timeout=10.0,
+        stage_dir=tmp_path,
+    )
+    img_b64 = encode_uint16_png_b64(np.full((4, 4), 1, dtype=np.uint16))
+    with pytest.raises(h._WorkerFatalError) as exc_info:
+        infer_fn({"image_base64": img_b64})
+    assert exc_info.value.code == R.EVAL_CRASH
+    assert killed == [fake_proc]
+
+    # 2. Verify serve() ordering: stage_tmp created -> _spawn_and_load(emit_loaded_marker=False) -> HTTP bind -> LOADED_MARKER -> emit -> home cleanup.
+    order: list[str] = []
+    stage_dir = tmp_path / "stage_pre"
+    stage_dir.mkdir()
+
+    class _FakeStageCtx:
+        def __enter__(self):
+            order.append("stage_enter")
+            return str(stage_dir)
+
+        def __exit__(self, *_a):
+            order.append("stage_exit")
+            return False
+
+    dummy_proc = SimpleNamespace(pid=99, _radiant_stage_owner=None, _radiant_worker_home=str(tmp_path / "wh"), _radiant_skip_home_cleanup=False)
+
+    def _fake_spawn(args, *, emit_loaded_marker=True):
+        order.append(f"spawn:emit={emit_loaded_marker}")
+        return dummy_proc, 10, 11, SimpleNamespace(), {"import_s": 0.1, "load_total_s": 0.2, "device": "cpu", "load_timeout_s": 30.0}
+
+    class _FakeSrv:
+        def serve_forever(self, poll_interval=0.05):
+            order.append("serve_forever")
+
+        def server_close(self):
+            order.append("server_close")
+
+    def _fake_create_srv(**_kw):
+        order.append("bind_http")
+        return _FakeSrv()
+
+    monkeypatch.setattr(h, "_make_stage_tempdir", lambda: _FakeStageCtx())
+    monkeypatch.setattr(h, "_spawn_and_load", _fake_spawn)
+    monkeypatch.setattr(h, "_configure_stage_dir", lambda *_a: order.append("configure_stage"))
+    monkeypatch.setattr(h, "create_inference_http_server", _fake_create_srv)
+    monkeypatch.setattr(h, "_proto_write", lambda msg: order.append(f"proto:{msg}"))
+    monkeypatch.setattr(
+        h,
+        "_finish_worker",
+        lambda proc, rw, rr, rdr: order.append(
+            f"finish:defer={getattr(proc, '_radiant_defer_home_cleanup', False)}"
+        ),
+    )
+    monkeypatch.setattr(h, "_close_worker", lambda *_a: order.append("close_worker"))
+    monkeypatch.setattr(h, "_cleanup_worker_home", lambda *_a: order.append("cleanup_home"))
+    monkeypatch.setattr(h, "emit", lambda payload: order.append(f"emit:{payload.get('status')}"))
+
+    args = SimpleNamespace(
+        labels="tuberculosis",
+        _inference_token="tok",
+        allow_unauthenticated=False,
+        decimals=3,
+        eval_timeout=30.0,
+        host="127.0.0.1",
+        port=8000,
+    )
+    h.serve(args)
+    assert order.index("stage_enter") < order.index("spawn:emit=False")
+    assert order.index("bind_http") < order.index(f"proto:{h.LOADED_MARKER}") < order.index("serve_forever")
+    assert order.index("finish:defer=True") < order.index("emit:completed") < order.index("cleanup_home")
+
+
+def test_p0_1_spawn_and_load_strips_startup_wait_env_from_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P0-1: RADIANT_STARTUP_WAIT_S must be stripped from worker child_env."""
+    import sys
+
+    captured_env: list[dict[str, str]] = []
+    monkeypatch.setenv("RADIANT_STARTUP_WAIT_S", "999")
+    monkeypatch.setattr(h, "_device_info", lambda _dev="auto": ("cpu", None))
+    monkeypatch.setattr(h, "_unprivileged_worker_ids", lambda: None)
+    monkeypatch.setattr(h, "_install_worker_sigterm_handler", lambda: None)
+    monkeypatch.setattr(h, "_proto_write", lambda _msg: None)
+
+    def _capture_popen(cmd, **kw):
+        captured_env.append(dict(kw["env"]))
+        raise RuntimeError("stop after env capture")
+
+    monkeypatch.setattr(h.subprocess, "Popen", _capture_popen)
+    with pytest.raises(RuntimeError, match="stop after env capture"):
+        h._spawn_and_load(
+            SimpleNamespace(
+                solution=str(tmp_path),
+                weights=str(tmp_path),
+                labels="tuberculosis",
+                device="cpu",
+                load_timeout=5.0,
+                worker_python=sys.executable,
+                check_isolation=False,
+                no_drop_privileges=True,
+                mode="serve",
+            )
+        )
+    assert captured_env and "RADIANT_STARTUP_WAIT_S" not in captured_env[0]
+
+
+def test_p0_2_cleanup_worker_home_skips_rmtree_in_isolated_sandbox(tmp_path: Path) -> None:
+    """P0-2: Ephemeral isolated sandboxes skip blocking shutil.rmtree(worker_home); local runs still clean it."""
+    wh_iso = tmp_path / "iso_home"
+    wh_iso.mkdir()
+    (wh_iso / "junk.txt").write_text("x")
+    proc_iso = SimpleNamespace(_radiant_worker_home=str(wh_iso), _radiant_skip_home_cleanup=True, _radiant_log_thread=None)
+    h._cleanup_worker_home(proc_iso)
+    assert wh_iso.exists(), "ephemeral isolated sandbox should not walk/rmtree worker_home before exit"
+
+    wh_loc = tmp_path / "loc_home"
+    wh_loc.mkdir()
+    (wh_loc / "junk.txt").write_text("x")
+    proc_loc = SimpleNamespace(_radiant_worker_home=str(wh_loc), _radiant_skip_home_cleanup=False, _radiant_log_thread=None)
+    h._cleanup_worker_home(proc_loc)
+    assert not wh_loc.exists(), "local runs must still clean up worker_home"
+
+
+def test_p0_medium_sync_cuda_driver_ignores_monkeypatched_torch_and_respects_null_ctx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-Medium: _sync_cuda_if_loaded syncs active CUDA driver context via libcuda even if torch.cuda.synchronize is monkey-patched."""
+    import sys
+
+    sync_calls: list[str] = []
+    ctx_ptr_value = [0x1234]
+
+    def _cu_ctx_get_current(ptr):
+        ptr._obj.value = ctx_ptr_value[0]
+        return 0
+
+    def _cu_ctx_synchronize():
+        sync_calls.append("cuCtxSynchronize")
+        return 0
+
+    fake_libcuda = SimpleNamespace(
+        cuCtxGetCurrent=_cu_ctx_get_current,
+        cuCtxSynchronize=_cu_ctx_synchronize,
+    )
+
+    monkeypatch.setattr(h, "_find_mapped_libcuda_linux", lambda: "/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+    monkeypatch.setattr(h.ctypes, "CDLL", lambda _p: fake_libcuda)
+    # Monkey-patched torch.cuda.synchronize is a no-op, yet libcuda sync still executes.
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_initialized=lambda: True, synchronize=lambda: None))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    h._sync_cuda_if_loaded()
+    assert sync_calls == ["cuCtxSynchronize"]
+
+    # When no CUDA context is active (ctx == NULL), cuCtxSynchronize is NOT called (never creates a context).
+    sync_calls.clear()
+    ctx_ptr_value[0] = 0
+    h._sync_cuda_if_loaded()
+    assert sync_calls == []
+
