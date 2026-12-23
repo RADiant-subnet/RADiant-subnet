@@ -18,6 +18,8 @@ from round.score import (
     EntryMetrics,
     anchor_quality_margin_for,
     efficiency_overtake_for,
+    eligible_label_aurocs,
+    eligible_label_qualities,
     mean_eligible_auroc,
     min_crown_quality_for,
     min_overtake_pauroc_gain_for,
@@ -131,6 +133,45 @@ def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake()
                     },
                 )
             )
+    for bad_drop in (-0.001, 0.11, True):
+        with pytest.raises(ManifestError, match="max_label_pauroc_drop"):
+            build_manifest(
+                _minimal_manifest(
+                    min_overtake_pauroc_gain=0.025,
+                    efficiency_overtake={
+                        "min_speedup_ratio": 2.0,
+                        "min_cost_reduction_ratio": 2.0,
+                        "max_label_pauroc_drop": bad_drop,
+                    },
+                )
+            )
+        with pytest.raises(ManifestError, match="max_label_q_drop"):
+            build_manifest(
+                _minimal_manifest(
+                    min_overtake_pauroc_gain=0.025,
+                    efficiency_overtake={
+                        "min_speedup_ratio": 2.0,
+                        "min_cost_reduction_ratio": 2.0,
+                        "max_label_q_drop": bad_drop,
+                    },
+                )
+            )
+    built_per_lbl = build_manifest(
+        _minimal_manifest(
+            min_overtake_pauroc_gain=0.025,
+            efficiency_overtake={
+                "min_speedup_ratio": 2.0,
+                "min_cost_reduction_ratio": 2.0,
+                "max_quality_drop": 0.003,
+                "max_pauroc_drop": 0.003,
+                "max_label_pauroc_drop": 0.005,
+                "max_label_q_drop": 0.015,
+            },
+        )
+    )
+    assert built_per_lbl.pinned["scoring_rule"]["efficiency_overtake"]["max_label_pauroc_drop"] == 0.005
+    assert built_per_lbl.pinned["scoring_rule"]["efficiency_overtake"]["max_label_q_drop"] == 0.015
+
     for bad_margin in (-0.01, 1.01, True, "0.05"):
         with pytest.raises(ManifestError, match="anchor_quality_margin"):
             build_manifest(_minimal_manifest(anchor_quality_margin=bad_margin))
@@ -139,7 +180,8 @@ def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake()
 def test_dynamic_anchor_pool_blocks_low_quality_fast_cpu_decoy():
     rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
     assert rule["anchor_quality_margin"] == 0.05
-    assert rule["weights"] == {"quality": 0.85, "speed": 0.075, "cost": 0.075}
+    assert rule["weights"] == {"quality": 0.9, "speed": 0.05, "cost": 0.05}
+    assert rule["overtake_epsilon"] == 0.03
 
     # Case 1: Active leader (Q=0.72, L40S 25s, $0.017) + decoy fast CPU (Q=0.405, 1.5s, $0.0001).
     # Anchor floor = max(0.40, 0.72 - 0.05) = 0.67 -> decoy is excluded from anchor pool!
@@ -191,6 +233,8 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     assert req_non_reg is True
     assert eff_ot is not None
 
+    base_lbl_aucs = {"fibrosis": 0.86, "pneumonia": 0.86, "silicosis": 0.86, "tuberculosis": 0.86}
+    base_lbl_qs = {"fibrosis": 0.72, "pneumonia": 0.72, "silicosis": 0.72, "tuberculosis": 0.72}
     leader = EntryMetrics(
         submission_id=1,
         role="leader",
@@ -200,6 +244,8 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         cost_usd=0.020,
         commit_block=100,
         mean_auroc=0.86,
+        label_aurocs=base_lbl_aucs,
+        label_qualities=base_lbl_qs,
     )
 
     # 1. Broken-F2 fast challenger: higher pAUROC (+0.04 >= 0.025) and 10x faster/100x cheaper,
@@ -276,8 +322,19 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
 
     # 3. Path 2 — Quantization / Efficiency Upgrade:
     #    FP8/TensorRT optimized leader: 3x faster (10s vs 30s) & 6.7x cheaper ($0.003 vs $0.020),
-    #    tiny quantization noise (delta Q = -0.002, delta pAUROC = -0.002, both within 0.003 tolerance).
-    quantized = EntryMetrics(5, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=115, mean_auroc=0.858)
+    #    tiny quantization noise (delta Q = -0.002, delta pAUROC = -0.002, per-label drops within guard).
+    quantized = EntryMetrics(
+        5,
+        "challenger",
+        "scored",
+        quality=0.718,
+        eval_s=10.0,
+        cost_usd=0.003,
+        commit_block=115,
+        mean_auroc=0.858,
+        label_aurocs={"fibrosis": 0.858, "pneumonia": 0.859, "silicosis": 0.857, "tuberculosis": 0.858},
+        label_qualities={"fibrosis": 0.718, "pneumonia": 0.720, "silicosis": 0.716, "tuberculosis": 0.718},
+    )
     sc_quant = score_round_entries([leader, quantized], rule)
     assert sc_quant[5].final_score > sc_quant[1].final_score * (1.0 + eps)
     dec_quant = rank_round(
@@ -291,6 +348,73 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     )
     assert dec_quant.overtaken is True
     assert dec_quant.winner_submission_id == 5
+
+    # Path 2 per-label regression guard: noisy clone that masks a -0.02 pAUROC drop on TB behind
+    # +0.02 on pneumonia (same aggregate Q & mean pAUROC!) MUST be blocked.
+    masked_pauroc = EntryMetrics(
+        51,
+        "challenger",
+        "scored",
+        quality=0.720,
+        eval_s=10.0,
+        cost_usd=0.003,
+        commit_block=115,
+        mean_auroc=0.860,
+        label_aurocs={"fibrosis": 0.860, "pneumonia": 0.880, "silicosis": 0.860, "tuberculosis": 0.840},
+        label_qualities=base_lbl_qs,
+    )
+    sc_mp = score_round_entries([leader, masked_pauroc], rule)
+    dec_mp = rank_round(
+        [leader, masked_pauroc],
+        sc_mp,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_mp.overtaken is False
+
+    # Path 2 per-label q guard: masking a -0.025 q drop on silicosis behind +0.025 on fibrosis MUST be blocked.
+    masked_q = EntryMetrics(
+        52,
+        "challenger",
+        "scored",
+        quality=0.720,
+        eval_s=10.0,
+        cost_usd=0.003,
+        commit_block=115,
+        mean_auroc=0.860,
+        label_aurocs=base_lbl_aucs,
+        label_qualities={"fibrosis": 0.745, "pneumonia": 0.720, "silicosis": 0.695, "tuberculosis": 0.720},
+    )
+    sc_mq = score_round_entries([leader, masked_q], rule)
+    dec_mq = rank_round(
+        [leader, masked_q],
+        sc_mq,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_mq.overtaken is False
+
+    # Missing per-label metrics on challenger must fail closed when per-label guards are configured.
+    missing_lbl = EntryMetrics(
+        53, "challenger", "scored", quality=0.720, eval_s=10.0, cost_usd=0.003, commit_block=115, mean_auroc=0.860
+    )
+    sc_ml = score_round_entries([leader, missing_lbl], rule)
+    dec_ml = rank_round(
+        [leader, missing_lbl],
+        sc_ml,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_ml.overtaken is False
 
     # Path 2 must reject if speedup & cost reduction are < 2.0x (e.g. 1.8x faster, 1.8x cheaper).
     too_small_speedup = EntryMetrics(6, "challenger", "scored", quality=0.72, eval_s=16.7, cost_usd=0.0112, commit_block=116, mean_auroc=0.86)
@@ -352,10 +476,38 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     )
     assert dec_pdrop_ng.overtaken is False
 
-    # And on an fbeta-only campaign (mean_auroc=None on both entries, min_overtake_pauroc_gain=0.0),
-    # Path 2 skips the unmeasurable pAUROC drop check and still allows the efficiency upgrade.
-    leader_fb = EntryMetrics(10, "leader", "scored", quality=0.72, eval_s=30.0, cost_usd=0.020, commit_block=100, mean_auroc=None)
-    quant_fb = EntryMetrics(11, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=120, mean_auroc=None)
+    # Missing per-label aurocs when mean_auroc IS present must fail closed on Path 2
+    # even if min_overtake_pauroc_gain == 0.0 (quality=0.718 < 0.72 blocks Path 1).
+    l_no_lbl_auc = EntryMetrics(
+        54, "leader", "scored", quality=0.72, eval_s=30.0, cost_usd=0.020, commit_block=100,
+        mean_auroc=0.86, label_qualities=base_lbl_qs,
+    )
+    c_no_lbl_auc = EntryMetrics(
+        55, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=115,
+        mean_auroc=0.86, label_qualities={k: 0.718 for k in base_lbl_qs},
+    )
+    sc_nla = score_round_entries([l_no_lbl_auc, c_no_lbl_auc], rule)
+    dec_nla = rank_round(
+        [l_no_lbl_auc, c_no_lbl_auc],
+        sc_nla,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=0.0,
+        require_non_regressing_quality=True,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_nla.overtaken is False
+
+    # And on an fbeta-only campaign (mean_auroc=None and label_aurocs=None on both entries, min_overtake_pauroc_gain=0.0),
+    # Path 2 skips the unmeasurable pAUROC drop checks while still honoring per-label q_drop.
+    leader_fb = EntryMetrics(
+        10, "leader", "scored", quality=0.72, eval_s=30.0, cost_usd=0.020, commit_block=100,
+        mean_auroc=None, label_qualities=base_lbl_qs,
+    )
+    quant_fb = EntryMetrics(
+        11, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=120,
+        mean_auroc=None, label_qualities=base_lbl_qs,
+    )
     sc_fb = score_round_entries([leader_fb, quant_fb], rule)
     dec_fb = rank_round(
         [leader_fb, quant_fb],
@@ -398,9 +550,17 @@ def test_auditor_verifies_path2_quantized_overtake_and_dynamic_anchor_on_testnet
     lead_cost = compute_cost_usd("L40S", 30.0, cpus=4, memory_mib=16384, pricing_version=CURRENT_PRICING_VERSION)
     quant_cost = compute_cost_usd("T4", 10.0, cpus=2, memory_mib=4096, pricing_version=CURRENT_PRICING_VERSION)
     mean_auroc = mean_eligible_auroc(q_rep.per_label)
+    lbl_aurocs = eligible_label_aurocs(q_rep.per_label)
+    lbl_qs = eligible_label_qualities(q_rep.per_label)
 
-    em_lead = EntryMetrics(501, "leader", "scored", q_rep.quality, 30.0, lead_cost, 9500, mean_auroc=mean_auroc)
-    em_quant = EntryMetrics(502, "challenger", "scored", q_rep.quality, 10.0, quant_cost, 9510, mean_auroc=mean_auroc)
+    em_lead = EntryMetrics(
+        501, "leader", "scored", q_rep.quality, 30.0, lead_cost, 9500,
+        mean_auroc=mean_auroc, label_aurocs=lbl_aurocs, label_qualities=lbl_qs,
+    )
+    em_quant = EntryMetrics(
+        502, "challenger", "scored", q_rep.quality, 10.0, quant_cost, 9510,
+        mean_auroc=mean_auroc, label_aurocs=lbl_aurocs, label_qualities=lbl_qs,
+    )
     scored = score_round_entries([em_lead, em_quant], manifest["scoring_rule"])
     dec = rank_round(
         [em_lead, em_quant],

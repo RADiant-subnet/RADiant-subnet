@@ -47,6 +47,8 @@ from round.rank import rank_round
 from round.score import (
     EntryMetrics,
     efficiency_overtake_for,
+    eligible_label_aurocs,
+    eligible_label_qualities,
     mean_eligible_auroc,
     min_crown_quality_for,
     min_overtake_pauroc_gain_for,
@@ -145,6 +147,8 @@ def _synthetic_round(
             leader_cost,
             seed_block - 200,
             mean_auroc=mean_eligible_auroc(q_leader.per_label),
+            label_aurocs=eligible_label_aurocs(q_leader.per_label),
+            label_qualities=eligible_label_qualities(q_leader.per_label),
         ),
         EntryMetrics(
             challenger_sub,
@@ -155,6 +159,8 @@ def _synthetic_round(
             challenger_cost,
             seed_block - 100,
             mean_auroc=mean_eligible_auroc(q_challenger.per_label),
+            label_aurocs=eligible_label_aurocs(q_challenger.per_label),
+            label_qualities=eligible_label_qualities(q_challenger.per_label),
         ),
     ]
     scored = score_round_entries(metrics, manifest["scoring_rule"])

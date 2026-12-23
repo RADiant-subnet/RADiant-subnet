@@ -34,6 +34,8 @@ class EntryMetrics:
     cost_usd: float
     commit_block: int = 0
     mean_auroc: float | None = None
+    label_aurocs: Mapping[str, float] | None = None
+    label_qualities: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -139,12 +141,61 @@ def efficiency_overtake_for(scoring_rule: Mapping[str, object]) -> dict[str, flo
     raw = scoring_rule.get("efficiency_overtake")
     if not isinstance(raw, Mapping):
         return None
-    return {
+    out = {
         "min_speedup_ratio": float(raw["min_speedup_ratio"]),  # type: ignore[arg-type]
         "min_cost_reduction_ratio": float(raw["min_cost_reduction_ratio"]),  # type: ignore[arg-type]
         "max_quality_drop": max(0.0, float(raw.get("max_quality_drop", 0.0))),  # type: ignore[arg-type]
         "max_pauroc_drop": max(0.0, float(raw.get("max_pauroc_drop", 0.0))),  # type: ignore[arg-type]
     }
+    raw_lbl_q = raw.get("max_label_q_drop")
+    if raw_lbl_q is not None:
+        out["max_label_q_drop"] = max(0.0, float(raw_lbl_q))  # type: ignore[arg-type]
+    raw_lbl_auc = raw.get("max_label_pauroc_drop")
+    if raw_lbl_auc is not None:
+        out["max_label_pauroc_drop"] = max(0.0, float(raw_lbl_auc))  # type: ignore[arg-type]
+    return out
+
+
+def eligible_label_aurocs(
+    per_label_metrics: Mapping[str, Mapping[str, object]] | None,
+) -> dict[str, float] | None:
+    """Extract included per-label AUROC/pAUROC values from ``per_label_metrics``."""
+    if not per_label_metrics:
+        return None
+    out: dict[str, float] = {}
+    for label, entry in per_label_metrics.items():
+        if not isinstance(entry, Mapping) or not entry.get("included"):
+            continue
+        raw_val = entry.get("auroc")
+        if raw_val is None and entry.get("metric") == "auroc":
+            raw_val = entry.get("raw_metric")
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        fv = float(raw_val)  # type: ignore[arg-type]
+        if math.isfinite(fv):
+            out[str(label)] = fv
+    return out or None
+
+
+def eligible_label_qualities(
+    per_label_metrics: Mapping[str, Mapping[str, object]] | None,
+) -> dict[str, float] | None:
+    """Extract included per-label quality ``q`` values from ``per_label_metrics``."""
+    if not per_label_metrics:
+        return None
+    out: dict[str, float] = {}
+    for label, entry in per_label_metrics.items():
+        if not isinstance(entry, Mapping) or not entry.get("included"):
+            continue
+        raw_val = entry.get("q")
+        if raw_val is None:
+            raw_val = entry.get("quality")
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        fv = float(raw_val)  # type: ignore[arg-type]
+        if math.isfinite(fv):
+            out[str(label)] = fv
+    return out or None
 
 
 def mean_eligible_auroc(per_label_metrics: Mapping[str, Mapping[str, object]] | None) -> float | None:

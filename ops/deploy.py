@@ -401,11 +401,15 @@ try:
             "THEN 'set' ELSE 'none' END) AS anchor_margin_mode, "
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake') = 'object' "
             "THEN 'enabled' ELSE 'none' END) AS eff_overtake_mode, "
+            "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake') = 'object' "
+            "AND (jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake'->'max_label_q_drop') = 'number' "
+            "OR jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake'->'max_label_pauroc_drop') = 'number') "
+            "THEN 'enabled' ELSE 'none' END) AS eff_overtake_per_label_mode, "
             "(CASE WHEN NOT (COALESCE(manifest->'harness', '{}'::jsonb) ? 'max_batch_size') "
             "OR jsonb_typeof(manifest->'harness'->'max_batch_size') = 'null' "
             "THEN 'true' ELSE 'false' END) AS harness_batch_free "
             "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, req_non_regressing_q, anchor_margin_mode, eff_overtake_mode, harness_batch_free"
+            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, req_non_regressing_q, anchor_margin_mode, eff_overtake_mode, eff_overtake_per_label_mode, harness_batch_free"
         ).fetchall()
     open_features = sorted({
         f"{k}={r[col]}"
@@ -418,6 +422,7 @@ try:
             ("require_non_regressing_quality", "req_non_regressing_q", "false"),
             ("anchor_quality_margin", "anchor_margin_mode", "none"),
             ("efficiency_overtake", "eff_overtake_mode", "none"),
+            ("efficiency_overtake_per_label", "eff_overtake_per_label_mode", "none"),
             ("harness_batch_free", "harness_batch_free", "false"),
         )
         if r.get(col) and str(r[col]) != default_v
@@ -496,6 +501,12 @@ _PSQL_PROBE_SQL = (
     "SELECT 'efficiency_overtake=enabled' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
     "AND jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake') = 'object' "
+    "UNION "
+    "SELECT 'efficiency_overtake_per_label=enabled' AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake') = 'object' "
+    "AND (jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake'->'max_label_q_drop') = 'number' "
+    "OR jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake'->'max_label_pauroc_drop') = 'number') "
     "UNION "
     "SELECT 'harness_batch_free=true' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
@@ -615,7 +626,12 @@ def _incompatible_open_scoring_rules(
             f
             for f in open_scoring_features
             if f.startswith(
-                ("min_overtake_pauroc_gain=", "require_non_regressing_quality=", "efficiency_overtake=")
+                (
+                    "min_overtake_pauroc_gain=",
+                    "require_non_regressing_quality=",
+                    "efficiency_overtake=",
+                    "efficiency_overtake_per_label=",
+                )
             )
         ]
         harness_features = [f for f in open_scoring_features if f.startswith("harness_batch_free=")]
@@ -625,6 +641,7 @@ def _incompatible_open_scoring_rules(
             if not f.startswith("min_overtake_pauroc_gain=")
             and not f.startswith("require_non_regressing_quality=")
             and not f.startswith("efficiency_overtake=")
+            and not f.startswith("efficiency_overtake_per_label=")
             and not f.startswith("efficiency_scaling=")
             and not f.startswith("anchor_quality_margin=")
             and not f.startswith("harness_batch_free=")
@@ -676,6 +693,13 @@ def _incompatible_open_scoring_rules(
                 and "efficiency_overtake" in rk_proc.stdout
                 and "efficiency_overtake" in rn_proc.stdout
             )
+            eff_overtake_per_label_ok = (
+                eff_overtake_ok
+                and "max_label_pauroc_drop" in rk_proc.stdout
+                and "max_label_q_drop" in rk_proc.stdout
+                and "eligible_label_aurocs" in rn_proc.stdout
+                and "eligible_label_qualities" in rn_proc.stdout
+            )
             for feat in ranking_features:
                 if feat == "min_overtake_pauroc_gain=positive":
                     if not pauroc_rank_ok:
@@ -685,6 +709,9 @@ def _incompatible_open_scoring_rules(
                         incompatible.append(feat)
                 elif feat == "efficiency_overtake=enabled":
                     if not eff_overtake_ok:
+                        incompatible.append(feat)
+                elif feat == "efficiency_overtake_per_label=enabled":
+                    if not eff_overtake_per_label_ok:
                         incompatible.append(feat)
                 else:
                     incompatible.append(feat)

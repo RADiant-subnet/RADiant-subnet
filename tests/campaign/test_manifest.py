@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 23 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', weights 0.85/0.075/0.075, 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, anchor_quality_margin=0.05, overtake_epsilon=0.05, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=true, efficiency_overtake={2x speedup/cost, <=0.003 drop}, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:df399e892e5bb1e95317913ce2c7701c2d7eea50660319cf49cbb3ace6309a40"
+# Pinned on 23 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', weights 0.90/0.05/0.05, 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, anchor_quality_margin=0.05, overtake_epsilon=0.03, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=true, efficiency_overtake={2x speedup/cost, <=0.003 agg drop, <=0.005 label pAUROC drop, <=0.015 label q drop}, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:fd17fe8521e177ad4c6e15c94eb3abdd833687810f2506e0d472fa6c0f9be7b1"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -95,8 +95,8 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
     assert sr["metric_aggregation"] == "geometric"
     assert sr["label_aggregation"] == "geometric"
     assert sr["healthy_negative_weight"] == 0.55
-    assert sr["weights"] == {"quality": 0.85, "speed": 0.075, "cost": 0.075}
-    assert sr["overtake_epsilon"] == 0.05
+    assert sr["weights"] == {"quality": 0.9, "speed": 0.05, "cost": 0.05}
+    assert sr["overtake_epsilon"] == 0.03
     assert sr["min_overtake_pauroc_gain"] == 0.025
     assert sr["require_non_regressing_quality"] is True
     assert sr["anchor_quality_margin"] == 0.05
@@ -105,6 +105,8 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
         "min_cost_reduction_ratio": 2.0,
         "max_quality_drop": 0.003,
         "max_pauroc_drop": 0.003,
+        "max_label_pauroc_drop": 0.005,
+        "max_label_q_drop": 0.015,
     }
     assert sr["min_crown_quality"] == 0.4
     assert sr["auroc"]["weight"] == 0.6

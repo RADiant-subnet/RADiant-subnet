@@ -26,6 +26,8 @@ from .score import (
     EntryMetrics,
     ScoredEntry,
     efficiency_overtake_for,
+    eligible_label_aurocs,
+    eligible_label_qualities,
     ensure_supported_scoring_rule,
     mean_eligible_auroc,
     min_crown_quality_for,
@@ -660,6 +662,8 @@ def execute_round(
                     cost_usd=outcome.cost_usd,
                     commit_block=int(er["commit_block"]),
                     mean_auroc=mean_eligible_auroc(q_rep.per_label),
+                    label_aurocs=eligible_label_aurocs(q_rep.per_label),
+                    label_qualities=eligible_label_qualities(q_rep.per_label),
                 )
             )
 

@@ -188,7 +188,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "source": "datahive",
       "api_version": "v1",
       "countries": [],
-      "positive_certainty": ["definite", "probable"]
+      "positive_certainty": ["definite", "probable", "possible"]
     },
     "hardware": {
       "allowed_gpus": ["L40S", "T4"],
@@ -230,10 +230,22 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "metric": "auroc_fbeta",
       "metric_aggregation": "geometric",
       "label_aggregation": "geometric",
+      "efficiency_scaling": "log_ratio",
       "healthy_negative_weight": 0.55,
       "pricing_version": "modal-sandbox-v2",
-      "weights": { "quality": 0.7, "speed": 0.15, "cost": 0.15 },
-      "overtake_epsilon": 0.01,
+      "weights": { "quality": 0.9, "speed": 0.05, "cost": 0.05 },
+      "overtake_epsilon": 0.03,
+      "min_overtake_pauroc_gain": 0.025,
+      "require_non_regressing_quality": true,
+      "anchor_quality_margin": 0.05,
+      "efficiency_overtake": {
+        "min_speedup_ratio": 2.0,
+        "min_cost_reduction_ratio": 2.0,
+        "max_quality_drop": 0.003,
+        "max_pauroc_drop": 0.003,
+        "max_label_pauroc_drop": 0.005,
+        "max_label_q_drop": 0.015
+      },
       "min_crown_quality": 0.4,
       "label_weights": {
         "fibrosis": 1.0,

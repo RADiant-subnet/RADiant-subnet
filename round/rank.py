@@ -115,11 +115,44 @@ def rank_round(
             min_cost_red = float(efficiency_overtake["min_cost_reduction_ratio"])
             max_q_drop = max(0.0, float(efficiency_overtake.get("max_quality_drop", 0.0)))
             max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
+            raw_max_lbl_q_drop = efficiency_overtake.get("max_label_q_drop")
+            raw_max_lbl_pauroc_drop = efficiency_overtake.get("max_label_pauroc_drop")
+            has_any_auroc = (
+                enforce_pauroc_gain
+                or leader_entry.mean_auroc is not None
+                or e.mean_auroc is not None
+            )
             eff_q_ok = cand_q >= leader_q - max_q_drop - 1e-9
-            eff_pauroc_ok = (delta_auroc is None and not enforce_pauroc_gain) or (
+            eff_pauroc_ok = (delta_auroc is None and not has_any_auroc) or (
                 delta_auroc is not None and delta_auroc >= -max_pauroc_drop - 1e-9
             )
-            if eff_q_ok and eff_pauroc_ok:
+            eff_lbl_q_ok = True
+            if raw_max_lbl_q_drop is not None:
+                max_lbl_q_drop = max(0.0, float(raw_max_lbl_q_drop))
+                l_qs = leader_entry.label_qualities
+                c_qs = e.label_qualities
+                if not l_qs or not c_qs:
+                    eff_lbl_q_ok = False
+                else:
+                    eff_lbl_q_ok = all(
+                        lbl in c_qs and float(c_qs[lbl]) >= float(l_q) - max_lbl_q_drop - 1e-9
+                        for lbl, l_q in l_qs.items()
+                    )
+            eff_lbl_pauroc_ok = True
+            if raw_max_lbl_pauroc_drop is not None:
+                max_lbl_pauroc_drop = max(0.0, float(raw_max_lbl_pauroc_drop))
+                l_aucs = leader_entry.label_aurocs
+                c_aucs = e.label_aurocs
+                if l_aucs is None and c_aucs is None and not has_any_auroc:
+                    eff_lbl_pauroc_ok = True
+                elif not l_aucs or not c_aucs:
+                    eff_lbl_pauroc_ok = False
+                else:
+                    eff_lbl_pauroc_ok = all(
+                        lbl in c_aucs and float(c_aucs[lbl]) >= float(l_auc) - max_lbl_pauroc_drop - 1e-9
+                        for lbl, l_auc in l_aucs.items()
+                    )
+            if eff_q_ok and eff_pauroc_ok and eff_lbl_q_ok and eff_lbl_pauroc_ok:
                 speedup_ok = (
                     leader_entry.eval_s > 0.0
                     and e.eval_s > 0.0

@@ -57,8 +57,8 @@
       "target_prevalence": 0.05,
       "curve": {"chance": 0.0, "knee": 0.8, "knee_value": 0.8, "lower_curvature": 2.0, "curvature": 2.0}
     },
-    "weights": {"quality": 0.85, "speed": 0.075, "cost": 0.075},
-    "overtake_epsilon": 0.05,
+    "weights": {"quality": 0.9, "speed": 0.05, "cost": 0.05},
+    "overtake_epsilon": 0.03,
     "min_overtake_pauroc_gain": 0.025,
     "require_non_regressing_quality": true,
     "anchor_quality_margin": 0.05,
@@ -66,7 +66,9 @@
       "min_speedup_ratio": 2.0,
       "min_cost_reduction_ratio": 2.0,
       "max_quality_drop": 0.003,
-      "max_pauroc_drop": 0.003
+      "max_pauroc_drop": 0.003,
+      "max_label_pauroc_drop": 0.005,
+      "max_label_q_drop": 0.015
     },
     "min_crown_quality": 0.4
   },
