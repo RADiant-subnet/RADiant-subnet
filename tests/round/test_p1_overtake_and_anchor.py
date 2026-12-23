@@ -334,6 +334,41 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     )
     assert dec_pdrop.overtaken is False
 
+    # Even when min_overtake_pauroc_gain == 0.0 (with require_non_regressing_quality=True and
+    # efficiency_overtake configured), Path 2 MUST still enforce max_pauroc_drop whenever both
+    # entries have mean_auroc values (e.g. leader 0.86 vs challenger 0.80 -> drop 0.06 > 0.003).
+    pauroc_drop_no_gain = EntryMetrics(
+        9, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=119, mean_auroc=0.80
+    )
+    sc_pdrop_ng = score_round_entries([leader, pauroc_drop_no_gain], rule)
+    dec_pdrop_ng = rank_round(
+        [leader, pauroc_drop_no_gain],
+        sc_pdrop_ng,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=0.0,
+        require_non_regressing_quality=True,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_pdrop_ng.overtaken is False
+
+    # And on an fbeta-only campaign (mean_auroc=None on both entries, min_overtake_pauroc_gain=0.0),
+    # Path 2 skips the unmeasurable pAUROC drop check and still allows the efficiency upgrade.
+    leader_fb = EntryMetrics(10, "leader", "scored", quality=0.72, eval_s=30.0, cost_usd=0.020, commit_block=100, mean_auroc=None)
+    quant_fb = EntryMetrics(11, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=120, mean_auroc=None)
+    sc_fb = score_round_entries([leader_fb, quant_fb], rule)
+    dec_fb = rank_round(
+        [leader_fb, quant_fb],
+        sc_fb,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=0.0,
+        require_non_regressing_quality=True,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_fb.overtaken is True
+    assert dec_fb.winner_submission_id == 11
+
 
 def test_auditor_verifies_path2_quantized_overtake_and_dynamic_anchor_on_testnet_002():
     """R8 auditor reproduces Path 2 efficiency overtake and dynamic anchor pool bit-for-bit."""

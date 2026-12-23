@@ -116,7 +116,7 @@ def rank_round(
             max_q_drop = max(0.0, float(efficiency_overtake.get("max_quality_drop", 0.0)))
             max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
             eff_q_ok = cand_q >= leader_q - max_q_drop - 1e-9
-            eff_pauroc_ok = (not enforce_pauroc_gain) or (
+            eff_pauroc_ok = (delta_auroc is None and not enforce_pauroc_gain) or (
                 delta_auroc is not None and delta_auroc >= -max_pauroc_drop - 1e-9
             )
             if eff_q_ok and eff_pauroc_ok:
