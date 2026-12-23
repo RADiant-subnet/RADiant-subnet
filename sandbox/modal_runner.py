@@ -441,6 +441,7 @@ def run_round_entry(
             "drain_lock": threading.Lock(),
             "drain_state": {"lines": [], "finished_at": None, "stream_error": None},
             "stream_error_snapshot": None,
+            "eof_snapshot": False,
             "terminating": False,
             "exit_code": None,
             "wait_error": None,
@@ -540,6 +541,45 @@ def run_round_entry(
                 raise RuntimeError("empty miner tunnel url or hostname")
         except Exception as exc:
             logger.warning("failed to resolve miner encrypted tunnel pass %d (gpu=%s): %s", slot["pass_idx"] + 1, gpu, exc)
+            # Drain any already-buffered result lines and check if the sandbox exited non-zero
+            # after LOADED_MARKER. A miner-caused crash between load and tunnel readiness must
+            # score 0.0 (failed), never infra_failed (which would void a leader round).
+            post_phase = _drain_protocol_queue(
+                sb_k,
+                q_k,
+                started_marker=slot["started_marker"],
+                result_prefix=slot["result_prefix"],
+                deadline=time.monotonic() + 0.25,
+                max_result_bytes=65_536,
+                loaded_marker=None,
+                stop_on_loaded=False,
+            )
+            slot["lines"].extend(post_phase["lines"])
+            mres_post: dict[str, Any] = {}
+            if slot["lines"]:
+                try:
+                    mres_post = parse_result("".join(slot["lines"]), prefix=slot["prefix"])
+                except R.SolutionRejected:
+                    mres_post = {}
+            poll_rc: int | None = None
+            poll_fn = getattr(sb_k, "poll", None)
+            if callable(poll_fn):
+                try:
+                    raw_poll = poll_fn()
+                    if isinstance(raw_poll, int):
+                        poll_rc = raw_poll
+                except Exception:
+                    poll_rc = None
+            if poll_rc is None:
+                raw_rc = getattr(sb_k, "returncode", None)
+                if isinstance(raw_rc, int):
+                    poll_rc = raw_rc
+            if mres_post.get("status") == "failed" or (poll_rc is not None and poll_rc not in (0, -15, 143)):
+                wall_s = round(max(0.001, time.monotonic() - started_k), 4)
+                obs_gpu = normalize_observed_gpu(mres_post.get("observed_gpu"), gpu)
+                reason = R.sanitize_sandbox_reason(mres_post.get("reason_code"), default=R.EVAL_CRASH)
+                slot["load_failure"] = (reason, obs_gpu, load_s_k, wall_s)
+                return
             slot["infra_error"] = R.SANDBOX_START_FAILED
             return
         slot["tunnel_url"] = t_url
@@ -722,12 +762,17 @@ def run_round_entry(
                 else:
                     s["wait_timed_out"] = True
                     s["exit_code"] = None
-            # Snapshot lines and pre-termination stream errors across all slots after all
-            # miner waits finish and immediately before finally: terminates sandboxes.
+            # Snapshot lines, pre-termination stream errors, and true stdout EOF across all slots
+            # after all miner waits finish and immediately before finally: terminates sandboxes.
             for s in miner_slots:
                 with s["drain_lock"]:
                     s["lines"].extend(s["drain_state"].get("lines") or [])
                     s["stream_error_snapshot"] = s["drain_state"].get("stream_error")
+                    s["eof_snapshot"] = (
+                        s["drain_state"].get("finished_at") is not None
+                        and not s["drain_state"].get("timed_out", False)
+                        and s["drain_state"].get("stream_error") is None
+                    )
 
         finished_at = coord_phase["finished_at"] or time.monotonic()
     finally:
@@ -1015,11 +1060,18 @@ def run_round_entry(
 
     if miner_exit_code != 0:
         # If the Coordinator already completed all passes cleanly (including HTTP 200 /shutdown)
-        # and every missing exit code was caused by a Modal post-EOF wait() RPC timeout (with no
-        # miner slot reporting a crash), treat as infra_failed rather than falsely scoring 0.0.
+        # and every missing exit code was caused by a Modal post-EOF wait() RPC timeout — i.e.,
+        # stdout reached true EOF before termination (eof_snapshot is True, not a drain deadline
+        # or post-terminate stream close) with no miner slot reporting a crash — treat as
+        # infra_failed rather than falsely scoring 0.0. If stdout never reached EOF before
+        # termination, the container hung inside the sandbox and scores 0.0 (failed).
         if (
             miner_exit_code is None
-            and all(s["wait_timed_out"] for s in miner_slots if s["exit_code"] is None)
+            and all(
+                s["wait_timed_out"] and s["eof_snapshot"]
+                for s in miner_slots
+                if s["exit_code"] is None
+            )
             and not any(m.get("status") == "failed" for m in miner_results)
         ):
             logger.warning(

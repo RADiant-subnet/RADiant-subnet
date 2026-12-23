@@ -594,3 +594,248 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
         miner_wait_times_out=True,
     )
     assert out3.status == "infra_failed", out3
+
+
+def test_p0_post_loaded_tunnel_failure_and_in_container_shutdown_hang_fault_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1 & P0-2: Post-LOADED_MARKER miner crash and in-container shutdown hang must score 0.0 (failed), never infra_failed."""
+    manifest = load_manifest_file(FIXTURE_002).pinned
+    preds = {"0" * 32: {lbl: 0.1 for lbl in manifest["labels"]}}
+
+    class _FakeTunnel:
+        url = "https://miner-test.modal.host"
+
+    class _SimpleFakeImg:
+        def pip_install(self, *_a, **_k):
+            return self
+
+        def add_local_file(self, *_a, **_k):
+            return self
+
+        def run_commands(self, *_a, **_k):
+            return self
+
+        def add_local_python_source(self, *_a, **_k):
+            return self
+
+    def _run_custom(miner_factory, coord_payload: dict):
+        class _FakeCoordSb:
+            def __init__(self, proto: str) -> None:
+                self._proto = proto
+                self.returncode = 0
+
+            @property
+            def stdout(self):
+                pfx = f"{self._proto} "
+                yield pfx + STARTED_MARKER + "\n"
+                yield pfx + RESULT_PREFIX + json.dumps(coord_payload) + "\n"
+
+            def wait(self, raise_on_termination: bool = False):
+                pass
+
+            def terminate(self):
+                pass
+
+        def _fake_create(*cmd, **kw):
+            tok = kw["env"]["RADIANT_PROTO_TOKEN"]
+            if "serve" in cmd:
+                return miner_factory(tok)
+            return _FakeCoordSb(tok)
+
+        fake_modal = SimpleNamespace(
+            App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
+            Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _SimpleFakeImg()),
+            Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
+            Sandbox=SimpleNamespace(create=_fake_create),
+        )
+        monkeypatch.setitem(__import__("sys").modules, "modal", fake_modal)
+        monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.05)
+        return mr.run_round_entry(
+            image_id="im-test",
+            volume_name="vol-test",
+            gpu="T4",
+            cpus=4,
+            manifest=manifest,
+            total_megapixels=100.0,
+            order_seed="seed-p0-traps",
+            expected_item_count=1,
+            gpu_wait_s=60.0,
+            passes=2,
+        )
+
+    # Case A (P0-1): Miner crashes with non-zero exit after LOADED_MARKER so tunnels() raises -> failed (EVAL_CRASH).
+    class _CrashedAfterLoadMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 1
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+
+        def poll(self):
+            return 1
+
+        def tunnels(self, timeout: float = 30.0):
+            raise RuntimeError("sandbox exited before tunnel became ready")
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    out_crash = _run_custom(
+        _CrashedAfterLoadMiner,
+        {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+    )
+    assert out_crash.status == "failed" and out_crash.reason_code == R.EVAL_CRASH, out_crash
+
+    # Case B (P0-1 safety): Live miner sandbox (poll() is None) hitting Modal tunnel API error stays infra_failed.
+    class _LiveTunnelInfraErrorMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = None
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+
+        def poll(self):
+            return None
+
+        def tunnels(self, timeout: float = 30.0):
+            raise RuntimeError("modal tunnel control-plane timeout")
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    out_live_err = _run_custom(
+        _LiveTunnelInfraErrorMiner,
+        {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+    )
+    assert out_live_err.status == "infra_failed" and out_live_err.reason_code == R.SANDBOX_START_FAILED, out_live_err
+
+    # Case C (P0-2): In-container hang after clean /shutdown (stdout stays open, drain_done NOT set) -> failed, NOT infra_failed.
+    release_stdout = threading.Event()
+
+    class _HungInContainerMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = None
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            # Simulate parent harness stuck in cleanup before emitting result or closing stdout.
+            release_stdout.wait(timeout=2.0)
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            release_stdout.wait(timeout=2.0)
+
+        def terminate(self):
+            release_stdout.set()
+
+    try:
+        out_hang = _run_custom(
+            _HungInContainerMiner,
+            {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+        )
+    finally:
+        release_stdout.set()
+    assert out_hang.status == "failed", out_hang
+    assert out_hang.reason_code == R.SANDBOX_FAILED, out_hang
+
+    # Case B2 (CodeRabbit arch review): Graceful SIGTERM preemption (rc=143/-15) without failed result stays infra_failed.
+    class _SigtermPreemptedTunnelMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 143
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+
+        def poll(self):
+            return 143
+
+        def tunnels(self, timeout: float = 30.0):
+            raise RuntimeError("sandbox preempted with SIGTERM")
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    out_sigterm = _run_custom(
+        _SigtermPreemptedTunnelMiner,
+        {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+    )
+    assert out_sigterm.status == "infra_failed" and out_sigterm.reason_code == R.SANDBOX_START_FAILED, out_sigterm
+
+    # Case D (CodeRabbit PR #89 regression): Background drain hits its own deadline (sets drain_done
+    # with timed_out=True and finished_at=None, NO true EOF) -> must score failed (0.0), NOT infra_failed.
+    real_drain = mr._drain_protocol_queue
+
+    def _timeout_post_load_drain(sb, q, **kw):
+        # Let Phase 1 load drain and Coordinator drain run normally; force post-load miner drain to time out.
+        if kw.get("loaded_marker") is None and kw.get("max_result_bytes") == 65_536:
+            return {
+                "lines": [],
+                "loaded_at": None,
+                "finished_at": None,
+                "timed_out": True,
+                "result_overflow": False,
+                "stream_error": None,
+            }
+        return real_drain(sb, q, **kw)
+
+    monkeypatch.setattr(mr, "_drain_protocol_queue", _timeout_post_load_drain)
+    release_stdout_d = threading.Event()
+
+    class _DrainDeadlineMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = None
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            release_stdout_d.wait(timeout=2.0)
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            release_stdout_d.wait(timeout=2.0)
+
+        def terminate(self):
+            release_stdout_d.set()
+
+    try:
+        out_drain_to = _run_custom(
+            _DrainDeadlineMiner,
+            {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+        )
+    finally:
+        release_stdout_d.set()
+    assert out_drain_to.status == "failed", out_drain_to
+    assert out_drain_to.reason_code == R.SANDBOX_FAILED, out_drain_to
