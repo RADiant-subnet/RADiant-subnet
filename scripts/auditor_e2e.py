@@ -50,6 +50,7 @@ from round.score import (
     mean_eligible_auroc,
     min_crown_quality_for,
     min_overtake_pauroc_gain_for,
+    require_non_regressing_quality_for,
     score_round_entries,
 )
 from sandbox.pricing import compute_cost_usd
@@ -163,6 +164,7 @@ def _synthetic_round(
         overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
         min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
         min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+        require_non_regressing_quality=require_non_regressing_quality_for(manifest["scoring_rule"]),
         efficiency_overtake=efficiency_overtake_for(manifest["scoring_rule"]),
     )
     t0 = datetime(2026, 12, 12, 12, round_ordinal, 0, tzinfo=timezone.utc)

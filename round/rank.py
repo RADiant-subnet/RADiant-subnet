@@ -39,6 +39,7 @@ def rank_round(
     overtake_epsilon: float = 0.01,
     min_crown_quality: float = 0.0,
     min_overtake_pauroc_gain: float = 0.0,
+    require_non_regressing_quality: bool = False,
     efficiency_overtake: Mapping[str, Any] | None = None,
 ) -> RankDecision:
     leader_entry = next((e for e in entries if e.role == "leader"), None)
@@ -68,36 +69,44 @@ def rank_round(
         )
 
     # 3. Pick best surviving challenger meeting min_crown_quality and (against a surviving leader
-    #    when min_overtake_pauroc_gain > 0) at least one of the two overtake paths:
-    #      Path 1 (Clinical Upgrade): non-regressing quality (Q >= leader.Q) AND
-    #          mean AUROC/pAUROC gain >= min_overtake_pauroc_gain (strictly > 0).
+    #    when min_overtake_pauroc_gain > 0 or require_non_regressing_quality is pinned) at least one
+    #    of the two overtake paths:
+    #      Path 1 (Clinical Upgrade): non-regressing quality (when require_non_regressing_quality is
+    #          pinned) AND mean AUROC/pAUROC gain >= min_overtake_pauroc_gain (strictly > 0, when pinned).
     #      Path 2 (Quantization / Efficiency Upgrade, when efficiency_overtake is configured):
-    #          quality drop <= max_quality_drop AND mean pAUROC drop <= max_pauroc_drop AND
-    #          (>= min_speedup_ratio faster OR >= min_cost_reduction_ratio cheaper).
+    #          quality drop <= max_quality_drop AND mean pAUROC drop <= max_pauroc_drop (when applicable)
+    #          AND (>= min_speedup_ratio faster OR >= min_cost_reduction_ratio cheaper).
     #    Deterministic tie-break: higher final_score, earlier commit_block, lower submission_id.
+    has_scored_leader = leader_entry is not None and leader_entry.status == "scored"
     enforce_pauroc_gain = (
-        leader_entry is not None
-        and leader_entry.status == "scored"
+        has_scored_leader
         and min_pauroc_gain > 0.0
+        and leader_entry is not None
         and leader_entry.mean_auroc is not None
     )
+    enforce_non_regressing_q = has_scored_leader and bool(require_non_regressing_quality)
+    enforce_overtake_gate = enforce_pauroc_gain or enforce_non_regressing_q
 
     def _passes_overtake_gate(e: EntryMetrics) -> bool:
-        if not enforce_pauroc_gain:
+        if not enforce_overtake_gate:
             return True
-        assert leader_entry is not None and leader_entry.mean_auroc is not None
-        if e.mean_auroc is None:
-            return False
+        assert leader_entry is not None
         leader_q = scored[leader_entry.submission_id].quality
         cand_q = scored[e.submission_id].quality
-        delta_auroc = e.mean_auroc - leader_entry.mean_auroc
+        delta_auroc: float | None = (
+            (e.mean_auroc - leader_entry.mean_auroc)
+            if (e.mean_auroc is not None and leader_entry.mean_auroc is not None)
+            else None
+        )
 
-        # Path 1: Clinical Upgrade (zero Q regression + required pAUROC gain).
-        if (
-            cand_q >= leader_q - 1e-9
+        # Path 1: Clinical Upgrade.
+        q_ok = (not enforce_non_regressing_q) or (cand_q >= leader_q - 1e-9)
+        pauroc_ok = (not enforce_pauroc_gain) or (
+            delta_auroc is not None
             and delta_auroc > 0.0
             and delta_auroc >= (min_pauroc_gain - 1e-9)
-        ):
+        )
+        if q_ok and pauroc_ok:
             return True
 
         # Path 2: Quantization / Inference Efficiency Upgrade (when configured).
@@ -106,7 +115,11 @@ def rank_round(
             min_cost_red = float(efficiency_overtake["min_cost_reduction_ratio"])
             max_q_drop = max(0.0, float(efficiency_overtake.get("max_quality_drop", 0.0)))
             max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
-            if cand_q >= leader_q - max_q_drop - 1e-9 and delta_auroc >= -max_pauroc_drop - 1e-9:
+            eff_q_ok = cand_q >= leader_q - max_q_drop - 1e-9
+            eff_pauroc_ok = (not enforce_pauroc_gain) or (
+                delta_auroc is not None and delta_auroc >= -max_pauroc_drop - 1e-9
+            )
+            if eff_q_ok and eff_pauroc_ok:
                 speedup_ok = (
                     leader_entry.eval_s > 0.0
                     and e.eval_s > 0.0

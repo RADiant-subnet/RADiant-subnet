@@ -47,6 +47,7 @@ from round.score import (
     mean_eligible_auroc,
     min_crown_quality_for,
     min_overtake_pauroc_gain_for,
+    require_non_regressing_quality_for,
     score_round_entries,
 )
 from sandbox.pricing import CURRENT_PRICING_VERSION, PRICING_SCHEDULES, compute_cost_usd
@@ -470,6 +471,7 @@ def verify_round_evidence(
     overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
     min_crown_quality = min_crown_quality_for(scoring_rule)
     min_overtake_pauroc_gain = min_overtake_pauroc_gain_for(scoring_rule)
+    require_non_regressing_quality = require_non_regressing_quality_for(scoring_rule)
     efficiency_overtake = efficiency_overtake_for(scoring_rule)
     decision = rank_round(
         metrics_list,
@@ -477,6 +479,7 @@ def verify_round_evidence(
         overtake_epsilon=overtake_epsilon,
         min_crown_quality=min_crown_quality,
         min_overtake_pauroc_gain=min_overtake_pauroc_gain,
+        require_non_regressing_quality=require_non_regressing_quality,
         efficiency_overtake=efficiency_overtake,
     )
     if decision.status != "completed":

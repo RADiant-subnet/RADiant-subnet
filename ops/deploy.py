@@ -394,6 +394,9 @@ try:
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
             "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
             "THEN 'positive' ELSE 'none' END) AS min_pauroc_gain_mode, "
+            "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'require_non_regressing_quality') = 'boolean' "
+            "AND (manifest->'scoring_rule'->>'require_non_regressing_quality')::boolean "
+            "THEN 'true' ELSE 'false' END) AS req_non_regressing_q, "
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'anchor_quality_margin') = 'number' "
             "THEN 'set' ELSE 'none' END) AS anchor_margin_mode, "
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'efficiency_overtake') = 'object' "
@@ -402,7 +405,7 @@ try:
             "OR jsonb_typeof(manifest->'harness'->'max_batch_size') = 'null' "
             "THEN 'true' ELSE 'false' END) AS harness_batch_free "
             "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, anchor_margin_mode, eff_overtake_mode, harness_batch_free"
+            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, req_non_regressing_q, anchor_margin_mode, eff_overtake_mode, harness_batch_free"
         ).fetchall()
     open_features = sorted({
         f"{k}={r[col]}"
@@ -412,6 +415,7 @@ try:
             ("label_aggregation", "label_agg", "arithmetic"),
             ("efficiency_scaling", "eff_scaling", "linear"),
             ("min_overtake_pauroc_gain", "min_pauroc_gain_mode", "none"),
+            ("require_non_regressing_quality", "req_non_regressing_q", "false"),
             ("anchor_quality_margin", "anchor_margin_mode", "none"),
             ("efficiency_overtake", "eff_overtake_mode", "none"),
             ("harness_batch_free", "harness_batch_free", "false"),
@@ -479,6 +483,11 @@ _PSQL_PROBE_SQL = (
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
     "AND jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
     "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
+    "UNION "
+    "SELECT 'require_non_regressing_quality=true' AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND jsonb_typeof(manifest->'scoring_rule'->'require_non_regressing_quality') = 'boolean' "
+    "AND (manifest->'scoring_rule'->>'require_non_regressing_quality')::boolean "
     "UNION "
     "SELECT 'anchor_quality_margin=set' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
@@ -605,13 +614,16 @@ def _incompatible_open_scoring_rules(
         ranking_features = [
             f
             for f in open_scoring_features
-            if f.startswith(("min_overtake_pauroc_gain=", "efficiency_overtake="))
+            if f.startswith(
+                ("min_overtake_pauroc_gain=", "require_non_regressing_quality=", "efficiency_overtake=")
+            )
         ]
         harness_features = [f for f in open_scoring_features if f.startswith("harness_batch_free=")]
         quality_features = [
             f
             for f in open_scoring_features
             if not f.startswith("min_overtake_pauroc_gain=")
+            and not f.startswith("require_non_regressing_quality=")
             and not f.startswith("efficiency_overtake=")
             and not f.startswith("efficiency_scaling=")
             and not f.startswith("anchor_quality_margin=")
@@ -652,6 +664,12 @@ def _incompatible_open_scoring_rules(
                 and "min_overtake_pauroc_gain" in rk_proc.stdout
                 and "min_overtake_pauroc_gain" in rn_proc.stdout
             )
+            non_reg_q_ok = (
+                rk_proc.returncode == 0
+                and rn_proc.returncode == 0
+                and "require_non_regressing_quality" in rk_proc.stdout
+                and "require_non_regressing_quality" in rn_proc.stdout
+            )
             eff_overtake_ok = (
                 rk_proc.returncode == 0
                 and rn_proc.returncode == 0
@@ -661,6 +679,9 @@ def _incompatible_open_scoring_rules(
             for feat in ranking_features:
                 if feat == "min_overtake_pauroc_gain=positive":
                     if not pauroc_rank_ok:
+                        incompatible.append(feat)
+                elif feat == "require_non_regressing_quality=true":
+                    if not non_reg_q_ok:
                         incompatible.append(feat)
                 elif feat == "efficiency_overtake=enabled":
                     if not eff_overtake_ok:

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from campaign import store as campaign_store
 from campaign.manifest import build_manifest, load_manifest_file
 from campaign.models import ManifestError
 from round.quality import compute_entry_quality
@@ -20,6 +21,7 @@ from round.score import (
     mean_eligible_auroc,
     min_crown_quality_for,
     min_overtake_pauroc_gain_for,
+    require_non_regressing_quality_for,
     score_round_entries,
 )
 from sandbox.pricing import CURRENT_PRICING_VERSION, compute_cost_usd
@@ -41,15 +43,22 @@ def _minimal_manifest(**scoring_overrides: Any) -> dict[str, Any]:
 def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake():
     # Omitted by default on v2 so legacy hashes stay intact.
     base = build_manifest(_minimal_manifest())
+    assert "require_non_regressing_quality" not in base.pinned["scoring_rule"]
     assert "anchor_quality_margin" not in base.pinned["scoring_rule"]
     assert "efficiency_overtake" not in base.pinned["scoring_rule"]
+    assert require_non_regressing_quality_for(base.pinned["scoring_rule"]) is False
     assert anchor_quality_margin_for(base.pinned["scoring_rule"]) is None
     assert efficiency_overtake_for(base.pinned["scoring_rule"]) is None
 
-    # Valid v2 configuration with both options.
+    # Explicit false is also omitted from canonical manifest.
+    base_false = build_manifest(_minimal_manifest(require_non_regressing_quality=False))
+    assert base_false.manifest_hash == base.manifest_hash
+
+    # Valid v2 configuration with all options.
     built = build_manifest(
         _minimal_manifest(
             min_overtake_pauroc_gain=0.025,
+            require_non_regressing_quality=True,
             anchor_quality_margin=0.05,
             efficiency_overtake={
                 "min_speedup_ratio": 2.0,
@@ -60,6 +69,7 @@ def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake()
         )
     )
     sr = built.pinned["scoring_rule"]
+    assert sr["require_non_regressing_quality"] is True
     assert sr["anchor_quality_margin"] == 0.05
     assert sr["efficiency_overtake"] == {
         "min_speedup_ratio": 2.0,
@@ -68,6 +78,12 @@ def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake()
         "max_pauroc_drop": 0.003,
     }
     assert built.manifest_hash != base.manifest_hash
+
+    # Rejected on v1 or non-boolean.
+    with pytest.raises(ManifestError, match="require_non_regressing_quality"):
+        build_manifest(_minimal_manifest(name="weighted_quality_speed_cost_v1", require_non_regressing_quality=True))
+    with pytest.raises(ManifestError, match="require_non_regressing_quality"):
+        build_manifest(_minimal_manifest(require_non_regressing_quality="yes"))
 
     # Rejected on v1.
     with pytest.raises(ManifestError, match="anchor_quality_margin"):
@@ -169,8 +185,10 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     eps = float(rule["overtake_epsilon"])
     min_q = min_crown_quality_for(rule)
     min_pauroc = min_overtake_pauroc_gain_for(rule)
+    req_non_reg = require_non_regressing_quality_for(rule)
     eff_ot = efficiency_overtake_for(rule)
     assert min_pauroc == 0.025
+    assert req_non_reg is True
     assert eff_ot is not None
 
     leader = EntryMetrics(
@@ -197,7 +215,8 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         mean_auroc=0.90,
     )
     # Even under aggressive v2 weights where broken_f2's final_score would beat leader by >5%,
-    # Path 1 rejects because Q < leader.Q and Path 2 rejects because Q < leader.Q - 0.003.
+    # Path 1 rejects because require_non_regressing_quality=True and Q < leader.Q,
+    # and Path 2 rejects because Q < leader.Q - 0.003.
     agg_rule = {**rule, "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15}, "anchor_quality_margin": 0.10}
     sc_broken = score_round_entries([leader, broken_f2], agg_rule)
     assert sc_broken[2].final_score > sc_broken[1].final_score * (1.0 + eps)
@@ -207,10 +226,25 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_broken.overtaken is False
     assert dec_broken.winner_submission_id == 1
+
+    # Frozen pre-PR#87 manifests (min_overtake_pauroc_gain > 0 WITHOUT require_non_regressing_quality)
+    # preserve exact historical replay semantics.
+    dec_legacy_replay = rank_round(
+        [leader, broken_f2],
+        sc_broken,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=0.01,
+        require_non_regressing_quality=False,
+        efficiency_overtake=None,
+    )
+    assert dec_legacy_replay.overtaken is True
+    assert dec_legacy_replay.winner_submission_id == 2
 
     # 2. Path 1 — Clinical Upgrade: delta pAUROC = +0.024 (< 0.025) is blocked; +0.025 with Q >= leader.Q overtakes!
     near_miss = EntryMetrics(3, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=111, mean_auroc=0.884)
@@ -221,6 +255,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_near.overtaken is False
@@ -233,6 +268,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_gen.overtaken is True
@@ -250,6 +286,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_quant.overtaken is True
@@ -264,6 +301,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_small.overtaken is False
@@ -277,6 +315,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_drop.overtaken is False
@@ -290,6 +329,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_pdrop.overtaken is False
@@ -333,6 +373,7 @@ def test_auditor_verifies_path2_quantized_overtake_and_dynamic_anchor_on_testnet
         overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
         min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
         min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+        require_non_regressing_quality=require_non_regressing_quality_for(manifest["scoring_rule"]),
         efficiency_overtake=efficiency_overtake_for(manifest["scoring_rule"]),
     )
     assert dec.overtaken is True
@@ -391,3 +432,30 @@ def test_auditor_verifies_path2_quantized_overtake_and_dynamic_anchor_on_testnet
     tampered["overtaken"] = False
     with pytest.raises(auditor.AuditMismatchError, match="winner_submission_id"):
         auditor.verify_round_evidence(tampered, manifest, expected_manifest_hash=mhash)
+
+
+def test_set_status_refuses_activating_campaign_with_unsupported_future_scoring_pins():
+    """Activating a draft/closed campaign must validate stored manifest pins before flipping status."""
+    future_manifest = copy.deepcopy(load_manifest_file(FIXTURE_002).pinned)
+    future_manifest["scoring_rule"]["future_unknown_overtake_pin"] = True
+
+    class _StubConn:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def execute(self, sql: str, params=()):
+            self.queries.append(" ".join(sql.split()))
+
+            class _Cursor:
+                def fetchone(self_inner):
+                    if "SELECT manifest FROM campaigns" in sql:
+                        return {"manifest": future_manifest}
+                    return {"id": "cxr-future", "status": "open"}
+
+            return _Cursor()
+
+    stub = _StubConn()
+    with pytest.raises(ManifestError, match="unknown keys"):
+        campaign_store.set_status(stub, "cxr-future", "open")
+    assert not any("UPDATE campaigns" in q for q in stub.queries)
+

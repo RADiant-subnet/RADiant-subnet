@@ -1741,24 +1741,29 @@ def test_rollback_guards_anchor_quality_margin_and_efficiency_overtake(tmp_path)
         encoding="utf-8",
     )
     (pusher / "round" / "rank.py").write_text(
-        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0, efficiency_overtake=None): pass\n",
+        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0, require_non_regressing_quality=False, efficiency_overtake=None): pass\n",
         encoding="utf-8",
     )
     (pusher / "round" / "runner.py").write_text(
-        "def execute_round(): rank_round([], {}, min_overtake_pauroc_gain=0.025, efficiency_overtake=None)\n",
+        "def execute_round(): rank_round([], {}, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=True, efficiency_overtake=None)\n",
         encoding="utf-8",
     )
     _git(pusher, "add", "round/score.py", "round/rank.py", "round/runner.py")
-    _git(pusher, "commit", "-m", "add anchor_quality_margin and efficiency_overtake")
+    _git(pusher, "commit", "-m", "add anchor_quality_margin, require_non_regressing_quality, and efficiency_overtake")
     _git(pusher, "push", "origin", "main")
     new_commit = _git(pusher, "rev-parse", "HEAD")
     _git(host_repo, "fetch", "origin")
 
     ops, _ = _make_fake_ops(applied_migrations={"0001_init": mig1_sha}, health_ok=True)
-    features = ("anchor_quality_margin=set", "efficiency_overtake=enabled", "min_overtake_pauroc_gain=positive")
+    features = (
+        "anchor_quality_margin=set",
+        "efficiency_overtake=enabled",
+        "min_overtake_pauroc_gain=positive",
+        "require_non_regressing_quality=true",
+    )
     assert deploy._incompatible_open_scoring_rules(
         cfg, ops, old_commit, ("weighted_quality_speed_cost_v2",), features
-    ) == ["anchor_quality_margin=set", "efficiency_overtake=enabled"]
+    ) == ["anchor_quality_margin=set", "efficiency_overtake=enabled", "require_non_regressing_quality=true"]
     assert deploy._incompatible_open_scoring_rules(
         cfg, ops, new_commit, ("weighted_quality_speed_cost_v2",), features
     ) == []

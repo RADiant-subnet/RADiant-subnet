@@ -112,6 +112,14 @@ def min_overtake_pauroc_gain_for(scoring_rule: Mapping[str, object]) -> float:
     return max(0.0, float(raw))  # type: ignore[arg-type]
 
 
+def require_non_regressing_quality_for(scoring_rule: Mapping[str, object]) -> bool:
+    """Return whether Path-1 overtakes require ``challenger.quality >= leader.quality`` on ``v2``."""
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
+    if rule_name != "weighted_quality_speed_cost_v2":
+        return False
+    return bool(scoring_rule.get("require_non_regressing_quality", False))
+
+
 def anchor_quality_margin_for(scoring_rule: Mapping[str, object]) -> float | None:
     """Return the manifest-pinned dynamic anchor quality margin (``None`` when unset or ``v1``)."""
     rule_name = ensure_supported_scoring_rule(scoring_rule)

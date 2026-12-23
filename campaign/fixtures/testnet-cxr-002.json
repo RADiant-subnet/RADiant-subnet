@@ -60,6 +60,7 @@
     "weights": {"quality": 0.85, "speed": 0.075, "cost": 0.075},
     "overtake_epsilon": 0.05,
     "min_overtake_pauroc_gain": 0.025,
+    "require_non_regressing_quality": true,
     "anchor_quality_margin": 0.05,
     "efficiency_overtake": {
       "min_speedup_ratio": 2.0,

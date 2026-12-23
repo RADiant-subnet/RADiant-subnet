@@ -51,7 +51,8 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 | `min_crown_quality` | **`0.40`** | `0.25` | `0.00` (none) |
 | `anchor_quality_margin` | **`0.05`** (`Q >= max(0.40, ref_Q - 0.05)`) | Omitted (`Q >= min_crown_quality`) | N/A |
 | `overtake_epsilon` | **`0.05`** (`+5%` relative) | `0.01` (`+1%`) | `0.01` (`+1%`) |
-| `min_overtake_pauroc_gain` | **`0.025`** (Path 1: `Q >= leader.Q` & `ΔpAUROC >= +0.025`) | Omitted (`0.0`) | Omitted (`0.0`) |
+| `min_overtake_pauroc_gain` | **`0.025`** (`ΔpAUROC >= +0.025`) | Omitted (`0.0`) | Omitted (`0.0`) |
+| `require_non_regressing_quality` | **`true`** (Path 1 requires `Q >= leader.Q`) | Omitted (`false`) | N/A |
 | `efficiency_overtake` (Path 2) | **`>= 2.0×` faster OR `>= 2.0×` cheaper**, `ΔQ >= -0.003`, `ΔpAUROC >= -0.003` | Omitted | N/A |
 | Quality blend (`auroc_fbeta`) | **`60/40` geometric: `q_pAUROC(0.30)^0.60 × q_F2@0.20^0.40`** | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` |
 | `metric_aggregation` | **`geometric`** | `arithmetic` | `arithmetic` |
