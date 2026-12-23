@@ -758,3 +758,84 @@ def test_p0_post_loaded_tunnel_failure_and_in_container_shutdown_hang_fault_attr
         release_stdout.set()
     assert out_hang.status == "failed", out_hang
     assert out_hang.reason_code == R.SANDBOX_FAILED, out_hang
+
+    # Case B2 (CodeRabbit arch review): Graceful SIGTERM preemption (rc=143/-15) without failed result stays infra_failed.
+    class _SigtermPreemptedTunnelMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = 143
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+
+        def poll(self):
+            return 143
+
+        def tunnels(self, timeout: float = 30.0):
+            raise RuntimeError("sandbox preempted with SIGTERM")
+
+        def wait(self, raise_on_termination: bool = False):
+            pass
+
+        def terminate(self):
+            pass
+
+    out_sigterm = _run_custom(
+        _SigtermPreemptedTunnelMiner,
+        {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+    )
+    assert out_sigterm.status == "infra_failed" and out_sigterm.reason_code == R.SANDBOX_START_FAILED, out_sigterm
+
+    # Case D (CodeRabbit PR #89 regression): Background drain hits its own deadline (sets drain_done
+    # with timed_out=True and finished_at=None, NO true EOF) -> must score failed (0.0), NOT infra_failed.
+    real_drain = mr._drain_protocol_queue
+
+    def _timeout_post_load_drain(sb, q, **kw):
+        # Let Phase 1 load drain and Coordinator drain run normally; force post-load miner drain to time out.
+        if kw.get("loaded_marker") is None and kw.get("max_result_bytes") == 65_536:
+            return {
+                "lines": [],
+                "loaded_at": None,
+                "finished_at": None,
+                "timed_out": True,
+                "result_overflow": False,
+                "stream_error": None,
+            }
+        return real_drain(sb, q, **kw)
+
+    monkeypatch.setattr(mr, "_drain_protocol_queue", _timeout_post_load_drain)
+    release_stdout_d = threading.Event()
+
+    class _DrainDeadlineMiner:
+        def __init__(self, proto: str) -> None:
+            self._proto = proto
+            self.returncode = None
+
+        @property
+        def stdout(self):
+            pfx = f"{self._proto} "
+            yield pfx + STARTED_MARKER + "\n"
+            yield pfx + LOADED_MARKER + "\n"
+            release_stdout_d.wait(timeout=2.0)
+
+        def tunnels(self, timeout: float = 30.0):
+            return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def wait(self, raise_on_termination: bool = False):
+            release_stdout_d.wait(timeout=2.0)
+
+        def terminate(self):
+            release_stdout_d.set()
+
+    try:
+        out_drain_to = _run_custom(
+            _DrainDeadlineMiner,
+            {"status": "completed", "mode": "coordinator", "passes": 2, "failed_items": 0, "predictions": preds},
+        )
+    finally:
+        release_stdout_d.set()
+    assert out_drain_to.status == "failed", out_drain_to
+    assert out_drain_to.reason_code == R.SANDBOX_FAILED, out_drain_to

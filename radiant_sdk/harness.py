@@ -1943,6 +1943,9 @@ def serve(args) -> None:
         slow_requests: dict[str, float] = {}
         t_serve_start = time.monotonic()
         t_first_req: float | None = None
+        watchdog_lock = threading.Lock()
+        watchdog_ref: list[threading.Timer | None] = [None]
+        server_ref: list[Any] = []
 
         try:
             try:
@@ -1968,8 +1971,6 @@ def serve(args) -> None:
                     on_infer_s=_accum_infer,
                 )
 
-                watchdog_lock = threading.Lock()
-                watchdog_ref: list[threading.Timer | None] = [None]
                 in_flight_lock = threading.Lock()
                 in_flight = 0
                 timed_out_while_idle = False
@@ -1999,8 +2000,6 @@ def serve(args) -> None:
                     finally:
                         with in_flight_lock:
                             in_flight -= 1
-
-                server_ref: list[Any] = []
 
                 def _trigger_shutdown() -> None:
                     shutdown_requested.set()
@@ -2050,6 +2049,9 @@ def serve(args) -> None:
                 startup_wait_s = max(180.0, min(7200.0, startup_wait_s))
                 _arm_watchdog(max(startup_wait_s, float(args.eval_timeout)))
             except Exception as exc:
+                with watchdog_lock:
+                    if watchdog_ref[0] is not None:
+                        watchdog_ref[0].cancel()
                 if server_ref:
                     try:
                         server_ref[0].server_close()

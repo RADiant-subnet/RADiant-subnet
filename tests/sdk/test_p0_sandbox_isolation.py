@@ -427,6 +427,59 @@ def test_p0_1_serve_precreates_stage_binds_before_loaded_and_maps_enospc_to_eval
     assert order.index("finish:defer=True") < order.index("emit:completed") < order.index("cleanup_home")
 
 
+def test_p0_1_serve_setup_failure_in_configure_stage_dir_emits_eval_crash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CodeRabbit PR #89: _configure_stage_dir() failure must not hit UnboundLocalError on server_ref and must emit EVAL_CRASH."""
+    stage_dir = tmp_path / "stage_err"
+    stage_dir.mkdir()
+
+    class _FakeStageCtx:
+        def __enter__(self):
+            return str(stage_dir)
+
+        def __exit__(self, *_a):
+            return False
+
+    dummy_proc = SimpleNamespace(pid=77, _radiant_stage_owner=None, _radiant_worker_home=None, _radiant_skip_home_cleanup=True)
+    killed: list[object] = []
+    failed: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(h, "_make_stage_tempdir", lambda: _FakeStageCtx())
+    monkeypatch.setattr(
+        h,
+        "_spawn_and_load",
+        lambda args, *, emit_loaded_marker=True: (
+            dummy_proc, 10, 11, SimpleNamespace(), {"import_s": 0.1, "load_total_s": 0.2, "device": "cpu", "load_timeout_s": 30.0}
+        ),
+    )
+    monkeypatch.setattr(h, "_configure_stage_dir", lambda *_a: (_ for _ in ()).throw(OSError("chmod failed")))
+    monkeypatch.setattr(h, "_kill_worker", lambda p: killed.append(p))
+    monkeypatch.setattr(h, "_close_worker", lambda *_a: None)
+    monkeypatch.setattr(h, "_cleanup_worker_home", lambda *_a: None)
+
+    def _fake_fail(code: str, detail: str, **_kw):
+        failed.append((code, detail))
+        raise SystemExit(1)
+
+    monkeypatch.setattr(h, "fail", _fake_fail)
+
+    args = SimpleNamespace(
+        labels="tuberculosis",
+        _inference_token="tok",
+        allow_unauthenticated=False,
+        decimals=3,
+        eval_timeout=30.0,
+        host="127.0.0.1",
+        port=8000,
+    )
+    with pytest.raises(SystemExit) as exc:
+        h.serve(args)
+    assert exc.value.code == 1
+    assert killed == [dummy_proc]
+    assert len(failed) == 1 and failed[0][0] == R.EVAL_CRASH and "chmod failed" in failed[0][1]
+
+
 def test_p0_1_spawn_and_load_strips_startup_wait_env_from_worker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
