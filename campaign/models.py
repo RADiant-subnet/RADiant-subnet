@@ -362,7 +362,14 @@ SCORING_KEYS = {
     "min_overtake_pauroc_gain", "require_non_regressing_quality", "anchor_quality_margin",
     "efficiency_overtake", "pricing_version", "min_crown_quality",
 }
-EFFICIENCY_OVERTAKE_KEYS = {"min_speedup_ratio", "min_cost_reduction_ratio", "max_quality_drop", "max_pauroc_drop"}
+EFFICIENCY_OVERTAKE_KEYS = {
+    "min_speedup_ratio",
+    "min_cost_reduction_ratio",
+    "max_quality_drop",
+    "max_pauroc_drop",
+    "max_label_q_drop",
+    "max_label_pauroc_drop",
+}
 METRIC_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 LABEL_AGGREGATIONS = frozenset({"arithmetic", "geometric"})
 EFFICIENCY_SCALINGS = frozenset({"linear", "log_ratio"})
@@ -644,6 +651,20 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
                 hi=0.05,
             ),
         }
+        if eo.get("max_label_q_drop") is not None:
+            efficiency_overtake["max_label_q_drop"] = _num(
+                eo["max_label_q_drop"],
+                "scoring_rule.efficiency_overtake.max_label_q_drop",
+                lo=0.0,
+                hi=0.10,
+            )
+        if eo.get("max_label_pauroc_drop") is not None:
+            efficiency_overtake["max_label_pauroc_drop"] = _num(
+                eo["max_label_pauroc_drop"],
+                "scoring_rule.efficiency_overtake.max_label_pauroc_drop",
+                lo=0.0,
+                hi=0.10,
+            )
 
     out: dict[str, Any] = {
         "name": name,

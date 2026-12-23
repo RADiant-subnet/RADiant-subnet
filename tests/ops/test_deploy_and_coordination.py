@@ -1741,11 +1741,15 @@ def test_rollback_guards_anchor_quality_margin_and_efficiency_overtake(tmp_path)
         encoding="utf-8",
     )
     (pusher / "round" / "rank.py").write_text(
-        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0, require_non_regressing_quality=False, efficiency_overtake=None): pass\n",
+        "def rank_round(entries, scored, *, overtake_epsilon=0.01, min_overtake_pauroc_gain=0.0, "
+        "require_non_regressing_quality=False, efficiency_overtake=None):\n"
+        "    return ('max_label_pauroc_drop', 'max_label_q_drop')\n",
         encoding="utf-8",
     )
     (pusher / "round" / "runner.py").write_text(
-        "def execute_round(): rank_round([], {}, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=True, efficiency_overtake=None)\n",
+        "def execute_round():\n"
+        "    return (eligible_label_aurocs, eligible_label_qualities, "
+        "rank_round([], {}, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=True, efficiency_overtake=None))\n",
         encoding="utf-8",
     )
     _git(pusher, "add", "round/score.py", "round/rank.py", "round/runner.py")
@@ -1758,12 +1762,18 @@ def test_rollback_guards_anchor_quality_margin_and_efficiency_overtake(tmp_path)
     features = (
         "anchor_quality_margin=set",
         "efficiency_overtake=enabled",
+        "efficiency_overtake_per_label=enabled",
         "min_overtake_pauroc_gain=positive",
         "require_non_regressing_quality=true",
     )
     assert deploy._incompatible_open_scoring_rules(
         cfg, ops, old_commit, ("weighted_quality_speed_cost_v2",), features
-    ) == ["anchor_quality_margin=set", "efficiency_overtake=enabled", "require_non_regressing_quality=true"]
+    ) == [
+        "anchor_quality_margin=set",
+        "efficiency_overtake=enabled",
+        "efficiency_overtake_per_label=enabled",
+        "require_non_regressing_quality=true",
+    ]
     assert deploy._incompatible_open_scoring_rules(
         cfg, ops, new_commit, ("weighted_quality_speed_cost_v2",), features
     ) == []

@@ -2442,7 +2442,7 @@ def test_auditor_enforces_min_overtake_pauroc_gain_on_testnet_002():
         resp = TestClient(server.app).get("/v1/rounds/108/evidence")
         assert resp.status_code == 200
         api_body = resp.json()
-        assert api_body["overtake_epsilon"] == 0.05
+        assert api_body["overtake_epsilon"] == 0.03
         assert api_body["min_overtake_pauroc_gain"] == 0.025
         assert api_body["scoring_rule"]["min_overtake_pauroc_gain"] == 0.025
         assert api_body["scoring_rule"]["require_non_regressing_quality"] is True
@@ -2452,6 +2452,8 @@ def test_auditor_enforces_min_overtake_pauroc_gain_on_testnet_002():
             "min_cost_reduction_ratio": 2.0,
             "max_quality_drop": 0.003,
             "max_pauroc_drop": 0.003,
+            "max_label_pauroc_drop": 0.005,
+            "max_label_q_drop": 0.015,
         }
     finally:
         server.connect = orig_connect  # type: ignore[assignment]
