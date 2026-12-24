@@ -564,15 +564,13 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
         @property
         def stdout(self):
             if self._is_miner:
-                payload = json.dumps({"status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.3})
-                return iter([
-                    f"{self._token} {STARTED_MARKER}\n",
-                    f"{self._token} {LOADED_MARKER}\n",
-                    f"{self._token} {RESULT_PREFIX}{payload}\n",
-                ])
+                return iter([f"{STARTED_MARKER}\n"])
             payload = json.dumps({
                 "status": "completed",
                 "mode": "coordinator",
+                "observed_gpu": "T4",
+                "load_s": 1.0,
+                "eval_s": 0.3,
                 "passes": 3,
                 "predictions": {"tok1": {"tuberculosis": 0.5}},
                 "failed_items": 0,
@@ -584,6 +582,9 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
 
         def tunnels(self, timeout: float = 30.0):
             return {8000: SimpleNamespace(url="https://miner-app.modal.host")}
+
+        def poll(self):
+            return None if self._is_miner else self.returncode
 
         def wait(self, raise_on_termination: bool = False) -> None:
             pass
@@ -607,10 +608,11 @@ def test_run_round_entry_uses_submission_eval_app_and_tags_with_fallback(monkeyp
         return f"app:{name}"
 
     def _create(*args, **kw):
-        is_miner = "serve" in args
+        is_miner = any("bridge.py" in str(a) for a in args)
         if is_miner:
             seen_tags.append(dict(kw["tags"]))
-        return _FakeRoundSandbox(kw["env"]["RADIANT_PROTO_TOKEN"], is_miner=is_miner)
+            return _FakeRoundSandbox("", is_miner=True)
+        return _FakeRoundSandbox(kw["env"]["RADIANT_PROTO_TOKEN"], is_miner=False)
 
     fake_modal = types.ModuleType("modal")
     fake_modal.App = SimpleNamespace(lookup=_lookup)

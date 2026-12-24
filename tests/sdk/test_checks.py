@@ -487,7 +487,7 @@ def test_solution_image_code_zip_mode_and_remote_unpack_script(tmp_path):
     assert any(dst == "/tmp/radiant_code.zip" for _, dst in img.local_files)
     assert any(dst == "/tmp/requirements.lock" for _, dst in img.local_files)
     assert not any(dst == "/solution" for _, dst in img.local_dirs)
-    assert any(csha in cmd and "chmod -R a+rX /solution" in cmd for cmd, _ in img.commands)
+    assert any(csha in cmd and "chmod -R a+rX,go-w /solution" in cmd for cmd, _ in img.commands)
 
     # Execute the actual unpack script against temp paths (valid, .env present, hash mismatch).
     repo_root = str(Path(__file__).resolve().parents[2])

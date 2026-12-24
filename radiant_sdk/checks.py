@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import re
+import shlex
 import stat
 import zipfile
 import zlib
@@ -26,7 +27,7 @@ from pathlib import PurePosixPath
 from typing import Any, Mapping
 
 from . import reasons as R
-from .models.v1 import REQUIRED_METHODS, RESERVED_METHODS
+from .models import REQUIRED_METHODS, RESERVED_METHODS
 
 MAX_FILES = 200
 ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
@@ -208,7 +209,11 @@ def parse_env(text: str) -> dict[str, str]:
 
 
 def check_lock(text: str) -> list[str]:
-    """Every requirement pinned with ==, every one hashed, no indexes, URLs, paths or includes."""
+    """Every requirement pinned with ==, every one hashed, no indexes, URLs, paths, or pip options.
+
+    Uses ``shlex.split`` (matching pip's ``requirements`` line parser) so quoted options such as
+    ``"--no-binary=:all:"`` or ``"-c"`` can never slip past regex option checks.
+    """
     logical, buf = [], ""
     for raw in text.splitlines():
         line = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].rstrip()
@@ -223,26 +228,59 @@ def check_lock(text: str) -> list[str]:
         logical.append(buf.strip())
     pins = []
     for entry in logical:
-        req_part, sep, hash_tail = entry.partition("--hash=")
-        req_part = req_part.strip()
-        options = re.findall(r"(?:^|\s)(-{1,2}[A-Za-z][\w-]*)", entry)
-        if req_part.startswith("-") or any(o != "--hash" for o in options):
+        if any(ord(ch) < 0x20 and ch not in ("\t",) for ch in entry):
+            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: control character in {entry[:80]!r}")
+        try:
+            shlex_tokens = shlex.split(entry, comments=False, posix=True)
+        except ValueError as exc:
+            raise R.SolutionRejected(
+                R.LOCK_FORBIDDEN_OPTION,
+                f"requirements.lock: invalid quoting in {entry[:80]!r} ({exc})",
+            ) from None
+        if not shlex_tokens:
+            continue
+        # Reject ANY option-like token (bare or quoted) other than exact --hash=sha256:<64hex>.
+        for tok in shlex_tokens:
+            if tok.startswith("-") and not LOCK_HASH_RE.match(tok):
+                raise R.SolutionRejected(
+                    R.LOCK_FORBIDDEN_OPTION,
+                    f"requirements.lock: {entry[:80]} (only name==version lines)",
+                )
+        # Also verify raw regex scan so unquoted options or hyphen flags can never sneak past.
+        raw_options = re.findall(r"(?:^|\s)(-{1,2}[A-Za-z][\w-]*)", entry)
+        if any(o != "--hash" for o in raw_options):
             raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {entry[:80]} (only name==version lines)")
-        if "://" in req_part or "@" in req_part or "/" in req_part.split(";", 1)[0]:
+
+        # Partition shlex tokens into requirement+optional-marker prefix and strictly trailing --hash= tokens.
+        first_hash_idx = next((i for i, t in enumerate(shlex_tokens) if t.startswith("--hash=")), None)
+        req_tokens = shlex_tokens if first_hash_idx is None else shlex_tokens[:first_hash_idx]
+        hash_tokens = [] if first_hash_idx is None else shlex_tokens[first_hash_idx:]
+        if not req_tokens:
+            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {entry[:80]} (only name==version lines)")
+
+        req_part = entry.partition("--hash=")[0].strip()
+        if req_part.startswith("-"):
+            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {entry[:80]} (only name==version lines)")
+        if "://" in req_part or "@" in req_part or "/" in req_part.split(";", 1)[0] or "\\" in req_part.split(";", 1)[0]:
             raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {req_part} (no URLs or paths)")
-        name = req_part.split(";", 1)[0].strip()
-        m = LOCK_REQ_RE.match(name)
+        # The package pin before ';' must be unquoted and match name==version cleanly.
+        raw_name = req_part.split(";", 1)[0].strip()
+        if any(q in raw_name for q in ("'", '"')):
+            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: quoted requirement {raw_name!r}")
+        m = LOCK_REQ_RE.match(raw_name)
         if not m:
-            raise R.SolutionRejected(R.LOCK_UNPINNED, f"requirements.lock: {name} must be name==version")
+            raise R.SolutionRejected(R.LOCK_UNPINNED, f"requirements.lock: {raw_name} must be name==version")
         pkg_norm = re.sub(r"[-_.]+", "-", m.group(1)).lower()
         if pkg_norm in FORBIDDEN_LOCK_PACKAGES:
             raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {m.group(1)} may not be overridden")
-        if not sep:
-            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {name} needs --hash=sha256:<64 hex>")
-        tokens = ("--hash=" + hash_tail).split()
-        if not tokens or not all(LOCK_HASH_RE.match(t) for t in tokens):
-            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {name} needs --hash=sha256:<64 hex>")
-        pins.append(name)
+        if first_hash_idx is None or not hash_tokens or not all(LOCK_HASH_RE.match(t) for t in hash_tokens):
+            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {raw_name} needs --hash=sha256:<64 hex>")
+        # Reject any extra raw tokens after --hash= (matching pip's token boundary).
+        raw_hash_tail = entry.partition("--hash=")[2]
+        raw_tail_tokens = ("--hash=" + raw_hash_tail).split()
+        if not raw_tail_tokens or not all(LOCK_HASH_RE.match(t) for t in raw_tail_tokens):
+            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {raw_name} needs --hash=sha256:<64 hex>")
+        pins.append(raw_name)
     return pins
 
 
@@ -259,7 +297,18 @@ def check_weight_files(filenames: list[str], formats: list[str]) -> None:
     Pickle-based checkpoints (.pt, .pth, .bin, .ckpt, .pkl) run code when
     loaded, so they are refused even though the sandbox would contain them:
     anyone who forks a revealed solution loads these weights on their own machine.
+    Hidden dot-directories (e.g. ``.cache/model.safetensors``) are also rejected
+    so weights can never be smuggled past Hugging Face pin filters.
     """
+    hidden_dirs = [
+        n for n in filenames
+        if any(part.startswith(".") for part in PurePosixPath(n).parts[:-1])
+    ]
+    if hidden_dirs:
+        raise R.SolutionRejected(
+            R.HF_WEIGHTS_FORMAT,
+            f"{', '.join(sorted(hidden_dirs)[:5])}: weights repo must not contain hidden dot-directories (e.g. .cache/)",
+        )
     allowed = tuple(sfx for f in formats for sfx in WEIGHT_SUFFIXES[f])
     bad = [n for n in filenames
            if not n.lower().endswith(allowed + REPO_TEXT_SUFFIXES) and PurePosixPath(n).name not in REPO_TEXT_NAMES]

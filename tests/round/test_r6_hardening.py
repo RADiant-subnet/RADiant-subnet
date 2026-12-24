@@ -83,23 +83,19 @@ class _FakeModalFactory:
             def __init__(self, token: str, *, is_miner: bool) -> None:
                 self._token = token
                 self._is_miner = is_miner
-                self.returncode = 0
+                self.returncode = None if is_miner else 0
 
             @property
             def stdout(self):
                 if self._is_miner:
-                    res: dict[str, Any] = {"status": "completed", "mode": "serve", "infer_s": 0.3}
-                    if factory.miner_observed_gpu is not None:
-                        res["observed_gpu"] = factory.miner_observed_gpu
-                    return iter([
-                        f"{self._token} {STARTED_MARKER}\n",
-                        f"{self._token} {LOADED_MARKER}\n",
-                        f"{self._token} {RESULT_PREFIX}{json.dumps(res)}\n",
-                    ])
+                    return iter([f"{STARTED_MARKER}\n"])
                 return factory.stdout_factory(self._token)
 
             def tunnels(self, timeout: float = 30.0):
                 return {8000: types.SimpleNamespace(url="https://miner-test.modal.host")}
+
+            def poll(self):
+                return self.returncode
 
             def wait(self, raise_on_termination: bool = False):
                 if self._is_miner:
@@ -113,12 +109,14 @@ class _FakeModalFactory:
             @staticmethod
             def create(*cmd, **kwargs):
                 assert "--token" not in cmd, "protocol token must not be passed in argv"
-                is_miner = "serve" in cmd
+                is_miner = any("bridge.py" in str(c) for c in cmd)
                 if is_miner:
+                    assert "RADIANT_PROTO_TOKEN" not in (kwargs.get("env") or {})
                     factory.last_cmd = cmd
                     factory.last_kwargs = kwargs
+                    return _FakeSb("", is_miner=True)
                 tok = kwargs["env"]["RADIANT_PROTO_TOKEN"]
-                return _FakeSb(tok, is_miner=is_miner)
+                return _FakeSb(tok, is_miner=False)
 
         class _FakeImage:
             def pip_install(self, *a, **k):
@@ -1091,23 +1089,26 @@ def test_execute_round_fences_entry_write_when_voided_mid_sandbox(tmp_path: Path
 def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypatch: pytest.MonkeyPatch) -> None:
     def _stdout(tok: str):
         yield f"{tok} {STARTED_MARKER}\n"
-        yield f"{tok} {LOADED_MARKER}\n"
         payload = json.dumps({
             "status": "completed",
             "observed_gpu": "T4",
+            "load_s": 1.0,
+            "eval_s": 0.5,
             "predictions": {"tok1": {"tuberculosis": 0.9}},
             "failed_items": 0,
         })
         yield f"{tok} {RESULT_PREFIX}{payload}\n"
 
-    for rc, expected_reason in ((1, R.EVAL_CRASH), (None, R.SANDBOX_FAILED)):
+    # Coordinator exiting non-zero or None despite emitting completed result -> infra_failed.
+    for rc in (1, None):
         fac = _FakeModalFactory(_stdout)
         mod = fac.build_module()
         orig_create = mod.Sandbox.create
 
         def _create_with_rc(*cmd, _orig=orig_create, _rc=rc, **kw):
             sb = _orig(*cmd, **kw)
-            sb.returncode = _rc if "serve" in cmd else 0
+            if not any("bridge.py" in str(c) for c in cmd):
+                sb.returncode = _rc
             return sb
 
         mod.Sandbox.create = staticmethod(_create_with_rc)  # type: ignore[attr-defined]
@@ -1122,8 +1123,8 @@ def test_modal_runner_rejects_nonzero_or_none_exit_code_after_completed(monkeypa
             order_seed="seed",
             gpu_wait_s=5.0,
         )
-        assert outcome.status == "failed"
-        assert outcome.reason_code == expected_reason
+        assert outcome.status == "infra_failed"
+        assert outcome.reason_code == R.SANDBOX_FAILED
 
 
 def test_execute_round_scores_speed_by_total_sandbox_wall_not_host_eval_s(

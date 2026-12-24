@@ -500,36 +500,33 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
         def terminate(self):
             terminated.append(self.name)
 
-    pass_infer_times = {"1": 0.005, "2": 0.001, "3": 0.002}
-
     def _fake_create(*cmd, **kwargs):
         env = kwargs.get("env") or {}
-        proto = env.get("RADIANT_PROTO_TOKEN", "")
-        pfx = f"{proto} " if proto else ""
-        if "serve" in cmd:
+        if any("bridge.py" in str(c) for c in cmd):
+            assert "RADIANT_PROTO_TOKEN" not in env
             pass_num = str((kwargs.get("tags") or {}).get("pass", "1"))
             sb = _FakeSandbox(
                 f"miner-{pass_num}",
-                [
-                    pfx + STARTED_MARKER + "\n",
-                    pfx + LOADED_MARKER + "\n",
-                    pfx + RESULT_PREFIX + json.dumps({
-                        "status": "completed",
-                        "mode": "serve",
-                        "observed_gpu": "Tesla T4",
-                        "infer_s": pass_infer_times.get(pass_num, 0.001),
-                    }) + "\n",
-                ],
+                [STARTED_MARKER + "\n"],
                 tunnel_url=f"https://miner-p{pass_num}.modal.host",
             )
         else:
+            proto = env["RADIANT_PROTO_TOKEN"]
+            pfx = f"{proto} "
             preds = {f"{1:032x}": {"fibrosis": 0.1, "pneumonia": 0.2, "silicosis": 0.3, "tuberculosis": 0.4}}
             sb = _FakeSandbox(
                 "coordinator",
                 [
                     pfx + STARTED_MARKER + "\n",
                     pfx + RESULT_PREFIX + json.dumps({
-                        "status": "completed", "mode": "coordinator", "passes": 3, "failed_items": 0, "predictions": preds,
+                        "status": "completed",
+                        "mode": "coordinator",
+                        "observed_gpu": "Tesla T4",
+                        "load_s": 0.85,
+                        "eval_s": 0.005,
+                        "passes": 3,
+                        "failed_items": 0,
+                        "predictions": preds,
                     }) + "\n",
                 ],
                 delay_before_result_s=0.025,
@@ -571,14 +568,15 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
 
     assert outcome.status == "scored"
     assert outcome.gpu_observed == "T4"
-    # Scored eval time MUST be max(pass_1_infer_s, pass_2_infer_s, pass_3_infer_s) = max(0.005, 0.001, 0.002) = 0.005!
+    # Coordinator-measured external load_s and eval_s (unforgeable by miner sandbox).
+    assert outcome.host_load_s == 0.85
     assert outcome.host_eval_s == 0.005
     assert outcome.predictions[f"{1:032x}"]["tuberculosis"] == 0.4
     # 3 fresh Miner Sandboxes + 1 Coordinator Sandbox
     assert len(created_calls) == 4
 
-    miner_calls = [(c, kw) for c, kw, _ in created_calls if "serve" in c]
-    coord_calls = [(c, kw) for c, kw, _ in created_calls if "serve" not in c]
+    miner_calls = [(c, kw) for c, kw, _ in created_calls if any("bridge.py" in str(x) for x in c)]
+    coord_calls = [(c, kw) for c, kw, _ in created_calls if not any("bridge.py" in str(x) for x in c)]
     assert len(miner_calls) == 3 and len(coord_calls) == 1
     miner_cmd, miner_kwargs = miner_calls[0]
     coord_cmd, coord_kwargs = coord_calls[0]
@@ -590,7 +588,8 @@ def test_modal_runner_isolates_inputs_and_uses_pure_miner_infer_s_timing(monkeyp
         assert m_kw["encrypted_ports"] == [DEFAULT_INFERENCE_PORT]
         assert m_kw["secrets"] == []
         assert m_kw["include_oidc_identity_token"] is False
-        assert "serve" in m_cmd and "--check-isolation" in m_cmd
+        assert "-S" in m_cmd and "-P" in m_cmd and "--require-netns" in m_cmd
+        assert "RADIANT_PROTO_TOKEN" not in (m_kw.get("env") or {})
 
     # Verify against the REAL installed Modal SandboxCreateCommon validator that miner_kwargs
     # passes client-side validation with deny-all ALLOWLIST + encrypted_ports=[8000].
@@ -658,10 +657,10 @@ def test_modal_runner_propagates_score_drift_and_skips_coordinator_on_load_fail(
             terminated.append(self.name)
 
     def _create_drift(*cmd, **kwargs):
+        if any("bridge.py" in str(c) for c in cmd):
+            return _Sb("miner", [STARTED_MARKER + "\n"])
         proto = (kwargs.get("env") or {}).get("RADIANT_PROTO_TOKEN", "")
         pfx = f"{proto} " if proto else ""
-        if "serve" in cmd:
-            return _Sb("miner", [pfx + STARTED_MARKER + "\n", pfx + LOADED_MARKER + "\n", pfx + RESULT_PREFIX + json.dumps({"status": "completed"}) + "\n"])
         return _Sb("coordinator", [pfx + STARTED_MARKER + "\n", pfx + RESULT_PREFIX + json.dumps({"status": "score_drift", "reason_code": R.SCORE_DRIFT}) + "\n"], rc=1)
 
     fake_modal = SimpleNamespace(
@@ -1099,17 +1098,13 @@ def test_review_6388461123_miner_stream_error_and_shutdown_failure_are_infra_fai
 
             @property
             def stdout(self):
-                pfx = f"{self._proto} "
                 if self._is_miner:
-                    yield pfx + STARTED_MARKER + "\n"
-                    yield pfx + LOADED_MARKER + "\n"
-                    if scenario == "miner_stream_err":
-                        raise RuntimeError("simulated modal transport drop")
-                    yield pfx + RESULT_PREFIX + json.dumps({
-                        "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
-                    }) + "\n"
+                    yield STARTED_MARKER + "\n"
                 else:
+                    pfx = f"{self._proto} "
                     yield pfx + STARTED_MARKER + "\n"
+                    if scenario == "coord_stream_err":
+                        raise RuntimeError("simulated modal transport drop")
                     if scenario == "coord_infra_failed":
                         payload = {"status": "infra_failed", "reason_code": R.SANDBOX_FAILED, "detail": "shutdown failed"}
                     else:
@@ -1119,6 +1114,9 @@ def test_review_6388461123_miner_stream_error_and_shutdown_failure_are_infra_fai
 
             def tunnels(self, timeout: float = 30.0):
                 return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+            def poll(self):
+                return None if self._is_miner else self.returncode
 
             def wait(self, raise_on_termination: bool = False):
                 return None
@@ -1138,7 +1136,10 @@ def test_review_6388461123_miner_stream_error_and_shutdown_failure_are_infra_fai
             Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
             Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
             Sandbox=SimpleNamespace(
-                create=lambda *cmd, **kw: _FakeSandbox(is_miner="serve" in cmd, proto=kw["env"]["RADIANT_PROTO_TOKEN"])
+                create=lambda *cmd, **kw: _FakeSandbox(
+                    is_miner=any("bridge.py" in str(c) for c in cmd),
+                    proto=(kw.get("env") or {}).get("RADIANT_PROTO_TOKEN", ""),
+                )
             ),
         )
         monkeypatch.setitem(sys.modules, "modal", fake_modal)
@@ -1154,7 +1155,7 @@ def test_review_6388461123_miner_stream_error_and_shutdown_failure_are_infra_fai
             passes=1,
         )
 
-    for scen in ("miner_stream_err", "coord_infra_failed", "coord_rc"):
+    for scen in ("coord_stream_err", "coord_infra_failed", "coord_rc"):
         out = _run_with_scenario(scen)
         assert out.status == "infra_failed", f"scenario={scen} expected infra_failed, got {out}"
         assert out.reason_code == R.SANDBOX_FAILED
@@ -1416,22 +1417,22 @@ def test_modal_runner_confirmed_score_drift_not_masked_by_hung_miner_terminate_s
         url = "https://miner-drift.modal.host"
 
     class _HungDriftMinerSandbox:
-        def __init__(self, proto: str) -> None:
-            self._proto = proto
+        def __init__(self) -> None:
             self._term_ev = threading.Event()
             self.returncode = -9
 
         @property
         def stdout(self):
-            pfx = f"{self._proto} "
-            yield pfx + STARTED_MARKER + "\n"
-            yield pfx + LOADED_MARKER + "\n"
+            yield STARTED_MARKER + "\n"
             # Hang until terminate() aborts the gRPC stdout stream.
             self._term_ev.wait(timeout=10.0)
             raise RuntimeError("gRPC stream aborted by terminate")
 
         def tunnels(self, timeout: float = 30.0):
             return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+        def poll(self):
+            return None
 
         def wait(self, raise_on_termination: bool = False):
             self._term_ev.wait(timeout=10.0)
@@ -1475,8 +1476,8 @@ def test_modal_runner_confirmed_score_drift_not_masked_by_hung_miner_terminate_s
         Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
         Sandbox=SimpleNamespace(
             create=lambda *cmd, **kw: (
-                _HungDriftMinerSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
-                if "serve" in cmd
+                _HungDriftMinerSandbox()
+                if any("bridge.py" in str(c) for c in cmd)
                 else _DriftCoordinatorSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
             )
         ),
@@ -1506,69 +1507,31 @@ def test_modal_runner_confirmed_score_drift_not_masked_by_hung_miner_terminate_s
 def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner_waits(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """CodeRabbit PR #73 regression: if slot 0's drain wait times out and slot 0 records a
-    genuine pre-termination stream error while waiting on slot 1, the normal (non-drift)
-    round must still capture that stream error before terminate() and return infra_failed."""
+    """Option B: Coordinator stdout stream errors always return infra_failed without draining miner stdout."""
     import sandbox.modal_runner as mr
 
-    monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.05)
-    orig_bounded_wait = mr._bounded_wait
-    monkeypatch.setattr(mr, "_bounded_wait", lambda sb, _timeout_s: orig_bounded_wait(sb, 5.0))
-    drain_done_events: list[threading.Event] = []
-    real_threading = mr.threading
-
-    class _TrackingThreading:
-        def __getattr__(self, name: str):
-            return getattr(real_threading, name)
-
-        def Event(self):
-            ev = real_threading.Event()
-            drain_done_events.append(ev)
-            return ev
-
-    monkeypatch.setattr(mr, "threading", _TrackingThreading())
     manifest = load_manifest_file(FIXTURE_002).pinned
-    slot0_trigger_err = threading.Event()
-    miner_counter = {"n": 0}
 
     class _FakeTunnel:
         url = "https://miner-late-err.modal.host"
 
     class _MinerSandbox:
-        def __init__(self, proto: str, idx: int) -> None:
-            self._proto = proto
-            self._idx = idx
-            self.returncode = 0
+        returncode = None
 
         @property
         def stdout(self):
-            pfx = f"{self._proto} "
-            yield pfx + STARTED_MARKER + "\n"
-            yield pfx + LOADED_MARKER + "\n"
-            if self._idx == 0:
-                # Hold open past slot 0's drain_done.wait(0.05), then fail BEFORE terminate().
-                slot0_trigger_err.wait(timeout=5.0)
-                raise ConnectionError("pre-termination miner stdout stream dropped")
-            else:
-                yield pfx + RESULT_PREFIX + json.dumps({
-                    "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
-                }) + "\n"
+            yield STARTED_MARKER + "\n"
 
         def tunnels(self, timeout: float = 30.0):
             return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
 
-        def wait(self, raise_on_termination: bool = False):
-            if self._idx == 1:
-                # While runner waits on slot 1, trigger slot 0's pre-termination stream error
-                # and wait deterministically for _bg_drain to publish it into drain_state.
-                slot0_trigger_err.set()
-                assert drain_done_events[0].wait(timeout=5.0), "slot 0 drain did not publish stream error"
+        def poll(self):
             return None
 
         def terminate(self):
-            slot0_trigger_err.set()
+            return None
 
-    class _CompletedCoordinatorSandbox:
+    class _StreamDropCoordinatorSandbox:
         def __init__(self, proto: str) -> None:
             self._proto = proto
             self.returncode = 0
@@ -1577,17 +1540,7 @@ def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner
         def stdout(self):
             pfx = f"{self._proto} "
             yield pfx + STARTED_MARKER + "\n"
-            yield pfx + RESULT_PREFIX + json.dumps({
-                "status": "completed",
-                "mode": "coordinator",
-                "eval_s": 0.1,
-                "items": 1,
-                "passes": 2,
-                "fresh_sandboxes": 2,
-                "invariance_max_diff": 0.0,
-                "predictions": {"00000000000000000000000000000001": {"tuberculosis": 0.5}},
-                "failed_items": 0,
-            }) + "\n"
+            raise ConnectionError("pre-termination coordinator stdout stream dropped")
 
         def wait(self, raise_on_termination: bool = False):
             return None
@@ -1603,12 +1556,9 @@ def test_modal_runner_captures_late_pre_termination_stream_error_after_all_miner
             return self
 
     def _create_sb(*cmd, **kw):
-        proto = kw["env"]["RADIANT_PROTO_TOKEN"]
-        if "serve" in cmd:
-            idx = miner_counter["n"]
-            miner_counter["n"] += 1
-            return _MinerSandbox(proto, idx)
-        return _CompletedCoordinatorSandbox(proto)
+        if any("bridge.py" in str(c) for c in cmd):
+            return _MinerSandbox()
+        return _StreamDropCoordinatorSandbox(kw["env"]["RADIANT_PROTO_TOKEN"])
 
     fake_modal = SimpleNamespace(
         App=SimpleNamespace(lookup=lambda *a, **k: "APP"),
@@ -1768,7 +1718,7 @@ def test_modal_runner_cross_checks_miner_failure_when_coordinator_reports_infra_
 
     manifest = load_manifest_file(FIXTURE_002).pinned
 
-    def _run_case(*, miner_failed: bool, miner_rc: int):
+    def _run_case(*, miner_rc: int | None):
         class _FakeTunnel:
             url = "https://miner-h2.modal.host"
 
@@ -1780,19 +1730,10 @@ def test_modal_runner_cross_checks_miner_failure_when_coordinator_reports_infra_
 
             @property
             def stdout(self):
-                pfx = f"{self._proto} "
                 if self._is_miner:
-                    yield pfx + STARTED_MARKER + "\n"
-                    yield pfx + LOADED_MARKER + "\n"
-                    if miner_failed:
-                        yield pfx + RESULT_PREFIX + json.dumps({
-                            "status": "failed", "reason_code": R.EVAL_CRASH, "detail": "segfault",
-                        }) + "\n"
-                    else:
-                        yield pfx + RESULT_PREFIX + json.dumps({
-                            "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
-                        }) + "\n"
+                    yield STARTED_MARKER + "\n"
                 else:
+                    pfx = f"{self._proto} "
                     yield pfx + STARTED_MARKER + "\n"
                     yield pfx + RESULT_PREFIX + json.dumps({
                         "status": "infra_failed", "reason_code": R.SANDBOX_FAILED, "detail": "HTTP 502",
@@ -1800,6 +1741,9 @@ def test_modal_runner_cross_checks_miner_failure_when_coordinator_reports_infra_
 
             def tunnels(self, timeout: float = 30.0):
                 return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+            def poll(self):
+                return self.returncode
 
             def wait(self, raise_on_termination: bool = False):
                 return None
@@ -1819,7 +1763,10 @@ def test_modal_runner_cross_checks_miner_failure_when_coordinator_reports_infra_
             Image=SimpleNamespace(from_id=lambda iid: f"IMG:{iid}", debian_slim=lambda **k: _FakeImage()),
             Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
             Sandbox=SimpleNamespace(
-                create=lambda *cmd, **kw: _FakeSandbox(is_miner="serve" in cmd, proto=kw["env"]["RADIANT_PROTO_TOKEN"])
+                create=lambda *cmd, **kw: _FakeSandbox(
+                    is_miner=any("bridge.py" in str(c) for c in cmd),
+                    proto=(kw.get("env") or {}).get("RADIANT_PROTO_TOKEN", ""),
+                )
             ),
         )
         monkeypatch.setitem(sys.modules, "modal", fake_modal)
@@ -1835,14 +1782,17 @@ def test_modal_runner_cross_checks_miner_failure_when_coordinator_reports_infra_
             passes=1,
         )
 
-    out_infra = _run_case(miner_failed=False, miner_rc=0)
+    out_infra = _run_case(miner_rc=0)
     assert out_infra.status == "infra_failed" and out_infra.reason_code == R.SANDBOX_FAILED
 
-    out_crash_res = _run_case(miner_failed=True, miner_rc=1)
-    assert out_crash_res.status == "failed" and out_crash_res.reason_code == R.EVAL_CRASH
+    out_live = _run_case(miner_rc=None)
+    assert out_live.status == "infra_failed" and out_live.reason_code == R.SANDBOX_FAILED
 
-    out_crash_rc = _run_case(miner_failed=False, miner_rc=137)
-    assert out_crash_rc.status == "failed" and out_crash_rc.reason_code == R.EVAL_CRASH
+    out_crash_rc1 = _run_case(miner_rc=1)
+    assert out_crash_rc1.status == "failed" and out_crash_rc1.reason_code == R.EVAL_CRASH
+
+    out_crash_rc137 = _run_case(miner_rc=137)
+    assert out_crash_rc137.status == "failed" and out_crash_rc137.reason_code == R.EVAL_CRASH
 
 
 def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_infra_failed(
@@ -1919,7 +1869,7 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
     #    and catches a nonzero crash in slot 1 even when slot 0's exit_code is None.
     manifest = load_manifest_file(FIXTURE_002).pinned
 
-    def _run_multi(*, coord_payload: dict, slot_rcs: list[int | None], slot_failed: list[bool]):
+    def _run_multi(*, coord_payload: dict, slot_rcs: list[int | None]):
         class _FakeTunnel:
             url = "https://miner-cr72.modal.host"
 
@@ -1927,34 +1877,22 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             def __init__(self, *, is_miner: bool, proto: str, pass_idx: int = 0) -> None:
                 self._is_miner = is_miner
                 self._proto = proto
-                if is_miner:
-                    self._rc = slot_rcs[pass_idx]
-                    self._failed = slot_failed[pass_idx]
-                else:
-                    self._rc = 1
-                    self._failed = False
-                self.returncode = self._rc
+                self.returncode = slot_rcs[pass_idx] if is_miner else 1
 
             @property
             def stdout(self):
-                pfx = f"{self._proto} "
                 if self._is_miner:
-                    yield pfx + STARTED_MARKER + "\n"
-                    yield pfx + LOADED_MARKER + "\n"
-                    if self._failed:
-                        yield pfx + RESULT_PREFIX + json.dumps({
-                            "status": "failed", "reason_code": R.EVAL_TIMEOUT, "detail": "watchdog",
-                        }) + "\n"
-                    else:
-                        yield pfx + RESULT_PREFIX + json.dumps({
-                            "status": "completed", "mode": "serve", "observed_gpu": "T4", "infer_s": 0.05,
-                        }) + "\n"
+                    yield STARTED_MARKER + "\n"
                 else:
+                    pfx = f"{self._proto} "
                     yield pfx + STARTED_MARKER + "\n"
                     yield pfx + RESULT_PREFIX + json.dumps(coord_payload) + "\n"
 
             def tunnels(self, timeout: float = 30.0):
                 return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
+
+            def poll(self):
+                return self.returncode
 
             def wait(self, raise_on_termination: bool = False):
                 return None
@@ -1975,9 +1913,9 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
             Sandbox=SimpleNamespace(
                 create=lambda *cmd, **kw: _FakeSandbox(
-                    is_miner="serve" in cmd,
-                    proto=kw["env"]["RADIANT_PROTO_TOKEN"],
-                    pass_idx=(int(kw["tags"]["pass"]) - 1) if "serve" in cmd else 0,
+                    is_miner=any("bridge.py" in str(c) for c in cmd),
+                    proto=(kw.get("env") or {}).get("RADIANT_PROTO_TOKEN", ""),
+                    pass_idx=(int(kw["tags"]["pass"]) - 1) if any("bridge.py" in str(c) for c in cmd) else 0,
                 )
             ),
         )
@@ -1994,7 +1932,7 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             passes=len(slot_rcs),
         )
 
-    # Shutdown failure + miner watchdog timeout -> MUST stay infra_failed!
+    # Shutdown failure -> MUST stay infra_failed!
     out_shutdown = _run_multi(
         coord_payload={
             "status": "infra_failed",
@@ -2003,7 +1941,6 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             "detail": "failed to shut down miner inference server cleanly: HTTP 502",
         },
         slot_rcs=[1],
-        slot_failed=[True],
     )
     assert out_shutdown.status == "infra_failed", out_shutdown
     assert out_shutdown.reason_code == R.SANDBOX_FAILED
@@ -2016,15 +1953,13 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             "detail": "HTTP 502",
         },
         slot_rcs=[None, 137, 0],
-        slot_failed=[False, False, False],
     )
     assert out_mixed_rc.status == "failed", out_mixed_rc
     assert out_mixed_rc.reason_code == R.EVAL_CRASH
 
     # 3) Inference outage (HTTP 502) that ALSO blocks /shutdown:
     #    - Coordinator must attach shutdown_failed=True onto the infra_failed terminal result.
-    #    - Runner must keep infra_failed when the miner only emits watchdog EVAL_TIMEOUT (rc=1),
-    #      while STILL catching an independent miner crash (e.g. OOM rc=137 on another slot).
+    #    - Runner keeps infra_failed when all miners remain live (None/0), while catching OOM (137).
     class _FailInferAndShutdownHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
             pass
@@ -2071,7 +2006,7 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
         srv2.server_close()
         t2.join(timeout=2)
 
-    out_infer_plus_shutdown_timeout = _run_multi(
+    out_infer_plus_shutdown_live = _run_multi(
         coord_payload={
             "status": "infra_failed",
             "reason_code": R.SANDBOX_FAILED,
@@ -2079,11 +2014,10 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             "shutdown_failed_passes": [0],
             "detail": "HTTP 502",
         },
-        slot_rcs=[1],
-        slot_failed=[True],
+        slot_rcs=[None],
     )
-    assert out_infer_plus_shutdown_timeout.status == "infra_failed", out_infer_plus_shutdown_timeout
-    assert out_infer_plus_shutdown_timeout.reason_code == R.SANDBOX_FAILED
+    assert out_infer_plus_shutdown_live.status == "infra_failed", out_infer_plus_shutdown_live
+    assert out_infer_plus_shutdown_live.reason_code == R.SANDBOX_FAILED
 
     out_infer_plus_shutdown_independent_oom = _run_multi(
         coord_payload={
@@ -2093,83 +2027,41 @@ def test_coordinator_shutdown_failure_sets_failure_phase_and_runner_preserves_in
             "shutdown_failed_passes": [0, 1],
             "detail": "HTTP 502",
         },
-        slot_rcs=[1, 137],
-        slot_failed=[True, False],
+        slot_rcs=[None, 137],
     )
     assert out_infer_plus_shutdown_independent_oom.status == "failed", out_infer_plus_shutdown_independent_oom
     assert out_infer_plus_shutdown_independent_oom.reason_code == R.EVAL_CRASH
-
-    # 4) Per-pass provenance: pass 0's /shutdown succeeded (only pass 1 failed shutdown) ->
-    #    pass 0's EVAL_TIMEOUT must NOT be excused by pass 1's shutdown failure!
-    out_other_pass_timeout = _run_multi(
-        coord_payload={
-            "status": "infra_failed",
-            "reason_code": R.SANDBOX_FAILED,
-            "shutdown_failed": True,
-            "shutdown_failed_passes": [1],
-            "detail": "HTTP 502",
-        },
-        slot_rcs=[1, 0],
-        slot_failed=[True, False],
-    )
-    assert out_other_pass_timeout.status == "failed", out_other_pass_timeout
-    assert out_other_pass_timeout.reason_code == R.EVAL_TIMEOUT
 
 
 def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_request_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """CodeRabbit PR #72 regression:
-    1) If an idle miner's watchdog emits failed/EVAL_TIMEOUT (watchdog_idle=True) and exits 1
-       DURING _bounded_wait (after the initial drain_done.wait timed out), modal_runner refreshes
-       the drained lines after _bounded_wait and preserves infra_failed instead of misclassifying
-       exit 1 as failed/EVAL_CRASH.
-    2) If the watchdog fired while an inference request was actively running (watchdog_idle=False),
-       modal_runner still penalizes the miner as failed/EVAL_TIMEOUT even when shutdown_failed=True.
-    """
+    """Option B: Coordinator owns all timeout enforcement directly (no miner stdout watchdog races)."""
     import sandbox.modal_runner as mr
 
     manifest = load_manifest_file(FIXTURE_002).pinned
 
-    def _run_late_watchdog(*, watchdog_idle: bool):
-        emit_watchdog = threading.Event()
-        monkeypatch.setattr(mr, "POST_EOF_WAIT_S", 0.25)
-        orig_bounded_wait = mr._bounded_wait
-        monkeypatch.setattr(mr, "_bounded_wait", lambda sb, _timeout_s: orig_bounded_wait(sb, 5.0))
-
+    def _run_case(coord_payload: dict):
         class _FakeTunnel:
             url = "https://miner-late-wd.modal.host"
 
-        class _LateWatchdogMiner:
-            def __init__(self, proto: str) -> None:
-                self._proto = proto
-                self.returncode = 1
+        class _LiveMiner:
+            returncode = None
 
             @property
             def stdout(self):
-                pfx = f"{self._proto} "
-                yield pfx + STARTED_MARKER + "\n"
-                yield pfx + LOADED_MARKER + "\n"
-                # Hold open past initial drain_done.wait(0.05), then emit during _bounded_wait().
-                emit_watchdog.wait(timeout=5.0)
-                yield pfx + RESULT_PREFIX + json.dumps({
-                    "status": "failed",
-                    "reason_code": R.EVAL_TIMEOUT,
-                    "watchdog_idle": watchdog_idle,
-                    "detail": "serve evaluation exceeded timeout",
-                }) + "\n"
+                yield STARTED_MARKER + "\n"
 
             def tunnels(self, timeout: float = 30.0):
                 return {DEFAULT_INFERENCE_PORT: _FakeTunnel()}
 
-            def wait(self, raise_on_termination: bool = False):
-                emit_watchdog.set()
+            def poll(self):
                 return None
 
             def terminate(self):
-                emit_watchdog.set()
+                return None
 
-        class _InfraCoord:
+        class _Coord:
             def __init__(self, proto: str) -> None:
                 self._proto = proto
                 self.returncode = 1
@@ -2178,13 +2070,7 @@ def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_reques
             def stdout(self):
                 pfx = f"{self._proto} "
                 yield pfx + STARTED_MARKER + "\n"
-                yield pfx + RESULT_PREFIX + json.dumps({
-                    "status": "infra_failed",
-                    "reason_code": R.SANDBOX_FAILED,
-                    "shutdown_failed": True,
-                    "shutdown_failed_passes": [0],
-                    "detail": "HTTP 502",
-                }) + "\n"
+                yield pfx + RESULT_PREFIX + json.dumps(coord_payload) + "\n"
 
             def wait(self, raise_on_termination: bool = False):
                 return None
@@ -2205,9 +2091,9 @@ def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_reques
             Volume=SimpleNamespace(from_name=lambda *a, **k: SimpleNamespace(read_only=lambda: "RO")),
             Sandbox=SimpleNamespace(
                 create=lambda *cmd, **kw: (
-                    _LateWatchdogMiner(kw["env"]["RADIANT_PROTO_TOKEN"])
-                    if "serve" in cmd
-                    else _InfraCoord(kw["env"]["RADIANT_PROTO_TOKEN"])
+                    _LiveMiner()
+                    if any("bridge.py" in str(c) for c in cmd)
+                    else _Coord(kw["env"]["RADIANT_PROTO_TOKEN"])
                 )
             ),
         )
@@ -2224,13 +2110,25 @@ def test_modal_runner_refreshes_late_watchdog_result_and_penalizes_active_reques
             passes=1,
         )
 
-    out_idle = _run_late_watchdog(watchdog_idle=True)
-    assert out_idle.status == "infra_failed", out_idle
-    assert out_idle.reason_code == R.SANDBOX_FAILED
+    out_infra = _run_case({
+        "status": "infra_failed",
+        "reason_code": R.SANDBOX_FAILED,
+        "shutdown_failed": True,
+        "shutdown_failed_passes": [0],
+        "detail": "HTTP 502",
+    })
+    assert out_infra.status == "infra_failed", out_infra
+    assert out_infra.reason_code == R.SANDBOX_FAILED
 
-    out_active = _run_late_watchdog(watchdog_idle=False)
-    assert out_active.status == "failed", out_active
-    assert out_active.reason_code == R.EVAL_TIMEOUT
+    out_timeout = _run_case({
+        "status": "failed",
+        "reason_code": R.EVAL_TIMEOUT,
+        "load_s": 0.5,
+        "eval_s": 30.0,
+        "detail": "inference request timed out",
+    })
+    assert out_timeout.status == "failed", out_timeout
+    assert out_timeout.reason_code == R.EVAL_TIMEOUT
 
 
 def test_coordinator_h1_catches_micro_amplitude_online_drift_and_allows_benign_ulp_jitter(tmp_path: Path):
