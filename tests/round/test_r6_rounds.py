@@ -965,16 +965,20 @@ def test_v2_null_and_subfloor_challengers_cannot_claim_vacant_or_crashed_crown()
     assert v1_vacant_dec.winner_submission_id is None
     assert v1_vacant_dec.leader_quality == 0.0
 
-    # Crashed leader with only a sub-floor challenger -> leader is not replaced by junk.
-    crashed_entries = [
-        EntryMetrics(submission_id=20, role="leader", status="failed", quality=0.0, eval_s=5.0, cost_usd=0.005, commit_block=50),
-        EntryMetrics(submission_id=21, role="challenger", status="scored", quality=0.20, eval_s=2.0, cost_usd=0.0001, commit_block=100),
-    ]
-    crashed_scored = score_round_entries(crashed_entries, V2_SCORING)
-    crashed_dec = rank_round(crashed_entries, crashed_scored, overtake_epsilon=0.01, min_crown_quality=0.25)
-    assert crashed_dec.status == "completed"
-    assert not crashed_dec.overtaken
-    assert crashed_dec.winner_submission_id == 20
+    # P1-6: Crashed or SCORE_DRIFT leader with only a sub-floor challenger -> junk does NOT take
+    # the crown AND the crashed/drifting leader vacates the crown instead of retaining emissions.
+    for bad_status in ("failed", "score_drift"):
+        crashed_entries = [
+            EntryMetrics(submission_id=20, role="leader", status=bad_status, quality=0.0, eval_s=5.0, cost_usd=0.005, commit_block=50),
+            EntryMetrics(submission_id=21, role="challenger", status="scored", quality=0.20, eval_s=2.0, cost_usd=0.0001, commit_block=100),
+        ]
+        crashed_scored = score_round_entries(crashed_entries, V2_SCORING)
+        crashed_dec = rank_round(crashed_entries, crashed_scored, overtake_epsilon=0.01, min_crown_quality=0.25)
+        assert crashed_dec.status == "completed"
+        assert not crashed_dec.overtaken
+        assert crashed_dec.winner_submission_id is None
+        assert crashed_dec.leader_quality is None
+        assert crashed_dec.overtake_path == "vacated"
 
     # Crashed leader with a qualified challenger (Q >= 0.25) -> qualified challenger overtakes.
     crashed_entries.append(

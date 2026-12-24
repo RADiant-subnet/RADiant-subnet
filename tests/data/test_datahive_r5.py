@@ -274,7 +274,12 @@ class _FakeDB:
             self.seen.add(params[0])
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
-            if len(params) == 3:
+            if len(params) == 4:
+                self.draws[params[3]]["volume_state"] = "uploaded"
+                self.draws[params[3]]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[params[3]]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+                self.draws[params[3]]["feedback_invalid_json"] = params[2].obj if hasattr(params[2], "obj") else params[2]
+            elif len(params) == 3:
                 self.draws[params[2]]["volume_state"] = "uploaded"
                 self.draws[params[2]]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
                 self.draws[params[2]]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
@@ -282,7 +287,15 @@ class _FakeDB:
                 self.draws[params[0]]["volume_state"] = "uploaded"
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'deleted'"):
-            if len(params) == 3:
+            if len(params) == 4:
+                did = params[3]
+                self.draws[did]["volume_state"] = "deleted"
+                if "volume_name = NULL" in q:
+                    self.draws[did]["volume_name"] = None
+                self.draws[did]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[did]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+                self.draws[did]["feedback_invalid_json"] = params[2].obj if hasattr(params[2], "obj") else params[2]
+            elif len(params) == 3:
                 did = params[2]
                 self.draws[did]["volume_state"] = "deleted"
                 if "volume_name = NULL" in q:
@@ -1492,6 +1505,11 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
         assert db.draws[prepared.draw_id]["skipped_labels"] == ["tuberculosis"]
         assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
         assert db.draws[prepared.draw_id]["volume_name"] is None
+        # P2-1: invalid_files must be persisted atomically at draw commit so a mid-round crash
+        # never drops corrupt/transient-5xx files from DataHive /feedback.
+        assert db.draws[prepared.draw_id]["feedback_invalid_json"] == [
+            {"filename": "pos0.png", "status": "unused"}
+        ]
         # Post-decode void must neither upload a Modal Volume nor blacklist unseen valid images.
         assert list((tmp_path / "vols1").iterdir()) == []
         assert db.seen == set()
@@ -1548,7 +1566,7 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
             def execute(self, sql: str, params=()):
                 q = " ".join(sql.split())
                 if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
-                    did = params[2]
+                    did = params[-1]
                     # Simulate concurrent reaper having already marked draw deleted.
                     self.draws[did]["volume_state"] = "deleted"
                     cur = _FakeCur([])
@@ -1761,6 +1779,9 @@ def test_min_normal_studies_hard_floor_reserves_slots_and_voids_zero_normal_pool
         assert prepared.volume_files == ()
         assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
         assert db.draws[prepared.draw_id]["volume_name"] is None
+        assert len(db.draws[prepared.draw_id]["feedback_invalid_json"]) == 1
+        assert db.draws[prepared.draw_id]["feedback_invalid_json"][0]["filename"] == "norm_corrupt.png"
+        assert db.draws[prepared.draw_id]["feedback_invalid_json"][0]["status"] == "invalid"
         assert db.seen == set()
         assert list((tmp_path / "vols-norm-floor").iterdir()) == []
 
@@ -2256,5 +2277,49 @@ def test_m8_transient_5xx_blob_errors_reported_unused_and_served_filenames_recov
     assert rec is not None
     rec_by_name = {item["filename"]: item["status"] for item in rec}
     assert rec_by_name["norm_503.png"] == "unused"
+
+
+def test_round_volume_quota_overrides_apply_post_download(tmp_path: Path) -> None:
+    """PR #94 CodeRabbit regression: min_positives_override / min_negatives_override / min_normals_override
+    must govern post-download eligibility (used by scripts/r5_gate.py) instead of voiding against manifest quotas."""
+    recs = [
+        standin.StandInRecord("tb_1.png", _make_16bit_png(np.full((8, 8), 10, dtype=np.uint16)), [{"condition": "tuberculosis", "certainty": "definite"}]),
+        standin.StandInRecord("norm_1.png", _make_16bit_png(np.full((8, 8), 20, dtype=np.uint16)), [{"condition": "normal", "certainty": "definite"}]),
+    ]
+    store = standin.StandInStore(recs, api_key="k")
+    manifest = {
+        "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
+        "data_pool": {"countries": [], "positive_certainty": ["definite", "probable"]},
+        "scoring_rule": {"name": "weighted_quality_speed_cost_v2", "min_crown_quality": 0.4},
+        "rounds": {
+            "round_sample_size": 100,
+            "min_positives_per_label": 20,
+            "min_negatives_per_label": 20,
+            "sampling": {"policy": "balanced-v2", "fill_mode": "normal_first", "min_normal_studies": 35},
+        },
+    }
+    with standin.running_standin(store) as base_url:
+        db = _FakeDB()
+        backend = round_volume.LocalDirVolumeBackend(tmp_path / "vols-override")
+        prepared = round_volume.prepare_and_upload_round_volume(
+            db,
+            DataHiveClient(base_url, "k", mode="spec", max_retries=0),
+            campaign_id="testnet-cxr-002",
+            manifest=manifest,
+            round_ordinal=1,
+            seed_block=1,
+            seed_block_hash="0xaaaa",
+            scratch_root=tmp_path / "scratch-override",
+            hmac_secret="sec",
+            sample_size_override=2,
+            min_positives_override=1,
+            min_negatives_override=1,
+            min_normals_override=0,
+            volume_backend=backend,
+        )
+        assert prepared.eligible_labels == ("tuberculosis",)
+        assert prepared.volume_name != ""
+        assert db.draws[prepared.draw_id]["volume_state"] == "uploaded"
+
 
 

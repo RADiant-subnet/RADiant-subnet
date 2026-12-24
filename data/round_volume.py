@@ -326,12 +326,21 @@ def prepare_and_upload_round_volume(
         require_other_negatives=require_other_neg,
         skip_doomed_labels=(draw_policy != "greedy-v1"),
     )
-    # Fast-path pre-download void: if zero candidates are available or zero labels met
-    # quota at draw time (e.g., empty unserved pool or normal floor unmet), record the
-    # auditable draw row directly in volume_state='deleted' without downloading from
-    # DataHive, uploading a Modal Volume, or blacklisting seen_eval_images.
-    if not selection.candidates or not selection.eligible_labels:
-        skipped = list(selection.skipped_labels) if not selection.eligible_labels else list(labels)
+    from round.quality import compute_eligible_labels, min_eligible_labels_for
+
+    has_quota_override = any(
+        v is not None for v in (min_positives_override, min_negatives_override, min_normals_override)
+    )
+    min_eligible = 1 if has_quota_override else min_eligible_labels_for(manifest)
+
+    # Fast-path pre-download void: if zero candidates are available or fewer than
+    # min_eligible labels met quota at draw time (e.g., empty unserved pool, depleted
+    # multi-label pool, or normal floor unmet), record the auditable draw row directly
+    # in volume_state='deleted' without downloading from DataHive, uploading a Modal
+    # Volume, or blacklisting seen_eval_images.
+    if not selection.candidates or len(selection.eligible_labels) < min_eligible:
+        skipped = list(selection.skipped_labels) if selection.candidates else list(labels)
+        elig_out = list(selection.eligible_labels) if selection.candidates else []
         row = conn.execute(
             """
             INSERT INTO round_data_draws
@@ -351,7 +360,7 @@ def prepare_and_upload_round_volume(
                 Jsonb(sorted(listing, key=lambda e: str(e["filename"]))),
                 selection.listing_sha256,
                 None,
-                Jsonb([]),
+                Jsonb(elig_out),
                 Jsonb(skipped),
                 selection.policy,
                 Jsonb(selection.policy_params),
@@ -369,7 +378,7 @@ def prepare_and_upload_round_volume(
             volume_files=(),
             item_count=0,
             invalid_files=(),
-            eligible_labels=(),
+            eligible_labels=tuple(elig_out),
             skipped_labels=tuple(skipped),
             scratch_dir=Path(scratch_root) / f"round-{draw_id}-void",
         )
@@ -547,36 +556,19 @@ def prepare_and_upload_round_volume(
             )
             raise RuntimeError(f"all {len(selection.candidates)} downloaded images were invalid for draw {draw_id}")
 
-        # Recompute per-label eligibility from the successfully staged items so download,
-        # duplicate, or decode rejections cannot drop a label or the hard normal floor
-        # below quota silently.
-        eligible_labels: list[str] = []
-        skipped_labels: list[str] = []
-        valid_normals = sum(
-            1 for it in valid_items if all(int(it["labels"].get(l, 0)) == 0 for l in labels)
+        # Recompute per-label eligibility from the successfully staged items using the
+        # exact same effective quotas (honoring any min_*_override) used during selection.
+        eligible_labels, skipped_labels = compute_eligible_labels(
+            valid_items,
+            manifest,
+            min_positives=min_pos,
+            min_negatives=min_neg,
+            min_normals=min_normals,
         )
-        if min_normals > 0 and valid_normals < min_normals:
-            skipped_labels = list(labels)
-        else:
-            for lbl in labels:
-                pos_cnt = sum(1 for it in valid_items if int(it["labels"].get(lbl, 0)) == 1)
-                neg_cnt = len(valid_items) - pos_cnt
-                strat_ok = True
-                if require_other_neg:
-                    other_neg_cnt = sum(
-                        1
-                        for it in valid_items
-                        if int(it["labels"].get(lbl, 0)) == 0
-                        and any(int(it["labels"].get(other, 0)) == 1 for other in labels if other != lbl)
-                    )
-                    strat_ok = valid_normals >= 1 and other_neg_cnt >= 1
-                if pos_cnt >= min_pos and neg_cnt >= min_neg and strat_ok:
-                    eligible_labels.append(lbl)
-                else:
-                    skipped_labels.append(lbl)
+        should_upload = len(eligible_labels) >= min_eligible
 
         remote_listing: list[str] = []
-        if eligible_labels:
+        if should_upload:
             # 5. Enforce label-free invariant before AND after uploading to the ephemeral Modal Volume.
             expected_tokens = {it["volume_token"] for it in valid_items}
             assert_volume_is_label_free(sorted(staged_files.keys()), expected_tokens)
@@ -624,16 +616,17 @@ def prepare_and_upload_round_volume(
                     ),
                 )
 
-            if eligible_labels:
+            if should_upload:
                 cur = conn.execute(
                     """
                     UPDATE round_data_draws
                     SET volume_state = 'uploaded',
                         eligible_labels = %s,
-                        skipped_labels = %s
+                        skipped_labels = %s,
+                        feedback_invalid_json = %s
                     WHERE id = %s AND volume_state = 'pending'
                     """,
-                    (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
+                    (Jsonb(eligible_labels), Jsonb(skipped_labels), Jsonb(invalid_files), draw_id),
                 )
             else:
                 cur = conn.execute(
@@ -643,10 +636,11 @@ def prepare_and_upload_round_volume(
                         volume_name = NULL,
                         torn_down_at = now(),
                         eligible_labels = %s,
-                        skipped_labels = %s
+                        skipped_labels = %s,
+                        feedback_invalid_json = %s
                     WHERE id = %s AND volume_state = 'pending'
                     """,
-                    (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
+                    (Jsonb(eligible_labels), Jsonb(skipped_labels), Jsonb(invalid_files), draw_id),
                 )
             if getattr(cur, "rowcount", 1) == 0:
                 raise _DrawTornDownError(f"draw {draw_id} was torn down before volume upload committed")
@@ -657,7 +651,7 @@ def prepare_and_upload_round_volume(
             round_ordinal=round_ordinal,
             draw_seed=selection.draw_seed,
             listing_sha256=selection.listing_sha256,
-            volume_name=volume_name if eligible_labels else "",
+            volume_name=volume_name if should_upload else "",
             volume_files=tuple(remote_listing),
             item_count=len(valid_items),
             invalid_files=tuple(invalid_files),

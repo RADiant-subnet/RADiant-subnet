@@ -37,6 +37,78 @@ from typing import Any, Mapping, Sequence
 from campaign.models import quality_curve
 
 
+def min_eligible_labels_for(manifest: Mapping[str, Any]) -> int:
+    """Minimum number of eligible labels required for a round to settle instead of voiding.
+
+    Prevents a severely depleted multi-label pool (e.g., 3 of 4 labels skipped) from
+    collapsing a 4-disease v2 campaign into a 1-label crown hijack, while still allowing
+    skipping a single depleted label on >=3-label v2 campaigns and preserving bit-for-bit
+    historical replay for v1 manifests.
+    """
+    labels = list(manifest.get("labels") or [])
+    rounds_cfg = manifest.get("rounds") or {}
+    explicit = rounds_cfg.get("min_eligible_labels")
+    if explicit is not None:
+        return max(1, min(len(labels) or 1, int(explicit)))
+    scoring_rule = manifest.get("scoring_rule") or {}
+    rule_name = str(scoring_rule.get("name") or "")
+    min_crown_q = float(scoring_rule.get("min_crown_quality") or 0.0)
+    is_v2 = rule_name == "weighted_quality_speed_cost_v2" or min_crown_q > 0.0
+    if is_v2 and len(labels) >= 3:
+        return len(labels) - 1
+    return 1
+
+
+def compute_eligible_labels(
+    items: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any],
+    *,
+    min_positives: int | None = None,
+    min_negatives: int | None = None,
+    min_normals: int | None = None,
+) -> tuple[list[str], list[str]]:
+    """Compute ``(eligible_labels, skipped_labels)`` directly from ground-truth items and effective quotas."""
+    labels = [str(lbl) for lbl in manifest["labels"]]
+    rounds_cfg = manifest.get("rounds") or {}
+    sampling_cfg = rounds_cfg.get("sampling") or {}
+    min_pos = int(min_positives) if min_positives is not None else int(rounds_cfg.get("min_positives_per_label", 0))
+    min_neg = int(min_negatives) if min_negatives is not None else int(rounds_cfg.get("min_negatives_per_label", 0))
+    min_norm = int(min_normals) if min_normals is not None else int(sampling_cfg.get("min_normal_studies", 0))
+    scoring_rule = manifest.get("scoring_rule") or {}
+    require_other_neg = (
+        scoring_rule.get("healthy_negative_weight") is not None and len(labels) > 1
+    )
+
+    def _lbl_map(it: Mapping[str, Any]) -> Mapping[str, Any]:
+        return it.get("labels") if "labels" in it else (it.get("labels_json") or {})
+
+    valid_normals = sum(
+        1 for it in items if all(int(_lbl_map(it).get(lbl, 0)) == 0 for lbl in labels)
+    )
+    if min_norm > 0 and valid_normals < min_norm:
+        return [], list(labels)
+
+    eligible: list[str] = []
+    skipped: list[str] = []
+    for lbl in labels:
+        pos_cnt = sum(1 for it in items if int(_lbl_map(it).get(lbl, 0)) == 1)
+        neg_cnt = len(items) - pos_cnt
+        strat_ok = True
+        if require_other_neg:
+            other_neg_cnt = sum(
+                1
+                for it in items
+                if int(_lbl_map(it).get(lbl, 0)) == 0
+                and any(int(_lbl_map(it).get(other, 0)) == 1 for other in labels if other != lbl)
+            )
+            strat_ok = valid_normals >= 1 and other_neg_cnt >= 1
+        if pos_cnt >= min_pos and neg_cnt >= min_neg and strat_ok:
+            eligible.append(lbl)
+        else:
+            skipped.append(lbl)
+    return eligible, skipped
+
+
 def stratified_negative_weights(
     y_true: Sequence[int],
     is_campaign_negative: Sequence[bool],

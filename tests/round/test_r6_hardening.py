@@ -419,18 +419,32 @@ class _FakeRoundDB:
             rows = [h for h in self.leader_history if h["campaign_id"] == params[0]]
             return _FakeCur([rows[-1]] if rows else [])
         if q.startswith("INSERT INTO leader_history"):
-            rec = {
-                "id": len(self.leader_history) + 1,
-                "campaign_id": params[0],
-                "round_id": None if "'seeded'" in q else params[1],
-                "submission_id": params[1] if "'seeded'" in q else params[2],
-                "hotkey": params[2] if "'seeded'" in q else params[3],
-                "event": "seeded" if "'seeded'" in q else ("overtaken" if "'overtaken'" in q else "defended"),
-                "won_at_block": params[3] if "'seeded'" in q else params[4],
-                "is_seed_leader": True if "'seeded'" in q else (False if "'overtaken'" in q else params[5]),
-                "score": None if "'seeded'" in q else (params[5] if "'overtaken'" in q else params[6]),
-                "quality": None if "'seeded'" in q else (params[6] if "'overtaken'" in q else params[7]),
-            }
+            if "'vacated'" in q:
+                rec = {
+                    "id": len(self.leader_history) + 1,
+                    "campaign_id": params[0],
+                    "round_id": params[1],
+                    "submission_id": None,
+                    "hotkey": None,
+                    "event": "vacated",
+                    "won_at_block": params[2],
+                    "is_seed_leader": False,
+                    "score": None,
+                    "quality": None,
+                }
+            else:
+                rec = {
+                    "id": len(self.leader_history) + 1,
+                    "campaign_id": params[0],
+                    "round_id": None if "'seeded'" in q else params[1],
+                    "submission_id": params[1] if "'seeded'" in q else params[2],
+                    "hotkey": params[2] if "'seeded'" in q else params[3],
+                    "event": "seeded" if "'seeded'" in q else ("overtaken" if "'overtaken'" in q else "defended"),
+                    "won_at_block": params[3] if "'seeded'" in q else params[4],
+                    "is_seed_leader": True if "'seeded'" in q else (False if "'overtaken'" in q else params[5]),
+                    "score": None if "'seeded'" in q else (params[5] if "'overtaken'" in q else params[6]),
+                    "quality": None if "'seeded'" in q else (params[6] if "'overtaken'" in q else params[7]),
+                }
             self.leader_history.append(rec)
             return _FakeCur([rec])
         if q.startswith("UPDATE submissions SET state = 'scored', updated_at = now() WHERE id = %s AND state = 'queued'"):
@@ -683,6 +697,14 @@ class _FakeRoundDB:
             re_row["cpus_requested"] = params[2]
             re_row["memory_mib_requested"] = params[3]
             re_row["pricing_version"] = params[4]
+            return _FakeCur([], rowcount=1)
+        if q.startswith("UPDATE round_entries SET status = %s, reason_code = %s"):
+            re_row = self.round_entries[int(params[-1])]
+            re_row["status"] = params[0]
+            re_row["reason_code"] = params[1]
+            re_row["cpus_requested"] = params[3]
+            re_row["memory_mib_requested"] = params[4]
+            re_row["pricing_version"] = params[5]
             return _FakeCur([], rowcount=1)
         if q.startswith("UPDATE round_entries SET status = 'scored'"):
             re_row = self.round_entries[int(params[-1])]
@@ -1708,6 +1730,131 @@ def test_execute_round_void_leader_infra_does_not_blacklist_seen_eval_images(
     assert res.feedback_status == "unused"
     assert db.draws[50]["feedback_status"] == "unused"
     assert db.submissions[10]["state"] == "queued"
+    assert db.submissions[10].get("next_attempt_at") is not None
     # Unseen DataHive studies returned as 'unused' must NOT be locally blacklisted.
     assert db.seen == set()
+
+
+def test_p1_2_p1_5_p1_6_p2_2_runner_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regressions for P1-2 (same-hotkey decay preservation), P1-5 (min_eligible_labels),
+    P1-6 (leader SCORE_DRIFT vacates crown), and P2-2 (void_no_eligible_labels backoff + event)."""
+    # 1. P1-5 + P2-2: 4-label v2 campaign with only 1 eligible label voids with backoff and event.
+    db, backend, created, prepared = _setup_round_db_and_prep(tmp_path)
+    db.campaigns["cxr-01"]["manifest"]["labels"] = ["fibrosis", "pneumonia", "silicosis", "tuberculosis"]
+    db.campaigns["cxr-01"]["manifest"]["scoring_rule"]["name"] = "weighted_quality_speed_cost_v2"
+    db.campaigns["cxr-01"]["manifest"]["scoring_rule"]["min_crown_quality"] = 0.40
+    prep_1_of_4 = PreparedRoundData(
+        draw_id=50, campaign_id="cxr-01", round_ordinal=1, draw_seed="d" * 64, listing_sha256="l" * 64,
+        volume_name="vol-1", volume_files=("a.png", "b.png"), item_count=2, invalid_files=(),
+        eligible_labels=("tuberculosis",), skipped_labels=("fibrosis", "pneumonia", "silicosis"),
+        scratch_dir=tmp_path / "scratch-1of4",
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prep_1_of_4)
+
+    class _OkClient:
+        def post_feedback(self, payload):
+            return {"accepted": len(payload)}
+
+    res_void = execute_round(
+        db, created, client=_OkClient(), scratch_root=tmp_path,  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend, infra_retry_after_s=120,
+    )
+    assert res_void.status == "void"
+    assert res_void.void_reason == "void_no_eligible_labels"
+    assert db.submissions[10]["state"] == "queued"
+    assert db.submissions[10].get("next_attempt_at") is not None
+    assert any(st == "round_void_requeued" for _, st, _ in db.submission_events)
+
+    # 2. P1-6: Leader hits score_drift and challenger scores below min_crown_quality -> crown vacated!
+    db2, backend2, _, prep2 = _setup_round_db_and_prep(tmp_path / "vac")
+    db2.campaigns["cxr-01"]["manifest"]["scoring_rule"]["name"] = "weighted_quality_speed_cost_v2"
+    db2.campaigns["cxr-01"]["manifest"]["scoring_rule"]["min_crown_quality"] = 0.40
+    db2.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5HK01", "state": "scored",
+        "gpu": "T4", "commit_block": 50, "image_id": "im-1", "infra_failures": 0, "reason_code": None,
+    }
+    db2.leader_history.append({
+        "id": 1, "campaign_id": "cxr-01", "round_id": 0, "submission_id": 1, "hotkey": "5HK01",
+        "event": "overtaken", "won_at_block": 100, "is_seed_leader": False, "score": 0.8, "quality": 0.8,
+    })
+    db2.round_entries[2] = {
+        "id": 2, "round_id": 1, "submission_id": 1, "role": "leader",
+        "status": "pending", "gpu_requested": "T4", "reason_code": None,
+    }
+    created2 = CreatedRound(
+        round_id=1, campaign_id="cxr-01", round_ordinal=1,
+        seed_block=500, seed_block_hash="0x" + "1" * 64,
+        leader_submission_id=1, challenger_submission_ids=(10,),
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prep2)
+
+    def _eval_drift(submission_id: int, **_kw) -> SandboxEvalOutcome:
+        if submission_id == 1:
+            return SandboxEvalOutcome(
+                status="score_drift", reason_code=R.SCORE_DRIFT, gpu_requested="T4", gpu_observed="T4",
+                host_load_s=1.0, host_eval_s=1.0, sandbox_wall_s=2.0, cost_usd=0.001, predictions={}, failed_items=0,
+            )
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=1.0, host_eval_s=1.0, sandbox_wall_s=2.0, cost_usd=0.001,
+            predictions={
+                "00000000000000000000000000000001": {"tuberculosis": 0.1},
+                "00000000000000000000000000000002": {"tuberculosis": 0.9},
+            },
+            failed_items=0,
+        )
+
+    res_vac = execute_round(
+        db2, created2, client=_OkClient(), scratch_root=tmp_path / "vac",  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend2, eval_entry_fn=_eval_drift,
+    )
+    assert res_vac.status == "completed"
+    assert res_vac.winner_submission_id is None
+    assert db2.leader_history[-1]["event"] == "vacated"
+    assert db2.leader_history[-1]["submission_id"] is None
+
+    # 3. P1-2: Same-hotkey self-overtake against a non-seed leader must preserve won_at_block (no decay reset).
+    db3, backend3, _, prep3 = _setup_round_db_and_prep(tmp_path / "self")
+    db3.submissions[1] = {
+        "id": 1, "campaign_id": "cxr-01", "hotkey": "5SAME_HK", "state": "scored",
+        "gpu": "T4", "commit_block": 50, "image_id": "im-1", "infra_failures": 0, "reason_code": None,
+    }
+    db3.submissions[10]["hotkey"] = "5SAME_HK"
+    db3.leader_history.append({
+        "id": 1, "campaign_id": "cxr-01", "round_id": 0, "submission_id": 1, "hotkey": "5SAME_HK",
+        "event": "overtaken", "won_at_block": 100, "is_seed_leader": False, "score": 0.5, "quality": 0.5,
+    })
+    db3.round_entries[2] = {
+        "id": 2, "round_id": 1, "submission_id": 1, "role": "leader",
+        "status": "pending", "gpu_requested": "T4", "reason_code": None,
+    }
+    created3 = CreatedRound(
+        round_id=1, campaign_id="cxr-01", round_ordinal=1,
+        seed_block=900, seed_block_hash="0x" + "2" * 64,
+        leader_submission_id=1, challenger_submission_ids=(10,),
+    )
+    monkeypatch.setattr("data.round_volume.prepare_and_upload_round_volume", lambda *a, **k: prep3)
+
+    def _eval_self_overtake(submission_id: int, **_kw) -> SandboxEvalOutcome:
+        wall = 20.0 if submission_id == 1 else 2.0
+        return SandboxEvalOutcome(
+            status="scored", reason_code=None, gpu_requested="T4", gpu_observed="T4",
+            host_load_s=1.0, host_eval_s=wall, sandbox_wall_s=wall, cost_usd=wall * 0.001,
+            predictions={
+                "00000000000000000000000000000001": {"tuberculosis": 0.9},
+                "00000000000000000000000000000002": {"tuberculosis": 0.1},
+            },
+            failed_items=0,
+        )
+
+    res_self = execute_round(
+        db3, created3, client=_OkClient(), scratch_root=tmp_path / "self",  # type: ignore[arg-type]
+        hmac_secret="h", shuffle_secret="s", volume_backend=backend3, eval_entry_fn=_eval_self_overtake,
+    )
+    assert res_self.status == "completed"
+    assert res_self.overtaken is True
+    assert res_self.winner_submission_id == 10
+    assert db3.leader_history[-1]["event"] == "overtaken"
+    assert db3.leader_history[-1]["won_at_block"] == 100  # Preserved from prev leader (not reset to 900!)
+
 

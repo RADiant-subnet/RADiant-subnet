@@ -292,10 +292,25 @@ def verify_round_evidence(
     if not isinstance(entries, list) or not entries:
         raise AuditMismatchError(f"round {round_id}: evidence has no round entries")
 
-    # Draw-level eligibility lists are inputs to compute_entry_quality; scorer-level
-    # inclusion (e.g. single_class exclusion when min_positives_per_label == 0) is
-    # validated per label via per_label_metrics below.
-    draw_eligible_labels = list(evidence.get("eligible_labels") or [])
+    # P1-1: Independently recompute draw-level eligible_labels & skipped_labels from
+    # ground-truth items + manifest quotas instead of trusting owner-reported lists.
+    from round.quality import compute_eligible_labels, min_eligible_labels_for
+
+    expected_eligible, expected_skipped = compute_eligible_labels(items, campaign_manifest)
+    reported_eligible = list(evidence.get("eligible_labels") or [])
+    reported_skipped = list(evidence.get("skipped_labels") or [])
+    if reported_eligible != expected_eligible or reported_skipped != expected_skipped:
+        raise AuditMismatchError(
+            f"round {round_id}: eligible/skipped labels mismatch "
+            f"(recomputed eligible={expected_eligible}, skipped={expected_skipped}; "
+            f"reported eligible={reported_eligible}, skipped={reported_skipped})"
+        )
+    if len(expected_eligible) < min_eligible_labels_for(campaign_manifest):
+        raise AuditMismatchError(
+            f"round {round_id}: only {len(expected_eligible)} eligible labels, below minimum "
+            f"{min_eligible_labels_for(campaign_manifest)}"
+        )
+    draw_eligible_labels = expected_eligible
     manifest_labels = list(campaign_manifest["labels"])
     scoring_rule = campaign_manifest["scoring_rule"]
 
@@ -511,14 +526,26 @@ def verify_round_evidence(
         if decision.winner_submission_id is not None and decision.winner_submission_id in recomputed_scored
         else None
     )
+    leader_entry_ev = next((e for e in entries if str(e.get("role")) == "leader"), None)
+    leader_sub_id = evidence.get("leader_submission_id")
+    if leader_sub_id is None and leader_entry_ev is not None:
+        leader_sub_id = int(leader_entry_ev["submission_id"])
+    leader_hk = (
+        entry_by_sub[int(leader_sub_id)]["hotkey"]
+        if leader_sub_id is not None and int(leader_sub_id) in entry_by_sub
+        else None
+    )
     return {
         "round_id": int(round_id) if round_id is not None else None,
         "seed_block": int(evidence["seed_block"]),
+        "leader_submission_id": int(leader_sub_id) if leader_sub_id is not None else None,
+        "leader_hotkey": leader_hk,
         "winner_submission_id": decision.winner_submission_id,
         "winner_hotkey": entry_by_sub[decision.winner_submission_id]["hotkey"]
         if decision.winner_submission_id in entry_by_sub
         else None,
         "overtaken": decision.overtaken,
+        "overtake_path": decision.overtake_path,
         "leader_quality": decision.leader_quality,
         "winner_score": winner_score,
         "scored": recomputed_scored,
@@ -534,16 +561,18 @@ def _fetch_campaign_history_to_origin(
     page_limit: int = 200,
     max_pages: int = _MAX_HISTORY_PAGES,
 ) -> list[dict[str, Any]]:
-    """Paginate backward through ``leader-history`` until reaching the current crown's origin.
+    """Paginate backward through ``leader-history`` until reaching the current crown's decay origin.
 
-    Stops as soon as an anchor event (``seeded``, ``overtaken``, or ``vacated``)
-    preceding/establishing the latest crown is fetched, returning the slice from
-    that anchor through ``max_id`` (chronological order). Raises
-    ``AuditMismatchError`` if history is truncated without an originating anchor.
+    Walks back across any ``defended`` rows and any decay-preserving ``overtaken`` rows
+    (Path-2 efficiency or same-hotkey overtakes sharing the same ``won_at_block``) until
+    reaching the originating ``seeded``, ``vacated``, or clinical ``overtaken`` anchor.
+    Raises ``AuditMismatchError`` if history is truncated without an originating anchor.
     """
     collected: list[dict[str, Any]] = []
     before_id: int | None = None
     found_anchor = False
+    target_won_at: int | None = None
+    done = False
 
     for _ in range(max_pages):
         params = [f"limit={page_limit}"]
@@ -557,11 +586,39 @@ def _fetch_campaign_history_to_origin(
         if not page:
             break
         for row in page:
-            collected.append(dict(row))
-            if str(row.get("event")) in ("seeded", "overtaken", "vacated"):
-                found_anchor = True
+            ev = str(row.get("event"))
+            row_won_at = row.get("won_at_block")
+            if not collected and row_won_at is not None:
+                target_won_at = int(row_won_at)
+            # Once we already anchored the current decay epoch (won_at_block == target_won_at),
+            # stop before crossing into an older decay epoch — except walk through an immediate
+            # seed-leader predecessor chain (is_seed_leader=True back to 'seeded') so Path-2 or
+            # same-hotkey overtakes of a seed leader remain self-contained and verifiable.
+            if (
+                found_anchor
+                and target_won_at is not None
+                and row_won_at is not None
+                and int(row_won_at) != target_won_at
+            ):
+                if bool(row.get("is_seed_leader")):
+                    collected.append(dict(row))
+                    if ev == "seeded":
+                        done = True
+                        break
+                    continue
+                done = True
                 break
-        if found_anchor:
+            collected.append(dict(row))
+            if ev in ("seeded", "vacated"):
+                found_anchor = True
+                done = True
+                break
+            if ev == "overtaken":
+                found_anchor = True
+                if target_won_at is None:
+                    done = True
+                    break
+        if done:
             break
         has_more = bool(payload.get("has_more")) if isinstance(payload, Mapping) else False
         next_before = payload.get("next_before_id") if isinstance(payload, Mapping) else None
@@ -614,6 +671,25 @@ def verify_campaign_leader_history(
         if event == "vacated":
             if row.get("submission_id") is not None:
                 raise AuditMismatchError(f"campaign {cid} history #{row['id']}: vacated row has submission_id")
+            if row.get("round_id") is not None:
+                rid = int(row["round_id"])
+                if rid not in round_cache:
+                    ev = fetch_round_evidence(rid)
+                    if str(ev.get("campaign_id")) != cid:
+                        raise AuditMismatchError(
+                            f"campaign {cid} history #{row['id']}: round {rid} belongs to {ev.get('campaign_id')!r}"
+                        )
+                    round_cache[rid] = verify_round_evidence(
+                        ev,
+                        manifest,
+                        expected_manifest_hash=expected_hash,
+                        verified_pricing=verified_pricing,
+                    )
+                rs = round_cache[rid]
+                if rs["winner_submission_id"] is not None or rs["overtaken"]:
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: history says vacated, evidence has winner {rs['winner_submission_id']}"
+                    )
             current = None
             continue
         if event == "seeded":
@@ -663,9 +739,46 @@ def verify_campaign_leader_history(
                 raise AuditMismatchError(
                     f"campaign {cid} round {rid}: history hotkey {row['hotkey']} != evidence hotkey {rs['winner_hotkey']}"
                 )
-            if won_at != rs["seed_block"]:
+            if current is not None and (
+                rs.get("leader_submission_id") is None
+                or current["submission_id"] != int(rs["leader_submission_id"])
+                or rs.get("leader_hotkey") is None
+                or str(current["hotkey"]) != str(rs["leader_hotkey"])
+            ):
                 raise AuditMismatchError(
-                    f"campaign {cid} round {rid}: overtaken won_at_block {won_at} != round seed_block {rs['seed_block']}"
+                    f"campaign {cid} round {rid}: predecessor {current['submission_id']} ({current['hotkey']}) "
+                    f"!= evidence leader {rs.get('leader_submission_id')} ({rs.get('leader_hotkey')})"
+                )
+            preserve_decay = (
+                current is not None
+                and not bool(current["is_seed_leader"])
+                and (
+                    rs.get("overtake_path") == "efficiency"
+                    or (rs["winner_hotkey"] is not None and str(rs["winner_hotkey"]) == str(current["hotkey"]))
+                )
+            )
+            if preserve_decay:
+                expected_won_at = int(current["won_at_block"])
+            else:
+                if (
+                    current is None
+                    and rs.get("leader_submission_id") is not None
+                    and (
+                        rs.get("overtake_path") == "efficiency"
+                        or (
+                            rs.get("winner_hotkey") is not None
+                            and rs.get("leader_hotkey") is not None
+                            and str(rs["winner_hotkey"]) == str(rs["leader_hotkey"])
+                        )
+                    )
+                ):
+                    raise AuditMismatchError(
+                        f"campaign {cid} round {rid}: efficiency or same-hotkey overtake lacks verified predecessor leader row"
+                    )
+                expected_won_at = rs["seed_block"]
+            if won_at != expected_won_at:
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: overtaken won_at_block {won_at} != expected {expected_won_at}"
                 )
             if row.get("is_seed_leader"):
                 raise AuditMismatchError(f"campaign {cid} round {rid}: overtaken leader cannot be is_seed_leader")

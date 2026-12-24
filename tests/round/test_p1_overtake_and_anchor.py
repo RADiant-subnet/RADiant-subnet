@@ -264,9 +264,12 @@ def test_tight_anchor_margin_blocks_sybil_spoiler_while_preserving_path2_quantiz
     assert dec.overtaken is False
     assert dec.winner_submission_id == 1
 
-    # 2) Contrast: under the old wide margin (0.05), the exact same spoiler flipped the crown.
+    # 2) Structural P1-3 guard: even under a wider margin (0.05), overtake-ineligible spoilers
+    #    cannot enter anchor_pool and poison leader S/C anchors.
     old_wide = {**rule, "anchor_quality_margin": 0.05}
     old_scored = score_round_entries(entries_with_spoiler, old_wide)
+    assert old_scored[1].speed == pytest.approx(1.0)
+    assert old_scored[1].cost == pytest.approx(1.0)
     old_dec = rank_round(
         entries_with_spoiler,
         old_scored,
@@ -276,8 +279,37 @@ def test_tight_anchor_margin_blocks_sybil_spoiler_while_preserving_path2_quantiz
         require_non_regressing_quality=require_non_regressing_quality_for(old_wide),
         efficiency_overtake=efficiency_overtake_for(old_wide),
     )
-    assert old_dec.overtaken is True
-    assert old_dec.winner_submission_id == 2
+    assert old_dec.overtaken is False
+    assert old_dec.winner_submission_id == 1
+
+    # 2b) P1-3 within-0.003 per-label-guard spoiler defense: a fast spoiler within 0.003 of leader Q
+    #     that intentionally drops one label's pAUROC beyond max_label_pauroc_drop (0.005) cannot win
+    #     itself and MUST NOT poison anchor_pool to block a legitimate 2x Path-2 or Path-1 challenger.
+    legit_p2 = EntryMetrics(
+        5, "challenger", "scored", quality=0.70, eval_s=5.0, cost_usd=0.0025, commit_block=104,
+        mean_auroc=0.85, label_aurocs={l: 0.85 for l in lbls}, label_qualities={l: 0.70 for l in lbls},
+    )
+    bad_lbl_aucs = {l: 0.852 for l in lbls}
+    bad_lbl_aucs["tuberculosis"] = 0.840  # drops -0.010 > max_label_pauroc_drop (0.005)
+    tight_spoiler = EntryMetrics(
+        6, "challenger", "scored", quality=0.6971, eval_s=0.5, cost_usd=0.0001, commit_block=105,
+        mean_auroc=0.849, label_aurocs=bad_lbl_aucs, label_qualities={l: 0.6971 for l in lbls},
+    )
+    p2_scored = score_round_entries([leader, legit_p2, tight_spoiler], rule)
+    assert p2_scored[5].speed == pytest.approx(1.0)
+    assert p2_scored[5].cost == pytest.approx(1.0)
+    p2_dec = rank_round(
+        [leader, legit_p2, tight_spoiler],
+        p2_scored,
+        overtake_epsilon=rule["overtake_epsilon"],
+        min_crown_quality=min_crown_quality_for(rule),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(rule),
+        require_non_regressing_quality=require_non_regressing_quality_for(rule),
+        efficiency_overtake=efficiency_overtake_for(rule),
+    )
+    assert p2_dec.overtaken is True
+    assert p2_dec.winner_submission_id == 5
+    assert p2_dec.overtake_path == "efficiency"
 
     # 3) Legitimate Path-2 quantization upgrade at the max allowed quality drop (Q=0.697 = 0.70 - 0.003,
     #    2x faster & 2x cheaper) stays inside anchor_pool and overtakes cleanly.
@@ -340,12 +372,12 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         commit_block=110,
         mean_auroc=0.90,
     )
-    # Even under aggressive v2 weights where broken_f2's final_score would beat leader by >5%,
-    # Path 1 rejects because require_non_regressing_quality=True and Q < leader.Q,
-    # and Path 2 rejects because Q < leader.Q - 0.003.
+    # Even under aggressive v2 weights and wide anchor margin, P1-3 excludes broken_f2 from
+    # anchor_pool because it fails both Path 1 (Q < leader.Q) and Path 2 (Q < leader.Q - 0.003).
     agg_rule = {**rule, "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15}, "anchor_quality_margin": 0.10}
     sc_broken = score_round_entries([leader, broken_f2], agg_rule)
-    assert sc_broken[2].final_score > sc_broken[1].final_score * (1.0 + eps)
+    assert sc_broken[1].speed == pytest.approx(1.0)
+    assert sc_broken[1].cost == pytest.approx(1.0)
     dec_broken = rank_round(
         [leader, broken_f2],
         sc_broken,
@@ -360,9 +392,12 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
 
     # Frozen pre-PR#87 manifests (min_overtake_pauroc_gain > 0 WITHOUT require_non_regressing_quality)
     # preserve exact historical replay semantics.
+    legacy_rule = {**agg_rule, "require_non_regressing_quality": False, "min_overtake_pauroc_gain": 0.01, "efficiency_overtake": None}
+    sc_legacy = score_round_entries([leader, broken_f2], legacy_rule)
+    assert sc_legacy[2].final_score > sc_legacy[1].final_score * (1.0 + eps)
     dec_legacy_replay = rank_round(
         [leader, broken_f2],
-        sc_broken,
+        sc_legacy,
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=0.01,
@@ -588,7 +623,8 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         11, "challenger", "scored", quality=0.718, eval_s=10.0, cost_usd=0.003, commit_block=120,
         mean_auroc=None, label_qualities=base_lbl_qs,
     )
-    sc_fb = score_round_entries([leader_fb, quant_fb], rule)
+    fb_rule = {**rule, "min_overtake_pauroc_gain": 0.0}
+    sc_fb = score_round_entries([leader_fb, quant_fb], fb_rule)
     dec_fb = rank_round(
         [leader_fb, quant_fb],
         sc_fb,
@@ -733,4 +769,24 @@ def test_set_status_refuses_activating_campaign_with_unsupported_future_scoring_
     with pytest.raises(ManifestError, match="unknown keys"):
         campaign_store.set_status(stub, "cxr-future", "open")
     assert not any("UPDATE campaigns" in q for q in stub.queries)
+
+
+def test_m2_missing_leader_mean_auroc_fails_closed_when_pauroc_gain_required():
+    """M-2: Missing leader mean_auroc must NOT disable min_overtake_pauroc_gain."""
+    rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
+    leader = EntryMetrics(1, "leader", "scored", quality=0.70, eval_s=10.0, cost_usd=0.005, commit_block=100, mean_auroc=None)
+    challenger = EntryMetrics(2, "challenger", "scored", quality=0.80, eval_s=5.0, cost_usd=0.002, commit_block=101, mean_auroc=0.90)
+    scored = score_round_entries([leader, challenger], rule)
+    dec = rank_round(
+        [leader, challenger],
+        scored,
+        overtake_epsilon=rule["overtake_epsilon"],
+        min_crown_quality=min_crown_quality_for(rule),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(rule),
+        require_non_regressing_quality=require_non_regressing_quality_for(rule),
+        efficiency_overtake=efficiency_overtake_for(rule),
+    )
+    assert dec.overtaken is False
+    assert dec.winner_submission_id == 1
+
 
