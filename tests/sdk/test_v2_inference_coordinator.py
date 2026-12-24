@@ -2682,6 +2682,112 @@ def test_pr76_coderabbit_hardening_regressions(tmp_path, monkeypatch):
                 pass
 
 
+def test_coordinator_catches_1ulp_causal_threshold_calibration_and_allows_single_bidir_jitter(tmp_path: Path):
+    """P0/HIGH-1 regression: tightening bidir_limit to THRESHOLD_FLIP_MIN_COUNT (2) closes
+    1-ULP (0.199 <-> 0.200) causal online threshold calibration on 100-study well-spread
+    rounds while still tolerating a single benign 1-ULP opposing jitter (1 up, 1 down)
+    and monotonic pass-global hardware bias (bidir == 0).
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from radiant_sdk.png_codec import decode_png_b64_uint16
+
+    inputs = tmp_path / "inputs_1ulp"
+    inputs.mkdir()
+    for i in range(100):
+        arr = np.full((8, 8), i + 1, dtype=np.uint16)
+        (inputs / f"{i + 1:032x}.png").write_bytes(encode_uint16_png(arr))
+
+    def _run_three(make_pred_fn):
+        srvs = []
+        targets = []
+        for pass_idx in range(3):
+            state = {"count": 0}
+
+            def _make_handler(p_idx: int, st: dict):
+                class _H(BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *a):
+                        pass
+
+                    def do_GET(self):
+                        body = b'{"status":"ok"}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def do_POST(self):
+                        n = int(self.headers.get("Content-Length", "0"))
+                        raw = self.rfile.read(n) if n else b"{}"
+                        if self.path == "/shutdown":
+                            body = b'{"status":"shutting_down"}'
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        pl = json.loads(raw.decode("utf-8"))
+                        idx = int(decode_png_b64_uint16(pl["image_base64"])[0, 0]) - 1
+                        val = make_pred_fn(p_idx, st, idx)
+                        body = json.dumps({"predictions": {"tuberculosis": val}}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                return _H
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(pass_idx, state))
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            srvs.append((srv, th))
+            targets.append((f"http://127.0.0.1:{srv.server_address[1]}", "tok"))
+        try:
+            return drive_inference_round(
+                targets=targets,
+                inputs_dir=inputs,
+                expected_labels=("tuberculosis",),
+                decimals=3,
+                order_seed="p0-1ulp-bidir-seed",
+                passes=3,
+                decision_threshold=0.20,
+                shutdown_after=True,
+            )
+        finally:
+            for srv, th in srvs:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2)
+
+    # 1) Adversarial 1-ULP causal threshold shift on 16 borderline studies (well-spread overall):
+    #    outputs 0.199 early in the pass and 0.200 after seeing >35 studies. Previously slipped
+    #    under bidir_limit=5 on 100 studies; now caught by bidir_limit=2.
+    def _causal_1ulp(_p_idx: int, st: dict, idx: int) -> float:
+        st["count"] += 1
+        if 40 <= idx < 56:
+            return 0.200 if st["count"] > 35 else 0.199
+        return round(0.02 + 0.90 * (idx / 99.0), 3)
+
+    res_attack = _run_three(_causal_1ulp)
+    assert res_attack["status"] == "score_drift", res_attack
+    assert res_attack["reason_code"] == R.SCORE_DRIFT
+    assert "bidir_flips=" in res_attack["detail"]
+
+    # 2) Benign single opposing 1-ULP boundary jitter (1 up, 1 down -> bidir == 1 < 2) completes cleanly.
+    def _benign_single_bidir(p_idx: int, _st: dict, idx: int) -> float:
+        if idx == 40:
+            return 0.199 if p_idx == 0 else 0.200
+        if idx == 41:
+            return 0.200 if p_idx == 0 else 0.199
+        return round(0.02 + 0.90 * (idx / 99.0), 3)
+
+    res_benign = _run_three(_benign_single_bidir)
+    assert res_benign["status"] == "completed", res_benign
+
+
+
 
 
 
