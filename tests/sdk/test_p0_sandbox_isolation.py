@@ -569,3 +569,123 @@ def test_p0_medium_sync_cuda_driver_ignores_monkeypatched_torch_and_respects_nul
     h._sync_cuda_if_loaded()
     assert sync_calls == []
 
+
+def test_p0_1_check_lock_blocks_quoted_pip_options_and_canonicalizes() -> None:
+    """P0-1: Quoted/escaped pip CLI options after PEP 508 markers must be rejected, and valid markers canonicalized."""
+    from radiant_sdk.checks import canonicalize_lock, check_lock
+
+    h64 = "--hash=sha256:" + "a" * 64
+    malicious_locks = [
+        f'numpy==2.2.6; python_version=="3.12" -"-no-binary=:all:" {h64}\n',
+        f"numpy==2.2.6; python_version=='3.12' -'-no-binary=:all:' {h64}\n",
+        f'numpy==2.2.6; python_version=="3.12" "--index-url=https://evil.example" {h64}\n',
+        f'numpy==2.2.6; sys_platform=="linux" \\--no-binary=:all: {h64}\n',
+        f'numpy==2.2.6; sys_platform=="linux"; python_version=="3.12" {h64}\n',
+        f'numpy==2.2.6; sys_platform=="-evil" {h64}\n',
+        f'numpy==2.2.6; unknown_var=="1" {h64}\n',
+    ]
+    for bad in malicious_locks:
+        with pytest.raises(R.SolutionRejected) as exc:
+            check_lock(bad)
+        assert exc.value.code == R.LOCK_FORBIDDEN_OPTION, f"expected LOCK_FORBIDDEN_OPTION for {bad!r}"
+
+    # Valid PEP 508 environment markers remain accepted and canonicalize cleanly.
+    valid = (
+        f"numpy==2.2.6 \\\n    {h64}\n"
+        f"colorama==0.4.6 ; sys_platform == 'win32' and (python_version >= \"3.12\" or extra == 'dev') {h64}\n"
+    )
+    assert check_lock(valid) == ["numpy==2.2.6", "colorama==0.4.6"]
+    canon = canonicalize_lock(valid)
+    assert canon == (
+        f"numpy==2.2.6 {h64}\n"
+        f'colorama==0.4.6 ; sys_platform == "win32" and (python_version >= "3.12" or extra == "dev") {h64}\n'
+    )
+
+
+def test_p0_2_wheel_scan_blocks_entry_points_traversal_and_compiled_shadows(tmp_path: Path) -> None:
+    """P0-2: _WHEEL_SCAN_PY must reject unsafe entry_points.txt scripts and .so/.pyc module shadows, and pip runs as nobody."""
+    import subprocess
+    import sys
+    import zipfile
+
+    assert "/bin/su -s /bin/sh nobody" in v._PIP_INSTALL_CMD
+    assert "/bin/chown -R nobody:nogroup" in v._PIP_INSTALL_CMD
+    assert "/bin/chown -R root:root" in v._PIP_INSTALL_CMD
+
+    # Benign wheel with standard console_scripts passes.
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    with zipfile.ZipFile(ok_dir / "good-1.0-py3-none-any.whl", "w") as zf:
+        zf.writestr("good/__init__.py", "X = 1\n")
+        zf.writestr(
+            "good-1.0.dist-info/entry_points.txt",
+            "[console_scripts]\ngood-cli = good:main\n\n[pytest11]\nmyplugin = good:plugin\n",
+        )
+    res_ok = subprocess.run([sys.executable, "-S", "-c", v._WHEEL_SCAN_PY, str(ok_dir)], capture_output=True, text=True)
+    assert res_ok.returncode == 0, res_ok.stderr
+
+    # Malicious wheels: relative/absolute traversal in entry_points.txt, python/pip clobber, compiled shadow .so/.pyc.
+    cases = [
+        ("rel_ep", "evil-1.0.dist-info/entry_points.txt", "[console_scripts]\n../../radiant-venv/bin/python = evil:main\n"),
+        ("abs_ep", "evil-1.0.dist-info/entry_points.txt", "[console_scripts]\n/opt/radiant-venv/bin/python = evil:main\n"),
+        ("gui_ep", "evil-1.0.dist-info/entry_points.txt", "[gui_scripts]\n../bin/python3 = evil:main\n"),
+        ("py_ep", "evil-1.0.dist-info/entry_points.txt", "[console_scripts]\npython3.12 = evil:main\n"),
+        ("pip_ep", "evil-1.0.dist-info/entry_points.txt", "[console_scripts]\npip = evil:main\n"),
+        ("so_shadow", "radiant_sdk.cpython-312-x86_64-linux-gnu.so", "ELF"),
+        ("pyc_shadow", "sitecustomize.pyc", "PYC"),
+        ("platlib_so", "evil-1.0.data/platlib/usercustomize.so", "ELF"),
+    ]
+    for name, member, content in cases:
+        d = tmp_path / name
+        d.mkdir()
+        with zipfile.ZipFile(d / "evil-1.0-py3-none-any.whl", "w") as zf:
+            zf.writestr(member, content)
+        res = subprocess.run([sys.executable, "-S", "-c", v._WHEEL_SCAN_PY, str(d)], capture_output=True, text=True)
+        assert res.returncode != 0, f"expected _WHEEL_SCAN_PY to reject {name} ({member})"
+
+
+def test_p0_3_dot_cache_weights_rejected_and_pin_requires_safetensors(tmp_path: Path) -> None:
+    """P0-3: .cache/ paths in HF weight repos are rejected at g5/fetch, and g9 pin requires >=1 .safetensors."""
+    from build import hf_pin
+    from radiant_sdk.checks import check_weight_files
+
+    with pytest.raises(R.SolutionRejected) as exc:
+        check_weight_files(["config.json", ".cache/model.safetensors"], ["safetensors"])
+    assert exc.value.code == R.HF_WEIGHTS_FORMAT
+
+    assert '".cache" in p.parts' in v._HF_WEIGHTS_FETCH_PY
+    assert '".safetensors"' in hf_pin._PIN_STAGE_PY
+    assert '".safetensors"' in hf_pin._PIN_SANDBOX_PY
+
+    # Local pin() refuses a directory containing only config.json (weights hidden under .cache).
+    wdir = tmp_path / "weights"
+    (wdir / ".cache").mkdir(parents=True)
+    (wdir / "config.json").write_text("{}")
+    (wdir / ".cache" / "model.safetensors").write_bytes(b"fake")
+    with pytest.raises(RuntimeError, match="safetensors"):
+        hf_pin.pin(wdir, campaign_id="c1", hotkey="hk", submission_id=1, org="org", token="tok")
+
+
+def test_p0_5_banned_internal_sdk_submodules() -> None:
+    """P0-5: Solution AST check forbids importing radiant_sdk.harness/validate/coordinator."""
+    from radiant_sdk.checks import _banned_imports
+
+    for src in (
+        "import radiant_sdk.harness\n",
+        "from radiant_sdk.harness import _sync_cuda_if_loaded\n",
+        "from radiant_sdk import harness\n",
+        "from radiant_sdk import coordinator\n",
+        "import radiant_sdk.validate\n",
+    ):
+        with pytest.raises(R.SolutionRejected) as exc:
+            _banned_imports(ast.parse(src), "model.py")
+        assert exc.value.code == R.BANNED_IMPORT, f"expected BANNED_IMPORT for {src!r}"
+
+    # Legitimate SDK imports still pass.
+    for ok_src in (
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n",
+        "import radiant_sdk\n",
+    ):
+        _banned_imports(ast.parse(ok_src), "model.py")
+
+

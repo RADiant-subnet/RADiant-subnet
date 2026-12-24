@@ -43,7 +43,7 @@ from urllib.parse import urljoin, urlparse
 
 from . import DEFAULT_API_URL, SDK_VERSION
 from . import reasons as R
-from .checks import StaticReport, check_weight_files, read_zip, run_static_checks
+from .checks import StaticReport, canonicalize_lock, check_weight_files, read_zip, run_static_checks
 from .harness import (
     BATCH_INVARIANCE_TOL,
     HARNESS_PYTHON,
@@ -244,7 +244,7 @@ def check_weights_metadata(
     filenames = [s.rfilename for s in info.siblings]
     for name in filenames:
         p = PurePosixPath(name)
-        if name.startswith("/") or "\\" in name or ".." in p.parts or not p.parts:
+        if name.startswith("/") or "\\" in name or ".." in p.parts or ".cache" in p.parts or not p.parts:
             raise R.SolutionRejected(R.HF_WEIGHTS_FORMAT, f"unsafe path in weights repo: {name}")
     check_weight_files(filenames, formats or ["safetensors"])
     cap_bytes = max_weights_mb * 1_000_000
@@ -350,30 +350,40 @@ def base_image(modal):
 # while all networked/secret-bearing steps and the trusted parent harness run from
 # HARNESS_VENV (/opt/radiant-venv) and clean validator-only images.
 _WHEEL_SCAN_PY = (
-    'import glob, posixpath, stat, sys, zipfile; '
+    'import configparser, glob, posixpath, re, stat, sys, zipfile; '
     'd = sys.argv[1]; '
     'non_whl = [p for p in sorted(glob.glob(d + "/*")) if not p.endswith(".whl")]; '
     'sys.exit(f"refusing non-wheel artifacts: {non_whl}") if non_whl else None; '
-    'FORB = ("radiant_sdk", "radiant_sdk.py", "sitecustomize.py", "usercustomize.py"); '
+    'FORB = {"radiant_sdk", "sitecustomize", "usercustomize"}; '
+    'is_forb = lambda seg: seg.split(".", 1)[0].lower() in FORB; '
+    'SAFE_EP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$"); '
+    'RES_EP = re.compile(r"^(python|pip)([0-9.]|$)", re.I); '
+    'ep_ok = lambda k: bool(SAFE_EP.fullmatch(k)) and not bool(RES_EP.match(k)); '
     'chk = lambda zi: (lambda n, parts: ('
     'stat.S_ISLNK(zi.external_attr >> 16) or n.startswith("/") or "\\\\" in n or ".." in n.split("/") '
-    'or (parts[0] in FORB) '
+    'or is_forb(parts[0]) '
     'or (parts[0].endswith(".data") and not (zi.is_dir() and len(parts) == 1) and ('
-    'parts[2] in FORB if (len(parts) > 2 and parts[1] in ("purelib", "platlib")) '
+    'is_forb(parts[2]) if (len(parts) > 2 and parts[1] in ("purelib", "platlib")) '
     'else False if (len(parts) > 1 and parts[1] in ("purelib", "platlib", "headers")) '
     'else (not (zi.is_dir() and len(parts) == 2) and (len(parts) < 3 or parts[2] != "share")) if (len(parts) > 1 and parts[1] == "data") '
     'else True))'
     '))(zi.filename, posixpath.normpath(zi.filename).lstrip("/").split("/")); '
-    'bad = [f"{w}:{zi.filename}" for w in sorted(glob.glob(d + "/*.whl")) for zi in zipfile.ZipFile(w).infolist() if chk(zi)]; '
+    'ep_bad = lambda zf, zi: (True if zi.file_size > 262144 else (lambda txt: (lambda cp: (setattr(cp, "optionxform", str), cp.read_string(txt), any(not ep_ok(k) for k in cp.defaults()) or any(not ep_ok(k) for s in cp.sections() if s.strip().lower() in ("console_scripts", "gui_scripts") for k in cp.options(s)))[2])(configparser.ConfigParser(interpolation=None, delimiters=("=",))))(zf.read(zi).decode("utf-8"))); '
+    'is_ep = lambda parts: bool(parts) and parts[-1].lower() == "entry_points.txt"; '
+    'bad = []; '
+    '[bad.append(f"{w}:{zi.filename}") for w in sorted(glob.glob(d + "/*.whl")) for zf in [zipfile.ZipFile(w)] for zi in zf.infolist() if chk(zi) or (is_ep(posixpath.normpath(zi.filename).lstrip("/").split("/")) and ep_bad(zf, zi))]; '
     'sys.exit(f"refusing unsafe wheel entries: {bad}") if bad else None'
 )
 
 _PIP_INSTALL_CMD = (
     "/bin/rm -rf /tmp/wheels && /bin/mkdir -p /tmp/wheels && "
-    f"{WORKER_PYTHON} -m pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock && "
+    "/bin/chmod 0644 /tmp/requirements.lock && "
+    f"/bin/chown -R nobody:nogroup {MINER_VENV} /tmp/wheels && "
+    f"/bin/su -s /bin/sh nobody -c \"HOME=/tmp/wheels {WORKER_PYTHON} -m pip download --no-deps --require-hashes --only-binary=:all: --no-cache-dir -d /tmp/wheels -r /tmp/requirements.lock\" && "
     f"{HARNESS_PYTHON} -S -P -c '{_WHEEL_SCAN_PY}' /tmp/wheels && "
-    f"{WORKER_PYTHON} -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock && "
-    "/bin/rm -rf /tmp/wheels"
+    f"/bin/su -s /bin/sh nobody -c \"HOME=/tmp/wheels {WORKER_PYTHON} -m pip install --no-deps --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links /tmp/wheels -r /tmp/requirements.lock\" && "
+    f"/bin/chown -R root:root {MINER_VENV} && /bin/chmod -R a+rX {MINER_VENV} && "
+    "/bin/rm -rf /tmp/wheels /tmp/requirements.lock"
 )
 
 
@@ -413,7 +423,7 @@ root.mkdir(parents=True, exist_ok=True)
 total = 0
 for rel in expected:
     p = pathlib.PurePosixPath(rel)
-    if rel.startswith("/") or "\\\\" in rel or ".." in p.parts or not p.parts:
+    if rel.startswith("/") or "\\\\" in rel or ".." in p.parts or ".cache" in p.parts or not p.parts:
         sys.exit(f"unsafe weight path: {rel}")
     dest = root / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -558,18 +568,17 @@ def solution_image(
     else:
         if weights_dir is None:
             raise ValueError("solution_image requires either weights_dir or weights_spec")
-    if any(line.strip() and not line.lstrip().startswith("#") for line in lock_text.splitlines()):
-        if code_dir is not None:
-            lock_file = code_dir / "requirements.lock"
-        elif spec_dir is not None:
+    canonical_lock = canonicalize_lock(lock_text)
+    if canonical_lock:
+        if spec_dir is not None:
             spec_dir.mkdir(parents=True, exist_ok=True)
             lock_file = spec_dir / "requirements.lock"
-            lock_file.write_text(lock_text)
+            lock_file.write_text(canonical_lock)
         else:
             fd, tmp_lock = tempfile.mkstemp(prefix="radiant-lock-", suffix=".txt")
             os.chmod(tmp_lock, 0o600)
             with os.fdopen(fd, "w") as f:
-                f.write(lock_text)
+                f.write(canonical_lock)
             lock_file = Path(tmp_lock)
             atexit.register(lock_file.unlink, missing_ok=True)
         image = image.add_local_file(str(lock_file), "/tmp/requirements.lock", copy=True) \

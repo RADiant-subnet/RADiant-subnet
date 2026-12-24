@@ -839,3 +839,66 @@ def test_p0_post_loaded_tunnel_failure_and_in_container_shutdown_hang_fault_attr
         release_stdout_d.set()
     assert out_drain_to.status == "failed", out_drain_to
     assert out_drain_to.reason_code == R.SANDBOX_FAILED, out_drain_to
+
+
+def test_p0_4_two_anchor_drifting_span_bypass_caught_without_honest_false_positives(tmp_path: Path) -> None:
+    """P0-4: Planting wiggling 0.0/1.0 anchors cannot mask central micro-band drift, while honest 1-2 ULP jitter passes."""
+    n_items = 100
+    _write_png_inputs(tmp_path, n_items)
+
+    # 1. Adversarial 2-anchor drifting_span poisoning: 5 low anchors (0.000, 1 wiggling 0.000<->0.002),
+    # 5 high anchors (1.000, 1 wiggling 1.000<->0.998), 90 studies compressed in [0.100, 0.110] with 0.010 drift.
+    def _adv(pidx: int, study_idx: int, pos: int) -> dict[str, float]:
+        if study_idx < 5:
+            return {"tb": 0.002 if (study_idx == 0 and pidx == 1) else 0.0}
+        if study_idx >= 95:
+            return {"tb": 0.998 if (study_idx == 99 and pidx == 1) else 1.0}
+        return {"tb": round(0.100 + 0.010 * (pos / float(n_items - 1)), 3)}
+
+    targets, close_fn = _serve_custom_passes([_adv, _adv, _adv])
+    try:
+        res_adv = coord.drive_inference_round(
+            targets=targets,
+            inputs_dir=tmp_path / "inputs",
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="p0-4-adv-seed",
+            passes=3,
+            decision_threshold=0.20,
+        )
+    finally:
+        close_fn()
+    assert res_adv["status"] == "score_drift", res_adv
+    assert res_adv["reason_code"] == R.SCORE_DRIFT, res_adv
+
+    # 2. Honest well-spread model with realistic 1-ULP (0.001) GPU non-determinism across 30% of studies
+    # plus a single 2-ULP (0.002) positive study must NOT false-positive.
+    base_scores = [
+        round(0.01 + 0.03 * (i / 79.0), 3) if i < 80 else round(0.50 + 0.45 * ((i - 80) / 19.0), 3)
+        for i in range(n_items)
+    ]
+
+    def _honest(pidx: int, study_idx: int, _pos: int) -> dict[str, float]:
+        val = base_scores[study_idx]
+        if pidx == 1:
+            if study_idx % 3 == 0:
+                val = round(val + 0.001, 3)
+            elif study_idx == 85:
+                val = round(val + 0.002, 3)
+        return {"tb": val}
+
+    targets_h, close_h = _serve_custom_passes([_honest, _honest, _honest])
+    try:
+        res_honest = coord.drive_inference_round(
+            targets=targets_h,
+            inputs_dir=tmp_path / "inputs",
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="p0-4-honest-seed",
+            passes=3,
+            decision_threshold=0.20,
+        )
+    finally:
+        close_h()
+    assert res_honest["status"] == "completed", res_honest
+
