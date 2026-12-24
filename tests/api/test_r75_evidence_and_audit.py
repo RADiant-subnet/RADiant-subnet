@@ -1057,17 +1057,16 @@ def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
             return self
 
     class _MinerOkSandbox:
-        def __init__(self, token: str) -> None:
+        def __init__(self) -> None:
             self.returncode = 0
             self.terminated = False
-            self.stdout = [
-                f"{token} {STARTED_MARKER}\n",
-                f"{token} {LOADED_MARKER}\n",
-                f"{token} {RESULT_PREFIX}" + '{"status":"completed","mode":"serve"}\n',
-            ]
+            self.stdout = [f"{STARTED_MARKER}\n"]
 
         def tunnels(self, timeout: float = 30.0):
             return {8000: __import__("types").SimpleNamespace(url="https://miner-flood.modal.host")}
+
+        def poll(self):
+            return None
 
         def wait(self, raise_on_termination: bool = False) -> None:
             pass
@@ -1098,8 +1097,9 @@ def test_round_runner_bounds_oversized_result_stream(monkeypatch) -> None:
         class Sandbox:
             @staticmethod
             def create(*cmd, **kwargs):
-                if "serve" in cmd:
-                    return _MinerOkSandbox(kwargs["env"]["RADIANT_PROTO_TOKEN"])
+                if any("bridge.py" in str(c) for c in cmd):
+                    assert "RADIANT_PROTO_TOKEN" not in (kwargs.get("env") or {})
+                    return _MinerOkSandbox()
                 sb = _FloodRoundSandbox(kwargs["env"]["RADIANT_PROTO_TOKEN"])
                 created_box.append(sb)
                 return sb

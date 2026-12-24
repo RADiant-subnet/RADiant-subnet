@@ -7,13 +7,14 @@ Miners subclass ``ChestXRayClassifier`` and implement four methods:
     predict(image) -> Any
     map_to_labels(raw) -> dict[str, float]
 
-The SDK base class and validator parent harness own the single-concurrency
+The SDK base class and validator netns bridge own the single-concurrency
 HTTP/1.1 ``/health`` and ``/inference`` API server (with persistent HTTP/1.1
 Keep-Alive connections). Miner sandboxes mount **no** ``/inputs`` volume and
-run with ``block_network=True``; the validator's lightweight CPU Coordinator
-Sandbox streams one metadata-free base64-encoded 16-bit grayscale PNG at a time
-to ``POST /inference`` across three independently shuffled passes to verify
-zero stateful drift.
+run with ``outbound_cidr_allowlist=[]`` plus an empty Linux network namespace
+(``unshare(CLONE_NEWUSER | CLONE_NEWNET)``) on the untrusted miner worker; the
+validator's lightweight CPU Coordinator Sandbox streams one metadata-free
+base64-encoded 16-bit grayscale PNG at a time to ``POST /inference`` across
+three independently shuffled passes to verify zero stateful drift.
 
 Because clinical production deployments also send one chest X-ray at a time,
 any revealed Crown model can be served directly via ``radiant-sdk serve``.
@@ -32,28 +33,11 @@ from typing import Any, Callable
 import numpy as np
 
 from ..png_codec import decode_png_b64_uint16
+from . import REQUIRED_METHODS, RESERVED_METHODS
 
 BASE_CLASS = "radiant_sdk.models.v1:ChestXRayClassifier"
 DEFAULT_INFERENCE_PORT = 8000
 MAX_INFERENCE_BODY_BYTES = 96 * 1024 * 1024  # 96 MiB cap for base64 JSON envelope
-
-# Methods every solution's subclass must override; checked by AST in gate g3.
-REQUIRED_METHODS = (
-    "load_model",
-    "load_model_checkpoint",
-    "predict",
-    "map_to_labels",
-)
-
-# SDK-owned serving/lifecycle methods that solution subclasses may NEVER override
-# or monkey-patch (enforced statically in gate g3 and at runtime in __init_subclass__
-# and import_solution).
-RESERVED_METHODS = frozenset({
-    "handle_inference_request",
-    "create_http_server",
-    "serve",
-    "__init_subclass__",
-})
 
 
 def validate_predictions(

@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import re
+import shlex
 import stat
 import zipfile
 import zlib
@@ -26,7 +27,7 @@ from pathlib import PurePosixPath
 from typing import Any, Mapping
 
 from . import reasons as R
-from .models.v1 import REQUIRED_METHODS, RESERVED_METHODS
+from .models import REQUIRED_METHODS, RESERVED_METHODS
 
 MAX_FILES = 200
 ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
@@ -47,6 +48,13 @@ BANNED_MODULES = frozenset({
     "socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "ftplib", "smtplib",
     "poplib", "imaplib", "telnetlib", "xmlrpc", "websocket", "websockets", "grpc", "paramiko", "asyncio",
     "subprocess", "multiprocessing", "pty", "ctypes", "cffi", "huggingface_hub", "boto3", "botocore", "modal",
+})
+# Internal SDK runner/bridge modules must never be imported or monkey-patched by miner code.
+BANNED_SUBMODULES = frozenset({
+    "radiant_sdk.bridge",
+    "radiant_sdk.harness",
+    "radiant_sdk.validate",
+    "radiant_sdk.coordinator",
 })
 
 
@@ -207,8 +215,159 @@ def parse_env(text: str) -> dict[str, str]:
     return out
 
 
-def check_lock(text: str) -> list[str]:
-    """Every requirement pinned with ==, every one hashed, no indexes, URLs, paths or includes."""
+_PEP508_MARKER_VARS = frozenset({
+    "os_name",
+    "sys_platform",
+    "platform_machine",
+    "platform_python_implementation",
+    "platform_release",
+    "platform_system",
+    "platform_version",
+    "python_version",
+    "python_full_version",
+    "implementation_name",
+    "implementation_version",
+    "extra",
+})
+_PEP508_MARKER_STR_RE = re.compile(r"^[A-Za-z0-9._+*:/][A-Za-z0-9._+*:/ -]*$")
+_PEP508_MARKER_TOK_RE = re.compile(
+    r"""\s*(?:
+        (?P<lparen>\() |
+        (?P<rparen>\)) |
+        (?P<op>===|==|!=|<=|>=|~=|<(?!>)|>) |
+        (?P<dstr>"[^"\\]*") |
+        (?P<sstr>'[^'\\]*') |
+        (?P<word>[A-Za-z_][A-Za-z0-9_]*)
+    )""",
+    re.VERBOSE,
+)
+
+
+_MAX_MARKER_DEPTH = 32
+
+
+def _validate_and_canonicalize_marker(marker_raw: str, entry: str) -> str:
+    """Strictly validate a PEP 508 environment marker and return its canonical form."""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    n = len(marker_raw)
+    while pos < n:
+        if marker_raw[pos].isspace():
+            pos += 1
+            continue
+        m = _PEP508_MARKER_TOK_RE.match(marker_raw, pos)
+        if not m or m.end() == pos:
+            raise R.SolutionRejected(
+                R.LOCK_FORBIDDEN_OPTION,
+                f"requirements.lock: invalid marker in {entry[:80]}",
+            )
+        kind = m.lastgroup
+        val = m.group(0).strip()
+        assert kind is not None
+        if kind in ("dstr", "sstr"):
+            inner = val[1:-1]
+            if inner and not _PEP508_MARKER_STR_RE.fullmatch(inner):
+                raise R.SolutionRejected(
+                    R.LOCK_FORBIDDEN_OPTION,
+                    f"requirements.lock: unsafe marker string in {entry[:80]}",
+                )
+            tokens.append(("str", f'"{inner}"'))
+        elif kind == "word":
+            if val in ("and", "or", "in", "not"):
+                tokens.append((val, val))
+            elif val in _PEP508_MARKER_VARS:
+                tokens.append(("var", val))
+            else:
+                raise R.SolutionRejected(
+                    R.LOCK_FORBIDDEN_OPTION,
+                    f"requirements.lock: unknown marker token {val!r} in {entry[:80]}",
+                )
+        else:
+            tokens.append((kind, val))
+        pos = m.end()
+
+    if not tokens:
+        raise R.SolutionRejected(
+            R.LOCK_FORBIDDEN_OPTION,
+            f"requirements.lock: empty marker in {entry[:80]}",
+        )
+
+    idx = 0
+
+    def _fail() -> None:
+        raise R.SolutionRejected(
+            R.LOCK_FORBIDDEN_OPTION,
+            f"requirements.lock: invalid marker syntax in {entry[:80]}",
+        )
+
+    def _parse_expr(depth: int = 0) -> str:
+        nonlocal idx
+        if depth > _MAX_MARKER_DEPTH:
+            raise R.SolutionRejected(
+                R.LOCK_INVALID,
+                f"requirements.lock: marker nesting exceeds parser limit in {entry[:80]}",
+            )
+        parts = [_parse_and(depth)]
+        while idx < len(tokens) and tokens[idx][0] == "or":
+            idx += 1
+            parts.append(_parse_and(depth))
+        return " or ".join(parts)
+
+    def _parse_and(depth: int) -> str:
+        nonlocal idx
+        parts = [_parse_item(depth)]
+        while idx < len(tokens) and tokens[idx][0] == "and":
+            idx += 1
+            parts.append(_parse_item(depth))
+        return " and ".join(parts)
+
+    def _parse_item(depth: int) -> str:
+        nonlocal idx
+        if idx >= len(tokens):
+            _fail()
+        if tokens[idx][0] == "lparen":
+            idx += 1
+            inner_expr = _parse_expr(depth + 1)
+            if idx >= len(tokens) or tokens[idx][0] != "rparen":
+                _fail()
+            idx += 1
+            return f"({inner_expr})"
+        if tokens[idx][0] not in ("var", "str"):
+            _fail()
+        lhs = tokens[idx][1]
+        idx += 1
+        if idx >= len(tokens):
+            _fail()
+        if tokens[idx][0] == "op":
+            op = tokens[idx][1]
+            idx += 1
+        elif tokens[idx][0] == "in":
+            op = "in"
+            idx += 1
+        elif tokens[idx][0] == "not" and idx + 1 < len(tokens) and tokens[idx + 1][0] == "in":
+            op = "not in"
+            idx += 2
+        else:
+            _fail()
+        if idx >= len(tokens) or tokens[idx][0] not in ("var", "str"):
+            _fail()
+        rhs = tokens[idx][1]
+        idx += 1
+        return f"{lhs} {op} {rhs}"
+
+    canonical = _parse_expr()
+    if idx != len(tokens):
+        _fail()
+    return canonical
+
+
+def _parse_lock_entries(text: str) -> list[tuple[str, str | None, list[str]]]:
+    """Parse and strictly validate every logical requirement entry in ``requirements.lock``.
+
+    Uses both raw whitespace and ``shlex.split`` tokenization (matching pip's ``req_file``
+    parser) plus a strict PEP 508 marker parser so quoted or escaped options such as
+    ``"--no-binary=:all:"`` or ``-"-no-binary=:all:"`` can never slip through.
+    """
     logical, buf = [], ""
     for raw in text.splitlines():
         line = re.split(r"(?:^|\s)#", raw, maxsplit=1)[0].rstrip()
@@ -221,29 +380,87 @@ def check_lock(text: str) -> list[str]:
         buf = ""
     if buf.strip():
         logical.append(buf.strip())
-    pins = []
+
+    parsed: list[tuple[str, str | None, list[str]]] = []
     for entry in logical:
+        if any(ord(ch) < 0x20 and ch not in ("\t",) for ch in entry):
+            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: control character in {entry[:80]!r}")
+        if "\\" in entry:
+            raise R.SolutionRejected(
+                R.LOCK_FORBIDDEN_OPTION,
+                f"requirements.lock: {entry[:80]} (backslashes are not allowed)",
+            )
+        raw_tokens = entry.split()
+        try:
+            shlex_tokens = shlex.split(entry, comments=False, posix=True)
+        except ValueError as exc:
+            raise R.SolutionRejected(
+                R.LOCK_FORBIDDEN_OPTION,
+                f"requirements.lock: invalid quoting in {entry[:80]!r} ({exc})",
+            ) from None
+        if not shlex_tokens:
+            continue
+        for tok in (*raw_tokens, *shlex_tokens):
+            if tok.startswith("-") and not LOCK_HASH_RE.match(tok):
+                raise R.SolutionRejected(
+                    R.LOCK_FORBIDDEN_OPTION,
+                    f"requirements.lock: {entry[:80]} (only name==version lines)",
+                )
+
         req_part, sep, hash_tail = entry.partition("--hash=")
         req_part = req_part.strip()
-        options = re.findall(r"(?:^|\s)(-{1,2}[A-Za-z][\w-]*)", entry)
-        if req_part.startswith("-") or any(o != "--hash" for o in options):
-            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {entry[:80]} (only name==version lines)")
+        if req_part.startswith("-"):
+            raise R.SolutionRejected(
+                R.LOCK_FORBIDDEN_OPTION,
+                f"requirements.lock: {entry[:80]} (only name==version lines)",
+            )
         if "://" in req_part or "@" in req_part or "/" in req_part.split(";", 1)[0]:
             raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {req_part} (no URLs or paths)")
-        name = req_part.split(";", 1)[0].strip()
-        m = LOCK_REQ_RE.match(name)
+        if req_part.count(";") > 1:
+            raise R.SolutionRejected(
+                R.LOCK_FORBIDDEN_OPTION,
+                f"requirements.lock: {entry[:80]} (multiple ';' separators)",
+            )
+        name_part, has_marker, marker_raw = req_part.partition(";")
+        raw_name = name_part.strip()
+        if any(q in raw_name for q in ("'", '"')):
+            raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: quoted requirement {raw_name!r}")
+        m = LOCK_REQ_RE.match(raw_name)
         if not m:
-            raise R.SolutionRejected(R.LOCK_UNPINNED, f"requirements.lock: {name} must be name==version")
+            raise R.SolutionRejected(R.LOCK_UNPINNED, f"requirements.lock: {raw_name} must be name==version")
         pkg_norm = re.sub(r"[-_.]+", "-", m.group(1)).lower()
         if pkg_norm in FORBIDDEN_LOCK_PACKAGES:
             raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {m.group(1)} may not be overridden")
+        canonical_marker: str | None = None
+        if has_marker:
+            try:
+                canonical_marker = _validate_and_canonicalize_marker(marker_raw.strip(), entry)
+            except RecursionError:
+                raise R.SolutionRejected(
+                    R.LOCK_INVALID,
+                    f"requirements.lock: marker nesting exceeds parser limit in {entry[:80]}",
+                ) from None
         if not sep:
-            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {name} needs --hash=sha256:<64 hex>")
+            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {raw_name} needs --hash=sha256:<64 hex>")
         tokens = ("--hash=" + hash_tail).split()
         if not tokens or not all(LOCK_HASH_RE.match(t) for t in tokens):
-            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {name} needs --hash=sha256:<64 hex>")
-        pins.append(name)
-    return pins
+            raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {raw_name} needs --hash=sha256:<64 hex>")
+        parsed.append((raw_name, canonical_marker, tokens))
+    return parsed
+
+
+def check_lock(text: str) -> list[str]:
+    """Every requirement pinned with ==, every one hashed, no indexes, URLs, paths, or pip options."""
+    return [name for name, _, _ in _parse_lock_entries(text)]
+
+
+def canonicalize_lock(text: str) -> str:
+    """Validate and reconstruct canonical ``requirements.lock`` lines for safe pip invocation."""
+    lines: list[str] = []
+    for name, marker, hashes in _parse_lock_entries(text):
+        req = f"{name} ; {marker}" if marker else name
+        lines.append(f"{req} {' '.join(hashes)}")
+    return ("\n".join(lines) + "\n") if lines else ""
 
 
 # ── g5: which files a weights repo may hold ─────────────────────────────────
@@ -259,7 +476,18 @@ def check_weight_files(filenames: list[str], formats: list[str]) -> None:
     Pickle-based checkpoints (.pt, .pth, .bin, .ckpt, .pkl) run code when
     loaded, so they are refused even though the sandbox would contain them:
     anyone who forks a revealed solution loads these weights on their own machine.
+    Hidden dot-directories (e.g. ``.cache/model.safetensors``) are also rejected
+    so weights can never be smuggled past Hugging Face pin filters.
     """
+    hidden_dirs = [
+        n for n in filenames
+        if any(part.startswith(".") for part in PurePosixPath(n).parts[:-1])
+    ]
+    if hidden_dirs:
+        raise R.SolutionRejected(
+            R.HF_WEIGHTS_FORMAT,
+            f"{', '.join(sorted(hidden_dirs)[:5])}: weights repo must not contain hidden dot-directories (e.g. .cache/)",
+        )
     allowed = tuple(sfx for f in formats for sfx in WEIGHT_SUFFIXES[f])
     bad = [n for n in filenames
            if not n.lower().endswith(allowed + REPO_TEXT_SUFFIXES) and PurePosixPath(n).name not in REPO_TEXT_NAMES]
@@ -278,6 +506,12 @@ def _module_root(name: str) -> str:
     return name.split(".", 1)[0]
 
 
+def _is_banned_module(name: str) -> bool:
+    if _module_root(name) in BANNED_MODULES:
+        return True
+    return any(name == sub or name.startswith(sub + ".") for sub in BANNED_SUBMODULES)
+
+
 def _banned_imports(tree: ast.AST, path: str) -> None:
     for node in ast.walk(tree):
         names: list[str] = []
@@ -285,6 +519,9 @@ def _banned_imports(tree: ast.AST, path: str) -> None:
             names = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             names = [node.module]
+            for alias in node.names:
+                if alias.name != "*":
+                    names.append(f"{node.module}.{alias.name}")
         elif isinstance(node, ast.Call):
             fn = node.func
             is_dyn = (isinstance(fn, ast.Name) and fn.id == "__import__") or \
@@ -295,7 +532,7 @@ def _banned_imports(tree: ast.AST, path: str) -> None:
                 if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
                     names = [arg_node.value]
         for n in names:
-            if _module_root(n) in BANNED_MODULES:
+            if _is_banned_module(n):
                 raise R.SolutionRejected(R.BANNED_IMPORT, f"{path}:{node.lineno} imports {n}")
 
 

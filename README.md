@@ -338,6 +338,7 @@ RADiant-subnet/
 ## Documentation
 
 - **Incentive Mechanism & Scoring Guide:** [docs/incentive_mechanism.md](docs/incentive_mechanism.md) — dedicated deep dive into `weighted_quality_speed_cost_v2`, external wall-clock timing & Modal Sandbox pricing (`/v1/pricing`), McClish `pAUROC(0.30)`, prevalence- & chance-adjusted `F2`, parabolic S-curves (with graphs), geometric label aggregation, and crown emissions.
+- **Round Execution & Sandbox Isolation Architecture:** [docs/round-execution-architecture.md](docs/round-execution-architecture.md) — full architecture diagram, Option B pure-stdlib netns bridge (`radiant_sdk/bridge.py`), Coordinator-only external timing/drift checks, `g2`/`g5`/`g7`/`g9` build/pin hardening, and fault-attribution matrix.
 - **Technical Whitepaper:** [docs/whitepaper/radiant-whitepaper.pdf](docs/whitepaper/radiant-whitepaper.pdf) ([TeX source](docs/whitepaper/radiant-whitepaper.tex)) — full technical specification of RADiant's decentralised radiology hill-climbing protocol, scoring curves, emission decay, data isolation, and auditor verification.
 - **AI Agent Mining Playbook:** [radiant_sdk/AGENTS.md](radiant_sdk/AGENTS.md) — end-to-end runbook and security guardrails for AI coding agents to mine RADiant autonomously with `radiant-sdk`.
 - **Miners Guide:** [docs/miners.md](docs/miners.md) — prerequisites, `radiant-sdk` workflow (`prepare`, `validate`, `submit`, `status`, `prepare --from`), solution contract, and reveal rules.

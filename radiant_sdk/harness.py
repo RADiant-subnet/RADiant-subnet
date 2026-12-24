@@ -1116,6 +1116,123 @@ def _worker_main(argv: list[str]) -> int:
                 pass
 
 
+def _serve_worker_main(argv: list[str]) -> int:
+    """Netns-isolated miner worker spawned by ``radiant_sdk/bridge.py`` over an AF_UNIX socketpair.
+
+    Receives raw length-prefixed ``POST /inference`` JSON bodies directly over the inherited
+    ``AF_UNIX`` socket FD (zero ``/dev/shm`` files, zero network interfaces, zero protocol tokens)
+    and returns length-prefixed JSON response envelopes (``status`` 200 / 422 / 500).
+    """
+    import socket
+    import struct
+    from .models.v1 import MAX_INFERENCE_BODY_BYTES, validate_predictions
+
+    p = argparse.ArgumentParser(prog="radiant_sdk.harness --_serve-worker")
+    p.add_argument("sock_fd", type=int)
+    p.add_argument("--solution", required=True)
+    p.add_argument("--weights", required=True)
+    p.add_argument("--labels", required=True)
+    p.add_argument("--decimals", type=int, default=3)
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    args = p.parse_args(argv)
+
+    sys.argv[:] = ["radiant_solution_worker"]
+    expected_labels = tuple(lbl.strip() for lbl in args.labels.split(",") if lbl.strip())
+    decimals = int(args.decimals)
+
+    sock = socket.fromfd(args.sock_fd, socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        os.close(args.sock_fd)
+    except OSError:
+        pass
+
+    def _send(obj: dict[str, Any]) -> None:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        sock.sendall(struct.pack("!I", len(raw)) + raw)
+
+    def _recv_exact(n: int) -> bytes | None:
+        parts: list[bytes] = []
+        got = 0
+        while got < n:
+            chunk = sock.recv(n - got)
+            if not chunk:
+                return None
+            parts.append(chunk)
+            got += len(chunk)
+        return b"".join(parts)
+
+    def _recv_frame() -> bytes | None:
+        hdr = _recv_exact(4)
+        if hdr is None:
+            return None
+        (length,) = struct.unpack("!I", hdr)
+        if length > MAX_INFERENCE_BODY_BYTES:
+            raise ValueError(f"request frame {length} exceeds {MAX_INFERENCE_BODY_BYTES}")
+        if length == 0:
+            return b""
+        return _recv_exact(length)
+
+    try:
+        device = args.device if args.device in ("cuda", "cpu") else _device_info(args.device)[0]
+        try:
+            cls = import_solution(Path(args.solution))
+        except BaseException:
+            _send({"event": "error", "code": R.IMPORT_FAILED, "detail": traceback.format_exc()[-1000:]})
+            return 1
+        cls.labels = expected_labels
+        try:
+            model = cls()
+        except BaseException:
+            _send({"event": "error", "code": R.INIT_FAILED, "detail": traceback.format_exc()[-1000:]})
+            return 1
+        try:
+            model.load_model(Path(args.weights), device)
+            _sync_cuda_if_loaded()
+        except BaseException:
+            _send({"event": "error", "code": R.LOAD_CRASH, "detail": traceback.format_exc()[-1000:]})
+            return 1
+        _send({"event": "loaded", "class_name": cls.__name__, "device": device})
+
+        while True:
+            raw_body = _recv_frame()
+            if raw_body is None:
+                return 0
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("request body must be a JSON object")
+                image_b64 = payload.get("image_base64")
+                if not isinstance(image_b64, str) or not image_b64.strip():
+                    raise ValueError("request body must contain a non-empty 'image_base64' string")
+                pixels = decode_png_b64_uint16(image_b64)
+            except ValueError as exc:
+                _send({"status": 422, "error": str(exc)[:500]})
+                continue
+
+            try:
+                raw_pred = model.predict(pixels)
+                mapped = model.map_to_labels(raw_pred)
+                _sync_cuda_if_loaded()
+            except BaseException:
+                _send({"status": 500, "code": R.EVAL_CRASH, "error": traceback.format_exc()[-1000:]})
+                return 1
+
+            try:
+                preds = validate_predictions(mapped, expected_labels, decimals=decimals)
+            except ValueError as exc:
+                _send({"status": 422, "error": str(exc)[:500]})
+                continue
+
+            _send({"status": 200, "body": {"predictions": preds, "labels": list(expected_labels)}})
+    except OSError:
+        return 0
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def _harden_parent_process() -> None:
     """Disable ptrace/dumpability and adopt orphaned worker descendants on Linux."""
     if not sys.platform.startswith("linux"):
@@ -2111,6 +2228,8 @@ def serve(args) -> None:
 def main(argv: list[str] | None = None) -> None:
     if argv is None and len(sys.argv) >= 2 and sys.argv[1] == "--_worker":
         os._exit(_worker_main(sys.argv[2:]))
+    if argv is None and len(sys.argv) >= 2 and sys.argv[1] == "--_serve-worker":
+        os._exit(_serve_worker_main(sys.argv[2:]))
     p = argparse.ArgumentParser(prog="python -m radiant_sdk.harness")
     p.add_argument("mode", choices=("qualify", "serve"))
     p.add_argument("--solution", default="/solution")
