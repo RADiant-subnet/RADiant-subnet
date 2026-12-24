@@ -526,7 +526,10 @@ def verify_round_evidence(
         if decision.winner_submission_id is not None and decision.winner_submission_id in recomputed_scored
         else None
     )
+    leader_entry_ev = next((e for e in entries if str(e.get("role")) == "leader"), None)
     leader_sub_id = evidence.get("leader_submission_id")
+    if leader_sub_id is None and leader_entry_ev is not None:
+        leader_sub_id = int(leader_entry_ev["submission_id"])
     leader_hk = (
         entry_by_sub[int(leader_sub_id)]["hotkey"]
         if leader_sub_id is not None and int(leader_sub_id) in entry_by_sub
@@ -735,6 +738,16 @@ def verify_campaign_leader_history(
             if rs["winner_hotkey"] and str(row["hotkey"]) != str(rs["winner_hotkey"]):
                 raise AuditMismatchError(
                     f"campaign {cid} round {rid}: history hotkey {row['hotkey']} != evidence hotkey {rs['winner_hotkey']}"
+                )
+            if current is not None and (
+                rs.get("leader_submission_id") is None
+                or current["submission_id"] != int(rs["leader_submission_id"])
+                or rs.get("leader_hotkey") is None
+                or str(current["hotkey"]) != str(rs["leader_hotkey"])
+            ):
+                raise AuditMismatchError(
+                    f"campaign {cid} round {rid}: predecessor {current['submission_id']} ({current['hotkey']}) "
+                    f"!= evidence leader {rs.get('leader_submission_id')} ({rs.get('leader_hotkey')})"
                 )
             preserve_decay = (
                 current is not None

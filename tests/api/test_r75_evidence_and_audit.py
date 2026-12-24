@@ -2578,4 +2578,12 @@ def test_auditor_verifies_p1_2_decay_preservation_pagination_and_vacated_round()
             lambda rid: ev_map[rid],
         )
 
+    # Stale predecessor mismatch on an overtaken row (stored history sub=999 != round 42 leader sub=102) MUST fail!
+    stale_pred_history = [
+        {**honest_history[0], "submission_id": 999, "event": "seeded", "round_id": None, "is_seed_leader": True},
+        honest_history[1],
+    ]
+    with pytest.raises(auditor.AuditMismatchError, match="predecessor 999"):
+        auditor.verify_campaign_leader_history(camp, stale_pred_history, lambda rid: ev_map[rid])
+
 
