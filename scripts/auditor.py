@@ -292,10 +292,25 @@ def verify_round_evidence(
     if not isinstance(entries, list) or not entries:
         raise AuditMismatchError(f"round {round_id}: evidence has no round entries")
 
-    # Draw-level eligibility lists are inputs to compute_entry_quality; scorer-level
-    # inclusion (e.g. single_class exclusion when min_positives_per_label == 0) is
-    # validated per label via per_label_metrics below.
-    draw_eligible_labels = list(evidence.get("eligible_labels") or [])
+    # P1-1: Independently recompute draw-level eligible_labels & skipped_labels from
+    # ground-truth items + manifest quotas instead of trusting owner-reported lists.
+    from round.quality import compute_eligible_labels, min_eligible_labels_for
+
+    expected_eligible, expected_skipped = compute_eligible_labels(items, campaign_manifest)
+    reported_eligible = list(evidence.get("eligible_labels") or [])
+    reported_skipped = list(evidence.get("skipped_labels") or [])
+    if reported_eligible != expected_eligible or reported_skipped != expected_skipped:
+        raise AuditMismatchError(
+            f"round {round_id}: eligible/skipped labels mismatch "
+            f"(recomputed eligible={expected_eligible}, skipped={expected_skipped}; "
+            f"reported eligible={reported_eligible}, skipped={reported_skipped})"
+        )
+    if len(expected_eligible) < min_eligible_labels_for(campaign_manifest):
+        raise AuditMismatchError(
+            f"round {round_id}: only {len(expected_eligible)} eligible labels, below minimum "
+            f"{min_eligible_labels_for(campaign_manifest)}"
+        )
+    draw_eligible_labels = expected_eligible
     manifest_labels = list(campaign_manifest["labels"])
     scoring_rule = campaign_manifest["scoring_rule"]
 

@@ -383,8 +383,12 @@ def execute_round(
                     _record_pending_feedback(conn, prepared.draw_id, status="unused", invalid_files=prepared.invalid_files)
             raise RoundFencedError(f"round {created.round_id} is no longer running before draw attach")
 
-        # 2. If zero labels met quota, void without penalising challengers and report any downloaded images unused.
-        if not prepared.eligible_labels:
+        # 2. If too few labels met quota, void without penalising challengers, apply backoff
+        #    so a depleted pool cannot spin-burn MAX_ROUNDS_PER_24H, and report any downloaded images unused.
+        from .quality import min_eligible_labels_for
+
+        min_eligible = min_eligible_labels_for(manifest)
+        if len(prepared.eligible_labels) < min_eligible:
             fenced = False
             with conn.transaction():
                 claimed = conn.execute(
@@ -398,10 +402,21 @@ def execute_round(
                 if claimed != 1:
                     fenced = True
                 else:
+                    retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(0, infra_retry_after_s))
                     for sid in created.challenger_submission_ids:
                         conn.execute(
-                            "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
-                            (sid,),
+                            """
+                            UPDATE submissions
+                            SET state = 'queued',
+                                next_attempt_at = GREATEST(COALESCE(next_attempt_at, %s), %s),
+                                updated_at = now()
+                            WHERE id = %s AND state = 'in_round'
+                            """,
+                            (retry_at, retry_at, sid),
+                        )
+                        conn.execute(
+                            "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'round_void_requeued', %s)",
+                            (sid, Jsonb({"round_id": created.round_id, "void_reason": "void_no_eligible_labels"})),
                         )
                     if has_served_items:
                         _record_pending_feedback(
@@ -718,11 +733,19 @@ def execute_round(
 
                 if decision.status == "void":
                     if decision.void_reason == "void_leader_infra":
-                        # Requeue ALL challengers back to queued WITHOUT spending their infra retry.
+                        # Requeue ALL challengers back to queued WITHOUT spending their infra retry,
+                        # applying backoff so persistent leader infra issues don't spin-burn rounds.
+                        retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(0, infra_retry_after_s))
                         for sid in created.challenger_submission_ids:
                             conn.execute(
-                                "UPDATE submissions SET state = 'queued', updated_at = now() WHERE id = %s AND state = 'in_round'",
-                                (sid,),
+                                """
+                                UPDATE submissions
+                                SET state = 'queued',
+                                    next_attempt_at = GREATEST(COALESCE(next_attempt_at, %s), %s),
+                                    updated_at = now()
+                                WHERE id = %s AND state = 'in_round'
+                                """,
+                                (retry_at, retry_at, sid),
                             )
                             conn.execute(
                                 "INSERT INTO submission_events (submission_id, state, detail) VALUES (%s, 'round_void_requeued', %s)",
@@ -777,11 +800,25 @@ def execute_round(
                                 ),
                             )
 
-                    # Append leader_history event (defending preserves the original won_at_block!).
+                    # Append leader_history event:
+                    # - Defending preserves the original won_at_block.
+                    # - Path-2 efficiency overtakes and same-hotkey self-overtakes against a non-seed
+                    #   leader also preserve won_at_block (P1-2: prevents sleep/hardware decay-reset ladders).
+                    # - Leader crash / SCORE_DRIFT with no qualifying challenger records 'vacated' (P1-6).
                     if decision.winner_submission_id is not None:
                         win_sid = decision.winner_submission_id
                         win_sc = scored[win_sid]
+                        prev = current_leader(conn, created.campaign_id)
                         if decision.overtaken:
+                            preserve_decay = (
+                                prev is not None
+                                and not bool(prev["is_seed_leader"])
+                                and (
+                                    decision.overtake_path == "efficiency"
+                                    or hotkeys[win_sid] == prev["hotkey"]
+                                )
+                            )
+                            won_at = int(prev["won_at_block"]) if preserve_decay else created.seed_block
                             conn.execute(
                                 """
                                 INSERT INTO leader_history
@@ -793,13 +830,12 @@ def execute_round(
                                     created.round_id,
                                     win_sid,
                                     hotkeys[win_sid],
-                                    created.seed_block,
+                                    won_at,
                                     win_sc.final_score,
                                     win_sc.quality,
                                 ),
                             )
                         else:
-                            prev = current_leader(conn, created.campaign_id)
                             won_at = int(prev["won_at_block"]) if prev else created.seed_block
                             is_seed = bool(prev["is_seed_leader"]) if prev else False
                             conn.execute(
@@ -819,6 +855,19 @@ def execute_round(
                                     win_sc.quality,
                                 ),
                             )
+                    elif created.leader_submission_id is not None and decision.overtake_path == "vacated":
+                        conn.execute(
+                            """
+                            INSERT INTO leader_history
+                              (campaign_id, round_id, submission_id, hotkey, event, won_at_block, is_seed_leader, score, quality)
+                            VALUES (%s, %s, NULL, NULL, 'vacated', %s, false, NULL, NULL)
+                            """,
+                            (
+                                created.campaign_id,
+                                created.round_id,
+                                created.seed_block,
+                            ),
+                        )
 
                     # Record served study hashes in seen_eval_images only when the round
                     # actually settles as 'completed' (never on voided or fenced rounds),

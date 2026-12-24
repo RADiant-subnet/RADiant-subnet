@@ -1203,9 +1203,14 @@ def test_round_result_budget_scales_for_large_campaigns() -> None:
 
 
 def test_auditor_draw_vs_score_eligibility_single_class_label() -> None:
-    """An all-negative label in draw eligible_labels skipped as single_class by scorer must verify."""
+    """An all-negative label in draw eligible_labels skipped as single_class by scorer must verify when min_positives=0,
+    while tampered eligible_labels violating manifest quotas MUST be rejected (P1-1)."""
+    import copy
+
     fx = _build_synthetic_round_fixture(round_id=20, round_ordinal=1, challenger_better=True)
-    manifest = fx["manifest"]
+    manifest = copy.deepcopy(fx["manifest"])
+    manifest["rounds"]["min_positives_per_label"] = 0
+    mhash = compute_manifest_hash(manifest)
     labels = tuple(manifest["labels"])
     # Force the first label to be all-negative (0 positives) across all items while keeping draw eligible_labels full.
     items = []
@@ -1237,12 +1242,24 @@ def test_auditor_draw_vs_score_eligibility_single_class_label() -> None:
 
     ev = {
         "round_id": 20, "campaign_id": manifest["campaign_id"], "status": "completed", "seed_block": 8550000,
-        "manifest_hash": fx["manifest_hash"], "eligible_labels": list(labels), "skipped_labels": [],
+        "manifest_hash": mhash, "eligible_labels": list(labels), "skipped_labels": [],
         "winner_submission_id": dec.winner_submission_id, "overtaken": dec.overtaken, "leader_quality": dec.leader_quality,
         "items": items, "entries": entries_ev,
     }
-    res = auditor.verify_round_evidence(ev, manifest, expected_manifest_hash=fx["manifest_hash"])
+    res = auditor.verify_round_evidence(ev, manifest, expected_manifest_hash=mhash)
     assert res["winner_submission_id"] == dec.winner_submission_id
+
+    # P1-1: Compromised owner API dropping a valid eligible label (or claiming an ineligible label
+    # when min_positives_per_label > 0) MUST raise AuditMismatchError.
+    tampered_drop = {**ev, "eligible_labels": list(labels[1:]), "skipped_labels": [labels[0]]}
+    with pytest.raises(auditor.AuditMismatchError, match="eligible/skipped labels mismatch"):
+        auditor.verify_round_evidence(tampered_drop, manifest, expected_manifest_hash=mhash)
+    with pytest.raises(auditor.AuditMismatchError, match="eligible/skipped labels mismatch"):
+        auditor.verify_round_evidence(
+            {**ev, "manifest_hash": fx["manifest_hash"]},
+            fx["manifest"],
+            expected_manifest_hash=fx["manifest_hash"],
+        )
 
 
 def test_auditor_rejects_unanchored_defense_seed_flip_bad_burn_uid_and_invalid_vector() -> None:

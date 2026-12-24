@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from .score import EntryMetrics, ScoredEntry
+from .score import EntryMetrics, ScoredEntry, overtake_path_for
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,7 @@ class RankDecision:
     winner_submission_id: int | None
     overtaken: bool
     leader_quality: float | None
+    overtake_path: str | None = None  # 'vacant' | 'clinical' | 'efficiency' | 'leader_failed' | 'vacated' | None
 
 
 def rank_round(
@@ -78,109 +79,45 @@ def rank_round(
     #          AND (>= min_speedup_ratio faster OR >= min_cost_reduction_ratio cheaper).
     #    Deterministic tie-break: higher final_score, earlier commit_block, lower submission_id.
     has_scored_leader = leader_entry is not None and leader_entry.status == "scored"
-    enforce_pauroc_gain = (
-        has_scored_leader
-        and min_pauroc_gain > 0.0
-        and leader_entry is not None
-        and leader_entry.mean_auroc is not None
-    )
+    enforce_pauroc_gain = has_scored_leader and min_pauroc_gain > 0.0
     enforce_non_regressing_q = has_scored_leader and bool(require_non_regressing_quality)
     enforce_overtake_gate = enforce_pauroc_gain or enforce_non_regressing_q
 
-    def _passes_overtake_gate(e: EntryMetrics) -> bool:
+    def _candidate_overtake_path(e: EntryMetrics) -> str | None:
+        if leader_entry is None:
+            return "vacant"
+        if not has_scored_leader:
+            return "leader_failed"
         if not enforce_overtake_gate:
-            return True
-        assert leader_entry is not None
-        leader_q = scored[leader_entry.submission_id].quality
-        cand_q = scored[e.submission_id].quality
-        delta_auroc: float | None = (
-            (e.mean_auroc - leader_entry.mean_auroc)
-            if (e.mean_auroc is not None and leader_entry.mean_auroc is not None)
-            else None
+            return "clinical"
+        return overtake_path_for(
+            e,
+            leader_entry,
+            leader_quality=scored[leader_entry.submission_id].quality,
+            candidate_quality=scored[e.submission_id].quality,
+            min_overtake_pauroc_gain=min_pauroc_gain if enforce_pauroc_gain else 0.0,
+            require_non_regressing_quality=enforce_non_regressing_q,
+            efficiency_overtake=efficiency_overtake,
         )
 
-        # Path 1: Clinical Upgrade.
-        q_ok = (not enforce_non_regressing_q) or (cand_q >= leader_q - 1e-9)
-        pauroc_ok = (not enforce_pauroc_gain) or (
-            delta_auroc is not None
-            and delta_auroc > 0.0
-            and delta_auroc >= (min_pauroc_gain - 1e-9)
-        )
-        if q_ok and pauroc_ok:
-            return True
+    surviving_with_path: list[tuple[EntryMetrics, str]] = []
+    for e in challengers:
+        if e.status != "scored" or scored[e.submission_id].quality < min_crown_q:
+            continue
+        path = _candidate_overtake_path(e)
+        if path is not None:
+            surviving_with_path.append((e, path))
 
-        # Path 2: Quantization / Inference Efficiency Upgrade (when configured).
-        if efficiency_overtake is not None:
-            min_speedup = float(efficiency_overtake["min_speedup_ratio"])
-            min_cost_red = float(efficiency_overtake["min_cost_reduction_ratio"])
-            max_q_drop = max(0.0, float(efficiency_overtake.get("max_quality_drop", 0.0)))
-            max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
-            raw_max_lbl_q_drop = efficiency_overtake.get("max_label_q_drop")
-            raw_max_lbl_pauroc_drop = efficiency_overtake.get("max_label_pauroc_drop")
-            has_any_auroc = (
-                enforce_pauroc_gain
-                or leader_entry.mean_auroc is not None
-                or e.mean_auroc is not None
-            )
-            eff_q_ok = cand_q >= leader_q - max_q_drop - 1e-9
-            eff_pauroc_ok = (delta_auroc is None and not has_any_auroc) or (
-                delta_auroc is not None and delta_auroc >= -max_pauroc_drop - 1e-9
-            )
-            eff_lbl_q_ok = True
-            if raw_max_lbl_q_drop is not None:
-                max_lbl_q_drop = max(0.0, float(raw_max_lbl_q_drop))
-                l_qs = leader_entry.label_qualities
-                c_qs = e.label_qualities
-                if not l_qs or not c_qs:
-                    eff_lbl_q_ok = False
-                else:
-                    eff_lbl_q_ok = all(
-                        lbl in c_qs and float(c_qs[lbl]) >= float(l_q) - max_lbl_q_drop - 1e-9
-                        for lbl, l_q in l_qs.items()
-                    )
-            eff_lbl_pauroc_ok = True
-            if raw_max_lbl_pauroc_drop is not None:
-                max_lbl_pauroc_drop = max(0.0, float(raw_max_lbl_pauroc_drop))
-                l_aucs = leader_entry.label_aurocs
-                c_aucs = e.label_aurocs
-                if l_aucs is None and c_aucs is None and not has_any_auroc:
-                    eff_lbl_pauroc_ok = True
-                elif not l_aucs or not c_aucs:
-                    eff_lbl_pauroc_ok = False
-                else:
-                    eff_lbl_pauroc_ok = all(
-                        lbl in c_aucs and float(c_aucs[lbl]) >= float(l_auc) - max_lbl_pauroc_drop - 1e-9
-                        for lbl, l_auc in l_aucs.items()
-                    )
-            if eff_q_ok and eff_pauroc_ok and eff_lbl_q_ok and eff_lbl_pauroc_ok:
-                speedup_ok = (
-                    leader_entry.eval_s > 0.0
-                    and e.eval_s > 0.0
-                    and e.eval_s <= (leader_entry.eval_s / min_speedup) + 1e-9
-                )
-                cost_ok = (
-                    leader_entry.cost_usd > 0.0
-                    and e.cost_usd > 0.0
-                    and e.cost_usd <= (leader_entry.cost_usd / min_cost_red) + 1e-9
-                )
-                if speedup_ok or cost_ok:
-                    return True
-        return False
-
-    surviving_challengers = [
-        e for e in challengers
-        if e.status == "scored"
-        and scored[e.submission_id].quality >= min_crown_q
-        and _passes_overtake_gate(e)
-    ]
-    best_challenger = (
+    best_pair = (
         min(
-            surviving_challengers,
-            key=lambda e: (-scored[e.submission_id].final_score, e.commit_block, e.submission_id),
+            surviving_with_path,
+            key=lambda pair: (-scored[pair[0].submission_id].final_score, pair[0].commit_block, pair[0].submission_id),
         )
-        if surviving_challengers
+        if surviving_with_path
         else None
     )
+    best_challenger = best_pair[0] if best_pair is not None else None
+    best_path = best_pair[1] if best_pair is not None else None
 
     if leader_entry is None:
         if best_challenger is not None and scored[best_challenger.submission_id].final_score > 0:
@@ -191,6 +128,7 @@ def rank_round(
                 winner_submission_id=best_challenger.submission_id,
                 overtaken=True,
                 leader_quality=bs.quality,
+                overtake_path="vacant",
             )
         return RankDecision(
             status="completed",
@@ -201,6 +139,7 @@ def rank_round(
             # and record None under v2 floors so vacancy is never mistaken for a
             # measured low-quality leader.
             leader_quality=None if min_crown_q > 0.0 else 0.0,
+            overtake_path=None,
         )
 
     leader_scored = scored[leader_entry.submission_id]
@@ -216,7 +155,20 @@ def rank_round(
                 winner_submission_id=best_challenger.submission_id,
                 overtaken=True,
                 leader_quality=best_scored.quality,
+                overtake_path=best_path,
             )
+
+    # P1-6: A leader that crashed or triggered SCORE_DRIFT must vacate the crown rather than
+    # retaining it and continuing to collect emissions when no challenger clears min_crown_quality.
+    if leader_entry.status in ("failed", "score_drift"):
+        return RankDecision(
+            status="completed",
+            void_reason=None,
+            winner_submission_id=None,
+            overtaken=False,
+            leader_quality=None,
+            overtake_path="vacated",
+        )
 
     return RankDecision(
         status="completed",
@@ -224,4 +176,5 @@ def rank_round(
         winner_submission_id=leader_entry.submission_id,
         overtaken=False,
         leader_quality=leader_scored.quality,
+        overtake_path=None,
     )

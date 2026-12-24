@@ -274,7 +274,12 @@ class _FakeDB:
             self.seen.add(params[0])
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
-            if len(params) == 3:
+            if len(params) == 4:
+                self.draws[params[3]]["volume_state"] = "uploaded"
+                self.draws[params[3]]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[params[3]]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+                self.draws[params[3]]["feedback_invalid_json"] = params[2].obj if hasattr(params[2], "obj") else params[2]
+            elif len(params) == 3:
                 self.draws[params[2]]["volume_state"] = "uploaded"
                 self.draws[params[2]]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
                 self.draws[params[2]]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
@@ -282,7 +287,15 @@ class _FakeDB:
                 self.draws[params[0]]["volume_state"] = "uploaded"
             return _FakeCur([])
         if q.startswith("UPDATE round_data_draws SET volume_state = 'deleted'"):
-            if len(params) == 3:
+            if len(params) == 4:
+                did = params[3]
+                self.draws[did]["volume_state"] = "deleted"
+                if "volume_name = NULL" in q:
+                    self.draws[did]["volume_name"] = None
+                self.draws[did]["eligible_labels"] = params[0].obj if hasattr(params[0], "obj") else params[0]
+                self.draws[did]["skipped_labels"] = params[1].obj if hasattr(params[1], "obj") else params[1]
+                self.draws[did]["feedback_invalid_json"] = params[2].obj if hasattr(params[2], "obj") else params[2]
+            elif len(params) == 3:
                 did = params[2]
                 self.draws[did]["volume_state"] = "deleted"
                 if "volume_name = NULL" in q:
@@ -1492,6 +1505,11 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
         assert db.draws[prepared.draw_id]["skipped_labels"] == ["tuberculosis"]
         assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
         assert db.draws[prepared.draw_id]["volume_name"] is None
+        # P2-1: invalid_files must be persisted atomically at draw commit so a mid-round crash
+        # never drops corrupt/transient-5xx files from DataHive /feedback.
+        assert db.draws[prepared.draw_id]["feedback_invalid_json"] == [
+            {"filename": "pos0.png", "status": "unused"}
+        ]
         # Post-decode void must neither upload a Modal Volume nor blacklist unseen valid images.
         assert list((tmp_path / "vols1").iterdir()) == []
         assert db.seen == set()
@@ -1548,7 +1566,7 @@ def test_round_volume_recomputes_eligible_labels_and_persists_all_invalid_feedba
             def execute(self, sql: str, params=()):
                 q = " ".join(sql.split())
                 if q.startswith("UPDATE round_data_draws SET volume_state = 'uploaded'"):
-                    did = params[2]
+                    did = params[-1]
                     # Simulate concurrent reaper having already marked draw deleted.
                     self.draws[did]["volume_state"] = "deleted"
                     cur = _FakeCur([])
@@ -1761,6 +1779,9 @@ def test_min_normal_studies_hard_floor_reserves_slots_and_voids_zero_normal_pool
         assert prepared.volume_files == ()
         assert db.draws[prepared.draw_id]["volume_state"] == "deleted"
         assert db.draws[prepared.draw_id]["volume_name"] is None
+        assert len(db.draws[prepared.draw_id]["feedback_invalid_json"]) == 1
+        assert db.draws[prepared.draw_id]["feedback_invalid_json"][0]["filename"] == "norm_corrupt.png"
+        assert db.draws[prepared.draw_id]["feedback_invalid_json"][0]["status"] == "invalid"
         assert db.seen == set()
         assert list((tmp_path / "vols-norm-floor").iterdir()) == []
 

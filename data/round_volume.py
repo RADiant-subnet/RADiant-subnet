@@ -550,30 +550,9 @@ def prepare_and_upload_round_volume(
         # Recompute per-label eligibility from the successfully staged items so download,
         # duplicate, or decode rejections cannot drop a label or the hard normal floor
         # below quota silently.
-        eligible_labels: list[str] = []
-        skipped_labels: list[str] = []
-        valid_normals = sum(
-            1 for it in valid_items if all(int(it["labels"].get(l, 0)) == 0 for l in labels)
-        )
-        if min_normals > 0 and valid_normals < min_normals:
-            skipped_labels = list(labels)
-        else:
-            for lbl in labels:
-                pos_cnt = sum(1 for it in valid_items if int(it["labels"].get(lbl, 0)) == 1)
-                neg_cnt = len(valid_items) - pos_cnt
-                strat_ok = True
-                if require_other_neg:
-                    other_neg_cnt = sum(
-                        1
-                        for it in valid_items
-                        if int(it["labels"].get(lbl, 0)) == 0
-                        and any(int(it["labels"].get(other, 0)) == 1 for other in labels if other != lbl)
-                    )
-                    strat_ok = valid_normals >= 1 and other_neg_cnt >= 1
-                if pos_cnt >= min_pos and neg_cnt >= min_neg and strat_ok:
-                    eligible_labels.append(lbl)
-                else:
-                    skipped_labels.append(lbl)
+        from round.quality import compute_eligible_labels
+
+        eligible_labels, skipped_labels = compute_eligible_labels(valid_items, manifest)
 
         remote_listing: list[str] = []
         if eligible_labels:
@@ -630,10 +609,11 @@ def prepare_and_upload_round_volume(
                     UPDATE round_data_draws
                     SET volume_state = 'uploaded',
                         eligible_labels = %s,
-                        skipped_labels = %s
+                        skipped_labels = %s,
+                        feedback_invalid_json = %s
                     WHERE id = %s AND volume_state = 'pending'
                     """,
-                    (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
+                    (Jsonb(eligible_labels), Jsonb(skipped_labels), Jsonb(invalid_files), draw_id),
                 )
             else:
                 cur = conn.execute(
@@ -643,10 +623,11 @@ def prepare_and_upload_round_volume(
                         volume_name = NULL,
                         torn_down_at = now(),
                         eligible_labels = %s,
-                        skipped_labels = %s
+                        skipped_labels = %s,
+                        feedback_invalid_json = %s
                     WHERE id = %s AND volume_state = 'pending'
                     """,
-                    (Jsonb(eligible_labels), Jsonb(skipped_labels), draw_id),
+                    (Jsonb(eligible_labels), Jsonb(skipped_labels), Jsonb(invalid_files), draw_id),
                 )
             if getattr(cur, "rowcount", 1) == 0:
                 raise _DrawTornDownError(f"draw {draw_id} was torn down before volume upload committed")

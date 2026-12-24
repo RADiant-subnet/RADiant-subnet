@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -223,6 +223,107 @@ def mean_eligible_auroc(per_label_metrics: Mapping[str, Mapping[str, object]] | 
     return v_sum / w_sum
 
 
+def overtake_path_for(
+    candidate: EntryMetrics,
+    leader: EntryMetrics,
+    *,
+    leader_quality: float,
+    candidate_quality: float,
+    min_overtake_pauroc_gain: float = 0.0,
+    require_non_regressing_quality: bool = False,
+    efficiency_overtake: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return which overtake path ``candidate`` clears against a scored ``leader``:
+
+    - ``"clinical"``: Path 1 (Clinical Upgrade — non-regressing quality and
+      ``delta_auroc >= min_overtake_pauroc_gain``).
+    - ``"efficiency"``: Path 2 (Quantization / Inference Efficiency Upgrade).
+    - ``None``: Fails overtake clinical/efficiency guards.
+
+    When neither ``min_overtake_pauroc_gain > 0`` nor ``require_non_regressing_quality``
+    is configured, every scored candidate passes under ``"clinical"``.
+    """
+    min_pauroc_gain = max(0.0, float(min_overtake_pauroc_gain))
+    enforce_pauroc_gain = min_pauroc_gain > 0.0
+    enforce_non_regressing_q = bool(require_non_regressing_quality)
+    if not (enforce_pauroc_gain or enforce_non_regressing_q):
+        return "clinical"
+
+    delta_auroc: float | None = (
+        (candidate.mean_auroc - leader.mean_auroc)
+        if (candidate.mean_auroc is not None and leader.mean_auroc is not None)
+        else None
+    )
+
+    # Path 1: Clinical Upgrade (fail-closed if mean_auroc is missing when required).
+    q_ok = (not enforce_non_regressing_q) or (candidate_quality >= leader_quality - 1e-9)
+    pauroc_ok = (not enforce_pauroc_gain) or (
+        delta_auroc is not None
+        and delta_auroc > 0.0
+        and delta_auroc >= (min_pauroc_gain - 1e-9)
+    )
+    if q_ok and pauroc_ok:
+        return "clinical"
+
+    # Path 2: Quantization / Inference Efficiency Upgrade (when configured).
+    if efficiency_overtake is not None:
+        min_speedup = float(efficiency_overtake["min_speedup_ratio"])
+        min_cost_red = float(efficiency_overtake["min_cost_reduction_ratio"])
+        max_q_drop = max(0.0, float(efficiency_overtake.get("max_quality_drop", 0.0)))
+        max_pauroc_drop = max(0.0, float(efficiency_overtake.get("max_pauroc_drop", 0.0)))
+        raw_max_lbl_q_drop = efficiency_overtake.get("max_label_q_drop")
+        raw_max_lbl_pauroc_drop = efficiency_overtake.get("max_label_pauroc_drop")
+        has_any_auroc = (
+            enforce_pauroc_gain
+            or leader.mean_auroc is not None
+            or candidate.mean_auroc is not None
+        )
+        eff_q_ok = candidate_quality >= leader_quality - max_q_drop - 1e-9
+        eff_pauroc_ok = (delta_auroc is None and not has_any_auroc) or (
+            delta_auroc is not None and delta_auroc >= -max_pauroc_drop - 1e-9
+        )
+        eff_lbl_q_ok = True
+        if raw_max_lbl_q_drop is not None:
+            max_lbl_q_drop = max(0.0, float(raw_max_lbl_q_drop))
+            l_qs = leader.label_qualities
+            c_qs = candidate.label_qualities
+            if not l_qs or not c_qs:
+                eff_lbl_q_ok = False
+            else:
+                eff_lbl_q_ok = all(
+                    lbl in c_qs and float(c_qs[lbl]) >= float(l_q) - max_lbl_q_drop - 1e-9
+                    for lbl, l_q in l_qs.items()
+                )
+        eff_lbl_pauroc_ok = True
+        if raw_max_lbl_pauroc_drop is not None:
+            max_lbl_pauroc_drop = max(0.0, float(raw_max_lbl_pauroc_drop))
+            l_aucs = leader.label_aurocs
+            c_aucs = candidate.label_aurocs
+            if l_aucs is None and c_aucs is None and not has_any_auroc:
+                eff_lbl_pauroc_ok = True
+            elif not l_aucs or not c_aucs:
+                eff_lbl_pauroc_ok = False
+            else:
+                eff_lbl_pauroc_ok = all(
+                    lbl in c_aucs and float(c_aucs[lbl]) >= float(l_auc) - max_lbl_pauroc_drop - 1e-9
+                    for lbl, l_auc in l_aucs.items()
+                )
+        if eff_q_ok and eff_pauroc_ok and eff_lbl_q_ok and eff_lbl_pauroc_ok:
+            speedup_ok = (
+                leader.eval_s > 0.0
+                and candidate.eval_s > 0.0
+                and candidate.eval_s <= (leader.eval_s / min_speedup) + 1e-9
+            )
+            cost_ok = (
+                leader.cost_usd > 0.0
+                and candidate.cost_usd > 0.0
+                and candidate.cost_usd <= (leader.cost_usd / min_cost_red) + 1e-9
+            )
+            if speedup_ok or cost_ok:
+                return "efficiency"
+    return None
+
+
 def score_round_entries(
     entries: Sequence[EntryMetrics],
     scoring_rule: Mapping[str, object],
@@ -233,6 +334,9 @@ def score_round_entries(
     eff_scaling = str(scoring_rule.get("efficiency_scaling") or "linear")
     min_crown_q = min_crown_quality_for(scoring_rule)
     anchor_margin = anchor_quality_margin_for(scoring_rule)
+    min_pauroc_gain = min_overtake_pauroc_gain_for(scoring_rule)
+    req_non_reg = require_non_regressing_quality_for(scoring_rule)
+    eff_overtake = efficiency_overtake_for(scoring_rule)
 
     weights = scoring_rule["weights"]  # type: ignore[index]
     wq = float(weights["quality"])  # type: ignore[index]
@@ -252,6 +356,27 @@ def score_round_entries(
             competitive = [
                 e for e in qualified if max(0.0, min(1.0, float(e.quality))) >= anchor_floor - 1e-12
             ]
+            # P1-3 anti-spoiler guard: against an active scored leader with overtake gates,
+            # only challengers that actually pass the overtake clinical/efficiency guards may
+            # anchor round-wide speed/cost (preventing a fast spoiler that intentionally fails
+            # a per-label guard from poisoning min_t/min_c for legitimate challengers).
+            if leader_q_entry is not None and (min_pauroc_gain > 0.0 or req_non_reg):
+                leader_q_clamped = max(0.0, min(1.0, float(leader_q_entry.quality)))
+                competitive = [
+                    e
+                    for e in competitive
+                    if e.role == "leader"
+                    or overtake_path_for(
+                        e,
+                        leader_q_entry,
+                        leader_quality=leader_q_clamped,
+                        candidate_quality=max(0.0, min(1.0, float(e.quality))),
+                        min_overtake_pauroc_gain=min_pauroc_gain,
+                        require_non_regressing_quality=req_non_reg,
+                        efficiency_overtake=eff_overtake,
+                    )
+                    is not None
+                ]
             anchor_pool = competitive if competitive else qualified
         else:
             anchor_pool = qualified if qualified else survivors

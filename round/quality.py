@@ -37,6 +37,69 @@ from typing import Any, Mapping, Sequence
 from campaign.models import quality_curve
 
 
+def min_eligible_labels_for(manifest: Mapping[str, Any]) -> int:
+    """Minimum number of eligible labels required for a round to settle instead of voiding.
+
+    Prevents a severely depleted multi-label pool (e.g., 3 of 4 labels skipped) from
+    collapsing a 4-disease campaign into a 1-label crown hijack, while still allowing
+    skipping a single depleted label on >=3-label campaigns.
+    """
+    labels = list(manifest.get("labels") or [])
+    rounds_cfg = manifest.get("rounds") or {}
+    explicit = rounds_cfg.get("min_eligible_labels")
+    if explicit is not None:
+        return max(1, min(len(labels) or 1, int(explicit)))
+    if len(labels) >= 3:
+        return len(labels) - 1
+    return 1
+
+
+def compute_eligible_labels(
+    items: Sequence[Mapping[str, Any]],
+    manifest: Mapping[str, Any],
+) -> tuple[list[str], list[str]]:
+    """Compute ``(eligible_labels, skipped_labels)`` directly from ground-truth items and manifest quotas."""
+    labels = [str(lbl) for lbl in manifest["labels"]]
+    rounds_cfg = manifest.get("rounds") or {}
+    sampling_cfg = rounds_cfg.get("sampling") or {}
+    min_pos = int(rounds_cfg.get("min_positives_per_label", 0))
+    min_neg = int(rounds_cfg.get("min_negatives_per_label", 0))
+    min_normals = int(sampling_cfg.get("min_normal_studies", 0))
+    scoring_rule = manifest.get("scoring_rule") or {}
+    require_other_neg = (
+        scoring_rule.get("healthy_negative_weight") is not None and len(labels) > 1
+    )
+
+    def _lbl_map(it: Mapping[str, Any]) -> Mapping[str, Any]:
+        return it.get("labels") if "labels" in it else (it.get("labels_json") or {})
+
+    valid_normals = sum(
+        1 for it in items if all(int(_lbl_map(it).get(lbl, 0)) == 0 for lbl in labels)
+    )
+    if min_normals > 0 and valid_normals < min_normals:
+        return [], list(labels)
+
+    eligible: list[str] = []
+    skipped: list[str] = []
+    for lbl in labels:
+        pos_cnt = sum(1 for it in items if int(_lbl_map(it).get(lbl, 0)) == 1)
+        neg_cnt = len(items) - pos_cnt
+        strat_ok = True
+        if require_other_neg:
+            other_neg_cnt = sum(
+                1
+                for it in items
+                if int(_lbl_map(it).get(lbl, 0)) == 0
+                and any(int(_lbl_map(it).get(other, 0)) == 1 for other in labels if other != lbl)
+            )
+            strat_ok = valid_normals >= 1 and other_neg_cnt >= 1
+        if pos_cnt >= min_pos and neg_cnt >= min_neg and strat_ok:
+            eligible.append(lbl)
+        else:
+            skipped.append(lbl)
+    return eligible, skipped
+
+
 def stratified_negative_weights(
     y_true: Sequence[int],
     is_campaign_negative: Sequence[bool],
