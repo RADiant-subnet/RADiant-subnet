@@ -678,6 +678,32 @@ def run_round_entry(
         # so a malicious miner cannot force infra_failed on demand to void a leader round.
         failure_phase = coord_result.get("failure_phase")
         crashed_rcs = [rc for rc in miner_poll_rcs if rc is not None and rc not in (0, -15, 143)]
+        bridge_failed_reason = coord_result.get("bridge_failed_reason")
+        if (
+            isinstance(bridge_failed_reason, str)
+            and bridge_failed_reason in R.SANDBOX_REASON_CODES
+            and failure_phase != "shutdown"
+        ):
+            logger.warning(
+                "bridge /shutdown confirmed worker failure (%s) during coordinator infra_failed; scoring failed (gpu=%s)",
+                bridge_failed_reason,
+                gpu,
+            )
+            return SandboxEvalOutcome(
+                status="failed",
+                reason_code=bridge_failed_reason,
+                gpu_requested=gpu,
+                gpu_observed=observed_gpu,
+                host_load_s=host_load_s,
+                host_eval_s=host_eval_s,
+                sandbox_wall_s=rounded_wall_s,
+                cost_usd=cost_usd,
+                predictions={},
+                failed_items=0,
+                cpus_requested=cpus,
+                memory_mib_requested=resolved_mem_mib,
+                pricing_version=pricing_version,
+            )
         if crashed_rcs and failure_phase != "shutdown":
             crash_reason = R.LOAD_CRASH if failure_phase == "load" else R.EVAL_CRASH
             logger.warning(

@@ -120,7 +120,7 @@ GPU queue & bridge boot  |  POST /load ──► GET /health 200  |  100 × POST
 - **Single-pass billing:** `host_load_s = median(load_s_1..3)`, `host_eval_s = max(eval_s_1..3)`, and `sandbox_wall_s = host_load_s + host_eval_s` (priced at host-requested GPU/CPU/RAM rates in `sandbox/pricing.py`).
 
 ### 2.4 Multi-Layer Anti-Drift Checks (`SCORE_DRIFT`)
-Running 3 independently shuffled passes across 3 fresh Miner Sandboxes (zero shared RAM, zero network/DNS) defeats both pixel-hash caching and causal online calibration. The Coordinator enforces five layered checks (`radiant_sdk/coordinator.py`):
+Running 3 independently shuffled passes across 3 fresh Miner Sandboxes (zero shared RAM, zero network/DNS) defeats both pixel-hash caching and causal online calibration. The Coordinator enforces six layered checks (`radiant_sdk/coordinator.py`):
 1. **Valid/error flip:** Any study alternating between HTTP `200` valid predictions and HTTP `422`/invalid output across passes → `SCORE_DRIFT`.
 2. **Absolute raw drift:** Any study/label drifting `> 0.01` (`BATCH_INVARIANCE_TOL`) across passes → `SCORE_DRIFT`.
 3. **Full-span & trimmed-span relative drift:** Drift `> 15%` of the label's score span (or trimmed span excluding extreme anchors) with drift `> 1 ULP` → `SCORE_DRIFT`.

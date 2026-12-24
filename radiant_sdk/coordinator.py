@@ -299,6 +299,7 @@ def trigger_load_and_wait(
     conn_deadline = time.monotonic() + max(1.0, float(connect_timeout_s))
     last_err = "miner bridge /load not yet reachable"
     load_t0: float | None = None
+    load_maybe_delivered = False
     initial_status: int | None = None
     initial_payload: dict[str, Any] = {}
 
@@ -314,22 +315,29 @@ def trigger_load_and_wait(
             if st == 401:
                 raise RuntimeError("miner inference server rejected coordinator bearer token on /load")
             if st in (200, 202, 500) and (client.last_response_from_bridge or st in (200, 202)):
+                load_maybe_delivered = True
                 initial_status = st
                 initial_payload = pl
                 break
-            # Non-bridge 502/503 before the bridge was reachable: keep load_t0 anchored only once
-            # a request may have reached the bridge; reset if the edge rejected before delivery.
+            # Non-bridge 502/503 before any attempt could have reached the bridge: reset load_t0
+            # so edge/tunnel warmup does not eat into load_timeout_s.
             if not client.last_response_from_bridge and st in (502, 503):
-                load_t0 = None
+                if not load_maybe_delivered:
+                    load_t0 = None
+            else:
+                load_maybe_delivered = True
             last_err = f"HTTP {st}: {pl}"
-        except _ConnectTimeoutError as exc:
-            # TCP/TLS connect timed out before request bytes reached the bridge; do not bill wait time.
-            load_t0 = None
+        except (_ConnectTimeoutError, ConnectionRefusedError) as exc:
+            # TCP/TLS connect timed out or was refused before request bytes were sent.
+            # Clear load_t0 only if no earlier attempt may already have delivered /load.
+            if not load_maybe_delivered:
+                load_t0 = None
             last_err = f"{type(exc).__name__}: {exc}"
         except RuntimeError:
             raise
         except Exception as exc:
             # Connection reset/EOF after send may mean the bridge already started loading; preserve load_t0.
+            load_maybe_delivered = True
             last_err = f"{type(exc).__name__}: {exc}"
         time.sleep(min(0.2, max(0.05, conn_deadline - time.monotonic())))
 
@@ -524,6 +532,7 @@ def drive_inference_round(
     shutdown_failures: list[str] = []
     shutdown_failed_passes: set[int] = set()
     bridge_slow_requests: dict[str, float] = {}
+    bridge_failed_reasons: list[str] = []
 
     pass0_preds: dict[str, dict[str, float] | None] = {}
     per_pass_preds: list[dict[str, dict[str, float]]] = [{} for _ in range(len(pass_orders))]
@@ -626,10 +635,11 @@ def drive_inference_round(
                         load_timeout_s=load_timeout_s,
                         abort_event=abort_event,
                     )
-                    with state_lock:
-                        per_pass_load_s.append(load_s_k)
-                        if obs_gpu_k:
-                            observed_gpus.append(obs_gpu_k)
+                    if not abort_event.is_set():
+                        with state_lock:
+                            per_pass_load_s.append(load_s_k)
+                            if obs_gpu_k:
+                                observed_gpus.append(obs_gpu_k)
                 else:
                     h_payload = wait_for_health(client, timeout_s=health_timeout_s, abort_event=abort_event)
                     obs_gpu_k = h_payload.get("observed_gpu") if isinstance(h_payload, dict) else None
@@ -818,6 +828,14 @@ def drive_inference_round(
                                             bridge_slow_requests[rk[:64]] = max(
                                                 bridge_slow_requests.get(rk[:64], 0.0), float(rv)
                                             )
+                            raw_fail_code = (
+                                s_payload.get("failed_reason_code")
+                                if (isinstance(s_payload, dict) and client.last_response_from_bridge)
+                                else None
+                            )
+                            if isinstance(raw_fail_code, str) and raw_fail_code in R.SANDBOX_REASON_CODES:
+                                with state_lock:
+                                    bridge_failed_reasons.append(raw_fail_code)
                             shutdown_ok = True
                             break
                         last_shutdown_err = f"HTTP {s_status}"
@@ -861,7 +879,12 @@ def drive_inference_round(
     if terminal_error:
         out = dict(terminal_error[0])
         out.setdefault("load_s", median_load_s)
-        out.setdefault("eval_s", max_eval_s if out.get("failure_phase") != "load" else 0.0)
+        if out.get("failure_phase") == "load":
+            out["eval_s"] = 0.0
+        else:
+            existing_eval = out.get("eval_s")
+            existing_val = float(existing_eval) if isinstance(existing_eval, (int, float)) and not isinstance(existing_eval, bool) else 0.0
+            out["eval_s"] = max(existing_val, max_eval_s)
         if obs_gpu and "observed_gpu" not in out:
             out["observed_gpu"] = obs_gpu
         if out.get("status") == "infra_failed" and shutdown_failures:
@@ -869,6 +892,8 @@ def drive_inference_round(
             out["shutdown_failed_passes"] = sorted(shutdown_failed_passes)
         if out.get("status") == "infra_failed" and bridge_slow_requests:
             out["slow_requests"] = dict(bridge_slow_requests)
+        if out.get("status") == "infra_failed" and bridge_failed_reasons:
+            out["bridge_failed_reason"] = bridge_failed_reasons[0]
         return out
 
     # Post-pass H-1 drift checks across all valid studies (only when >= 2 passes ran).
@@ -976,20 +1001,28 @@ def drive_inference_round(
                 else:
                     trimmed_span = drifting_span
                     trimmed_drift = max_lbl_drift
-                cluster_iqr = (
-                    _quantile(c_vals, 0.75) - _quantile(c_vals, 0.25)
-                    if len(c_vals) >= 8
-                    else trimmed_span
-                )
-                robust_cluster_span = min(trimmed_span, cluster_iqr)
+                iqr_hit = False
+                iqr_span = trimmed_span
+                if len(cluster_pairs) >= 8:
+                    q1_idx = len(cluster_pairs) // 4
+                    q3_idx = (3 * len(cluster_pairs)) // 4
+                    iqr_slice = cluster_pairs[q1_idx : q3_idx + 1]
+                    iqr_span = iqr_slice[-1][0] - iqr_slice[0][0]
+                    iqr_med_drift = statistics.median(d for _, d in iqr_slice)
+                    if (
+                        iqr_med_drift > 2.0 * min_rel_drift + 1e-9
+                        and iqr_med_drift > 0.25 * iqr_span + 1e-9
+                    ):
+                        iqr_hit = True
                 if (
                     max_lbl_drift > 0.25 * drifting_span + 1e-9
                     or (
                         trimmed_drift > min_rel_drift + 1e-9
-                        and trimmed_drift > 0.25 * robust_cluster_span + 1e-9
+                        and trimmed_drift > 0.25 * trimmed_span + 1e-9
                     )
+                    or iqr_hit
                 ):
-                    eff_span = min(drifting_span, robust_cluster_span)
+                    eff_span = min(drifting_span, trimmed_span, iqr_span) if iqr_hit else min(drifting_span, trimmed_span)
                     return {
                         "status": "score_drift",
                         "reason_code": R.SCORE_DRIFT,

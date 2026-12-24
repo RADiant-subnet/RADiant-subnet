@@ -585,6 +585,20 @@ def test_p0_4_and_p0_5_modal_runner_stalled_504_and_post_completion_wait(
     assert out3.status == "scored", out3
     assert out3.host_load_s == 1.2
 
+    # Case 4: Lost inference 500 followed by bridge /shutdown confirming EVAL_CRASH promotes infra_failed -> failed.
+    out4, _, _, _ = _run_case(
+        coord_payload={
+            "status": "infra_failed",
+            "reason_code": R.SANDBOX_FAILED,
+            "http_status": 502,
+            "bridge_failed_reason": R.EVAL_CRASH,
+            "load_s": 1.0,
+            "eval_s": 2.5,
+            "detail": "bad gateway after worker crash",
+        },
+    )
+    assert out4.status == "failed" and out4.reason_code == R.EVAL_CRASH, out4
+
 
 def test_p0_post_loaded_tunnel_failure_and_in_container_shutdown_hang_fault_attribution(
     monkeypatch: pytest.MonkeyPatch,

@@ -947,3 +947,230 @@ def test_ported_pr93_guards_canonical_lock_wheel_stems_banned_submodules_pin_and
             srv.server_close()
 
     assert res_inv["status"] == "score_drift" and res_inv["reason_code"] == R.SCORE_DRIFT, res_inv
+
+
+def test_audit_fixes_nested_marker_refused_load_eval_agg_sharp_cxr_and_shutdown_fault(tmp_path: Path):
+    """Regression suite for pre-merge audit & CodeRabbit round-2 findings."""
+    import random
+
+    from radiant_sdk.bridge import _ensure_world_readable, _sanitize_reason
+    from radiant_sdk.checks import canonicalize_lock
+    from radiant_sdk.png_codec import decode_png_b64_uint16
+
+    # 1. Deeply nested parentheses in requirements.lock marker raise SolutionRejected (not RecursionError).
+    deep_marker = "(" * 500 + 'os_name == "posix"' + ")" * 500
+    with pytest.raises(R.SolutionRejected) as exc_info:
+        canonicalize_lock(f"numpy==2.2.6 ; {deep_marker} --hash=sha256:{'a' * 64}\n")
+    assert exc_info.value.code == R.LOCK_INVALID
+
+    # 2. _sanitize_reason normalizes lowercase defaults to uppercase SANDBOX_REASON_CODES.
+    assert _sanitize_reason(None, default="load_crash") == "LOAD_CRASH"
+    assert _sanitize_reason("BOGUS", default="eval_crash") == "EVAL_CRASH"
+    assert R.sanitize_sandbox_reason(_sanitize_reason(None, default="load_crash"), default=R.EVAL_CRASH) == R.LOAD_CRASH
+
+    # 3. _ensure_world_readable fixes 0700/0600 trees for nobody without following symlinks.
+    priv_dir = tmp_path / "priv_sdk"
+    priv_dir.mkdir(mode=0o700)
+    priv_file = priv_dir / "model.py"
+    priv_file.write_text("x = 1\n")
+    os.chmod(priv_file, 0o600)
+    os.chmod(priv_dir, 0o700)
+    _ensure_world_readable(priv_dir)
+    assert (priv_dir.stat().st_mode & 0o555) == 0o555
+    assert (priv_file.stat().st_mode & 0o444) == 0o444
+
+    # 4. trigger_load_and_wait resets load_t0 on initial ConnectionRefusedError before delivery.
+    class _RefuseThenOkClient:
+        last_response_from_bridge = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def request_raw(self, method: str, path: str, **_kw):
+            self.calls += 1
+            if method == "POST" and path == "/load" and self.calls <= 3:
+                time.sleep(0.08)
+                raise ConnectionRefusedError("connection refused during boot")
+            return 200, {"status": "ok", "observed_gpu": "T4"}
+
+    load_s, obs_gpu = coord.trigger_load_and_wait(
+        _RefuseThenOkClient(),  # type: ignore[arg-type]
+        connect_timeout_s=5.0,
+        load_timeout_s=0.15,
+    )
+    assert obs_gpu == "T4"
+    assert load_s < 0.15, f"ConnectionRefusedError wait should not count toward load_s ({load_s})"
+
+    # 5. Failed evaluation reports max_eval_s across all passes (not the failing pass's shorter eval_s).
+    agg_dir = tmp_path / "agg_inputs"
+    _write_png_inputs(agg_dir, 2)
+    agg_servers = []
+    agg_targets: list[tuple[str, str]] = []
+    for pidx in range(2):
+        class _AggH(http.server.BaseHTTPRequestHandler):
+            _p = pidx
+
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header(BRIDGE_HEADER, "1")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/shutdown":
+                    body = b'{"status":"shutting_down"}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header(BRIDGE_HEADER, "1")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self._p == 0:
+                    time.sleep(0.35)
+                    body = b'{"predictions":{"tb":0.5}}'
+                    self.send_response(200)
+                else:
+                    time.sleep(0.02)
+                    body = b'{"status":"failed","reason_code":"EVAL_CRASH","error":"boom"}'
+                    self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header(BRIDGE_HEADER, "1")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AggH)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        agg_servers.append(srv)
+        agg_targets.append((f"http://127.0.0.1:{srv.server_address[1]}", ""))
+    try:
+        res_agg = coord.drive_inference_round(
+            targets=agg_targets,
+            inputs_dir=agg_dir,
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="agg-seed",
+            passes=2,
+        )
+    finally:
+        for srv in agg_servers:
+            srv.shutdown()
+            srv.server_close()
+    assert res_agg["status"] == "failed" and res_agg["reason_code"] == R.EVAL_CRASH
+    assert res_agg["eval_s"] >= 0.30, f"expected aggregate max_eval_s >= 0.30s, got {res_agg['eval_s']}"
+
+    # 6. Sharp CXR classifier (80 neg < 0.03, 20 pos in [0.3, 0.98]) with benign jitter passes cleanly.
+    sharp_dir = tmp_path / "sharp_inputs"
+    _write_png_inputs(sharp_dir, 100)
+    rng = random.Random(1234)
+    base_scores = [rng.uniform(0.001, 0.03) for _ in range(80)] + [rng.uniform(0.30, 0.98) for _ in range(20)]
+    pass_tables = [
+        [round(min(1.0, max(0.0, v + rng.gauss(0.0, 0.0008))), 3) for v in base_scores]
+        for _ in range(3)
+    ]
+    sharp_servers = []
+    sharp_targets: list[tuple[str, str]] = []
+    for pidx in range(3):
+        class _SharpH(http.server.BaseHTTPRequestHandler):
+            _p = pidx
+
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/shutdown":
+                    body = b'{"status":"shutting_down"}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                pix = decode_png_b64_uint16(json.loads(raw)["image_base64"])
+                sidx = int(pix[0, 0]) // 200 - 1
+                body = json.dumps({"predictions": {"tb": pass_tables[self._p][sidx]}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SharpH)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        sharp_servers.append(srv)
+        sharp_targets.append((f"http://127.0.0.1:{srv.server_address[1]}", ""))
+    try:
+        res_sharp = coord.drive_inference_round(
+            targets=sharp_targets,
+            inputs_dir=sharp_dir,
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="sharp-cxr-seed",
+            passes=3,
+            decision_threshold=0.20,
+        )
+    finally:
+        for srv in sharp_servers:
+            srv.shutdown()
+            srv.server_close()
+    assert res_sharp["status"] == "completed", f"honest sharp CXR model falsely flagged: {res_sharp}"
+
+    # 7. Bridge /shutdown preserves confirmed worker crash reason_code even if HTTP 500 dropped in transit.
+    drop_dir = tmp_path / "drop_inputs"
+    _write_png_inputs(drop_dir, 1)
+
+    class _Drop500Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header(BRIDGE_HEADER, "1")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/shutdown":
+                body = json.dumps({"status": "shutting_down", "failed_reason_code": R.EVAL_CRASH}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header(BRIDGE_HEADER, "1")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            # Simulate Modal edge returning 502 after bridge already recorded worker crash.
+            body = b'{"error":"bad gateway"}'
+            self.send_response(502)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_drop = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Drop500Handler)
+    threading.Thread(target=srv_drop.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        res_drop = coord.drive_inference_round(
+            target_url=f"http://127.0.0.1:{srv_drop.server_address[1]}",
+            inputs_dir=drop_dir,
+            expected_labels=("tb",),
+            decimals=3,
+            passes=1,
+        )
+    finally:
+        srv_drop.shutdown()
+        srv_drop.server_close()
+    assert res_drop["status"] == "infra_failed"
+    assert res_drop.get("bridge_failed_reason") == R.EVAL_CRASH

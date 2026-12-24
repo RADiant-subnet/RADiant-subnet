@@ -34,6 +34,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import stat
 import struct
 import subprocess
 import sys
@@ -85,7 +86,22 @@ def _sanitize_reason(code: Any, default: str = "EVAL_CRASH") -> str:
         up = code.strip().upper()
         if up in _ALLOWED_REASON_CODES:
             return up
-    return default
+    if isinstance(default, str):
+        up_def = default.strip().upper()
+        if up_def in _ALLOWED_REASON_CODES:
+            return up_def
+    return "EVAL_CRASH"
+
+
+_LIBC: Any = None
+
+
+def _init_libc() -> Any:
+    """Pre-load libc once on Linux before HTTP threads spawn (avoids post-fork dlopen deadlock)."""
+    global _LIBC
+    if _LIBC is None and sys.platform.startswith("linux"):
+        _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+    return _LIBC
 
 
 def _harden_parent_process() -> None:
@@ -94,10 +110,42 @@ def _harden_parent_process() -> None:
         return
     try:
         PR_SET_DUMPABLE = 4
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        libc = _init_libc()
+        if libc is not None:
+            libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     except OSError:
         pass
+
+
+def _ensure_world_readable(root: Path) -> None:
+    """Ensure ``nobody`` can traverse and read staged solution/weights/SDK trees (symlink-safe)."""
+    if not root.exists() or root.is_symlink():
+        return
+    try:
+        st = root.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            os.chmod(root, (st.st_mode | 0o555) & ~0o022)
+        elif stat.S_ISREG(st.st_mode):
+            os.chmod(root, (st.st_mode | 0o444) & ~0o022)
+    except OSError:
+        return
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for d in dirnames:
+            p = os.path.join(dirpath, d)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, (os.lstat(p).st_mode | 0o555) & ~0o022)
+                except OSError:
+                    pass
+        for f in filenames:
+            p = os.path.join(dirpath, f)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, (os.lstat(p).st_mode | 0o444) & ~0o022)
+                except OSError:
+                    pass
 
 
 def _unprivileged_worker_ids() -> tuple[int, int] | None:
@@ -117,14 +165,16 @@ def _isolate_worker_netns() -> None:
         return
     CLONE_NEWUSER = 0x10000000
     CLONE_NEWNET = 0x40000000
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc = _LIBC if _LIBC is not None else ctypes.CDLL("libc.so.6", use_errno=True)
     if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0:
         err = ctypes.get_errno()
-        print(
-            f"bridge isolation failed: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed (errno={err})",
-            file=sys.stderr,
-            flush=True,
-        )
+        try:
+            os.write(
+                2,
+                f"bridge isolation failed: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed (errno={err})\n".encode("ascii", "replace"),
+            )
+        except OSError:
+            pass
         os._exit(2)
 
 
@@ -307,28 +357,40 @@ class _BridgeRuntime:
     def attach_server(self, server: http.server.HTTPServer) -> None:
         self._server = server
 
-    def _cleanup_worker_locked(self) -> None:
+    def _detach_worker_locked(self) -> tuple[socket.socket | None, subprocess.Popen | None, str | None]:
         sock, self._sock = self._sock, None
         proc, self._proc = self._proc, None
         home, self._worker_home = self._worker_home, None
+        return sock, proc, home
+
+    def _cleanup_worker_resources(
+        self,
+        sock: socket.socket | None,
+        proc: subprocess.Popen | None,
+        home: str | None,
+    ) -> None:
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
         _kill_worker_tree(proc, self._unpriv[0] if self._unpriv else None)
-        if home:
+        # In ephemeral isolated Modal sandboxes (--require-netns), container teardown wipes
+        # overlayfs on exit; skipping shutil.rmtree prevents an inode-flood DoS in $TMPDIR
+        # from stalling error/shutdown responses past the proxy timeout.
+        if home and not self._require_netns:
             shutil.rmtree(home, ignore_errors=True)
 
     def _mark_failed(self, code: str, detail: str) -> tuple[str, str]:
-        safe_code = _sanitize_reason(code, default="eval_crash")
+        safe_code = _sanitize_reason(code, default="EVAL_CRASH")
         safe_detail = str(detail or safe_code)[:500]
         with self._state_lock:
             if self._state != "shutting_down":
                 self._state = "failed"
                 self._fail_code = safe_code
                 self._fail_detail = safe_detail
-            self._cleanup_worker_locked()
+            sock, proc, home = self._detach_worker_locked()
+        self._cleanup_worker_resources(sock, proc, home)
         return safe_code, safe_detail
 
     def health_response(self) -> tuple[int, dict[str, Any]]:
@@ -352,7 +414,7 @@ class _BridgeRuntime:
         return 500, {
             "status": "failed",
             "ready": False,
-            "reason_code": code or "eval_crash",
+            "reason_code": code or "EVAL_CRASH",
             "error": detail or "miner worker failed",
         }
 
@@ -366,7 +428,7 @@ class _BridgeRuntime:
                 return 500, {
                     "status": "failed",
                     "ready": False,
-                    "reason_code": self._fail_code or "load_crash",
+                    "reason_code": self._fail_code or "LOAD_CRASH",
                     "error": self._fail_detail or "miner load failed",
                 }
             elif self._state == "shutting_down":
@@ -421,7 +483,7 @@ class _BridgeRuntime:
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
-                "stderr": None,
+                "stderr": subprocess.DEVNULL if self._require_netns else None,
                 "close_fds": True,
                 "pass_fds": (child_fd,),
                 "start_new_session": True,
@@ -442,7 +504,8 @@ class _BridgeRuntime:
                 if self._state == "shutting_down":
                     _kill_worker_tree(proc, self._unpriv[0] if self._unpriv else None)
                     parent_sock.close()
-                    shutil.rmtree(worker_home, ignore_errors=True)
+                    if not self._require_netns:
+                        shutil.rmtree(worker_home, ignore_errors=True)
                     return
                 self._proc = proc
                 self._sock = parent_sock
@@ -452,31 +515,31 @@ class _BridgeRuntime:
             try:
                 raw_msg = _recv_frame(parent_sock, MAX_WORKER_RESPONSE_BYTES)
             except (TimeoutError, socket.timeout):
-                self._mark_failed("load_timeout", f"load_model exceeded {self._load_timeout_s:.1f}s")
+                self._mark_failed("LOAD_TIMEOUT", f"load_model exceeded {self._load_timeout_s:.1f}s")
                 return
             except Exception as exc:
-                self._mark_failed("load_crash", f"worker IPC failed during load: {exc}")
+                self._mark_failed("LOAD_CRASH", f"worker IPC failed during load: {exc}")
                 return
 
             if raw_msg is None:
-                self._mark_failed("load_crash", "miner worker exited unexpectedly during load_model")
+                self._mark_failed("LOAD_CRASH", "miner worker exited unexpectedly during load_model")
                 return
             try:
                 msg = json.loads(raw_msg.decode("utf-8"))
             except Exception as exc:
-                self._mark_failed("load_crash", f"malformed worker load message: {exc}")
+                self._mark_failed("LOAD_CRASH", f"malformed worker load message: {exc}")
                 return
             if not isinstance(msg, dict):
-                self._mark_failed("load_crash", "invalid worker load payload")
+                self._mark_failed("LOAD_CRASH", "invalid worker load payload")
                 return
             if msg.get("event") == "error":
                 self._mark_failed(
-                    _sanitize_reason(msg.get("code"), default="load_crash"),
+                    _sanitize_reason(msg.get("code"), default="LOAD_CRASH"),
                     str(msg.get("detail") or "miner load_model failed"),
                 )
                 return
             if msg.get("event") != "loaded":
-                self._mark_failed("load_crash", f"unexpected worker load event: {msg.get('event')!r}")
+                self._mark_failed("LOAD_CRASH", f"unexpected worker load event: {msg.get('event')!r}")
                 return
 
             with self._state_lock:
@@ -495,9 +558,9 @@ class _BridgeRuntime:
                     pass
             if proc is not None and self._proc is not proc:
                 _kill_worker_tree(proc, self._unpriv[0] if self._unpriv else None)
-            if worker_home and self._worker_home != worker_home:
+            if worker_home and self._worker_home != worker_home and not self._require_netns:
                 shutil.rmtree(worker_home, ignore_errors=True)
-            self._mark_failed("load_crash", f"failed to launch miner worker: {exc}")
+            self._mark_failed("LOAD_CRASH", f"failed to launch miner worker: {exc}")
 
     def infer(self, raw_body: bytes, *, timeout_s: float, request_id: str = "") -> tuple[int, bytes]:
         with self._infer_lock:
@@ -513,7 +576,7 @@ class _BridgeRuntime:
             if state != "ready" or sock is None:
                 return 500, json.dumps({
                     "status": "failed",
-                    "reason_code": fail_code or "eval_crash",
+                    "reason_code": fail_code or "EVAL_CRASH",
                     "error": fail_detail or "miner worker is not running",
                 }).encode("utf-8")
 
@@ -527,13 +590,13 @@ class _BridgeRuntime:
                 _send_frame(sock, raw_body)
                 raw_resp = _recv_frame(sock, MAX_WORKER_RESPONSE_BYTES)
             except (TimeoutError, socket.timeout):
-                code, detail = self._mark_failed("eval_timeout", f"predict exceeded {req_timeout:.1f}s timeout")
+                code, detail = self._mark_failed("EVAL_TIMEOUT", f"predict exceeded {req_timeout:.1f}s timeout")
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
             except ValueError as exc:
-                code, detail = self._mark_failed("eval_crash", str(exc))
+                code, detail = self._mark_failed("EVAL_CRASH", str(exc))
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
             except OSError as exc:
-                code, detail = self._mark_failed("eval_crash", f"worker IPC error during predict: {exc}")
+                code, detail = self._mark_failed("EVAL_CRASH", f"worker IPC error during predict: {exc}")
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
             finally:
                 dt = time.monotonic() - t_req
@@ -546,22 +609,22 @@ class _BridgeRuntime:
                         self._slow_requests[request_id] = max(self._slow_requests.get(request_id, 0.0), round(dt, 4))
 
             if raw_resp is None:
-                code, detail = self._mark_failed("eval_crash", "miner worker exited unexpectedly during predict")
+                code, detail = self._mark_failed("EVAL_CRASH", "miner worker exited unexpectedly during predict")
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
             try:
                 envelope = json.loads(raw_resp.decode("utf-8"))
             except Exception as exc:
-                code, detail = self._mark_failed("eval_crash", f"malformed worker response JSON: {exc}")
+                code, detail = self._mark_failed("EVAL_CRASH", f"malformed worker response JSON: {exc}")
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
             if not isinstance(envelope, dict):
-                code, detail = self._mark_failed("eval_crash", "worker response must be a JSON object")
+                code, detail = self._mark_failed("EVAL_CRASH", "worker response must be a JSON object")
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
 
             status = envelope.get("status")
             if status == 200 and isinstance(envelope.get("body"), dict):
                 encoded = json.dumps(envelope["body"], separators=(",", ":")).encode("utf-8")
                 if len(encoded) > MAX_WORKER_RESPONSE_BYTES:
-                    code, detail = self._mark_failed("eval_crash", "worker prediction payload exceeded 64 KiB cap")
+                    code, detail = self._mark_failed("EVAL_CRASH", "worker prediction payload exceeded 64 KiB cap")
                     return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
                 return 200, encoded
             if status == 422:
@@ -569,10 +632,15 @@ class _BridgeRuntime:
                 return 422, json.dumps({"error": err_msg}).encode("utf-8")
 
             code, detail = self._mark_failed(
-                _sanitize_reason(envelope.get("code"), default="eval_crash"),
+                _sanitize_reason(envelope.get("code"), default="EVAL_CRASH"),
                 str(envelope.get("error") or "miner worker returned fatal error"),
             )
             return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
+
+    def failed_reason_code(self) -> str | None:
+        """Return the confirmed worker failure reason code if the worker already crashed/timed out."""
+        with self._state_lock:
+            return self._fail_code
 
     def slow_requests_snapshot(self) -> dict[str, float]:
         """Return completed slow requests plus any currently in-flight stalled request elapsed >= 10s."""
@@ -589,9 +657,7 @@ class _BridgeRuntime:
     def shutdown(self) -> None:
         with self._state_lock:
             self._state = "shutting_down"
-            sock, self._sock = self._sock, None
-            proc, self._proc = self._proc, None
-            home, self._worker_home = self._worker_home, None
+            sock, proc, home = self._detach_worker_locked()
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_WR)
@@ -610,7 +676,7 @@ class _BridgeRuntime:
                 _kill_worker_tree(proc, self._unpriv[0] if self._unpriv else None)
         elif self._unpriv is not None:
             _kill_worker_tree(None, self._unpriv[0])
-        if home:
+        if home and not self._require_netns:
             shutil.rmtree(home, ignore_errors=True)
         srv = self._server
         if srv is not None:
@@ -751,6 +817,9 @@ def _make_handler(runtime: _BridgeRuntime, auth_token: str, eval_timeout_s: floa
                 slow = runtime.slow_requests_snapshot()
                 if slow:
                     payload["slow_requests"] = slow
+                fail_code = runtime.failed_reason_code()
+                if fail_code:
+                    payload["failed_reason_code"] = fail_code
                 try:
                     self._send_json(200, payload, close=True)
                 finally:
@@ -797,6 +866,7 @@ def main(argv: list[str] | None = None) -> None:
         print("bridge refusing --no-drop-privileges with --require-netns", file=sys.stderr, flush=True)
         os._exit(2)
 
+    _init_libc()
     _harden_parent_process()
     auth_token = os.environ.pop(_INFERENCE_TOKEN_ENV, "")
     if not auth_token and not args.allow_unauthenticated:
@@ -808,6 +878,10 @@ def main(argv: list[str] | None = None) -> None:
         os._exit(2)
 
     unpriv = None if args.no_drop_privileges else _unprivileged_worker_ids()
+    if unpriv is not None:
+        _ensure_world_readable(Path(args.solution))
+        _ensure_world_readable(Path(args.weights))
+        _ensure_world_readable(Path(__file__).resolve().parent)
     if args.require_netns:
         ok_netns, err_netns = _probe_worker_netns_available(unpriv)
         if not ok_netns:

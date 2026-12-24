@@ -243,6 +243,9 @@ _PEP508_MARKER_TOK_RE = re.compile(
 )
 
 
+_MAX_MARKER_DEPTH = 32
+
+
 def _validate_and_canonicalize_marker(marker_raw: str, entry: str) -> str:
     """Strictly validate a PEP 508 environment marker and return its canonical form."""
     tokens: list[tuple[str, str]] = []
@@ -297,29 +300,34 @@ def _validate_and_canonicalize_marker(marker_raw: str, entry: str) -> str:
             f"requirements.lock: invalid marker syntax in {entry[:80]}",
         )
 
-    def _parse_expr() -> str:
+    def _parse_expr(depth: int = 0) -> str:
         nonlocal idx
-        parts = [_parse_and()]
+        if depth > _MAX_MARKER_DEPTH:
+            raise R.SolutionRejected(
+                R.LOCK_INVALID,
+                f"requirements.lock: marker nesting exceeds parser limit in {entry[:80]}",
+            )
+        parts = [_parse_and(depth)]
         while idx < len(tokens) and tokens[idx][0] == "or":
             idx += 1
-            parts.append(_parse_and())
+            parts.append(_parse_and(depth))
         return " or ".join(parts)
 
-    def _parse_and() -> str:
+    def _parse_and(depth: int) -> str:
         nonlocal idx
-        parts = [_parse_item()]
+        parts = [_parse_item(depth)]
         while idx < len(tokens) and tokens[idx][0] == "and":
             idx += 1
-            parts.append(_parse_item())
+            parts.append(_parse_item(depth))
         return " and ".join(parts)
 
-    def _parse_item() -> str:
+    def _parse_item(depth: int) -> str:
         nonlocal idx
         if idx >= len(tokens):
             _fail()
         if tokens[idx][0] == "lparen":
             idx += 1
-            inner_expr = _parse_expr()
+            inner_expr = _parse_expr(depth + 1)
             if idx >= len(tokens) or tokens[idx][0] != "rparen":
                 _fail()
             idx += 1
@@ -425,7 +433,13 @@ def _parse_lock_entries(text: str) -> list[tuple[str, str | None, list[str]]]:
             raise R.SolutionRejected(R.LOCK_FORBIDDEN_OPTION, f"requirements.lock: {m.group(1)} may not be overridden")
         canonical_marker: str | None = None
         if has_marker:
-            canonical_marker = _validate_and_canonicalize_marker(marker_raw.strip(), entry)
+            try:
+                canonical_marker = _validate_and_canonicalize_marker(marker_raw.strip(), entry)
+            except RecursionError:
+                raise R.SolutionRejected(
+                    R.LOCK_INVALID,
+                    f"requirements.lock: marker nesting exceeds parser limit in {entry[:80]}",
+                ) from None
         if not sep:
             raise R.SolutionRejected(R.LOCK_MISSING_HASH, f"requirements.lock: {raw_name} needs --hash=sha256:<64 hex>")
         tokens = ("--hash=" + hash_tail).split()

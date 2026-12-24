@@ -608,7 +608,7 @@ def solution_image(
             .run_commands(
                 f"{SYSTEM_PYTHON} -S -P -c 'import base64; exec(base64.b64decode(\"{_CODE_UNPACK_B64}\"))' "
                 f"{expected_code_sha256} {int(max_zip_mb)} {int(max_unzipped_mb)} && "
-                "/bin/chown -R 0:0 /solution && /bin/chmod -R a+rX,go-w /solution"
+                "/bin/chown -R 0:0 /solution /opt/radiant && /bin/chmod -R a+rX,go-w /solution /opt/radiant"
             )
         )
     else:
@@ -616,6 +616,14 @@ def solution_image(
         image = image.add_local_dir(str(code_dir), "/solution", copy=True)
     if weights_spec is None:
         image = image.add_local_dir(str(weights_dir), "/weights", copy=True)
+    if code_zip is None or weights_spec is None:
+        lock_paths = ["/opt/radiant"]
+        if code_zip is None:
+            lock_paths.append("/solution")
+        if weights_spec is None:
+            lock_paths.append("/weights")
+        joined = " ".join(lock_paths)
+        image = image.run_commands(f"/bin/chown -R 0:0 {joined} && /bin/chmod -R a+rX,go-w {joined}")
     return image
 
 
