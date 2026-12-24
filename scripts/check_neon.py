@@ -99,6 +99,33 @@ def _reject_query_credentials(url: str) -> None:
         )
 
 
+def enforce_verify_full(url: str) -> str:
+    """Return ``url`` with ``sslmode=verify-full`` (and ``sslrootcert=system`` if unset).
+
+    Preserves all non-``sslmode`` query segments verbatim so PostgreSQL URI encodings
+    such as ``%20`` and literal ``+`` characters are never rewritten into form-encoding.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    kept: list[str] = []
+    has_sslrootcert = False
+    if parsed.query:
+        for segment in parsed.query.split("&"):
+            if not segment:
+                continue
+            raw_key = segment.split("=", 1)[0]
+            key_lower = urllib.parse.unquote(raw_key).lower()
+            if key_lower == "sslmode":
+                continue
+            if key_lower == "sslrootcert":
+                has_sslrootcert = True
+            kept.append(segment)
+    kept.append("sslmode=verify-full")
+    if not has_sslrootcert:
+        kept.append("sslrootcert=system")
+    query = "&".join(kept)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+
+
 def with_credentials(base_url: str, username: str, password: str) -> str:
     """Return ``base_url`` with its userinfo replaced by ``username:password``."""
     _reject_query_credentials(base_url)
@@ -221,7 +248,7 @@ class NeonClient:
         uri = self.request("GET", f"/projects/{project_id}/connection_uri?{qs}").get("uri", "")
         if not uri:
             raise RuntimeError(f"Neon did not return a connection_uri for role={role_name!r} pooled={pooled}")
-        return uri
+        return enforce_verify_full(uri)
 
 
 def drop_privileged_service_roles(
