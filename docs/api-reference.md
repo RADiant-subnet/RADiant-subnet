@@ -237,7 +237,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "overtake_epsilon": 0.03,
       "min_overtake_pauroc_gain": 0.025,
       "require_non_regressing_quality": true,
-      "anchor_quality_margin": 0.05,
+      "anchor_quality_margin": 0.003,
       "efficiency_overtake": {
         "min_speedup_ratio": 2.0,
         "min_cost_reduction_ratio": 2.0,
