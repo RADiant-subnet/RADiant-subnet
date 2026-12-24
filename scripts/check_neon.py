@@ -149,8 +149,14 @@ class NeonClient:
             body = exc.read().decode("utf-8", errors="replace")
             raise NeonAPIError(exc.code, path, body) from None
 
+    def get_project(self, project_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/projects/{project_id}").get("project", {})
+
     def list_branches(self, project_id: str) -> list[dict[str, Any]]:
         return self.request("GET", f"/projects/{project_id}/branches").get("branches", [])
+
+    def list_branch_endpoints(self, project_id: str, branch_id: str) -> list[dict[str, Any]]:
+        return self.request("GET", f"/projects/{project_id}/branches/{branch_id}/endpoints").get("endpoints", [])
 
     def create_branch(self, project_id: str, name: str, parent_id: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -189,7 +195,7 @@ class NeonClient:
 
     def restart_branch_endpoints(self, project_id: str, branch_id: str, verbose: bool = False) -> None:
         """Restart compute endpoints on ``branch_id`` to flush stale PgBouncer role-OID pools."""
-        eps = self.request("GET", f"/projects/{project_id}/branches/{branch_id}/endpoints").get("endpoints", [])
+        eps = self.list_branch_endpoints(project_id, branch_id)
         for ep in eps:
             ep_id = ep.get("id")
             if not ep_id:
