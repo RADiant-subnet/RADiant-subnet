@@ -158,9 +158,10 @@ def rank_round(
                 overtake_path=best_path,
             )
 
-    # P1-6: A leader that crashed or triggered SCORE_DRIFT must vacate the crown rather than
-    # retaining it and continuing to collect emissions when no challenger clears min_crown_quality.
-    if leader_entry.status in ("failed", "score_drift"):
+    # P1-6: A leader that triggered SCORE_DRIFT (or crashed under v2 min_crown_quality > 0)
+    # must vacate the crown rather than retaining it and continuing to collect emissions
+    # when no challenger clears min_crown_quality. Preserves historical v1 (min_crown_q == 0) replay.
+    if leader_entry.status == "score_drift" or (leader_entry.status == "failed" and min_crown_q > 0.0):
         return RankDecision(
             status="completed",
             void_reason=None,

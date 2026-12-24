@@ -1737,9 +1737,11 @@ def test_execute_round_void_leader_infra_does_not_blacklist_seen_eval_images(
 def test_p1_2_p1_5_p1_6_p2_2_runner_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regressions for P1-2 (same-hotkey decay preservation), P1-5 (min_eligible_labels),
     P1-6 (leader SCORE_DRIFT vacates crown), and P2-2 (void_no_eligible_labels backoff + event)."""
-    # 1. P1-5 + P2-2: 4-label campaign with only 1 eligible label voids with backoff and event.
+    # 1. P1-5 + P2-2: 4-label v2 campaign with only 1 eligible label voids with backoff and event.
     db, backend, created, prepared = _setup_round_db_and_prep(tmp_path)
     db.campaigns["cxr-01"]["manifest"]["labels"] = ["fibrosis", "pneumonia", "silicosis", "tuberculosis"]
+    db.campaigns["cxr-01"]["manifest"]["scoring_rule"]["name"] = "weighted_quality_speed_cost_v2"
+    db.campaigns["cxr-01"]["manifest"]["scoring_rule"]["min_crown_quality"] = 0.40
     prep_1_of_4 = PreparedRoundData(
         draw_id=50, campaign_id="cxr-01", round_ordinal=1, draw_seed="d" * 64, listing_sha256="l" * 64,
         volume_name="vol-1", volume_files=("a.png", "b.png"), item_count=2, invalid_files=(),

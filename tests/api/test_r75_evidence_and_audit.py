@@ -2475,3 +2475,107 @@ def test_auditor_enforces_min_overtake_pauroc_gain_on_testnet_002():
     finally:
         server.connect = orig_connect  # type: ignore[assignment]
 
+
+def test_auditor_verifies_p1_2_decay_preservation_pagination_and_vacated_round() -> None:
+    """PR #94 audit regressions:
+    1) _fetch_campaign_history_to_origin walks the full decay-epoch chain (won_at_block == target)
+       and includes an immediate 'seeded' predecessor when stopping on a different epoch.
+    2) verify_campaign_leader_history accepts Path-2 / same-hotkey overtakes preserving won_at_block,
+       rejects forged decay resets on same-hotkey overtakes, and verifies 'vacated' round evidence.
+    """
+    # 1. History pagination walks across decay-preserving overtaken rows sharing won_at_block=500,
+    #    stopping before the older epoch (id=1, won_at_block=100).
+    rows_chain = [
+        {"id": 1, "event": "overtaken", "round_id": 1, "submission_id": 10, "won_at_block": 100},
+        {"id": 2, "event": "overtaken", "round_id": 2, "submission_id": 20, "won_at_block": 500},
+        {"id": 3, "event": "defended", "round_id": 3, "submission_id": 20, "won_at_block": 500},
+        {"id": 4, "event": "overtaken", "round_id": 4, "submission_id": 30, "won_at_block": 500},
+        {"id": 5, "event": "defended", "round_id": 5, "submission_id": 30, "won_at_block": 500},
+    ]
+
+    def _mk_getter(all_rows):
+        def _getter(url: str) -> dict[str, Any]:
+            qs = dict(p.split("=", 1) for p in url.split("?", 1)[1].split("&"))
+            rows = list(reversed(all_rows))
+            if "before_id" in qs:
+                rows = [r for r in rows if r["id"] < int(qs["before_id"])]
+            page = rows[:2]
+            has_more = len(rows) > 2
+            return {"history": page, "has_more": has_more, "next_before_id": page[-1]["id"] if has_more else None}
+        return _getter
+
+    hist = auditor._fetch_campaign_history_to_origin("https://api.radiant.test", "c1", _mk_getter(rows_chain), page_limit=2)
+    assert [r["id"] for r in hist] == [2, 3, 4, 5]
+
+    # When the immediate predecessor with a different won_at_block is 'seeded', include it as root anchor.
+    rows_seeded = [
+        {"id": 1, "event": "seeded", "round_id": None, "submission_id": 10, "won_at_block": 100, "is_seed_leader": True},
+        {"id": 2, "event": "overtaken", "round_id": 2, "submission_id": 20, "won_at_block": 500, "is_seed_leader": False},
+    ]
+    hist_seed = auditor._fetch_campaign_history_to_origin("https://api.radiant.test", "c1", _mk_getter(rows_seeded), page_limit=2)
+    assert [r["id"] for r in hist_seed] == [1, 2]
+
+    # 2. End-to-end verify_campaign_leader_history with a same-hotkey overtake preserving won_at_block=8550000
+    #    in round 2 (seed_block=8560000), followed by a forged decay-reset rejection.
+    fx1 = _build_synthetic_round_fixture(round_id=41, round_ordinal=1, seed_block=8550000, leader_sub=101, challenger_sub=102, challenger_better=True)
+    manifest = fx1["manifest"]
+    camp = {"campaign_id": manifest["campaign_id"], "manifest": manifest, "manifest_hash": fx1["manifest_hash"]}
+    ev1 = {
+        "round_id": 41, "campaign_id": manifest["campaign_id"], "status": "completed", "seed_block": 8550000,
+        "manifest_hash": fx1["manifest_hash"], "eligible_labels": list(fx1["round"]["eligible_labels"]), "skipped_labels": [],
+        "leader_submission_id": 101, "winner_submission_id": 102, "overtaken": True, "leader_quality": fx1["decision"].leader_quality,
+        "items": [{"opaque_item_id": it["opaque_item_id"], "labels": it["labels_json"]} for it in fx1["items"]],
+        "entries": [{**e, "predictions": ({k: v for k, v in e["predictions_json"].items() if k != "stray-volume-token"} if e["status"] == "scored" else {})} for e in fx1["entries"]],
+    }
+    win1_hk = next(e["hotkey"] for e in ev1["entries"] if e["submission_id"] == 102)
+
+    # Round 2: same hotkey (win1_hk) overtakes itself at seed_block=8560000 -> won_at_block MUST stay 8550000.
+    fx2 = _build_synthetic_round_fixture(round_id=42, round_ordinal=2, seed_block=8560000, leader_sub=102, challenger_sub=103, challenger_better=True)
+    ev2_entries = []
+    for e in fx2["entries"]:
+        ee = {**e, "predictions": ({k: v for k, v in e["predictions_json"].items() if k != "stray-volume-token"} if e["status"] == "scored" else {})}
+        if ee["submission_id"] in (102, 103):
+            ee["hotkey"] = win1_hk
+        ev2_entries.append(ee)
+    ev2 = {
+        "round_id": 42, "campaign_id": manifest["campaign_id"], "status": "completed", "seed_block": 8560000,
+        "manifest_hash": fx2["manifest_hash"], "eligible_labels": list(fx2["round"]["eligible_labels"]), "skipped_labels": [],
+        "leader_submission_id": 102, "winner_submission_id": 103, "overtaken": True, "leader_quality": fx2["decision"].leader_quality,
+        "items": [{"opaque_item_id": it["opaque_item_id"], "labels": it["labels_json"]} for it in fx2["items"]],
+        "entries": ev2_entries,
+    }
+    ev_map = {41: ev1, 42: ev2}
+
+    honest_history = [
+        {
+            "id": 10, "round_id": 41, "submission_id": 102, "hotkey": win1_hk, "event": "overtaken",
+            "won_at_block": 8550000, "is_seed_leader": False,
+            "score": fx1["scored"][102].final_score, "quality": fx1["decision"].leader_quality,
+        },
+        {
+            "id": 11, "round_id": 42, "submission_id": 103, "hotkey": win1_hk, "event": "overtaken",
+            "won_at_block": 8550000, "is_seed_leader": False,
+            "score": fx2["scored"][103].final_score, "quality": fx2["decision"].leader_quality,
+        },
+    ]
+    verified_leader = auditor.verify_campaign_leader_history(camp, honest_history, lambda rid: ev_map[rid])
+    assert verified_leader is not None
+    assert verified_leader["submission_id"] == 103
+    assert verified_leader["won_at_block"] == 8550000
+
+    # Forged decay reset (won_at_block=8560000 on same-hotkey overtake) MUST fail both with and without predecessor!
+    forged_reset = [honest_history[0], {**honest_history[1], "won_at_block": 8560000}]
+    with pytest.raises(auditor.AuditMismatchError, match="won_at_block"):
+        auditor.verify_campaign_leader_history(camp, forged_reset, lambda rid: ev_map[rid])
+    with pytest.raises(auditor.AuditMismatchError, match="predecessor leader row"):
+        auditor.verify_campaign_leader_history(camp, [{**honest_history[1], "won_at_block": 8560000}], lambda rid: ev_map[rid])
+
+    # Forged 'vacated' row pointing at round 41 (which actually had winner=102) MUST fail!
+    with pytest.raises(auditor.AuditMismatchError, match="history says vacated"):
+        auditor.verify_campaign_leader_history(
+            camp,
+            [{"id": 12, "round_id": 41, "submission_id": None, "hotkey": None, "event": "vacated", "won_at_block": 8550000, "is_seed_leader": False}],
+            lambda rid: ev_map[rid],
+        )
+
+
