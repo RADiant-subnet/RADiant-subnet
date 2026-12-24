@@ -792,7 +792,12 @@ def drive_inference_round(
                         if bidir > max_bidir_flips:
                             max_bidir_flips = bidir
                 max_allowed_flips = max(THRESHOLD_FLIP_MIN_COUNT, int(THRESHOLD_FLIP_MAX_FRAC * n_valid))
-                bidir_limit = max(3, int(THRESHOLD_FLIP_MAX_FRAC * n_valid))
+                # Require only >=2 opposing flips in both directions on a pass pair:
+                # pass-global GPU/cuBLAS rounding bias is monotonic (bidir == 0), while
+                # benign random 1-ULP FP16 jitter on well-spread outputs almost never
+                # produces >=2 up AND >=2 down flips simultaneously, closing 1-ULP
+                # causal online threshold-calibration attacks on 100-study rounds.
+                bidir_limit = THRESHOLD_FLIP_MIN_COUNT
                 if (
                     nontrivial_flips >= 2
                     or (min(label_span, iqr_span) <= 2.0 * ulp + 1e-9 and flips > max_allowed_flips)
