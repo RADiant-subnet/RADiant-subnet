@@ -179,12 +179,12 @@ def test_manifest_validation_for_anchor_quality_margin_and_efficiency_overtake()
 
 def test_dynamic_anchor_pool_blocks_low_quality_fast_cpu_decoy():
     rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
-    assert rule["anchor_quality_margin"] == 0.05
+    assert rule["anchor_quality_margin"] == 0.003
     assert rule["weights"] == {"quality": 0.9, "speed": 0.05, "cost": 0.05}
     assert rule["overtake_epsilon"] == 0.03
 
     # Case 1: Active leader (Q=0.72, L40S 25s, $0.017) + decoy fast CPU (Q=0.405, 1.5s, $0.0001).
-    # Anchor floor = max(0.40, 0.72 - 0.05) = 0.67 -> decoy is excluded from anchor pool!
+    # Anchor floor = max(0.40, 0.72 - 0.003) = 0.717 -> decoy is excluded from anchor pool!
     leader = EntryMetrics(1, "leader", "scored", quality=0.72, eval_s=25.0, cost_usd=0.017, commit_block=100, mean_auroc=0.86)
     decoy = EntryMetrics(2, "challenger", "scored", quality=0.405, eval_s=1.5, cost_usd=0.0001, commit_block=110, mean_auroc=0.75)
     scored = score_round_entries([leader, decoy], rule)
@@ -216,10 +216,90 @@ def test_dynamic_anchor_pool_blocks_low_quality_fast_cpu_decoy():
     assert vacant_dec.overtaken is True
     assert vacant_dec.winner_submission_id == 10
 
-    # Even with a wide margin that includes c_fast_weak in the anchor pool, 0.85/0.075/0.075 keeps Q=0.72 ahead.
+    # Even with a wide margin that includes c_fast_weak in the anchor pool, 0.90/0.05/0.05 keeps Q=0.72 ahead.
     wide_rule = {**rule, "anchor_quality_margin": 0.20}
     wide_scored = score_round_entries([c_strong, c_fast_weak], wide_rule)
     assert wide_scored[10].final_score > wide_scored[11].final_score
+
+
+def test_tight_anchor_margin_blocks_sybil_spoiler_while_preserving_path2_quantization():
+    """P1/HIGH-1 regression: tightening anchor_quality_margin to 0.003 (matching
+    efficiency_overtake.max_quality_drop) prevents a weaker fast-CPU companion
+    spoiler (e.g. Q=0.651 vs leader Q=0.70) from collapsing leader S/C anchors
+    to help a slower challenger overtake, while still allowing a legitimate
+    Path-2 quantized challenger (Q=0.697, 2x faster & 2x cheaper) to anchor and win.
+    """
+    rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
+    assert rule["anchor_quality_margin"] == 0.003
+    lbls = ("fibrosis", "pneumonia", "silicosis", "tuberculosis")
+
+    leader = EntryMetrics(
+        1, "leader", "scored", quality=0.70, eval_s=10.0, cost_usd=0.005, commit_block=100,
+        mean_auroc=0.85, label_aurocs={l: 0.85 for l in lbls}, label_qualities={l: 0.70 for l in lbls},
+    )
+    slow_challenger = EntryMetrics(
+        2, "challenger", "scored", quality=0.73, eval_s=40.0, cost_usd=0.030, commit_block=101,
+        mean_auroc=0.88, label_aurocs={l: 0.88 for l in lbls}, label_qualities={l: 0.73 for l in lbls},
+    )
+    sybil_spoiler = EntryMetrics(
+        3, "challenger", "scored", quality=0.651, eval_s=0.5, cost_usd=0.0001, commit_block=102,
+        mean_auroc=0.82, label_aurocs={l: 0.82 for l in lbls}, label_qualities={l: 0.651 for l in lbls},
+    )
+
+    # 1) Under testnet-cxr-002 (margin=0.003), spoiler Q=0.651 is excluded from anchor_pool
+    #    (anchor_floor = 0.697), so leader retains S=1.0, C=1.0 and defends cleanly.
+    entries_with_spoiler = [leader, slow_challenger, sybil_spoiler]
+    scored = score_round_entries(entries_with_spoiler, rule)
+    assert scored[1].speed == pytest.approx(1.0)
+    assert scored[1].cost == pytest.approx(1.0)
+    dec = rank_round(
+        entries_with_spoiler,
+        scored,
+        overtake_epsilon=rule["overtake_epsilon"],
+        min_crown_quality=min_crown_quality_for(rule),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(rule),
+        require_non_regressing_quality=require_non_regressing_quality_for(rule),
+        efficiency_overtake=efficiency_overtake_for(rule),
+    )
+    assert dec.overtaken is False
+    assert dec.winner_submission_id == 1
+
+    # 2) Contrast: under the old wide margin (0.05), the exact same spoiler flipped the crown.
+    old_wide = {**rule, "anchor_quality_margin": 0.05}
+    old_scored = score_round_entries(entries_with_spoiler, old_wide)
+    old_dec = rank_round(
+        entries_with_spoiler,
+        old_scored,
+        overtake_epsilon=old_wide["overtake_epsilon"],
+        min_crown_quality=min_crown_quality_for(old_wide),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(old_wide),
+        require_non_regressing_quality=require_non_regressing_quality_for(old_wide),
+        efficiency_overtake=efficiency_overtake_for(old_wide),
+    )
+    assert old_dec.overtaken is True
+    assert old_dec.winner_submission_id == 2
+
+    # 3) Legitimate Path-2 quantization upgrade at the max allowed quality drop (Q=0.697 = 0.70 - 0.003,
+    #    2x faster & 2x cheaper) stays inside anchor_pool and overtakes cleanly.
+    quantized = EntryMetrics(
+        4, "challenger", "scored", quality=0.697, eval_s=5.0, cost_usd=0.0025, commit_block=103,
+        mean_auroc=0.848, label_aurocs={l: 0.848 for l in lbls}, label_qualities={l: 0.697 for l in lbls},
+    )
+    q_scored = score_round_entries([leader, quantized], rule)
+    assert q_scored[4].speed == pytest.approx(1.0)
+    assert q_scored[4].cost == pytest.approx(1.0)
+    assert q_scored[1].speed < 0.60
+    q_dec = rank_round(
+        [leader, quantized],
+        q_scored,
+        overtake_epsilon=rule["overtake_epsilon"],
+        min_crown_quality=min_crown_quality_for(rule),
+        min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(rule),
+        require_non_regressing_quality=require_non_regressing_quality_for(rule),
+        efficiency_overtake=efficiency_overtake_for(rule),
+    )
+    assert q_dec.overtaken is True
+    assert q_dec.winner_submission_id == 4
 
 
 def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_or_quantized():

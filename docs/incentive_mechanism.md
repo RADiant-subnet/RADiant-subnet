@@ -49,7 +49,7 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 | `scoring_rule.name` | `weighted_quality_speed_cost_v2` | `weighted_quality_speed_cost_v2` | `weighted_quality_speed_cost_v1` |
 | Composite formula | **`Q * (0.90 + 0.05*S + 0.05*C)`** | `Q * (0.70 + 0.15*S + 0.15*C)` | `0.70*Q + 0.15*S + 0.15*C` |
 | `min_crown_quality` | **`0.40`** | `0.25` | `0.00` (none) |
-| `anchor_quality_margin` | **`0.05`** (`Q >= max(0.40, ref_Q - 0.05)`) | Omitted (`Q >= min_crown_quality`) | N/A |
+| `anchor_quality_margin` | **`0.003`** (`Q >= max(0.40, ref_Q - 0.003)`) | Omitted (`Q >= min_crown_quality`) | N/A |
 | `overtake_epsilon` | **`0.03`** (`+3%` relative) | `0.01` (`+1%`) | `0.01` (`+1%`) |
 | `min_overtake_pauroc_gain` | **`0.025`** (`ΔpAUROC >= +0.025`) | Omitted (`0.0`) | Omitted (`0.0`) |
 | `require_non_regressing_quality` | **`true`** (Path 1 requires `Q >= leader.Q`) | Omitted (`false`) | N/A |
@@ -136,7 +136,7 @@ Within each settled round, `S_i` and `C_i` are normalized relative to the fastes
 1. Let `survivors = {j : status_j == "scored"}`.
 2. Under `weighted_quality_speed_cost_v2` with `min_crown_quality > 0` (or `anchor_quality_margin` set):
    - `qualified = {j in survivors : Q_j >= min_crown_quality}`
-   - When `scoring_rule.anchor_quality_margin` is configured (**`0.05`** on `testnet-cxr-002`; omitted on legacy manifests), compute the dynamic competitive reference quality `ref_Q = leader.Q` if a surviving qualified leader is present, else `max(Q_j for j in qualified)`, and set `anchor_floor = max(min_crown_quality, ref_Q - anchor_quality_margin)`:
+   - When `scoring_rule.anchor_quality_margin` is configured (**`0.003`** on `testnet-cxr-002`, aligned with `efficiency_overtake.max_quality_drop`; omitted on legacy manifests), compute the dynamic competitive reference quality `ref_Q = leader.Q` if a surviving qualified leader is present, else `max(Q_j for j in qualified)`, and set `anchor_floor = max(min_crown_quality, ref_Q - anchor_quality_margin)`:
      `anchor_pool A = {j in qualified : Q_j >= anchor_floor}` (falling back to `qualified`, then all `survivors`, if empty). This prevents low-quality fast CPU decoys just above `min_crown_quality` (e.g., `Q = 0.405` against a `Q = 0.72` leader) from dragging `min_t`/`min_c` for clinically competitive models.
    - When `anchor_quality_margin` is omitted (e.g. `testnet-cxr-001`), `anchor_pool A = qualified` if `qualified` is non-empty, otherwise fallback to all `survivors`.
 3. Compute `min_t = min(t_j for j in A if t_j > 0)` and `min_c = min(c_j for j in A if c_j > 0)` (falling back to positive `survivors` if `A` has none).
