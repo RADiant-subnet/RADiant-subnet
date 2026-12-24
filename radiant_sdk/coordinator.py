@@ -287,6 +287,11 @@ def trigger_load_and_wait(
 ) -> tuple[float, str | None]:
     """Trigger ``POST /load`` on ``radiant_sdk/bridge.py`` and measure external ``load_s`` until ``/health`` 200.
 
+    ``load_t0`` is anchored at the first ``POST /load`` attempt that connects past TCP/TLS
+    (reset only on ``_ConnectTimeoutError`` before the bridge could receive the request), and
+    retained across transport-drop retries so a lost ``202`` response followed by a ``200`` retry
+    still measures the full load duration instead of collapsing to ``0.001``.
+
     Returns ``(load_s, observed_gpu)``.
     Raises ``_MinerLoadError`` for miner load crashes/timeouts (scored 0.0) and
     ``TimeoutError`` / ``RuntimeError`` for tunnel/infra unavailability (``infra_failed``).
@@ -301,36 +306,54 @@ def trigger_load_and_wait(
         if abort_event is not None and abort_event.is_set():
             return 0.0, None
         left = max(0.5, min(5.0, conn_deadline - time.monotonic()))
+        attempt_t0 = time.monotonic()
+        if load_t0 is None:
+            load_t0 = attempt_t0
         try:
             st, pl = client.request_raw("POST", "/load", body=b"{}", timeout=left, retry_once=False)
             if st == 401:
                 raise RuntimeError("miner inference server rejected coordinator bearer token on /load")
             if st in (200, 202, 500) and (client.last_response_from_bridge or st in (200, 202)):
-                load_t0 = time.monotonic()
                 initial_status = st
                 initial_payload = pl
                 break
+            # Non-bridge 502/503 before the bridge was reachable: keep load_t0 anchored only once
+            # a request may have reached the bridge; reset if the edge rejected before delivery.
+            if not client.last_response_from_bridge and st in (502, 503):
+                load_t0 = None
             last_err = f"HTTP {st}: {pl}"
+        except _ConnectTimeoutError as exc:
+            # TCP/TLS connect timed out before request bytes reached the bridge; do not bill wait time.
+            load_t0 = None
+            last_err = f"{type(exc).__name__}: {exc}"
         except RuntimeError:
             raise
         except Exception as exc:
+            # Connection reset/EOF after send may mean the bridge already started loading; preserve load_t0.
             last_err = f"{type(exc).__name__}: {exc}"
         time.sleep(min(0.2, max(0.05, conn_deadline - time.monotonic())))
 
-    if load_t0 is None:
+    if initial_status is None or load_t0 is None:
         raise TimeoutError(f"miner bridge did not accept /load within {connect_timeout_s:.1f}s ({last_err})")
 
+    load_limit = max(1.0, float(load_timeout_s))
     if initial_status == 200 and initial_payload.get("status") == "ok":
+        load_s = round(max(0.001, time.monotonic() - load_t0), 4)
+        if load_s > load_limit:
+            raise _MinerLoadError(
+                R.LOAD_TIMEOUT,
+                f"load_model exceeded {load_limit:.1f}s ({load_s:.2f}s)",
+                load_s=load_s,
+            )
         obs = initial_payload.get("observed_gpu")
-        return 0.001, (str(obs) if isinstance(obs, str) and obs.strip() else None)
+        return load_s, (str(obs) if isinstance(obs, str) and obs.strip() else None)
     if initial_status == 500:
         raise _MinerLoadError(
             R.sanitize_sandbox_reason(initial_payload.get("reason_code"), default=R.LOAD_CRASH),
             str(initial_payload.get("error") or "miner failed during load_model")[:1000],
-            load_s=0.001,
+            load_s=round(max(0.001, time.monotonic() - load_t0), 4),
         )
 
-    load_limit = max(1.0, float(load_timeout_s))
     load_deadline = load_t0 + load_limit
     last_infra_err: str | None = None
     infra_err_since: float | None = None
@@ -640,134 +663,136 @@ def drive_inference_round(
             for pass_idx, order in assigned_passes:
                 pass_t0 = time.monotonic()
                 pass_deadline = pass_t0 + max(1.0, float(eval_timeout_s))
-                for token in order:
-                    if abort_event.is_set():
-                        return
-                    body = _payload_for(token)
-                    left = pass_deadline - time.monotonic()
-                    if left <= 0:
-                        _set_terminal({
-                            "status": "failed",
-                            "reason_code": R.EVAL_TIMEOUT,
-                            "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
-                            "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
-                        })
-                        return
-                    req_timeout = min(float(per_request_timeout_s), max(0.1, left))
-                    tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
-                    req_id = f"p{pass_idx}-{tok_digest}"
-                    req_t0 = time.monotonic()
-                    try:
-                        status, payload = client.request_raw(
-                            "POST",
-                            "/inference",
-                            body=body,
-                            extra_headers={
-                                "X-Radiant-Request-Id": req_id,
-                                "X-Radiant-Timeout": f"{req_timeout:.2f}",
-                            },
-                            timeout=req_timeout,
-                        )
-                    except _ConnectTimeoutError as exc:
-                        # TCP/TLS connect timed out before sending /inference: tunnel/network infra, not miner compute.
-                        _set_terminal({
-                            "status": "infra_failed",
-                            "reason_code": R.SANDBOX_FAILED,
-                            "detail": f"connection to miner inference server timed out (pass {pass_idx + 1}): {exc}",
-                        })
-                        return
-                    except (TimeoutError, socket.timeout):
-                        _set_terminal({
-                            "status": "failed",
-                            "reason_code": R.EVAL_TIMEOUT,
-                            "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
-                            "detail": f"inference request timed out for {token} (pass {pass_idx + 1})",
-                        })
-                        return
-                    except ValueError as exc:
-                        # Local response-cap violation (e.g. > MAX_RESPONSE_BYTES response bomb).
-                        _set_terminal({
-                            "status": "failed",
-                            "reason_code": R.EVAL_CRASH,
-                            "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
-                            "detail": f"invalid response from miner inference server: {exc}",
-                        })
-                        return
-                    except Exception as exc:
-                        # Transport/TLS/DNS/tunnel drops are infra unless modal_runner observes a miner crash or stall.
-                        req_elapsed_s = time.monotonic() - req_t0
-                        _set_terminal({
-                            "status": "infra_failed",
-                            "reason_code": R.SANDBOX_FAILED,
-                            "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
-                            "request_elapsed_s": round(req_elapsed_s, 3),
-                            "stalled_pass": pass_idx,
-                            "stalled_request_id": req_id,
-                        })
-                        return
-                    req_elapsed_s = time.monotonic() - req_t0
-                    if time.monotonic() > pass_deadline:
-                        _set_terminal({
-                            "status": "failed",
-                            "reason_code": R.EVAL_TIMEOUT,
-                            "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
-                            "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
-                        })
-                        return
-                    if status == 401:
-                        # Bearer auth is enforced exclusively by the trusted bridge;
-                        # HTTP 401 indicates token/tunnel routing mismatch, not miner code failure.
-                        _set_terminal({
-                            "status": "infra_failed",
-                            "reason_code": R.SANDBOX_FAILED,
-                            "detail": "miner inference server rejected coordinator bearer token",
-                        })
-                        return
-                    if status == 500:
-                        _set_terminal({
-                            "status": "failed",
-                            "reason_code": R.sanitize_sandbox_reason(payload.get("reason_code"), default=R.EVAL_CRASH),
-                            "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
-                            "detail": str(payload.get("error") or "miner inference server returned HTTP 500")[:1000],
-                        })
-                        return
-                    if status in (502, 503, 504):
-                        # Modal tunnel/edge proxy errors (trusted bridge only emits 500 on worker crash/timeout).
-                        # Record elapsed time, pass, & request ID so modal_runner can attribute prolonged 504 miner stalls.
-                        _set_terminal({
-                            "status": "infra_failed",
-                            "reason_code": R.SANDBOX_FAILED,
-                            "detail": str(payload.get("error") or f"miner tunnel proxy returned HTTP {status}")[:1000],
-                            "http_status": status,
-                            "request_elapsed_s": round(req_elapsed_s, 3),
-                            "stalled_pass": pass_idx,
-                            "stalled_request_id": req_id,
-                        })
-                        return
-
-                    parsed_pred: dict[str, float] | None = None
-                    if status == 200:
+                try:
+                    for token in order:
+                        if abort_event.is_set():
+                            return
+                        body = _payload_for(token)
+                        left = pass_deadline - time.monotonic()
+                        if left <= 0:
+                            _set_terminal({
+                                "status": "failed",
+                                "reason_code": R.EVAL_TIMEOUT,
+                                "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
+                                "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
+                            })
+                            return
+                        req_timeout = min(float(per_request_timeout_s), max(0.1, left))
+                        tok_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+                        req_id = f"p{pass_idx}-{tok_digest}"
+                        req_t0 = time.monotonic()
                         try:
-                            parsed_pred = check_output(payload.get("predictions"), expected_labels, decimals)
-                        except ValueError:
-                            parsed_pred = None
-                    elif status == 422:
-                        parsed_pred = None
-                    else:
-                        # Unexpected non-422 4xx/other statuses (e.g. edge HTTP 429) must never
-                        # fall through to parsed_pred=None (which would trigger false SCORE_DRIFT).
-                        _set_terminal({
-                            "status": "infra_failed",
-                            "reason_code": R.SANDBOX_FAILED,
-                            "detail": str(payload.get("error") or f"unexpected HTTP {status} from miner endpoint")[:1000],
-                        })
-                        return
+                            status, payload = client.request_raw(
+                                "POST",
+                                "/inference",
+                                body=body,
+                                extra_headers={
+                                    "X-Radiant-Request-Id": req_id,
+                                    "X-Radiant-Timeout": f"{req_timeout:.2f}",
+                                },
+                                timeout=req_timeout,
+                            )
+                        except _ConnectTimeoutError as exc:
+                            # TCP/TLS connect timed out before sending /inference: tunnel/network infra, not miner compute.
+                            _set_terminal({
+                                "status": "infra_failed",
+                                "reason_code": R.SANDBOX_FAILED,
+                                "detail": f"connection to miner inference server timed out (pass {pass_idx + 1}): {exc}",
+                            })
+                            return
+                        except (TimeoutError, socket.timeout):
+                            _set_terminal({
+                                "status": "failed",
+                                "reason_code": R.EVAL_TIMEOUT,
+                                "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
+                                "detail": f"inference request timed out for {token} (pass {pass_idx + 1})",
+                            })
+                            return
+                        except ValueError as exc:
+                            # Local response-cap violation (e.g. > MAX_RESPONSE_BYTES response bomb).
+                            _set_terminal({
+                                "status": "failed",
+                                "reason_code": R.EVAL_CRASH,
+                                "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
+                                "detail": f"invalid response from miner inference server: {exc}",
+                            })
+                            return
+                        except Exception as exc:
+                            # Transport/TLS/DNS/tunnel drops are infra unless modal_runner observes a miner crash or stall.
+                            req_elapsed_s = time.monotonic() - req_t0
+                            _set_terminal({
+                                "status": "infra_failed",
+                                "reason_code": R.SANDBOX_FAILED,
+                                "detail": f"connection to miner inference server failed: {type(exc).__name__}: {exc}",
+                                "request_elapsed_s": round(req_elapsed_s, 3),
+                                "stalled_pass": pass_idx,
+                                "stalled_request_id": req_id,
+                            })
+                            return
+                        req_elapsed_s = time.monotonic() - req_t0
+                        if time.monotonic() > pass_deadline:
+                            _set_terminal({
+                                "status": "failed",
+                                "reason_code": R.EVAL_TIMEOUT,
+                                "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
+                                "detail": f"coordinator evaluation exceeded {eval_timeout_s:.1f}s (pass {pass_idx + 1}/{len(pass_orders)})",
+                            })
+                            return
+                        if status == 401:
+                            # Bearer auth is enforced exclusively by the trusted bridge;
+                            # HTTP 401 indicates token/tunnel routing mismatch, not miner code failure.
+                            _set_terminal({
+                                "status": "infra_failed",
+                                "reason_code": R.SANDBOX_FAILED,
+                                "detail": "miner inference server rejected coordinator bearer token",
+                            })
+                            return
+                        if status == 500:
+                            _set_terminal({
+                                "status": "failed",
+                                "reason_code": R.sanitize_sandbox_reason(payload.get("reason_code"), default=R.EVAL_CRASH),
+                                "eval_s": round(max(0.001, time.monotonic() - pass_t0), 4),
+                                "detail": str(payload.get("error") or "miner inference server returned HTTP 500")[:1000],
+                            })
+                            return
+                        if status in (502, 503, 504):
+                            # Modal tunnel/edge proxy errors (trusted bridge only emits 500 on worker crash/timeout).
+                            # Record elapsed time, pass, & request ID so modal_runner can attribute prolonged 504 miner stalls.
+                            _set_terminal({
+                                "status": "infra_failed",
+                                "reason_code": R.SANDBOX_FAILED,
+                                "detail": str(payload.get("error") or f"miner tunnel proxy returned HTTP {status}")[:1000],
+                                "http_status": status,
+                                "request_elapsed_s": round(req_elapsed_s, 3),
+                                "stalled_pass": pass_idx,
+                                "stalled_request_id": req_id,
+                            })
+                            return
 
-                    if not _record_prediction(pass_idx, token, parsed_pred):
-                        return
-                pass_dt = round(max(0.001, time.monotonic() - pass_t0), 4)
-                with state_lock:
-                    per_pass_eval_s.append(pass_dt)
+                        parsed_pred: dict[str, float] | None = None
+                        if status == 200:
+                            try:
+                                parsed_pred = check_output(payload.get("predictions"), expected_labels, decimals)
+                            except ValueError:
+                                parsed_pred = None
+                        elif status == 422:
+                            parsed_pred = None
+                        else:
+                            # Unexpected non-422 4xx/other statuses (e.g. edge HTTP 429) must never
+                            # fall through to parsed_pred=None (which would trigger false SCORE_DRIFT).
+                            _set_terminal({
+                                "status": "infra_failed",
+                                "reason_code": R.SANDBOX_FAILED,
+                                "detail": str(payload.get("error") or f"unexpected HTTP {status} from miner endpoint")[:1000],
+                            })
+                            return
+
+                        if not _record_prediction(pass_idx, token, parsed_pred):
+                            return
+                finally:
+                    pass_dt = round(max(0.001, time.monotonic() - pass_t0), 4)
+                    with state_lock:
+                        per_pass_eval_s.append(pass_dt)
         finally:
             if shutdown_after:
                 last_shutdown_err: str | None = None
@@ -974,6 +999,47 @@ def drive_inference_round(
                             f"clustered micro-band score drift across fresh shuffled passes "
                             f"(label={label!r}, max_drift={max_lbl_drift:.4f}, "
                             f"drifting_count={len(cluster_pairs)}/{n_valid}, drifting_span={eff_span:.4f}): "
+                            "predictions must be deterministic and independent of study order"
+                        ),
+                        "passes": len(pass_orders),
+                        "invariance_max_diff": round(max(drift_box["max_drift"], max_lbl_drift), 6),
+                    }
+            # Pairwise rank-inversion check: catches order-dependent transductive re-ranking
+            # across fresh shuffled passes even when predictions are spread or anchored.
+            # Requires opposite-direction ordering by >= 2 ULP (>= 4 ULP relative swing),
+            # so benign 1-ULP rounding jitter produces zero inversions.
+            if n_valid >= 10 and max_lbl_drift > min_rel_drift + 1e-9:
+                inv_margin = max(2.0 * ulp, 0.002) - 1e-9
+                total_pairs = n_valid * (n_valid - 1) // 2
+                max_inv_pairs = 0
+                for a in range(len(per_pass_preds)):
+                    pa = [float(per_pass_preds[a][tok][label]) for tok in valid_tokens]
+                    for b in range(a + 1, len(per_pass_preds)):
+                        pb = [float(per_pass_preds[b][tok][label]) for tok in valid_tokens]
+                        inv = 0
+                        for i in range(n_valid):
+                            pai = pa[i]
+                            pbi = pb[i]
+                            for j in range(i + 1, n_valid):
+                                da = pai - pa[j]
+                                if da >= inv_margin:
+                                    if pb[j] - pbi >= inv_margin:
+                                        inv += 1
+                                elif -da >= inv_margin:
+                                    if pbi - pb[j] >= inv_margin:
+                                        inv += 1
+                        if inv > max_inv_pairs:
+                            max_inv_pairs = inv
+                if max_inv_pairs >= max(10, int(0.05 * total_pairs)):
+                    return {
+                        "status": "score_drift",
+                        "reason_code": R.SCORE_DRIFT,
+                        "load_s": median_load_s,
+                        "eval_s": max_eval_s,
+                        "detail": (
+                            f"pairwise rank-inversion score drift across fresh shuffled passes "
+                            f"(label={label!r}, inverted_pairs={max_inv_pairs}/{total_pairs}, "
+                            f"max_drift={max_lbl_drift:.4f}): "
                             "predictions must be deterministic and independent of study order"
                         ),
                         "passes": len(pass_orders),

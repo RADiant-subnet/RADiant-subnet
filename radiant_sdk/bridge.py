@@ -128,22 +128,27 @@ def _isolate_worker_netns() -> None:
         os._exit(2)
 
 
+def _build_netns_probe_code() -> str:
+    """Return valid Python source that verifies ``172.21.0.1:53`` is unreachable inside the isolated netns."""
+    return (
+        "import socket, sys\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+        "s.settimeout(0.5)\n"
+        "try:\n"
+        "    s.connect(('172.21.0.1', 53))\n"
+        "    sys.exit('unexpected route to 172.21.0.1:53 inside isolated netns')\n"
+        "except OSError:\n"
+        "    sys.exit(0)\n"
+        "finally:\n"
+        "    s.close()\n"
+    )
+
+
 def _probe_worker_netns_available(unpriv: tuple[int, int] | None) -> tuple[bool, str]:
     """Verify ``unshare(CLONE_NEWUSER|CLONE_NEWNET)`` succeeds using trusted ``sys.executable -S -P``."""
     if not sys.platform.startswith("linux"):
         return True, ""
-    probe_code = (
-        "import socket, sys; "
-        "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-        "s.settimeout(0.5); "
-        "try:\n"
-        "  s.connect(('172.21.0.1', 53))\n"
-        "  sys.exit('unexpected route to 172.21.0.1:53 inside isolated netns')\n"
-        "except OSError:\n"
-        "  sys.exit(0)\n"
-        "finally:\n"
-        "  s.close()\n"
-    )
+    probe_code = _build_netns_probe_code()
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
@@ -297,6 +302,7 @@ class _BridgeRuntime:
         self._worker_home: str | None = None
         self._server: http.server.HTTPServer | None = None
         self._slow_requests: dict[str, float] = {}
+        self._active_request: tuple[str, float] | None = None
 
     def attach_server(self, server: http.server.HTTPServer) -> None:
         self._server = server
@@ -352,21 +358,24 @@ class _BridgeRuntime:
 
     def trigger_load(self) -> tuple[int, dict[str, Any]]:
         should_spawn = False
+        already_ready = False
         with self._state_lock:
             if self._state == "ready":
-                return self.health_response()
-            if self._state == "failed":
+                already_ready = True
+            elif self._state == "failed":
                 return 500, {
                     "status": "failed",
                     "ready": False,
                     "reason_code": self._fail_code or "load_crash",
                     "error": self._fail_detail or "miner load failed",
                 }
-            if self._state == "shutting_down":
+            elif self._state == "shutting_down":
                 return 503, {"status": "shutting_down", "ready": False}
-            if self._state == "idle":
+            elif self._state == "idle":
                 self._state = "loading"
                 should_spawn = True
+        if already_ready:
+            return self.health_response()
         if should_spawn:
             threading.Thread(target=self._run_load, daemon=True).start()
         return 202, {"status": "loading", "ready": False}
@@ -510,6 +519,9 @@ class _BridgeRuntime:
 
             req_timeout = max(1.0, min(self._eval_timeout_s, float(timeout_s)))
             t_req = time.monotonic()
+            if request_id:
+                with self._state_lock:
+                    self._active_request = (request_id, t_req)
             try:
                 sock.settimeout(req_timeout)
                 _send_frame(sock, raw_body)
@@ -525,8 +537,10 @@ class _BridgeRuntime:
                 return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
             finally:
                 dt = time.monotonic() - t_req
-                if request_id and dt >= 10.0:
-                    with self._state_lock:
+                with self._state_lock:
+                    if self._active_request is not None and self._active_request[0] == request_id:
+                        self._active_request = None
+                    if request_id and dt >= 10.0:
                         if request_id not in self._slow_requests and len(self._slow_requests) >= 32:
                             self._slow_requests.pop(next(iter(self._slow_requests)))
                         self._slow_requests[request_id] = max(self._slow_requests.get(request_id, 0.0), round(dt, 4))
@@ -561,8 +575,16 @@ class _BridgeRuntime:
             return 500, json.dumps({"status": "failed", "reason_code": code, "error": detail}).encode("utf-8")
 
     def slow_requests_snapshot(self) -> dict[str, float]:
+        """Return completed slow requests plus any currently in-flight stalled request elapsed >= 10s."""
+        now = time.monotonic()
         with self._state_lock:
-            return dict(self._slow_requests)
+            snap = dict(self._slow_requests)
+            if self._active_request is not None:
+                req_id, started_at = self._active_request
+                elapsed = round(max(0.0, now - started_at), 4)
+                if req_id and elapsed >= 10.0:
+                    snap[req_id] = max(snap.get(req_id, 0.0), elapsed)
+            return snap
 
     def shutdown(self) -> None:
         with self._state_lock:
@@ -729,8 +751,10 @@ def _make_handler(runtime: _BridgeRuntime, auth_token: str, eval_timeout_s: floa
                 slow = runtime.slow_requests_snapshot()
                 if slow:
                     payload["slow_requests"] = slow
-                self._send_json(200, payload, close=True)
-                threading.Thread(target=runtime.shutdown, daemon=True).start()
+                try:
+                    self._send_json(200, payload, close=True)
+                finally:
+                    threading.Thread(target=runtime.shutdown, daemon=True).start()
                 return
             if path == "/inference":
                 raw_to = (self.headers.get("X-Radiant-Timeout") or "").strip()

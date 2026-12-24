@@ -71,6 +71,8 @@ def pin(
     if not (org and token):
         raise RuntimeError("HF_PIN_ORG and HF_PIN_TOKEN must be set for gate g9")
     local_hashes = local_file_hashes(weights_dir)
+    if not any(rel.lower().endswith(".safetensors") for rel in local_hashes):
+        raise RuntimeError("no .safetensors weight files found to pin")
     api = HfApi(token=token)
     repo = f"{org}/{pin_repo_name(campaign_id, hotkey, submission_id, attempt=attempt)}"
     existed = bool(api.repo_exists(repo, repo_type="model")) if hasattr(api, "repo_exists") else False
@@ -112,6 +114,7 @@ if src_root.is_symlink() or not src_root.is_dir():
     sys.exit("missing or symlinked /weights directory in built image")
 dst_root.mkdir(parents=True, exist_ok=True)
 copied = 0
+has_weights = False
 for p in sorted(src_root.rglob("*")):
     rel = p.relative_to(src_root)
     if any(part.startswith(".") for part in rel.parts[:-1]):
@@ -123,8 +126,12 @@ for p in sorted(src_root.rglob("*")):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dest)
         copied += 1
+        if rel.as_posix().lower().endswith(".safetensors"):
+            has_weights = True
 if copied == 0:
     sys.exit("no weight files found in /weights")
+if not has_weights:
+    sys.exit("no .safetensors weight files found in /weights")
 os.sync()
 print(f"RADIANT_PIN_STAGED {copied}", flush=True)
 """
@@ -156,6 +163,8 @@ for x in sorted(weights_dir.rglob("*")):
         local_hashes[rel.as_posix()] = sha256_file(x)
 if not local_hashes:
     sys.exit("no weight files found in staged /weights volume")
+if not any(rel.lower().endswith(".safetensors") for rel in local_hashes):
+    sys.exit("no .safetensors weight files found in staged /weights volume")
 api = HfApi(token=token)
 repo = f"{org}/{repo_name}"
 existed = bool(api.repo_exists(repo, repo_type="model"))

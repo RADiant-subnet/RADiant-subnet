@@ -154,7 +154,7 @@ def test_p0_2_wheel_scan_rejects_entry_points_path_traversal(tmp_path: Path, scr
         text=True,
     )
     assert res.returncode != 0
-    assert "entry_points" in res.stderr
+    assert "unsafe wheel entries" in res.stderr
 
 
 def test_p0_2_wheel_scan_accepts_normal_console_scripts(tmp_path: Path) -> None:
@@ -644,3 +644,306 @@ def test_live_option_b_bridge_catches_load_crash_eval_timeout_and_drift(tmp_path
         assert all(v is None for v in res_bo["predictions"].values())
     finally:
         p_bo.kill()
+
+
+# ── 7. CodeRabbit PR #95 fixes + PR #93 extra security guards ───────────────
+
+
+def test_coderabbit_1_netns_probe_code_is_valid_python() -> None:
+    """Critical fix: _build_netns_probe_code() must compile cleanly as valid Python (no `stmt; try:` SyntaxError)."""
+    from radiant_sdk.bridge import _build_netns_probe_code
+
+    src = _build_netns_probe_code()
+    compile(src, "<radiant-netns-probe>", "exec")
+    assert "; try:" not in src
+
+
+def test_coderabbit_2_retried_post_load_after_ready_does_not_deadlock(tmp_path: Path) -> None:
+    """Major fix: calling POST /load a second time after load succeeds must return 200 OK without deadlocking."""
+    sol = tmp_path / "sol"
+    sol.mkdir()
+    (sol / "model.py").write_text(
+        "from radiant_sdk.models.v1 import ChestXRayClassifier\n"
+        "class M(ChestXRayClassifier):\n"
+        "    def load_model(self, w, d): pass\n"
+        "    def load_model_checkpoint(self, p): pass\n"
+        "    def predict(self, img): return 0.5\n"
+        "    def map_to_labels(self, raw): return {l: 0.5 for l in self.labels}\n"
+    )
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    proc, port, tok = _spawn_bridge(sol, weights, labels="tuberculosis")
+    try:
+        hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            c.request("POST", "/load", body=b"{}", headers=hdrs)
+            r1 = c.getresponse()
+            r1.read()
+            assert r1.status in (200, 202)
+            # Wait for /health 200
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                c.request("GET", "/health", headers={"Authorization": f"Bearer {tok}"})
+                rh = c.getresponse()
+                rh.read()
+                if rh.status == 200:
+                    break
+                time.sleep(0.05)
+            # Second POST /load MUST NOT deadlock!
+            c.request("POST", "/load", body=b"{}", headers=hdrs)
+            r2 = c.getresponse()
+            body2 = json.loads(r2.read())
+            assert r2.status == 200 and body2.get("status") == "ok"
+            # Subsequent /health and /shutdown still respond immediately.
+            c.request("GET", "/health", headers={"Authorization": f"Bearer {tok}"})
+            rh2 = c.getresponse()
+            rh2.read()
+            assert rh2.status == 200
+            c.request("POST", "/shutdown", body=b"{}", headers=hdrs)
+            rs = c.getresponse()
+            rs.read()
+            assert rs.status == 200
+        finally:
+            c.close()
+    finally:
+        proc.kill()
+
+
+def test_coderabbit_3_and_4_inflight_slow_snapshot_and_shutdown_finally() -> None:
+    """Major + Minor fixes: in-flight stalled request appears in slow_requests_snapshot, and /shutdown runs on write error."""
+    from radiant_sdk.bridge import _BridgeRuntime, _make_handler
+
+    rt = _BridgeRuntime(
+        worker_python=sys.executable,
+        solution_dir="/tmp",
+        weights_dir="/tmp",
+        labels=("tb",),
+        decimals=3,
+        resolved_device="cpu",
+        observed_gpu=None,
+        load_timeout_s=10.0,
+        eval_timeout_s=30.0,
+        require_netns=False,
+        unpriv=None,
+        sdk_root=str(REPO),
+    )
+    # Simulate a stalled request still in-flight for 31s (no completed entry yet).
+    rt._active_request = ("p1-stalled99", time.monotonic() - 31.0)
+    snap = rt.slow_requests_snapshot()
+    assert "p1-stalled99" in snap and snap["p1-stalled99"] >= 30.0
+
+    # Verify /shutdown calls runtime.shutdown even when writing the HTTP response raises BrokenPipeError.
+    shutdown_called = threading.Event()
+    rt.shutdown = lambda: shutdown_called.set()  # type: ignore[method-assign]
+    handler_cls = _make_handler(rt, "", 30.0)
+    fake_h = object.__new__(handler_cls)
+    fake_h.path = "/shutdown"
+    fake_h.headers = {"Content-Length": "0"}
+    fake_h._check_auth = lambda: True  # type: ignore[method-assign]
+    fake_h._read_body = lambda: b""  # type: ignore[method-assign]
+    fake_h._send_json = lambda *_a, **_k: (_ for _ in ()).throw(BrokenPipeError("client gone"))  # type: ignore[method-assign]
+    with pytest.raises(BrokenPipeError):
+        handler_cls.do_POST(fake_h)
+    assert shutdown_called.wait(timeout=2.0)
+
+
+def test_coderabbit_5_and_6_coordinator_load_retry_and_early_drift_eval_timing(tmp_path: Path) -> None:
+    """Minor fixes: retried /load preserves initial load_t0 (never 0.001), and early drift pass records its eval_s."""
+    import http.server
+
+    # 1) Retried /load after lost 202 response must preserve full load_s >= 0.12s.
+    attempts = {"n": 0}
+
+    class _FakeClient:
+        last_response_from_bridge = True
+
+        def request_raw(self, method: str, path: str, **_kw):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                time.sleep(0.15)
+                raise ConnectionResetError("lost 202 response after bridge started load")
+            return 200, {"status": "ok", "observed_gpu": "T4"}
+
+    load_s, obs = coord.trigger_load_and_wait(_FakeClient(), connect_timeout_s=5.0, load_timeout_s=10.0)  # type: ignore[arg-type]
+    assert load_s >= 0.12, f"expected full load_s preserved across retry, got {load_s}"
+    assert obs == "T4"
+
+    # 2) Early raw-drift exit on slow pass 1 (0.15s) vs fast pass 0 (0.01s) must report eval_s >= 0.12s.
+    _write_png_inputs(tmp_path / "inputs", 2)
+    servers = []
+    targets: list[tuple[str, str]] = []
+    for pidx in range(2):
+        class _H(http.server.BaseHTTPRequestHandler):
+            _p = pidx
+
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/shutdown":
+                    body = b'{"status":"shutting_down"}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self._p == 1:
+                    time.sleep(0.15)
+                val = 0.9 if self._p == 1 else 0.1
+                body = json.dumps({"predictions": {"tb": val}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        servers.append(srv)
+        targets.append((f"http://127.0.0.1:{srv.server_address[1]}", ""))
+
+    try:
+        res = coord.drive_inference_round(
+            targets=targets,
+            inputs_dir=tmp_path / "inputs",
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="early-drift-timing",
+            passes=2,
+        )
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+    assert res["status"] == "score_drift"
+    assert res["eval_s"] >= 0.12, res
+
+
+def test_ported_pr93_guards_canonical_lock_wheel_stems_banned_submodules_pin_and_rank_inversion(tmp_path: Path) -> None:
+    """Verify ported PR #93 guards: canonicalize_lock, python/pip/.so/.pyc wheel blocks, BANNED_SUBMODULES, .safetensors pin, rank inversion."""
+    import ast
+    from radiant_sdk.checks import _banned_imports, canonicalize_lock
+
+    # 1. Strict marker parsing & canonicalization
+    for bad in (
+        f'numpy==2.2.6; python_version=="3.12" -"-no-binary=:all:" {HASH}\n',
+        f'numpy==2.2.6; sys_platform=="linux" \\--no-binary=:all: {HASH}\n',
+        f'numpy==2.2.6; unknown_var=="1" {HASH}\n',
+        f'numpy==2.2.6; sys_platform=="-evil" {HASH}\n',
+    ):
+        with pytest.raises(R.SolutionRejected) as exc:
+            check_lock(bad)
+        assert exc.value.code == R.LOCK_FORBIDDEN_OPTION
+
+    canon = canonicalize_lock(f"numpy==2.2.6 ; sys_platform == 'linux' {HASH}\n")
+    assert canon == f'numpy==2.2.6 ; sys_platform == "linux" {HASH}\n'
+
+    # 2. BANNED_SUBMODULES blocks radiant_sdk.bridge/harness/validate/coordinator
+    for src in (
+        "import radiant_sdk.bridge\n",
+        "from radiant_sdk import bridge\n",
+        "import radiant_sdk.harness\n",
+        "from radiant_sdk import coordinator\n",
+        "import radiant_sdk.validate\n",
+    ):
+        with pytest.raises(R.SolutionRejected) as exc:
+            _banned_imports(ast.parse(src), "model.py")
+        assert exc.value.code == R.BANNED_IMPORT
+
+    # 3. _WHEEL_SCAN_PY blocks python*/pip* scripts, [DEFAULT], and .so/.pyc shadows
+    for name, member, content in (
+        ("py_ep", "evil-1.0.dist-info/entry_points.txt", "[console_scripts]\npython3.12 = evil:main\n"),
+        ("pip_ep", "evil-1.0.dist-info/entry_points.txt", "[console_scripts]\npip = evil:main\n"),
+        ("def_ep", "evil-1.0.dist-info/entry_points.txt", "[DEFAULT]\n../../bin/python = evil:main\n"),
+        ("so_shadow", "radiant_sdk.cpython-312-x86_64-linux-gnu.so", "ELF"),
+        ("pyc_shadow", "sitecustomize.pyc", "PYC"),
+        ("platlib_so", "evil-1.0.data/platlib/usercustomize.so", "ELF"),
+    ):
+        d = tmp_path / name
+        d.mkdir()
+        with zipfile.ZipFile(d / "evil-1.0-py3-none-any.whl", "w") as zf:
+            zf.writestr(member, content)
+        res = subprocess.run([sys.executable, "-S", "-P", "-c", v._WHEEL_SCAN_PY, str(d)], capture_output=True, text=True)
+        assert res.returncode != 0, f"expected _WHEEL_SCAN_PY to reject {name}"
+
+    # 4. hf_pin.pin() requires >= 1 .safetensors file
+    wdir = tmp_path / "weights_no_st"
+    wdir.mkdir()
+    (wdir / "config.json").write_text("{}\n")
+    with pytest.raises(RuntimeError, match="safetensors"):
+        hf_pin.pin(wdir, org="org", token="tok", campaign_id="c1", hotkey="5GZ9S5qgBrHCMr3kdvQ8hXdpZqz9D4eW7xvYxpRQHoVUuGKi", submission_id=1)
+
+    # 5. Pairwise rank-inversion check catches order-dependent re-ranking
+    import http.server
+    from radiant_sdk.png_codec import decode_png_b64_uint16
+
+    inv_dir = tmp_path / "inputs_inv"
+    _write_png_inputs(inv_dir, 20)
+    servers = []
+    targets: list[tuple[str, str]] = []
+    for pidx in range(2):
+        class _InvH(http.server.BaseHTTPRequestHandler):
+            _p = pidx
+
+            def log_message(self, *_a):
+                pass
+
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/shutdown":
+                    body = b'{"status":"shutting_down"}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                pix = decode_png_b64_uint16(json.loads(raw)["image_base64"])
+                sidx = int(pix[0, 0]) // 200 - 1
+                # Wide spread [0.05, 0.95] so span checks pass, but adjacent 0.004-spaced groups invert by 0.006!
+                base = 0.05 + 0.045 * sidx
+                if sidx < 10:
+                    val = round(0.500 + (0.003 if self._p == 0 else -0.003), 3) if (sidx % 2 == 0) else round(0.500 + (-0.003 if self._p == 0 else 0.003), 3)
+                else:
+                    val = round(base, 3)
+                body = json.dumps({"predictions": {"tb": val}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InvH)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        servers.append(srv)
+        targets.append((f"http://127.0.0.1:{srv.server_address[1]}", ""))
+
+    try:
+        res_inv = coord.drive_inference_round(
+            targets=targets,
+            inputs_dir=inv_dir,
+            expected_labels=("tb",),
+            decimals=3,
+            order_seed="rank-inv-seed",
+            passes=2,
+        )
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+    assert res_inv["status"] == "score_drift" and res_inv["reason_code"] == R.SCORE_DRIFT, res_inv
