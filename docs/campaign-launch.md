@@ -59,6 +59,34 @@ uv run python -m scripts.r0 datahive \
   --reset-after
 ```
 
+### Manual Visual X-Ray Quality Audit (`scripts/datahive_cxr_audit.py`)
+
+To manually inspect sample X-rays from every campaign category (`normal`, each manifest condition, and `multi_label`) alongside pixel/contrast/resolution/ancillary-chunk diagnostics, run `scripts.datahive_cxr_audit`:
+
+```bash
+# 100% read-only preview of what will be sampled (0 images served, 0 quota used)
+uv run --extra validator python -m scripts.datahive_cxr_audit \
+  --manifest campaign/fixtures/testnet-cxr-002.json \
+  --per-category 2 \
+  --dry-run
+
+# RAM-only localhost gallery on the owner validator VM (zero images written to disk;
+# tunnel from your laptop with: ssh -L 8765:127.0.0.1:8765 <validator-vm>)
+sudo bash -c '
+  set -euo pipefail
+  set -a; source /etc/radiant/round-worker.env; set +a
+  cd /opt/radiant
+  .venv/bin/python -m scripts.datahive_cxr_audit \
+    --manifest campaign/fixtures/testnet-cxr-002.json \
+    --per-category 2 \
+    --i-know-this-is-production \
+    --log-to-db \
+    --serve 8765
+'
+```
+
+*(Pass `--html-out /tmp/cxr-audit.html` to write a single `0600` self-contained HTML file instead, and delete it after review. On staging, pass `--reset-after` to clear served state afterward; `--reset-after` is blocked on production hosts.)*
+
 ---
 
 ## 4. Campaign Pre-Launch Draw UAC (`balanced-v2`)
