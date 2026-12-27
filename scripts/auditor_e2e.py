@@ -46,11 +46,13 @@ from round.quality import compute_entry_quality
 from round.rank import rank_round
 from round.score import (
     EntryMetrics,
+    clinical_overtake_quality_only_for,
     efficiency_overtake_for,
     eligible_label_aurocs,
     eligible_label_qualities,
     mean_eligible_auroc,
     min_crown_quality_for,
+    min_overtake_error_reduction_for,
     min_overtake_pauroc_gain_for,
     require_non_regressing_quality_for,
     score_round_entries,
@@ -170,6 +172,8 @@ def _synthetic_round(
         overtake_epsilon=float(manifest["scoring_rule"]["overtake_epsilon"]),
         min_crown_quality=min_crown_quality_for(manifest["scoring_rule"]),
         min_overtake_pauroc_gain=min_overtake_pauroc_gain_for(manifest["scoring_rule"]),
+        min_overtake_error_reduction=min_overtake_error_reduction_for(manifest["scoring_rule"]),
+        clinical_overtake_quality_only=clinical_overtake_quality_only_for(manifest["scoring_rule"]),
         require_non_regressing_quality=require_non_regressing_quality_for(manifest["scoring_rule"]),
         efficiency_overtake=efficiency_overtake_for(manifest["scoring_rule"]),
     )

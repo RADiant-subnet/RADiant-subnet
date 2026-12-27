@@ -40,6 +40,8 @@ def rank_round(
     overtake_epsilon: float = 0.01,
     min_crown_quality: float = 0.0,
     min_overtake_pauroc_gain: float = 0.0,
+    min_overtake_error_reduction: float | None = None,
+    clinical_overtake_quality_only: bool = False,
     require_non_regressing_quality: bool = False,
     efficiency_overtake: Mapping[str, Any] | None = None,
 ) -> RankDecision:
@@ -96,6 +98,7 @@ def rank_round(
             leader_quality=scored[leader_entry.submission_id].quality,
             candidate_quality=scored[e.submission_id].quality,
             min_overtake_pauroc_gain=min_pauroc_gain if enforce_pauroc_gain else 0.0,
+            min_overtake_error_reduction=min_overtake_error_reduction if enforce_pauroc_gain else None,
             require_non_regressing_quality=enforce_non_regressing_q,
             efficiency_overtake=efficiency_overtake,
         )
@@ -108,18 +111,16 @@ def rank_round(
         if path is not None:
             surviving_with_path.append((e, path))
 
-    best_pair = (
-        min(
-            surviving_with_path,
-            key=lambda pair: (-scored[pair[0].submission_id].final_score, pair[0].commit_block, pair[0].submission_id),
-        )
-        if surviving_with_path
-        else None
-    )
-    best_challenger = best_pair[0] if best_pair is not None else None
-    best_path = best_pair[1] if best_pair is not None else None
-
     if leader_entry is None:
+        best_pair = (
+            min(
+                surviving_with_path,
+                key=lambda pair: (-scored[pair[0].submission_id].final_score, pair[0].commit_block, pair[0].submission_id),
+            )
+            if surviving_with_path
+            else None
+        )
+        best_challenger = best_pair[0] if best_pair is not None else None
         if best_challenger is not None and scored[best_challenger.submission_id].final_score > 0:
             bs = scored[best_challenger.submission_id]
             return RankDecision(
@@ -144,19 +145,38 @@ def rank_round(
 
     leader_scored = scored[leader_entry.submission_id]
     threshold = leader_scored.final_score * (1.0 + overtake_epsilon)
+    clinical_q_only = bool(clinical_overtake_quality_only) and enforce_pauroc_gain
 
-    if best_challenger is not None:
+    # Filter overtake margin before selecting the winning challenger so a Path-2 candidate
+    # that fails overtake_epsilon cannot shadow a Path-1 clinical upgrade on heavier hardware.
+    def _clears_overtake_margin(e: EntryMetrics, path: str) -> bool:
+        es = scored[e.submission_id]
+        if es.final_score <= 0.0:
+            return False
+        if path == "clinical" and clinical_q_only:
+            return es.quality > leader_scored.quality + 1e-9
+        return es.final_score > threshold
+
+    winning_pairs = [(e, p) for e, p in surviving_with_path if _clears_overtake_margin(e, p)]
+    if winning_pairs:
+        best_challenger, best_path = min(
+            winning_pairs,
+            key=lambda pair: (
+                0 if (clinical_q_only and pair[1] == "clinical") else 1,
+                -scored[pair[0].submission_id].final_score,
+                pair[0].commit_block,
+                pair[0].submission_id,
+            ),
+        )
         best_scored = scored[best_challenger.submission_id]
-        # When the leader crashed (score 0.0), any surviving challenger with score > 0 overtakes.
-        if best_scored.final_score > threshold and best_scored.final_score > 0:
-            return RankDecision(
-                status="completed",
-                void_reason=None,
-                winner_submission_id=best_challenger.submission_id,
-                overtaken=True,
-                leader_quality=best_scored.quality,
-                overtake_path=best_path,
-            )
+        return RankDecision(
+            status="completed",
+            void_reason=None,
+            winner_submission_id=best_challenger.submission_id,
+            overtaken=True,
+            leader_quality=best_scored.quality,
+            overtake_path=best_path,
+        )
 
     # P1-6: A leader that triggered SCORE_DRIFT (or crashed under v2 min_crown_quality > 0)
     # must vacate the crown rather than retaining it and continuing to collect emissions
