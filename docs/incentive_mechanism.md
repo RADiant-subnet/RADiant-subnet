@@ -51,7 +51,7 @@ Multiplying speed and cost credit by `Q`, pairing it with a manifest-pinned **`m
 | `min_crown_quality` | **`0.40`** | `0.25` | `0.00` (none) |
 | `anchor_quality_margin` | **`0.003`** (`Q >= max(0.40, ref_Q - 0.003)`) | Omitted (`Q >= min_crown_quality`) | N/A |
 | `overtake_epsilon` | **`0.03`** (`+3%` relative) | `0.01` (`+1%`) | `0.01` (`+1%`) |
-| `min_overtake_pauroc_gain` | **`0.025`** (`ΔpAUROC >= +0.025`) | Omitted (`0.0`) | Omitted (`0.0`) |
+| `min_overtake_pauroc_gain` | **`0.05`** (`ΔpAUROC >= +0.05`) | Omitted (`0.0`) | Omitted (`0.0`) |
 | `require_non_regressing_quality` | **`true`** (Path 1 requires `Q >= leader.Q`) | Omitted (`false`) | N/A |
 | `efficiency_overtake` (Path 2) | **`>= 2.0×` faster OR `>= 2.0×` cheaper**, `ΔQ >= -0.003`, `ΔpAUROC >= -0.003`, per-label `ΔpAUROC_l >= -0.005`, `Δq_l >= -0.015` | Omitted | N/A |
 | Quality blend (`auroc_fbeta`) | **`60/40` geometric: `q_pAUROC(0.30)^0.60 × q_F2@0.20^0.40`** | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` | `80/20` arithmetic: `0.80*q_AUROC + 0.20*q_F2@0.50` |
@@ -365,7 +365,7 @@ Every round evaluates queued challengers head-to-head alongside the incumbent cr
    ```text
    challenger.final_score > leader.final_score * (1 + overtake_epsilon)
    ```
-   (`overtake_epsilon = 0.03` on `testnet-cxr-002`, `+3%` relative; default `0.01`, `+1%`), **and** — when the campaign pins `min_overtake_pauroc_gain > 0` (**`0.025`** on `testnet-cxr-002`) — the challenger clears at least one of two explicit paths (without letting a blocked entry shadow a qualifying challenger in the same round):
+   (`overtake_epsilon = 0.03` on `testnet-cxr-002`, `+3%` relative; default `0.01`, `+1%`), **and** — when the campaign pins `min_overtake_pauroc_gain > 0` (**`0.05`** on `testnet-cxr-002`) — the challenger clears at least one of two explicit paths (without letting a blocked entry shadow a qualifying challenger in the same round):
    - **Path 1 — Clinical Upgrade:** Non-regressing overall clinical quality (`challenger.Q >= leader.Q`) **and** label-weighted mean AUROC/`pAUROC` across eligible labels improves over the surviving leader by at least `min_overtake_pauroc_gain` (strictly `> 0`, blocking both equal-ranking threshold-jitter clones and broken-`F2` fast challengers that trade away calibration for speed/cost).
    - **Path 2 — Quantization / Inference Efficiency Upgrade (when `scoring_rule.efficiency_overtake` is configured):** On `testnet-cxr-002`, a quantized or inference-optimized version of the leader can still overtake if it preserves overall clinical quality within `max_quality_drop = 0.003` (`challenger.Q >= leader.Q - 0.003`), preserves mean `pAUROC` within `max_pauroc_drop = 0.003` (`ΔpAUROC >= -0.003`), preserves **every eligible pathology individually** within `max_label_pauroc_drop = 0.005` (`ΔpAUROC_l >= -0.005`) and `max_label_q_drop = 0.015` (`Δq_l >= -0.015`) — preventing noisy-clone floods or cross-label regression masking — **and** achieves either **`>= 2.0×` lower `sandbox_wall_s`** (`min_speedup_ratio = 2.0`) **or** **`>= 2.0×` lower `cost_usd`** (`min_cost_reduction_ratio = 2.0`), while still clearing `overtake_epsilon`.
    Vacant-crown and crashed-leader overtakes are unaffected.

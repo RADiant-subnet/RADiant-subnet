@@ -235,7 +235,7 @@ Full campaign metadata, pinned manifest, fee history, and reveal policy.
       "pricing_version": "modal-sandbox-v2",
       "weights": { "quality": 0.9, "speed": 0.05, "cost": 0.05 },
       "overtake_epsilon": 0.03,
-      "min_overtake_pauroc_gain": 0.025,
+      "min_overtake_pauroc_gain": 0.05,
       "require_non_regressing_quality": true,
       "anchor_quality_margin": 0.003,
       "efficiency_overtake": {
@@ -806,7 +806,7 @@ Publishes the complete, deterministic audit bundle for a **completed** round so 
   "labels": ["tuberculosis", "silicosis", "pneumonia", "fibrosis"],
   "prediction_decimals": 3,
   "overtake_epsilon": 0.05,
-  "min_overtake_pauroc_gain": 0.025,
+  "min_overtake_pauroc_gain": 0.05,
   "scoring_rule": { "...": {} },
   "leader_submission_id": 31,
   "winner_submission_id": 42,

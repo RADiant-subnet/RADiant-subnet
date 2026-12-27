@@ -341,7 +341,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     min_pauroc = min_overtake_pauroc_gain_for(rule)
     req_non_reg = require_non_regressing_quality_for(rule)
     eff_ot = efficiency_overtake_for(rule)
-    assert min_pauroc == 0.025
+    assert min_pauroc == 0.05
     assert req_non_reg is True
     assert eff_ot is not None
 
@@ -360,7 +360,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         label_qualities=base_lbl_qs,
     )
 
-    # 1. Broken-F2 fast challenger: higher pAUROC (+0.04 >= 0.025) and 10x faster/100x cheaper,
+    # 1. Broken-F2 fast challenger: higher pAUROC (+0.06 >= 0.05) and 10x faster/100x cheaper,
     #    but regresses overall clinical quality Q (0.68 < 0.72). MUST be blocked on BOTH paths!
     broken_f2 = EntryMetrics(
         submission_id=2,
@@ -370,7 +370,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         eval_s=3.0,
         cost_usd=0.0002,
         commit_block=110,
-        mean_auroc=0.90,
+        mean_auroc=0.92,
     )
     # Even under aggressive v2 weights and wide anchor margin, P1-3 excludes broken_f2 from
     # anchor_pool because it fails both Path 1 (Q < leader.Q) and Path 2 (Q < leader.Q - 0.003).
@@ -407,7 +407,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     assert dec_legacy_replay.overtaken is True
     assert dec_legacy_replay.winner_submission_id == 2
 
-    # 2. Path 1 — Clinical Upgrade: delta pAUROC = +0.024 (< 0.025) is blocked; +0.025 with Q >= leader.Q overtakes!
+    # 2. Path 1 — Clinical Upgrade: delta pAUROC = +0.024 (< 0.05) is blocked; +0.05 with Q >= leader.Q overtakes!
     near_miss = EntryMetrics(3, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=111, mean_auroc=0.884)
     sc_near = score_round_entries([leader, near_miss], rule)
     dec_near = rank_round(
@@ -421,7 +421,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     )
     assert dec_near.overtaken is False
 
-    genuine = EntryMetrics(4, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=112, mean_auroc=0.885)
+    genuine = EntryMetrics(4, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=112, mean_auroc=0.91)
     sc_gen = score_round_entries([leader, genuine], rule)
     dec_gen = rank_round(
         [leader, genuine],

@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 24 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', weights 0.90/0.05/0.05, 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, anchor_quality_margin=0.003, overtake_epsilon=0.03, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=true, efficiency_overtake={2x speedup/cost, <=0.003 agg drop, <=0.005 label pAUROC drop, <=0.015 label q drop}, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:9c996d870d0b87eb2cb1cc390d8a419a1e66467f1d8fb8aeb863ebce4ee1be32"
+# Pinned on 24 Dec 2026, re-pinned 27 Dec 2026 for min_overtake_pauroc_gain 0.025 -> 0.05 (docs/security/redteam-2026-12-27.md) (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', weights 0.90/0.05/0.05, 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, anchor_quality_margin=0.003, overtake_epsilon=0.03, min_overtake_pauroc_gain=0.05, require_non_regressing_quality=true, efficiency_overtake={2x speedup/cost, <=0.003 agg drop, <=0.005 label pAUROC drop, <=0.015 label q drop}, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:51640d4c3824ac42bf0a976db02215e6caaaf8c7f6d58f6e9f97cbd6b8e547fc"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -97,7 +97,7 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
     assert sr["healthy_negative_weight"] == 0.55
     assert sr["weights"] == {"quality": 0.9, "speed": 0.05, "cost": 0.05}
     assert sr["overtake_epsilon"] == 0.03
-    assert sr["min_overtake_pauroc_gain"] == 0.025
+    assert sr["min_overtake_pauroc_gain"] == 0.05
     assert sr["require_non_regressing_quality"] is True
     assert sr["anchor_quality_margin"] == 0.003
     assert sr["efficiency_overtake"] == {
