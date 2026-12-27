@@ -1815,6 +1815,24 @@ def test_incompatible_open_scoring_rules_accepts_live_repo_for_testnet_cxr_002()
         all_002_features,
     ) == []
 
+    # Both the preferred psql probe and the Python psycopg fallback probe must emit every
+    # open scoring feature checked by _incompatible_open_scoring_rules (preventing probe drift).
+    for feat_key in (
+        "metric_aggregation",
+        "label_aggregation",
+        "efficiency_scaling",
+        "min_overtake_pauroc_gain",
+        "min_overtake_error_reduction",
+        "clinical_overtake_quality_only",
+        "require_non_regressing_quality",
+        "anchor_quality_margin",
+        "efficiency_overtake",
+        "efficiency_overtake_per_label",
+        "harness_batch_free",
+    ):
+        assert f"'{feat_key}=" in deploy._PSQL_PROBE_SQL, f"missing {feat_key} in _PSQL_PROBE_SQL"
+        assert f'"{feat_key}"' in deploy._DB_PROBE_CODE, f"missing {feat_key} in _DB_PROBE_CODE"
+
 
 
 
