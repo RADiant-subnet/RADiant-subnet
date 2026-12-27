@@ -99,6 +99,7 @@ def rank_round(
             candidate_quality=scored[e.submission_id].quality,
             min_overtake_pauroc_gain=min_pauroc_gain if enforce_pauroc_gain else 0.0,
             min_overtake_error_reduction=min_overtake_error_reduction if enforce_pauroc_gain else None,
+            clinical_overtake_quality_only=bool(clinical_overtake_quality_only) and enforce_pauroc_gain,
             require_non_regressing_quality=enforce_non_regressing_q,
             efficiency_overtake=efficiency_overtake,
         )

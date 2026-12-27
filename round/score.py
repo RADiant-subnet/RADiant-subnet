@@ -251,14 +251,17 @@ def overtake_path_for(
     candidate_quality: float,
     min_overtake_pauroc_gain: float = 0.0,
     min_overtake_error_reduction: float | None = None,
+    clinical_overtake_quality_only: bool = False,
     require_non_regressing_quality: bool = False,
     efficiency_overtake: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Return which overtake path ``candidate`` clears against a scored ``leader``:
 
-    - ``"clinical"``: Path 1 (Clinical Upgrade — non-regressing quality and
-      ``delta_auroc >= effective_pauroc_gain``, where ``effective_pauroc_gain``
-      is ``min_overtake_pauroc_gain`` optionally capped by
+    - ``"clinical"``: Path 1 (Clinical Upgrade — strictly higher quality when
+      ``clinical_overtake_quality_only`` is enabled with ``min_overtake_pauroc_gain > 0``,
+      otherwise non-regressing quality, and ``delta_auroc > 0`` meeting
+      ``effective_pauroc_gain``, where ``effective_pauroc_gain`` is
+      ``min_overtake_pauroc_gain`` optionally capped by
       ``min_overtake_error_reduction * (1 - leader.mean_auroc)`` so near-ceiling
       leaders remain overtakable).
     - ``"efficiency"``: Path 2 (Quantization / Inference Efficiency Upgrade).
@@ -291,7 +294,13 @@ def overtake_path_for(
             effective_pauroc_gain = min(min_pauroc_gain, err_red * headroom)
 
     # Path 1: Clinical Upgrade (fail-closed if mean_auroc is missing when required).
-    q_ok = (not enforce_non_regressing_q) or (candidate_quality >= leader_quality - 1e-9)
+    # When clinical_overtake_quality_only is enabled, require strict Q > leader.Q here so
+    # an equal-Q candidate falls through to Path 2 eligibility (and cannot poison anchor_pool).
+    clinical_q_only = bool(clinical_overtake_quality_only) and enforce_pauroc_gain
+    if clinical_q_only:
+        q_ok = candidate_quality > leader_quality + 1e-9
+    else:
+        q_ok = (not enforce_non_regressing_q) or (candidate_quality >= leader_quality - 1e-9)
     pauroc_ok = (not enforce_pauroc_gain) or (
         delta_auroc is not None
         and delta_auroc > 0.0
@@ -371,6 +380,7 @@ def score_round_entries(
     anchor_margin = anchor_quality_margin_for(scoring_rule)
     min_pauroc_gain = min_overtake_pauroc_gain_for(scoring_rule)
     min_err_red = min_overtake_error_reduction_for(scoring_rule)
+    clinical_q_only = clinical_overtake_quality_only_for(scoring_rule)
     req_non_reg = require_non_regressing_quality_for(scoring_rule)
     eff_overtake = efficiency_overtake_for(scoring_rule)
 
@@ -409,6 +419,7 @@ def score_round_entries(
                         candidate_quality=max(0.0, min(1.0, float(e.quality))),
                         min_overtake_pauroc_gain=min_pauroc_gain,
                         min_overtake_error_reduction=min_err_red,
+                        clinical_overtake_quality_only=clinical_q_only,
                         require_non_regressing_quality=req_non_reg,
                         efficiency_overtake=eff_overtake,
                     )

@@ -396,9 +396,16 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     assert dec_broken.overtaken is False
     assert dec_broken.winner_submission_id == 1
 
-    # Frozen pre-PR#87 manifests (min_overtake_pauroc_gain > 0 WITHOUT require_non_regressing_quality)
-    # preserve exact historical replay semantics.
-    legacy_rule = {**agg_rule, "require_non_regressing_quality": False, "min_overtake_pauroc_gain": 0.01, "efficiency_overtake": None}
+    # Frozen pre-PR#87 manifests (min_overtake_pauroc_gain > 0 WITHOUT require_non_regressing_quality
+    # or clinical_overtake_quality_only) preserve exact historical replay semantics.
+    legacy_rule = {
+        **agg_rule,
+        "require_non_regressing_quality": False,
+        "clinical_overtake_quality_only": False,
+        "min_overtake_error_reduction": None,
+        "min_overtake_pauroc_gain": 0.01,
+        "efficiency_overtake": None,
+    }
     sc_legacy = score_round_entries([leader, broken_f2], legacy_rule)
     assert sc_legacy[2].final_score > sc_legacy[1].final_score * (1.0 + eps)
     dec_legacy_replay = rank_round(
@@ -1010,6 +1017,112 @@ def test_headroom_error_reduction_and_clinical_quality_only_unblock_ceiling_and_
     )
     assert dec_perf.overtaken is False
     assert dec_perf.winner_submission_id == 20
+
+    # 6. Equal-Q Path-2 fallback (CodeRabbit review): when an equal-Q challenger clears the
+    #    headroom pAUROC cap (0.96 -> 0.988) AND meets Path-2 efficiency guards (2x faster &
+    #    2x cheaper, no per-label drops), failing strict Path-1 Q > leader.Q MUST fall through
+    #    to Path 2 and win via "efficiency".
+    equal_q_eff = EntryMetrics(
+        submission_id=22,
+        role="challenger",
+        status="scored",
+        quality=0.850,
+        eval_s=5.0,
+        cost_usd=0.001,
+        commit_block=105,
+        mean_auroc=0.988,
+        label_aurocs={l: 0.988 for l in lbls},
+        label_qualities={l: 0.850 for l in lbls},
+    )
+    sc_eq_eff = score_round_entries([leader, equal_q_eff], rule)
+    dec_eq_eff = rank_round(
+        [leader, equal_q_eff],
+        sc_eq_eff,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_eq_eff.overtaken is True
+    assert dec_eq_eff.winner_submission_id == 22
+    assert dec_eq_eff.overtake_path == "efficiency"
+
+    # 7. Equal-Q anchor-pool exclusion (CodeRabbit review): an equal-Q challenger that clears
+    #    mean pAUROC headroom (+0.042) but violates a per-label Path-2 drop guard fails BOTH
+    #    strict Path-1 (Q == leader.Q) and Path-2, so it MUST NOT enter anchor_pool and poison
+    #    a legitimate efficiency challenger's speed/cost anchors.
+    agg_rule = {
+        **rule,
+        "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15},
+        "efficiency_scaling": "linear",
+        "anchor_quality_margin": 0.10,
+        "efficiency_overtake": {
+            "min_speedup_ratio": 2.0,
+            "min_cost_reduction_ratio": 2.0,
+            "max_quality_drop": 0.003,
+            "max_pauroc_drop": 0.003,
+            "max_label_pauroc_drop": 0.01,
+            "max_label_q_drop": 0.01,
+        },
+    }
+    l_anch = EntryMetrics(
+        submission_id=30,
+        role="leader",
+        status="scored",
+        quality=0.720,
+        eval_s=30.0,
+        cost_usd=0.020,
+        commit_block=100,
+        mean_auroc=0.940,
+        label_aurocs={l: 0.940 for l in lbls},
+        label_qualities={l: 0.720 for l in lbls},
+    )
+    valid_eff = EntryMetrics(
+        submission_id=31,
+        role="challenger",
+        status="scored",
+        quality=0.718,
+        eval_s=10.0,
+        cost_usd=0.003,
+        commit_block=101,
+        mean_auroc=0.938,
+        label_aurocs={l: 0.938 for l in lbls},
+        label_qualities={l: 0.718 for l in lbls},
+    )
+    eq_q_spoiler = EntryMetrics(
+        submission_id=32,
+        role="challenger",
+        status="scored",
+        quality=0.720,
+        eval_s=1.0,
+        cost_usd=0.0001,
+        commit_block=102,
+        mean_auroc=0.98225,
+        label_aurocs={"fibrosis": 0.929, "pneumonia": 1.0, "silicosis": 1.0, "tuberculosis": 1.0},
+        label_qualities={l: 0.720 for l in lbls},
+    )
+    sc_anch = score_round_entries([l_anch, valid_eff, eq_q_spoiler], agg_rule)
+    assert sc_anch[31].speed == pytest.approx(1.0)
+    assert sc_anch[31].cost == pytest.approx(1.0)
+    assert sc_anch[31].final_score == pytest.approx(0.718)
+    dec_anch = rank_round(
+        [l_anch, valid_eff, eq_q_spoiler],
+        sc_anch,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=agg_rule["efficiency_overtake"],
+    )
+    assert dec_anch.overtaken is True
+    assert dec_anch.winner_submission_id == 31
+    assert dec_anch.overtake_path == "efficiency"
+
 
 
 
