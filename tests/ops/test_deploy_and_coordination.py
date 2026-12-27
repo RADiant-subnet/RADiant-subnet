@@ -1779,5 +1779,61 @@ def test_rollback_guards_anchor_quality_margin_and_efficiency_overtake(tmp_path)
     ) == []
 
 
+def test_incompatible_open_scoring_rules_accepts_live_repo_for_testnet_cxr_002() -> None:
+    """Live repository files must satisfy every scoring feature pinned by testnet-cxr-002.json,
+    including efficiency_overtake_per_label (moved into round/score.py in PR #94) and the
+    Path-1 headroom/quality-only pins."""
+    repo_root = Path(__file__).resolve().parents[2]
+
+    class _LiveFileOps:
+        def run_git(self, _cfg: Any, *args: str) -> subprocess.CompletedProcess[str]:
+            assert args[0] == "show" and args[1].startswith("LIVE:")
+            rel = args[1].split(":", 1)[1]
+            p = repo_root / rel
+            if not p.is_file():
+                return subprocess.CompletedProcess(["git", *args], 1, stdout="", stderr="missing")
+            return subprocess.CompletedProcess(["git", *args], 0, stdout=p.read_text(encoding="utf-8"), stderr="")
+
+    all_002_features = (
+        "metric_aggregation=geometric",
+        "label_aggregation=geometric",
+        "efficiency_scaling=log_ratio",
+        "min_overtake_pauroc_gain=positive",
+        "min_overtake_error_reduction=set",
+        "clinical_overtake_quality_only=true",
+        "require_non_regressing_quality=true",
+        "anchor_quality_margin=set",
+        "efficiency_overtake=enabled",
+        "efficiency_overtake_per_label=enabled",
+        "harness_batch_free=true",
+    )
+    assert deploy._incompatible_open_scoring_rules(
+        None,  # type: ignore[arg-type]
+        _LiveFileOps(),  # type: ignore[arg-type]
+        "LIVE",
+        ("weighted_quality_speed_cost_v2",),
+        all_002_features,
+    ) == []
+
+    # Both the preferred psql probe and the Python psycopg fallback probe must emit every
+    # open scoring feature checked by _incompatible_open_scoring_rules (preventing probe drift).
+    for feat_key in (
+        "metric_aggregation",
+        "label_aggregation",
+        "efficiency_scaling",
+        "min_overtake_pauroc_gain",
+        "min_overtake_error_reduction",
+        "clinical_overtake_quality_only",
+        "require_non_regressing_quality",
+        "anchor_quality_margin",
+        "efficiency_overtake",
+        "efficiency_overtake_per_label",
+        "harness_batch_free",
+    ):
+        assert f"'{feat_key}=" in deploy._PSQL_PROBE_SQL, f"missing {feat_key} in _PSQL_PROBE_SQL"
+        assert f'"{feat_key}"' in deploy._DB_PROBE_CODE, f"missing {feat_key} in _DB_PROBE_CODE"
+
+
+
 
 

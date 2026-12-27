@@ -59,7 +59,9 @@
     },
     "weights": {"quality": 0.9, "speed": 0.05, "cost": 0.05},
     "overtake_epsilon": 0.03,
-    "min_overtake_pauroc_gain": 0.025,
+    "min_overtake_pauroc_gain": 0.05,
+    "min_overtake_error_reduction": 0.7,
+    "clinical_overtake_quality_only": true,
     "require_non_regressing_quality": true,
     "anchor_quality_margin": 0.003,
     "efficiency_overtake": {

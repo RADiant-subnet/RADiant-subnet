@@ -2460,8 +2460,10 @@ def test_auditor_enforces_min_overtake_pauroc_gain_on_testnet_002():
         assert resp.status_code == 200
         api_body = resp.json()
         assert api_body["overtake_epsilon"] == 0.03
-        assert api_body["min_overtake_pauroc_gain"] == 0.025
-        assert api_body["scoring_rule"]["min_overtake_pauroc_gain"] == 0.025
+        assert api_body["min_overtake_pauroc_gain"] == 0.05
+        assert api_body["scoring_rule"]["min_overtake_pauroc_gain"] == 0.05
+        assert api_body["scoring_rule"]["min_overtake_error_reduction"] == 0.7
+        assert api_body["scoring_rule"]["clinical_overtake_quality_only"] is True
         assert api_body["scoring_rule"]["require_non_regressing_quality"] is True
         assert api_body["scoring_rule"]["anchor_quality_margin"] == 0.003
         assert api_body["scoring_rule"]["efficiency_overtake"] == {

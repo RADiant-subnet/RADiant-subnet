@@ -114,6 +114,26 @@ def min_overtake_pauroc_gain_for(scoring_rule: Mapping[str, object]) -> float:
     return max(0.0, float(raw))  # type: ignore[arg-type]
 
 
+def min_overtake_error_reduction_for(scoring_rule: Mapping[str, object]) -> float | None:
+    """Return the manifest-pinned Path-1 relative error-reduction cap ``(0, 1]``, or ``None`` when unset."""
+    ensure_supported_scoring_rule(scoring_rule)
+    raw = scoring_rule.get("min_overtake_error_reduction")
+    if raw is None:
+        return None
+    val = float(raw)  # type: ignore[arg-type]
+    if val <= 0.0:
+        return None
+    return min(1.0, val)
+
+
+def clinical_overtake_quality_only_for(scoring_rule: Mapping[str, object]) -> bool:
+    """Return whether Path-1 clinical overtakes clear on ``challenger.Q > leader.Q`` without ``overtake_epsilon``."""
+    rule_name = ensure_supported_scoring_rule(scoring_rule)
+    if rule_name != "weighted_quality_speed_cost_v2":
+        return False
+    return bool(scoring_rule.get("clinical_overtake_quality_only", False))
+
+
 def require_non_regressing_quality_for(scoring_rule: Mapping[str, object]) -> bool:
     """Return whether Path-1 overtakes require ``challenger.quality >= leader.quality`` on ``v2``."""
     rule_name = ensure_supported_scoring_rule(scoring_rule)
@@ -230,13 +250,20 @@ def overtake_path_for(
     leader_quality: float,
     candidate_quality: float,
     min_overtake_pauroc_gain: float = 0.0,
+    min_overtake_error_reduction: float | None = None,
+    clinical_overtake_quality_only: bool = False,
     require_non_regressing_quality: bool = False,
     efficiency_overtake: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Return which overtake path ``candidate`` clears against a scored ``leader``:
 
-    - ``"clinical"``: Path 1 (Clinical Upgrade — non-regressing quality and
-      ``delta_auroc >= min_overtake_pauroc_gain``).
+    - ``"clinical"``: Path 1 (Clinical Upgrade — strictly higher quality when
+      ``clinical_overtake_quality_only`` is enabled with ``min_overtake_pauroc_gain > 0``,
+      otherwise non-regressing quality, and ``delta_auroc > 0`` meeting
+      ``effective_pauroc_gain``, where ``effective_pauroc_gain`` is
+      ``min_overtake_pauroc_gain`` optionally capped by
+      ``min_overtake_error_reduction * (1 - leader.mean_auroc)`` so near-ceiling
+      leaders remain overtakable).
     - ``"efficiency"``: Path 2 (Quantization / Inference Efficiency Upgrade).
     - ``None``: Fails overtake clinical/efficiency guards.
 
@@ -255,12 +282,29 @@ def overtake_path_for(
         else None
     )
 
+    effective_pauroc_gain = min_pauroc_gain
+    if (
+        enforce_pauroc_gain
+        and min_overtake_error_reduction is not None
+        and leader.mean_auroc is not None
+    ):
+        err_red = max(0.0, min(1.0, float(min_overtake_error_reduction)))
+        if err_red > 0.0:
+            headroom = max(0.0, 1.0 - float(leader.mean_auroc))
+            effective_pauroc_gain = min(min_pauroc_gain, err_red * headroom)
+
     # Path 1: Clinical Upgrade (fail-closed if mean_auroc is missing when required).
-    q_ok = (not enforce_non_regressing_q) or (candidate_quality >= leader_quality - 1e-9)
+    # When clinical_overtake_quality_only is enabled, require strict Q > leader.Q here so
+    # an equal-Q candidate falls through to Path 2 eligibility (and cannot poison anchor_pool).
+    clinical_q_only = bool(clinical_overtake_quality_only) and enforce_pauroc_gain
+    if clinical_q_only:
+        q_ok = candidate_quality > leader_quality + 1e-9
+    else:
+        q_ok = (not enforce_non_regressing_q) or (candidate_quality >= leader_quality - 1e-9)
     pauroc_ok = (not enforce_pauroc_gain) or (
         delta_auroc is not None
         and delta_auroc > 0.0
-        and delta_auroc >= (min_pauroc_gain - 1e-9)
+        and delta_auroc >= (effective_pauroc_gain - 1e-9)
     )
     if q_ok and pauroc_ok:
         return "clinical"
@@ -335,6 +379,8 @@ def score_round_entries(
     min_crown_q = min_crown_quality_for(scoring_rule)
     anchor_margin = anchor_quality_margin_for(scoring_rule)
     min_pauroc_gain = min_overtake_pauroc_gain_for(scoring_rule)
+    min_err_red = min_overtake_error_reduction_for(scoring_rule)
+    clinical_q_only = clinical_overtake_quality_only_for(scoring_rule)
     req_non_reg = require_non_regressing_quality_for(scoring_rule)
     eff_overtake = efficiency_overtake_for(scoring_rule)
 
@@ -372,6 +418,8 @@ def score_round_entries(
                         leader_quality=leader_q_clamped,
                         candidate_quality=max(0.0, min(1.0, float(e.quality))),
                         min_overtake_pauroc_gain=min_pauroc_gain,
+                        min_overtake_error_reduction=min_err_red,
+                        clinical_overtake_quality_only=clinical_q_only,
                         require_non_regressing_quality=req_non_reg,
                         efficiency_overtake=eff_overtake,
                     )

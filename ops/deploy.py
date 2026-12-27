@@ -394,6 +394,12 @@ try:
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
             "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
             "THEN 'positive' ELSE 'none' END) AS min_pauroc_gain_mode, "
+            "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'min_overtake_error_reduction') = 'number' "
+            "AND (manifest->'scoring_rule'->>'min_overtake_error_reduction')::double precision > 0 "
+            "THEN 'set' ELSE 'none' END) AS min_err_red_mode, "
+            "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'clinical_overtake_quality_only') = 'boolean' "
+            "AND (manifest->'scoring_rule'->>'clinical_overtake_quality_only')::boolean "
+            "THEN 'true' ELSE 'false' END) AS clinical_q_only_mode, "
             "(CASE WHEN jsonb_typeof(manifest->'scoring_rule'->'require_non_regressing_quality') = 'boolean' "
             "AND (manifest->'scoring_rule'->>'require_non_regressing_quality')::boolean "
             "THEN 'true' ELSE 'false' END) AS req_non_regressing_q, "
@@ -409,7 +415,7 @@ try:
             "OR jsonb_typeof(manifest->'harness'->'max_batch_size') = 'null' "
             "THEN 'true' ELSE 'false' END) AS harness_batch_free "
             "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
-            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, req_non_regressing_q, anchor_margin_mode, eff_overtake_mode, eff_overtake_per_label_mode, harness_batch_free"
+            "ORDER BY rule_name, metric_agg, label_agg, eff_scaling, min_pauroc_gain_mode, min_err_red_mode, clinical_q_only_mode, req_non_regressing_q, anchor_margin_mode, eff_overtake_mode, eff_overtake_per_label_mode, harness_batch_free"
         ).fetchall()
     open_features = sorted({
         f"{k}={r[col]}"
@@ -419,6 +425,8 @@ try:
             ("label_aggregation", "label_agg", "arithmetic"),
             ("efficiency_scaling", "eff_scaling", "linear"),
             ("min_overtake_pauroc_gain", "min_pauroc_gain_mode", "none"),
+            ("min_overtake_error_reduction", "min_err_red_mode", "none"),
+            ("clinical_overtake_quality_only", "clinical_q_only_mode", "false"),
             ("require_non_regressing_quality", "req_non_regressing_q", "false"),
             ("anchor_quality_margin", "anchor_margin_mode", "none"),
             ("efficiency_overtake", "eff_overtake_mode", "none"),
@@ -488,6 +496,16 @@ _PSQL_PROBE_SQL = (
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
     "AND jsonb_typeof(manifest->'scoring_rule'->'min_overtake_pauroc_gain') = 'number' "
     "AND (manifest->'scoring_rule'->>'min_overtake_pauroc_gain')::double precision > 0 "
+    "UNION "
+    "SELECT 'min_overtake_error_reduction=set' AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND jsonb_typeof(manifest->'scoring_rule'->'min_overtake_error_reduction') = 'number' "
+    "AND (manifest->'scoring_rule'->>'min_overtake_error_reduction')::double precision > 0 "
+    "UNION "
+    "SELECT 'clinical_overtake_quality_only=true' AS feat "
+    "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
+    "AND jsonb_typeof(manifest->'scoring_rule'->'clinical_overtake_quality_only') = 'boolean' "
+    "AND (manifest->'scoring_rule'->>'clinical_overtake_quality_only')::boolean "
     "UNION "
     "SELECT 'require_non_regressing_quality=true' AS feat "
     "FROM campaigns WHERE status IN ('open', 'submissions_closed') "
@@ -606,7 +624,16 @@ def _incompatible_open_scoring_rules(
     incompatible: list[str] = []
     score_src: str | None = None
     score_needed = bool(open_scoring_rules) or any(
-        f.startswith(("efficiency_scaling=", "anchor_quality_margin=")) for f in open_scoring_features
+        f.startswith(
+            (
+                "efficiency_scaling=",
+                "anchor_quality_margin=",
+                "efficiency_overtake_per_label=",
+                "min_overtake_error_reduction=",
+                "clinical_overtake_quality_only=",
+            )
+        )
+        for f in open_scoring_features
     )
     if score_needed:
         proc = ops.run_git(cfg, "show", f"{commit}:round/score.py")
@@ -628,6 +655,8 @@ def _incompatible_open_scoring_rules(
             if f.startswith(
                 (
                     "min_overtake_pauroc_gain=",
+                    "min_overtake_error_reduction=",
+                    "clinical_overtake_quality_only=",
                     "require_non_regressing_quality=",
                     "efficiency_overtake=",
                     "efficiency_overtake_per_label=",
@@ -639,6 +668,8 @@ def _incompatible_open_scoring_rules(
             f
             for f in open_scoring_features
             if not f.startswith("min_overtake_pauroc_gain=")
+            and not f.startswith("min_overtake_error_reduction=")
+            and not f.startswith("clinical_overtake_quality_only=")
             and not f.startswith("require_non_regressing_quality=")
             and not f.startswith("efficiency_overtake=")
             and not f.startswith("efficiency_overtake_per_label=")
@@ -693,16 +724,39 @@ def _incompatible_open_scoring_rules(
                 and "efficiency_overtake" in rk_proc.stdout
                 and "efficiency_overtake" in rn_proc.stdout
             )
+            rank_and_score_src = rk_proc.stdout + "\n" + (score_src or "")
             eff_overtake_per_label_ok = (
                 eff_overtake_ok
-                and "max_label_pauroc_drop" in rk_proc.stdout
-                and "max_label_q_drop" in rk_proc.stdout
+                and "max_label_pauroc_drop" in rank_and_score_src
+                and "max_label_q_drop" in rank_and_score_src
                 and "eligible_label_aurocs" in rn_proc.stdout
                 and "eligible_label_qualities" in rn_proc.stdout
+            )
+            min_err_red_ok = (
+                rk_proc.returncode == 0
+                and rn_proc.returncode == 0
+                and score_src is not None
+                and "min_overtake_error_reduction" in score_src
+                and "min_overtake_error_reduction" in rk_proc.stdout
+                and "min_overtake_error_reduction" in rn_proc.stdout
+            )
+            clinical_q_only_ok = (
+                rk_proc.returncode == 0
+                and rn_proc.returncode == 0
+                and score_src is not None
+                and "clinical_overtake_quality_only" in score_src
+                and "clinical_overtake_quality_only" in rk_proc.stdout
+                and "clinical_overtake_quality_only" in rn_proc.stdout
             )
             for feat in ranking_features:
                 if feat == "min_overtake_pauroc_gain=positive":
                     if not pauroc_rank_ok:
+                        incompatible.append(feat)
+                elif feat == "min_overtake_error_reduction=set":
+                    if not min_err_red_ok:
+                        incompatible.append(feat)
+                elif feat == "clinical_overtake_quality_only=true":
+                    if not clinical_q_only_ok:
                         incompatible.append(feat)
                 elif feat == "require_non_regressing_quality=true":
                     if not non_reg_q_ok:

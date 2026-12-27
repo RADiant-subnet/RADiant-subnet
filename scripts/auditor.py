@@ -43,11 +43,13 @@ from round.quality import compute_entry_quality
 from round.rank import rank_round
 from round.score import (
     EntryMetrics,
+    clinical_overtake_quality_only_for,
     efficiency_overtake_for,
     eligible_label_aurocs,
     eligible_label_qualities,
     mean_eligible_auroc,
     min_crown_quality_for,
+    min_overtake_error_reduction_for,
     min_overtake_pauroc_gain_for,
     require_non_regressing_quality_for,
     score_round_entries,
@@ -490,6 +492,8 @@ def verify_round_evidence(
     overtake_epsilon = float(scoring_rule.get("overtake_epsilon", 0.01))
     min_crown_quality = min_crown_quality_for(scoring_rule)
     min_overtake_pauroc_gain = min_overtake_pauroc_gain_for(scoring_rule)
+    min_overtake_error_reduction = min_overtake_error_reduction_for(scoring_rule)
+    clinical_overtake_quality_only = clinical_overtake_quality_only_for(scoring_rule)
     require_non_regressing_quality = require_non_regressing_quality_for(scoring_rule)
     efficiency_overtake = efficiency_overtake_for(scoring_rule)
     decision = rank_round(
@@ -498,6 +502,8 @@ def verify_round_evidence(
         overtake_epsilon=overtake_epsilon,
         min_crown_quality=min_crown_quality,
         min_overtake_pauroc_gain=min_overtake_pauroc_gain,
+        min_overtake_error_reduction=min_overtake_error_reduction,
+        clinical_overtake_quality_only=clinical_overtake_quality_only,
         require_non_regressing_quality=require_non_regressing_quality,
         efficiency_overtake=efficiency_overtake,
     )

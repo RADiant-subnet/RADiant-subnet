@@ -17,11 +17,13 @@ from round.rank import rank_round
 from round.score import (
     EntryMetrics,
     anchor_quality_margin_for,
+    clinical_overtake_quality_only_for,
     efficiency_overtake_for,
     eligible_label_aurocs,
     eligible_label_qualities,
     mean_eligible_auroc,
     min_crown_quality_for,
+    min_overtake_error_reduction_for,
     min_overtake_pauroc_gain_for,
     require_non_regressing_quality_for,
     score_round_entries,
@@ -339,9 +341,13 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     eps = float(rule["overtake_epsilon"])
     min_q = min_crown_quality_for(rule)
     min_pauroc = min_overtake_pauroc_gain_for(rule)
+    min_err_red = min_overtake_error_reduction_for(rule)
+    clin_q_only = clinical_overtake_quality_only_for(rule)
     req_non_reg = require_non_regressing_quality_for(rule)
     eff_ot = efficiency_overtake_for(rule)
-    assert min_pauroc == 0.025
+    assert min_pauroc == 0.05
+    assert min_err_red == 0.7
+    assert clin_q_only is True
     assert req_non_reg is True
     assert eff_ot is not None
 
@@ -360,7 +366,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         label_qualities=base_lbl_qs,
     )
 
-    # 1. Broken-F2 fast challenger: higher pAUROC (+0.04 >= 0.025) and 10x faster/100x cheaper,
+    # 1. Broken-F2 fast challenger: higher pAUROC (+0.06 >= 0.05) and 10x faster/100x cheaper,
     #    but regresses overall clinical quality Q (0.68 < 0.72). MUST be blocked on BOTH paths!
     broken_f2 = EntryMetrics(
         submission_id=2,
@@ -370,7 +376,7 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         eval_s=3.0,
         cost_usd=0.0002,
         commit_block=110,
-        mean_auroc=0.90,
+        mean_auroc=0.92,
     )
     # Even under aggressive v2 weights and wide anchor margin, P1-3 excludes broken_f2 from
     # anchor_pool because it fails both Path 1 (Q < leader.Q) and Path 2 (Q < leader.Q - 0.003).
@@ -390,9 +396,16 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     assert dec_broken.overtaken is False
     assert dec_broken.winner_submission_id == 1
 
-    # Frozen pre-PR#87 manifests (min_overtake_pauroc_gain > 0 WITHOUT require_non_regressing_quality)
-    # preserve exact historical replay semantics.
-    legacy_rule = {**agg_rule, "require_non_regressing_quality": False, "min_overtake_pauroc_gain": 0.01, "efficiency_overtake": None}
+    # Frozen pre-PR#87 manifests (min_overtake_pauroc_gain > 0 WITHOUT require_non_regressing_quality
+    # or clinical_overtake_quality_only) preserve exact historical replay semantics.
+    legacy_rule = {
+        **agg_rule,
+        "require_non_regressing_quality": False,
+        "clinical_overtake_quality_only": False,
+        "min_overtake_error_reduction": None,
+        "min_overtake_pauroc_gain": 0.01,
+        "efficiency_overtake": None,
+    }
     sc_legacy = score_round_entries([leader, broken_f2], legacy_rule)
     assert sc_legacy[2].final_score > sc_legacy[1].final_score * (1.0 + eps)
     dec_legacy_replay = rank_round(
@@ -407,8 +420,9 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
     assert dec_legacy_replay.overtaken is True
     assert dec_legacy_replay.winner_submission_id == 2
 
-    # 2. Path 1 — Clinical Upgrade: delta pAUROC = +0.024 (< 0.025) is blocked; +0.025 with Q >= leader.Q overtakes!
-    near_miss = EntryMetrics(3, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=111, mean_auroc=0.884)
+    # 2. Path 1 — Clinical Upgrade: at leader pAUROC=0.86, min(0.05, 0.70*0.14)=0.05, so
+    #    delta pAUROC = +0.049 (< 0.05) is blocked while +0.05 with Q > leader.Q overtakes!
+    near_miss = EntryMetrics(3, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=111, mean_auroc=0.909)
     sc_near = score_round_entries([leader, near_miss], rule)
     dec_near = rank_round(
         [leader, near_miss],
@@ -416,12 +430,14 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
         require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
     assert dec_near.overtaken is False
 
-    genuine = EntryMetrics(4, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=112, mean_auroc=0.885)
+    genuine = EntryMetrics(4, "challenger", "scored", quality=0.77, eval_s=30.0, cost_usd=0.020, commit_block=112, mean_auroc=0.91)
     sc_gen = score_round_entries([leader, genuine], rule)
     dec_gen = rank_round(
         [leader, genuine],
@@ -429,6 +445,8 @@ def test_two_path_overtake_blocks_broken_f2_fast_challenger_and_allows_clinical_
         overtake_epsilon=eps,
         min_crown_quality=min_q,
         min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
         require_non_regressing_quality=req_non_reg,
         efficiency_overtake=eff_ot,
     )
@@ -788,5 +806,323 @@ def test_m2_missing_leader_mean_auroc_fails_closed_when_pauroc_gain_required():
     )
     assert dec.overtaken is False
     assert dec.winner_submission_id == 1
+
+
+def test_manifest_validation_for_error_reduction_and_clinical_quality_only():
+    """Validate bounds and preconditions for min_overtake_error_reduction & clinical_overtake_quality_only."""
+    # Valid v2 opt-in
+    built = build_manifest(
+        _minimal_manifest(
+            min_overtake_pauroc_gain=0.05,
+            min_overtake_error_reduction=0.7,
+            clinical_overtake_quality_only=True,
+        )
+    )
+    assert built.pinned["scoring_rule"]["min_overtake_error_reduction"] == 0.7
+    assert built.pinned["scoring_rule"]["clinical_overtake_quality_only"] is True
+
+    # False is omitted for hash stability
+    built_false = build_manifest(
+        _minimal_manifest(
+            min_overtake_pauroc_gain=0.05,
+            clinical_overtake_quality_only=False,
+        )
+    )
+    assert "clinical_overtake_quality_only" not in built_false.pinned["scoring_rule"]
+
+    # Reject error_reduction without min_overtake_pauroc_gain > 0 or out of (0, 1]
+    with pytest.raises(ManifestError, match="min_overtake_error_reduction"):
+        build_manifest(_minimal_manifest(min_overtake_error_reduction=0.7))
+    with pytest.raises(ManifestError, match="min_overtake_error_reduction"):
+        build_manifest(_minimal_manifest(min_overtake_pauroc_gain=0.05, min_overtake_error_reduction=0.0))
+    with pytest.raises(ManifestError, match="min_overtake_error_reduction"):
+        build_manifest(_minimal_manifest(min_overtake_pauroc_gain=0.05, min_overtake_error_reduction=1.2))
+
+    # Reject clinical_overtake_quality_only when non-bool, on v1, or without min_overtake_pauroc_gain > 0
+    with pytest.raises(ManifestError, match="clinical_overtake_quality_only"):
+        build_manifest(_minimal_manifest(min_overtake_pauroc_gain=0.05, clinical_overtake_quality_only="yes"))
+    with pytest.raises(ManifestError, match="clinical_overtake_quality_only"):
+        build_manifest(_minimal_manifest(clinical_overtake_quality_only=True))
+    with pytest.raises(ManifestError, match="clinical_overtake_quality_only"):
+        build_manifest(
+            _minimal_manifest(
+                name="weighted_quality_speed_cost_v1",
+                min_overtake_pauroc_gain=0.05,
+                clinical_overtake_quality_only=True,
+            )
+        )
+
+
+def test_headroom_error_reduction_and_clinical_quality_only_unblock_ceiling_and_l40s_upgrades():
+    """Path-1 headroom cap min(0.05, 0.70*(1-p)) + quality-only margin unblock near-ceiling & L40S clinical upgrades
+    without allowing Path-2 non-winners to shadow Path-1 or breaking perfect-1.0 / legacy replay."""
+    rule = load_manifest_file(FIXTURE_002).pinned["scoring_rule"]
+    eps = float(rule["overtake_epsilon"])
+    min_q = min_crown_quality_for(rule)
+    min_pauroc = min_overtake_pauroc_gain_for(rule)
+    min_err_red = min_overtake_error_reduction_for(rule)
+    clin_q_only = clinical_overtake_quality_only_for(rule)
+    req_non_reg = require_non_regressing_quality_for(rule)
+    eff_ot = efficiency_overtake_for(rule)
+
+    lbls = ("fibrosis", "pneumonia", "silicosis", "tuberculosis")
+    # Fast T4 leader already at pAUROC=0.96 (flat +0.05 would require 1.01 -> impossible).
+    # With min_overtake_error_reduction=0.70, effective_gain = min(0.05, 0.70 * 0.04) = 0.028.
+    leader = EntryMetrics(
+        submission_id=10,
+        role="leader",
+        status="scored",
+        quality=0.850,
+        eval_s=10.0,
+        cost_usd=0.002,
+        commit_block=100,
+        mean_auroc=0.960,
+        label_aurocs={l: 0.960 for l in lbls},
+        label_qualities={l: 0.850 for l in lbls},
+    )
+
+    # 1. Near-miss L40S challenger (+0.025 < 0.028): still blocked.
+    l40s_miss = EntryMetrics(
+        submission_id=11,
+        role="challenger",
+        status="scored",
+        quality=0.870,
+        eval_s=50.0,
+        cost_usd=0.035,
+        commit_block=101,
+        mean_auroc=0.985,
+        label_aurocs={l: 0.985 for l in lbls},
+        label_qualities={l: 0.870 for l in lbls},
+    )
+    sc_miss = score_round_entries([leader, l40s_miss], rule)
+    dec_miss = rank_round(
+        [leader, l40s_miss],
+        sc_miss,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_miss.overtaken is False
+
+    # 2. Genuine L40S clinical breakthrough (+0.028 >= 0.028, Q=0.870 > 0.850):
+    #    Even though L40S final_score < leader.final_score (speed/cost penalty), Path 1 overtakes!
+    l40s_win = EntryMetrics(
+        submission_id=12,
+        role="challenger",
+        status="scored",
+        quality=0.870,
+        eval_s=50.0,
+        cost_usd=0.035,
+        commit_block=102,
+        mean_auroc=0.988,
+        label_aurocs={l: 0.988 for l in lbls},
+        label_qualities={l: 0.870 for l in lbls},
+    )
+    sc_win = score_round_entries([leader, l40s_win], rule)
+    assert sc_win[12].final_score < sc_win[10].final_score  # speed/cost penalty would block final_score * 1.03
+    dec_win = rank_round(
+        [leader, l40s_win],
+        sc_win,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_win.overtaken is True
+    assert dec_win.winner_submission_id == 12
+    assert dec_win.overtake_path == "clinical"
+
+    # Legacy replay (opt-in flags unset): exact prior flat-0.05 + final_score*1.03 behavior preserved.
+    dec_legacy = rank_round(
+        [leader, l40s_win],
+        sc_win,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_legacy.overtaken is False
+
+    # 3. Equal-Q (Q == leader.Q) is blocked under strict clinical_overtake_quality_only (Q > leader.Q).
+    equal_q = EntryMetrics(13, "challenger", "scored", quality=0.850, eval_s=10.0, cost_usd=0.002, commit_block=103, mean_auroc=0.990)
+    sc_eq = score_round_entries([leader, equal_q], rule)
+    dec_eq = rank_round(
+        [leader, equal_q],
+        sc_eq,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_eq.overtaken is False
+
+    # 4. No shadowing: a Path-2 challenger that clears efficiency_overtake (2x faster-only)
+    #    but fails overtake_epsilon (ratio ~1.021 < 1.03) has higher final_score than l40s_win,
+    #    yet MUST NOT shadow l40s_win from winning via Path 1.
+    p2_fail_eps = EntryMetrics(
+        submission_id=14,
+        role="challenger",
+        status="scored",
+        quality=0.850,
+        eval_s=5.0,
+        cost_usd=0.002,
+        commit_block=104,
+        mean_auroc=0.960,
+        label_aurocs={l: 0.960 for l in lbls},
+        label_qualities={l: 0.850 for l in lbls},
+    )
+    sc_mix = score_round_entries([leader, p2_fail_eps, l40s_win], rule)
+    assert sc_mix[14].final_score > sc_mix[12].final_score
+    assert sc_mix[14].final_score < sc_mix[10].final_score * (1.0 + eps)
+    dec_mix = rank_round(
+        [leader, p2_fail_eps, l40s_win],
+        sc_mix,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_mix.overtaken is True
+    assert dec_mix.winner_submission_id == 12
+    assert dec_mix.overtake_path == "clinical"
+
+    # 5. Perfect leader (pAUROC=1.0) remains un-overtakable on Path 1 (delta_auroc == 0).
+    perfect_leader = EntryMetrics(20, "leader", "scored", quality=0.950, eval_s=10.0, cost_usd=0.002, commit_block=100, mean_auroc=1.0)
+    perfect_chal = EntryMetrics(21, "challenger", "scored", quality=0.980, eval_s=10.0, cost_usd=0.002, commit_block=101, mean_auroc=1.0)
+    sc_perf = score_round_entries([perfect_leader, perfect_chal], rule)
+    dec_perf = rank_round(
+        [perfect_leader, perfect_chal],
+        sc_perf,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_perf.overtaken is False
+    assert dec_perf.winner_submission_id == 20
+
+    # 6. Equal-Q Path-2 fallback (CodeRabbit review): when an equal-Q challenger clears the
+    #    headroom pAUROC cap (0.96 -> 0.988) AND meets Path-2 efficiency guards (2x faster &
+    #    2x cheaper, no per-label drops), failing strict Path-1 Q > leader.Q MUST fall through
+    #    to Path 2 and win via "efficiency".
+    equal_q_eff = EntryMetrics(
+        submission_id=22,
+        role="challenger",
+        status="scored",
+        quality=0.850,
+        eval_s=5.0,
+        cost_usd=0.001,
+        commit_block=105,
+        mean_auroc=0.988,
+        label_aurocs={l: 0.988 for l in lbls},
+        label_qualities={l: 0.850 for l in lbls},
+    )
+    sc_eq_eff = score_round_entries([leader, equal_q_eff], rule)
+    dec_eq_eff = rank_round(
+        [leader, equal_q_eff],
+        sc_eq_eff,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=eff_ot,
+    )
+    assert dec_eq_eff.overtaken is True
+    assert dec_eq_eff.winner_submission_id == 22
+    assert dec_eq_eff.overtake_path == "efficiency"
+
+    # 7. Equal-Q anchor-pool exclusion (CodeRabbit review): an equal-Q challenger that clears
+    #    mean pAUROC headroom (+0.042) but violates a per-label Path-2 drop guard fails BOTH
+    #    strict Path-1 (Q == leader.Q) and Path-2, so it MUST NOT enter anchor_pool and poison
+    #    a legitimate efficiency challenger's speed/cost anchors.
+    agg_rule = {
+        **rule,
+        "weights": {"quality": 0.70, "speed": 0.15, "cost": 0.15},
+        "efficiency_scaling": "linear",
+        "anchor_quality_margin": 0.10,
+        "efficiency_overtake": {
+            "min_speedup_ratio": 2.0,
+            "min_cost_reduction_ratio": 2.0,
+            "max_quality_drop": 0.003,
+            "max_pauroc_drop": 0.003,
+            "max_label_pauroc_drop": 0.01,
+            "max_label_q_drop": 0.01,
+        },
+    }
+    l_anch = EntryMetrics(
+        submission_id=30,
+        role="leader",
+        status="scored",
+        quality=0.720,
+        eval_s=30.0,
+        cost_usd=0.020,
+        commit_block=100,
+        mean_auroc=0.940,
+        label_aurocs={l: 0.940 for l in lbls},
+        label_qualities={l: 0.720 for l in lbls},
+    )
+    valid_eff = EntryMetrics(
+        submission_id=31,
+        role="challenger",
+        status="scored",
+        quality=0.718,
+        eval_s=10.0,
+        cost_usd=0.003,
+        commit_block=101,
+        mean_auroc=0.938,
+        label_aurocs={l: 0.938 for l in lbls},
+        label_qualities={l: 0.718 for l in lbls},
+    )
+    eq_q_spoiler = EntryMetrics(
+        submission_id=32,
+        role="challenger",
+        status="scored",
+        quality=0.720,
+        eval_s=1.0,
+        cost_usd=0.0001,
+        commit_block=102,
+        mean_auroc=0.98225,
+        label_aurocs={"fibrosis": 0.929, "pneumonia": 1.0, "silicosis": 1.0, "tuberculosis": 1.0},
+        label_qualities={l: 0.720 for l in lbls},
+    )
+    sc_anch = score_round_entries([l_anch, valid_eff, eq_q_spoiler], agg_rule)
+    assert sc_anch[31].speed == pytest.approx(1.0)
+    assert sc_anch[31].cost == pytest.approx(1.0)
+    assert sc_anch[31].final_score == pytest.approx(0.718)
+    dec_anch = rank_round(
+        [l_anch, valid_eff, eq_q_spoiler],
+        sc_anch,
+        overtake_epsilon=eps,
+        min_crown_quality=min_q,
+        min_overtake_pauroc_gain=min_pauroc,
+        min_overtake_error_reduction=min_err_red,
+        clinical_overtake_quality_only=clin_q_only,
+        require_non_regressing_quality=req_non_reg,
+        efficiency_overtake=agg_rule["efficiency_overtake"],
+    )
+    assert dec_anch.overtaken is True
+    assert dec_anch.winner_submission_id == 31
+    assert dec_anch.overtake_path == "efficiency"
+
+
 
 

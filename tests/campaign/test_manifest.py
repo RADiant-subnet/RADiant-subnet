@@ -15,8 +15,8 @@ FIXTURE_002 = REPO / "campaign" / "fixtures" / "testnet-cxr-002.json"
 # Pinned on 15 Dec 2026 (campaign_id='testnet-cxr-001', scoring_rule='weighted_quality_speed_cost_v2', min_crown_quality=0.25).
 # Kept immutable so existing seeded DBs and docker-compose init continue booting cleanly.
 FIXTURE_HASH = "sha256:dd2003b366ae9ebb5660bce3535cccf6f0c0f9b817ff27773fc228822507a658"
-# Pinned on 24 Dec 2026 (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', weights 0.90/0.05/0.05, 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, anchor_quality_margin=0.003, overtake_epsilon=0.03, min_overtake_pauroc_gain=0.025, require_non_regressing_quality=true, efficiency_overtake={2x speedup/cost, <=0.003 agg drop, <=0.005 label pAUROC drop, <=0.015 label q drop}, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
-FIXTURE_002_HASH = "sha256:9c996d870d0b87eb2cb1cc390d8a419a1e66467f1d8fb8aeb863ebce4ee1be32"
+# Pinned on 24 Dec 2026, re-pinned 27 Dec 2026 for min_overtake_pauroc_gain 0.025 -> 0.05 + headroom-scaled min_overtake_error_reduction=0.7 & clinical_overtake_quality_only=true (docs/security/redteam-2026-12-27.md) (campaign_id='testnet-cxr-002', positive_certainty=['definite','probable','possible'], single-image HTTP /inference harness, scoring_rule='weighted_quality_speed_cost_v2', weights 0.90/0.05/0.05, 60/40 geometric metric_aggregation of healthy-stratified(0.55) pAUROC(max_fpr=0.3) and prevalence-adjusted F2(target_prevalence=0.05)@0.2 parabolic S-curves with lower_curvature=2.0, geometric label_aggregation, log_ratio efficiency_scaling, anchor_quality_margin=0.003, overtake_epsilon=0.03, min_overtake_pauroc_gain=0.05, min_overtake_error_reduction=0.7, clinical_overtake_quality_only=true, require_non_regressing_quality=true, efficiency_overtake={2x speedup/cost, <=0.003 agg drop, <=0.005 label pAUROC drop, <=0.015 label q drop}, min_crown_quality=0.4, high-normal rounds.sampling with hard min_normal_studies=35 floor).
+FIXTURE_002_HASH = "sha256:b536ec2de530941cbffd92a672dfcc228105e4446a92b17b78684034a4d20259"
 V2_DEFAULT_FIXTURE_HASH = FIXTURE_HASH
 V1_FIXTURE_HASH = "sha256:3db697705f4995daa8de799f19ab5760e43eabf40098a24526e48b227d7f0ecf"
 
@@ -83,6 +83,8 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
     assert "metric_aggregation" not in built_default.pinned["scoring_rule"]
     assert "label_aggregation" not in built_default.pinned["scoring_rule"]
     assert "min_overtake_pauroc_gain" not in built_default.pinned["scoring_rule"]
+    assert "min_overtake_error_reduction" not in built_default.pinned["scoring_rule"]
+    assert "clinical_overtake_quality_only" not in built_default.pinned["scoring_rule"]
     assert "require_non_regressing_quality" not in built_default.pinned["scoring_rule"]
     assert "anchor_quality_margin" not in built_default.pinned["scoring_rule"]
     assert "efficiency_overtake" not in built_default.pinned["scoring_rule"]
@@ -97,7 +99,9 @@ def test_defaults_keep_historical_v2_hash_and_testnet_002_pins_parabolic_geometr
     assert sr["healthy_negative_weight"] == 0.55
     assert sr["weights"] == {"quality": 0.9, "speed": 0.05, "cost": 0.05}
     assert sr["overtake_epsilon"] == 0.03
-    assert sr["min_overtake_pauroc_gain"] == 0.025
+    assert sr["min_overtake_pauroc_gain"] == 0.05
+    assert sr["min_overtake_error_reduction"] == 0.7
+    assert sr["clinical_overtake_quality_only"] is True
     assert sr["require_non_regressing_quality"] is True
     assert sr["anchor_quality_margin"] == 0.003
     assert sr["efficiency_overtake"] == {

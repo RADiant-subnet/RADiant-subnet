@@ -359,7 +359,8 @@ def validate_rounds(value: Any) -> dict[str, Any]:
 SCORING_KEYS = {
     "name", "metric", "metric_aggregation", "label_aggregation", "efficiency_scaling", "healthy_negative_weight",
     "max_fpr", "auroc", "fbeta", "curve", "weights", "label_weights", "overtake_epsilon",
-    "min_overtake_pauroc_gain", "require_non_regressing_quality", "anchor_quality_margin",
+    "min_overtake_pauroc_gain", "min_overtake_error_reduction", "clinical_overtake_quality_only",
+    "require_non_regressing_quality", "anchor_quality_margin",
     "efficiency_overtake", "pricing_version", "min_crown_quality",
 }
 EFFICIENCY_OVERTAKE_KEYS = {
@@ -436,6 +437,8 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
         raise ManifestError(f"scoring_rule.min_crown_quality applies only to {SCORING_RULE_V2}")
     if name == SCORING_RULE_V1 and "require_non_regressing_quality" in v:
         raise ManifestError(f"scoring_rule.require_non_regressing_quality applies only to {SCORING_RULE_V2}")
+    if name == SCORING_RULE_V1 and "clinical_overtake_quality_only" in v:
+        raise ManifestError(f"scoring_rule.clinical_overtake_quality_only applies only to {SCORING_RULE_V2}")
     if name == SCORING_RULE_V1 and "anchor_quality_margin" in v:
         raise ManifestError(f"scoring_rule.anchor_quality_margin applies only to {SCORING_RULE_V2}")
     if name == SCORING_RULE_V1 and "efficiency_overtake" in v:
@@ -593,6 +596,32 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
             hi=0.5,
         )
 
+    raw_min_err_red = v.get("min_overtake_error_reduction")
+    min_overtake_error_reduction: float | None = None
+    if raw_min_err_red is not None:
+        if min_overtake_pauroc_gain <= 0.0:
+            raise ManifestError(
+                "scoring_rule.min_overtake_error_reduction requires scoring_rule.min_overtake_pauroc_gain > 0"
+            )
+        min_overtake_error_reduction = _num(
+            raw_min_err_red,
+            "scoring_rule.min_overtake_error_reduction",
+            lo=0.0,
+            hi=1.0,
+            lo_open=True,
+        )
+
+    raw_clinical_q_only = v.get("clinical_overtake_quality_only")
+    clinical_overtake_quality_only = False
+    if raw_clinical_q_only is not None:
+        if not isinstance(raw_clinical_q_only, bool):
+            raise ManifestError("scoring_rule.clinical_overtake_quality_only must be a boolean")
+        if raw_clinical_q_only and min_overtake_pauroc_gain <= 0.0:
+            raise ManifestError(
+                "scoring_rule.clinical_overtake_quality_only requires scoring_rule.min_overtake_pauroc_gain > 0"
+            )
+        clinical_overtake_quality_only = raw_clinical_q_only
+
     raw_require_non_regressing_q = v.get("require_non_regressing_quality")
     require_non_regressing_quality = False
     if raw_require_non_regressing_q is not None:
@@ -677,6 +706,10 @@ def validate_scoring_rule(value: Any, labels: list[str]) -> dict[str, Any]:
     # Omit default min_overtake_pauroc_gain=0.0 so historical manifests keep identical hashes.
     if min_overtake_pauroc_gain > 0.0:
         out["min_overtake_pauroc_gain"] = min_overtake_pauroc_gain
+    if min_overtake_error_reduction is not None:
+        out["min_overtake_error_reduction"] = min_overtake_error_reduction
+    if clinical_overtake_quality_only:
+        out["clinical_overtake_quality_only"] = True
     # Omit optional v2 overtake/anchor pins when unset/false so historical manifests keep identical hashes.
     if require_non_regressing_quality:
         out["require_non_regressing_quality"] = True
