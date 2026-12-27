@@ -173,9 +173,14 @@ Safety guarantees enforced on every tick:
 - **Git hygiene, scoring-rule rollback safety & automatic rollback:** runs git as the repo owner, requires a clean tracked worktree on `main` and a fast-forward merge, validates `Caddyfile` before reloading Caddy if changed, checks `/health` and strict `active` service states across a soak window, and rolls back automatically on failure (recording `failed_commit` so the timer does not retry-loop). On rollback, `ops/deploy.py` inspects active campaigns' `scoring_rule` features (`name`, `metric_aggregation`, `label_aggregation`) against the rollback target commit and keeps `radiant-round-worker` stopped if rolling back would mis-score an active campaign.
 
 #### Manual Upgrade (and Applying New DB Migrations)
+`ops/install_systemd.sh` intentionally preserves existing `/etc/radiant/*.env` files. If upgrading an older installation whose `/etc/radiant/*.env` URLs still use `sslmode=require`, migrate them to verified TLS (runtime `db/connection.py` and `scripts/backup_db.py` also auto-upgrade legacy `sslmode=require` to `verify-full` with the system/certifi CA bundle for zero-downtime upgrades, while `scripts.preflight` flags legacy `sslmode=require` configs):
+
 ```bash
 git pull
 sudo ./ops/install_systemd.sh
+# Migrate any legacy sslmode=require URLs in installed /etc/radiant/*.env files
+# (expands the glob inside a root shell and preserves any existing custom sslrootcert=):
+sudo bash -c 'sed -i -e "/sslrootcert=/!s/sslmode=require/sslmode=verify-full\&sslrootcert=system/g" -e "s/sslmode=require/sslmode=verify-full/g" /etc/radiant/*.env'
 sudo bash -c 'set -a; source /etc/radiant/admin.env; set +a; cd /opt/radiant && .venv/bin/python -m db.migrate'
 sudo systemctl restart radiant-api radiant-watcher radiant-worker radiant-round-worker radiant-weights
 ```

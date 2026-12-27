@@ -104,6 +104,14 @@ def check_config_safety(
                 f"rate limits disabled (read={s.api_rate_limit_read_per_min}, write={s.api_rate_limit_write_per_min})",
             )
         )
+
+    if s.database_url:
+        try:
+            connection.validate_database_tls(s.database_url, env=env, allow_upgrade=False)
+            results.append(CheckResult("database_tls", True, "verified TLS policy satisfied"))
+        except Exception as exc:
+            msg = str(exc) if isinstance(exc, ValueError) else "invalid Postgres connection string"
+            results.append(CheckResult("database_tls", False, msg))
     return results
 
 
