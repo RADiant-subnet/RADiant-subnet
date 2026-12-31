@@ -329,7 +329,7 @@ RADiant-subnet/
 | **R7.5** Evidence API, recomputing auditor & hardening | Complete (8 Dec 2026) | [docs/implementation/R7.5.md](docs/implementation/R7.5.md) |
 | **R8.1** Live DataHive staging cutover & 100-study validation | Complete (10 Dec 2026) | [docs/implementation/R8.1.md](docs/implementation/R8.1.md) |
 | **R8.2** Production `systemd` stack, backups, alerts & testnet rollout | Complete (12 Dec 2026) | [docs/implementation/R8.2.md](docs/implementation/R8.2.md) |
-| **R8.3** Production DataHive cutover & mainnet launch | Next | [docs/implementation-plan.md](docs/implementation-plan.md) |
+| **R8.3** Production DataHive cutover & mainnet launch | Cutover prep ready (live cutover pending) | [docs/implementation/R8.3.md](docs/implementation/R8.3.md) |
 
 </details>
 

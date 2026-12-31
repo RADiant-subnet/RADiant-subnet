@@ -10,12 +10,14 @@ whenever an unauthorized access, foreign IP, or auth failure is detected.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 from psycopg.types.json import Jsonb
 
@@ -147,9 +149,117 @@ def run_usage_audit(
     return findings
 
 
+def _parse_iso_utc(raw: Any) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("operator report missing UTC 'ran_at' timestamp")
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def extract_operator_read_only_events(report: Mapping[str, Any]) -> tuple[list[tuple[str, str | None]], datetime]:
+    """Extract ONLY verified read-only ``listed`` and ``metadata_read`` events from UAT/UAC JSON reports.
+
+    Never emits ``url_issued``, ``downloaded``, ``auth_failed``, or foreign-IP overrides so
+    unrelated or image-serving access remains 100% detectable by ``reconcile_usage_events``.
+    """
+    ran_at = _parse_iso_utc(report.get("ran_at"))
+    events: list[tuple[str, str | None]] = []
+
+    if isinstance(report.get("results"), list):
+        # scripts/datahive_uat.py --json-out transcript
+        for step in report["results"]:
+            if not isinstance(step, Mapping):
+                continue
+            if step.get("section") != "2. Listing" or step.get("http_status") is None:
+                continue
+            title = str(step.get("title") or "").strip()
+            if title.startswith("GET /files"):
+                events.append(("listed", None))
+            elif title.startswith("GET /metadata/"):
+                out = step.get("output")
+                fname = str(out.get("image_file") or "").strip() if isinstance(out, Mapping) else ""
+                if not fname:
+                    fname = title.removeprefix("GET /metadata/").strip()
+                if fname and not (fname.startswith("<") and fname.endswith(">")):
+                    events.append(("metadata_read", fname))
+        return events, ran_at
+
+    if "list_http_attempts" in report:
+        # scripts/campaign_draw_uac.py --json-out report
+        attempts = int(report.get("list_http_attempts") or 0)
+        if attempts < 0:
+            raise ValueError(f"invalid negative list_http_attempts={attempts}")
+        events.extend(("listed", None) for _ in range(attempts))
+        return events, ran_at
+
+    raise ValueError("unrecognized operator report JSON (expected datahive_uat 'results' or campaign_draw_uac 'list_http_attempts')")
+
+
+def record_operator_reports(
+    conn,
+    report_paths: Sequence[Path],
+    *,
+    source: str = "r8_3_operator_reconciliation",
+) -> int:
+    """Idempotently record verified read-only UAT/UAC events into ``datahive_fetch_log``."""
+    inserted = 0
+    for path in report_paths:
+        raw_bytes = path.read_bytes()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"operator report must be a JSON object: {path}")
+        events, ran_at = extract_operator_read_only_events(payload)
+        if not events:
+            continue
+        with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('radiant_operator_report:' || %s))", (digest,))
+            already = conn.execute(
+                "SELECT 1 FROM datahive_fetch_log WHERE detail->>'report_sha256' = %s LIMIT 1",
+                (digest,),
+            ).fetchone()
+            if already is not None:
+                continue
+            for idx, (ev_type, fname) in enumerate(events, start=1):
+                conn.execute(
+                    """
+                    INSERT INTO datahive_fetch_log (at, event_type, filename, draw_id, detail)
+                    VALUES (%s, %s, %s, NULL, %s)
+                    """,
+                    (
+                        ran_at,
+                        ev_type,
+                        fname,
+                        Jsonb(
+                            {
+                                "source": source,
+                                "report_file": path.name,
+                                "report_sha256": digest,
+                                "attempt": idx,
+                            }
+                        ),
+                    ),
+                )
+                inserted += 1
+    return inserted
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m data.usage_audit")
     p.add_argument("--hours", type=float, default=24.0, help="lookback window in hours (default 24)")
+    p.add_argument(
+        "--reconcile-operator-report",
+        action="append",
+        dest="operator_reports",
+        default=None,
+        metavar="PATH",
+        help="idempotently record verified read-only listed/metadata_read events from a UAT/UAC JSON report before auditing",
+    )
     args = p.parse_args(argv)
     s = config.settings()
     if not s.datahive_api_base or not s.datahive_api_key:
@@ -163,6 +273,10 @@ def main(argv: list[str] | None = None) -> int:
     window_from = now - timedelta(hours=args.hours)
     client = DataHiveClient(s.datahive_api_base, s.datahive_api_key, mode="spec")
     with connect() as conn:
+        if args.operator_reports:
+            report_paths = [Path(p_str) for p_str in args.operator_reports]
+            recorded = record_operator_reports(conn, report_paths)
+            print(f"usage_audit: reconciled {recorded} verified read-only operator event(s) from {len(report_paths)} report(s)")
         findings = run_usage_audit(conn, client, window_from=window_from, window_to=now, expected_ip=s.validator_egress_ip)
     if findings:
         print(f"BREACH ALERT: {len(findings)} unauthorized DataHive usage finding(s):", file=sys.stderr)
