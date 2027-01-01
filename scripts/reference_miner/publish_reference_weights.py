@@ -150,27 +150,28 @@ including the enforceable **Section 3.2 Use Restrictions**:
   restrictions, include a copy of `LICENSE`, include `NOTICE.txt`, and carry
   prominent notices on modified files.
 
-## Prototype Training & Calibration Provenance
+{provenance_section}"""
 
-`prototypes.safetensors` and `mavl_config.json` (MAVL-lite Variant C:
-multi-aspect text prompts + Tip-Adapter visual prototypes + domain-debiased L2
-logistic head + 5%-clinic-prior calibration) were trained strictly on
-commercially permissive public chest X-ray datasets (`1,230` train / `809`
-patient- and article-disjoint held-out eval):
 
-- **NIH ChestX-ray14** (*NIH Open Access*, attribution required) — `fibrosis`,
-  `pneumonia`, healthy normals, and competing-pathology negatives.
-- **RSNA Pneumonia Detection** (*RSNA Terms*, NIH base) — radiologist-adjudicated
-  `pneumonia`, healthy normals, and hard non-pneumonia negatives.
-- **TBX11K (core split only)** (*CC BY 4.0*, excluding bundled
-  Montgomery/Shenzhen subsets) — `tuberculosis` and healthy normals.
-- **PMC Open Access Commercial Subset** (*JATS XML-verified `CC BY` / `CC0`
-  articles with per-figure third-party rights filtering*) — modality-verified
-  frontal `silicosis` / silicotuberculosis exemplars.
-
-See `radiant_sdk/docs/embeddinggemma-mavl-lite-experiment.md` in the RADiant
-repository for the full held-out `testnet-cxr-002` audit metrics.
-"""
+def _render_provenance_section(training_sources: list[str] | None) -> str:
+    """Render an optional provenance section only when backed by actual artifact metadata."""
+    if not training_sources:
+        return (
+            "## Prototype Provenance\n\n"
+            "See `mavl_config.json` in this repository (and "
+            "`radiant_sdk/docs/embeddinggemma-mavl-lite-experiment.md` for the RADiant "
+            "reference revision) for the training and calibration dataset provenance "
+            "associated with `prototypes.safetensors`.\n"
+        )
+    bullets = "\n".join(f"- {src}" for src in training_sources)
+    return (
+        "## Prototype Training & Calibration Provenance\n\n"
+        "`prototypes.safetensors` and `mavl_config.json` declare the following "
+        "training/calibration sources:\n\n"
+        f"{bullets}\n\n"
+        "See `radiant_sdk/docs/embeddinggemma-mavl-lite-experiment.md` in the RADiant "
+        "repository for evaluation methodology, split-disjointness scope, and audit metrics.\n"
+    )
 
 MODIFICATIONS_SUMMARY = """Derived from {src}@{rev}.
 
@@ -440,7 +441,21 @@ LICENSE_TEXT = (
 )
 
 
-def write_legal_files(out_dir: Path) -> list[Path]:
+def _validate_mavl_config(cfg_path: Path) -> dict[str, object]:
+    """Parse and validate ``mavl_config.json`` before staging or uploading."""
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid mavl_config.json ({cfg_path}): {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"invalid mavl_config.json ({cfg_path}): expected JSON object")
+    labels = parsed.get("labels")
+    if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x.strip() for x in labels):
+        raise ValueError(f"invalid mavl_config.json ({cfg_path}): 'labels' must be a non-empty list of strings")
+    return parsed
+
+
+def write_legal_files(out_dir: Path, *, training_sources: list[str] | None = None) -> list[Path]:
     """Write HAI-DEF-compliant LICENSE, NOTICE.txt, and README.md into ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)
     license_path = out_dir / "LICENSE"
@@ -454,6 +469,7 @@ def write_legal_files(out_dir: Path) -> list[Path]:
             rev=SOURCE_REVISION,
             required_notice=REQUIRED_HAI_DEF_NOTICE,
             prohibited_url=HAI_DEF_PROHIBITED_USE_URL,
+            provenance_section=_render_provenance_section(training_sources),
         ),
         encoding="utf-8",
     )
@@ -569,9 +585,16 @@ def build_bundle(out_dir: Path, artifacts_dir: Path, token: str | None) -> Path:
     save_file(kept, str(out_dir / "model.safetensors"), metadata=metadata)
     print(f"stripped {dropped} audio tensors; kept {len(kept)} text+vision tensors")
 
+    cfg_parsed = _validate_mavl_config(cfg_src)
+    raw_sources = cfg_parsed.get("training_sources")
+    training_sources = (
+        [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
+        if isinstance(raw_sources, list)
+        else None
+    )
     shutil.copy2(proto_src, out_dir / "prototypes.safetensors")
     shutil.copy2(cfg_src, out_dir / "mavl_config.json")
-    write_legal_files(out_dir)
+    write_legal_files(out_dir, training_sources=training_sources)
     return out_dir
 
 
@@ -637,18 +660,25 @@ def _upload_folder_checked(
 
 
 def stage_artifacts_and_legal(out_dir: Path, artifacts_dir: Path) -> list[Path]:
-    """Copy ``prototypes.safetensors`` + ``mavl_config.json`` and write legal files into ``out_dir``."""
+    """Validate & copy ``prototypes.safetensors`` + ``mavl_config.json`` and write legal files into ``out_dir``."""
     proto_src = artifacts_dir / "prototypes.safetensors"
     cfg_src = artifacts_dir / "mavl_config.json"
     for required in (proto_src, cfg_src):
         if not required.is_file():
             raise FileNotFoundError(f"missing required MAVL artifact: {required}")
+    cfg_parsed = _validate_mavl_config(cfg_src)
+    raw_sources = cfg_parsed.get("training_sources")
+    training_sources = (
+        [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
+        if isinstance(raw_sources, list)
+        else None
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     proto_dst = out_dir / "prototypes.safetensors"
     cfg_dst = out_dir / "mavl_config.json"
     shutil.copy2(proto_src, proto_dst)
     shutil.copy2(cfg_src, cfg_dst)
-    legal = write_legal_files(out_dir)
+    legal = write_legal_files(out_dir, training_sources=training_sources)
     return [proto_dst, cfg_dst, *legal]
 
 

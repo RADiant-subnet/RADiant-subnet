@@ -45,16 +45,23 @@ from typing import Any
 import modal
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 APP_NAME = "radiant-reference-miner-train"
 VOL_NAME = "radiant-cxr-commercial"
 VOL_ROOT = Path("/vol/cxr_commercial")
 MODEL_ID = "radiant-bittensor/embeddinggemma-biomed-mavl-lite"
 MODEL_REVISION = "b2a30446b109bbbcbbc76e8c89c7d047daa5cd41"
 LABELS = ("tuberculosis", "silicosis", "pneumonia", "fibrosis")
+
+
+def _repo_root() -> Path:
+    """Resolve repository root lazily for local stages (safe when mounted at /root in Modal)."""
+    p = Path(__file__).resolve()
+    for candidate in p.parents:
+        if (candidate / "campaign" / "fixtures" / "testnet-cxr-002.json").is_file():
+            return candidate
+    if len(p.parents) > 2:
+        return p.parents[2]
+    return p.parent
 
 TBX11K_TAR_URL = (
     "https://assets.supervisely.com/remote/"
@@ -229,10 +236,26 @@ def _array_to_uint16_png_bytes(arr: np.ndarray) -> bytes:
 
 
 def _dhash(img: Any) -> str:
+    """64-bit difference hash normalized across 8-bit, 16-bit (I;16), and RGB images.
+
+    Pillow's ``Image.convert("L")`` clips ``I;16`` pixels above 255 rather than
+    scaling them, so we linearly normalize to ``uint8`` luminance first.
+    """
     from PIL import Image
 
-    arr = np.asarray(img.convert("L").resize((9, 8), Image.Resampling.BILINEAR), dtype=np.int16)
-    bits = "".join("1" if b else "0" for b in (arr[:, 1:] > arr[:, :-1]).ravel())
+    arr = np.asarray(img)
+    if arr.ndim == 3:
+        arr = np.asarray(img.convert("L"), dtype=np.float32)
+    else:
+        arr = arr.astype(np.float32)
+    lo, hi = float(arr.min()), float(arr.max())
+    if hi > lo:
+        u8 = np.clip(np.rint((arr - lo) / (hi - lo) * 255.0), 0.0, 255.0).astype(np.uint8)
+    else:
+        u8 = np.zeros(arr.shape, dtype=np.uint8)
+    thumb = Image.fromarray(u8, mode="L").resize((9, 8), Image.Resampling.BILINEAR)
+    t_arr = np.asarray(thumb, dtype=np.int16)
+    bits = "".join("1" if b else "0" for b in (t_arr[:, 1:] > t_arr[:, :-1]).ravel())
     return f"{int(bits, 2):016x}"
 
 
@@ -843,6 +866,10 @@ def _group_folds(records: list[dict[str, Any]], k: int = 5, seed: int = 42) -> n
 
 
 def train_and_audit(cache_dir: Path, out_dir: Path) -> dict[str, Any]:
+    repo_root = _repo_root()
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
     from safetensors.numpy import load_file, save_file
     from campaign.manifest import normalise_pins
     from round.quality import binary_auroc, compute_entry_quality
@@ -867,6 +894,27 @@ def train_and_audit(cache_dir: Path, out_dir: Path) -> dict[str, Any]:
 
     tr_recs = [r for r in filtered if r["split"] == "train"]
     ev_recs = [r for r in filtered if r["split"] == "eval"]
+
+    # Defense-in-depth cross-source image deduplication between NIH14 and RSNA
+    # (drops any eval study whose normalized embedding cosine similarity to an
+    # opposite-source train study is >= 0.99, catching exact/re-windowed duplicates).
+    tr_nih_list = [emb_by_row[sid_to_idx[r["study_id"]]] for r in tr_recs if r["source"].startswith("nih14")]
+    tr_rsna_list = [emb_by_row[sid_to_idx[r["study_id"]]] for r in tr_recs if r["source"].startswith("rsna")]
+    tr_nih_n = _l2_norm(np.stack(tr_nih_list, axis=0)) if tr_nih_list else None
+    tr_rsna_n = _l2_norm(np.stack(tr_rsna_list, axis=0)) if tr_rsna_list else None
+    deduped_ev: list[dict[str, Any]] = []
+    dropped_cross_dups = 0
+    for r in ev_recs:
+        e = _l2_norm(emb_by_row[sid_to_idx[r["study_id"]]].reshape(1, -1))[0]
+        if tr_nih_n is not None and r["source"].startswith("rsna") and float(np.max(tr_nih_n @ e)) >= 0.99:
+            dropped_cross_dups += 1
+            continue
+        if tr_rsna_n is not None and r["source"].startswith("nih14") and float(np.max(tr_rsna_n @ e)) >= 0.99:
+            dropped_cross_dups += 1
+            continue
+        deduped_ev.append(r)
+    ev_recs = deduped_ev
+
     emb_tr = np.stack([emb_by_row[sid_to_idx[r["study_id"]]] for r in tr_recs], axis=0)
     emb_ev = np.stack([emb_by_row[sid_to_idx[r["study_id"]]] for r in ev_recs], axis=0)
     y_tr = np.array([[int(bool(r["labels"][l])) for l in LABELS] for r in tr_recs], dtype=np.int32)
@@ -941,7 +989,7 @@ def train_and_audit(cache_dir: Path, out_dir: Path) -> dict[str, Any]:
     probs_c = _sigmoid(ev_c * sc_c[None, :] + bi_c[None, :])
 
     # Audit against exact testnet-cxr-002 manifest via round.quality.compute_entry_quality
-    manifest_cfg = normalise_pins(json.loads((REPO_ROOT / "campaign/fixtures/testnet-cxr-002.json").read_text()))
+    manifest_cfg = normalise_pins(json.loads((repo_root / "campaign/fixtures/testnet-cxr-002.json").read_text()))
     items = [{"study_id": r["study_id"], "labels": {l: int(bool(r["labels"][l])) for l in LABELS}} for r in ev_recs]
     preds = {r["study_id"]: {l: float(probs_c[i, j]) for j, l in enumerate(LABELS)} for i, r in enumerate(ev_recs)}
     qr_all = compute_entry_quality(items=items, predictions_by_key=preds, key_field="study_id", manifest=manifest_cfg, eligible_labels=LABELS)
@@ -974,6 +1022,7 @@ def train_and_audit(cache_dir: Path, out_dir: Path) -> dict[str, Any]:
     (out_dir / "mavl_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     report = {
         "train_n": len(tr_recs), "eval_n": len(ev_recs),
+        "dropped_cross_source_dups": dropped_cross_dups,
         "quality_q_all_eval": round(float(qr_all.quality), 4),
         "quality_q_pure_normal_eval": round(float(qr_pure.quality), 4),
         "per_label_all_eval": {
