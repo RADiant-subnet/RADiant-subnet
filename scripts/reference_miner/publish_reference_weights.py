@@ -8,7 +8,7 @@ Run from the repository root with build + inference dependencies installed:
         --with torch --with pillow \\
         --with "transformers>=5.27.0" --with "sentence-transformers[image]>=6.3.0" \\
         --with accelerate \\
-        python scripts/publish_reference_weights.py \\
+        python scripts/reference_miner/publish_reference_weights.py \\
         --artifacts-dir <dir-with-prototypes> --out /tmp/ref-weights \\
         [--repo <user-or-org>/embeddinggemma-biomed-mavl-lite] [--public]
 
@@ -16,8 +16,18 @@ Or refresh ONLY ``LICENSE``, ``NOTICE.txt``, and ``README.md`` on an existing
 Hugging Face repository (no torch/transformers or 880 MB weight re-upload):
 
     HF_UPLOAD_TOKEN=<org-write-token> \\
-      uv run --extra sdk python scripts/publish_reference_weights.py \\
+      uv run --extra sdk python scripts/reference_miner/publish_reference_weights.py \\
         --update-legal-only \\
+        --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
+
+Or update ONLY MAVL artifacts (``prototypes.safetensors``, ``mavl_config.json``)
+plus legal files (``LICENSE``, ``NOTICE.txt``, ``README.md``) on an existing
+Hugging Face repository without re-uploading ``model.safetensors``:
+
+    HF_UPLOAD_TOKEN=<org-write-token> \\
+      uv run --extra sdk python scripts/reference_miner/publish_reference_weights.py \\
+        --update-artifacts-only \\
+        --artifacts-dir <dir-with-prototypes> \\
         --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
 
 What this script does:
@@ -55,7 +65,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 SOURCE_REPO = "google/embeddinggemma-biomed"
@@ -140,13 +150,28 @@ including the enforceable **Section 3.2 Use Restrictions**:
   restrictions, include a copy of `LICENSE`, include `NOTICE.txt`, and carry
   prominent notices on modified files.
 
-## Testnet Reference Calibration Note
+{provenance_section}"""
 
-`prototypes.safetensors` is provided as a RADiant testnet seed baseline
-calibrated on Montgomery + Shenzhen (TB), NIH ChestX-ray14, and Open-i / PMC-OA
-studies. Miners targeting commercially deployable models should recalibrate
-their own prototypes/heads on verified commercially permissive datasets.
-"""
+
+def _render_provenance_section(training_sources: list[str] | None) -> str:
+    """Render an optional provenance section only when backed by actual artifact metadata."""
+    if not training_sources:
+        return (
+            "## Prototype Provenance\n\n"
+            "See `mavl_config.json` in this repository (and "
+            "`radiant_sdk/docs/embeddinggemma-mavl-lite-experiment.md` for the RADiant "
+            "reference revision) for the training and calibration dataset provenance "
+            "associated with `prototypes.safetensors`.\n"
+        )
+    bullets = "\n".join(f"- {src}" for src in training_sources)
+    return (
+        "## Prototype Training & Calibration Provenance\n\n"
+        "`prototypes.safetensors` and `mavl_config.json` declare the following "
+        "training/calibration sources:\n\n"
+        f"{bullets}\n\n"
+        "See `radiant_sdk/docs/embeddinggemma-mavl-lite-experiment.md` in the RADiant "
+        "repository for evaluation methodology, split-disjointness scope, and audit metrics.\n"
+    )
 
 MODIFICATIONS_SUMMARY = """Derived from {src}@{rev}.
 
@@ -416,7 +441,21 @@ LICENSE_TEXT = (
 )
 
 
-def write_legal_files(out_dir: Path) -> list[Path]:
+def _validate_mavl_config(cfg_path: Path) -> dict[str, object]:
+    """Parse and validate ``mavl_config.json`` before staging or uploading."""
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid mavl_config.json ({cfg_path}): {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"invalid mavl_config.json ({cfg_path}): expected JSON object")
+    labels = parsed.get("labels")
+    if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x.strip() for x in labels):
+        raise ValueError(f"invalid mavl_config.json ({cfg_path}): 'labels' must be a non-empty list of strings")
+    return parsed
+
+
+def write_legal_files(out_dir: Path, *, training_sources: list[str] | None = None) -> list[Path]:
     """Write HAI-DEF-compliant LICENSE, NOTICE.txt, and README.md into ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)
     license_path = out_dir / "LICENSE"
@@ -430,6 +469,7 @@ def write_legal_files(out_dir: Path) -> list[Path]:
             rev=SOURCE_REVISION,
             required_notice=REQUIRED_HAI_DEF_NOTICE,
             prohibited_url=HAI_DEF_PROHIBITED_USE_URL,
+            provenance_section=_render_provenance_section(training_sources),
         ),
         encoding="utf-8",
     )
@@ -545,9 +585,16 @@ def build_bundle(out_dir: Path, artifacts_dir: Path, token: str | None) -> Path:
     save_file(kept, str(out_dir / "model.safetensors"), metadata=metadata)
     print(f"stripped {dropped} audio tensors; kept {len(kept)} text+vision tensors")
 
+    cfg_parsed = _validate_mavl_config(cfg_src)
+    raw_sources = cfg_parsed.get("training_sources")
+    training_sources = (
+        [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
+        if isinstance(raw_sources, list)
+        else None
+    )
     shutil.copy2(proto_src, out_dir / "prototypes.safetensors")
     shutil.copy2(cfg_src, out_dir / "mavl_config.json")
-    write_legal_files(out_dir)
+    write_legal_files(out_dir, training_sources=training_sources)
     return out_dir
 
 
@@ -612,13 +659,36 @@ def _upload_folder_checked(
     return 0, commit.oid
 
 
+def stage_artifacts_and_legal(out_dir: Path, artifacts_dir: Path) -> list[Path]:
+    """Validate & copy ``prototypes.safetensors`` + ``mavl_config.json`` and write legal files into ``out_dir``."""
+    proto_src = artifacts_dir / "prototypes.safetensors"
+    cfg_src = artifacts_dir / "mavl_config.json"
+    for required in (proto_src, cfg_src):
+        if not required.is_file():
+            raise FileNotFoundError(f"missing required MAVL artifact: {required}")
+    cfg_parsed = _validate_mavl_config(cfg_src)
+    raw_sources = cfg_parsed.get("training_sources")
+    training_sources = (
+        [str(s) for s in raw_sources if isinstance(s, str) and s.strip()]
+        if isinstance(raw_sources, list)
+        else None
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proto_dst = out_dir / "prototypes.safetensors"
+    cfg_dst = out_dir / "mavl_config.json"
+    shutil.copy2(proto_src, proto_dst)
+    shutil.copy2(cfg_src, cfg_dst)
+    legal = write_legal_files(out_dir, training_sources=training_sources)
+    return [proto_dst, cfg_dst, *legal]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="output directory for the stripped weights bundle (optional with --update-legal-only)",
+        help="output directory for the stripped weights bundle (optional with --update-legal-only / --update-artifacts-only)",
     )
     p.add_argument(
         "--artifacts-dir",
@@ -630,6 +700,11 @@ def main(argv: list[str] | None = None) -> int:
         "--update-legal-only",
         action="store_true",
         help="write/upload only LICENSE, NOTICE.txt, and README.md without downloading or re-uploading weights",
+    )
+    p.add_argument(
+        "--update-artifacts-only",
+        action="store_true",
+        help="write/upload only prototypes.safetensors, mavl_config.json, and legal files without re-uploading model.safetensors",
     )
     p.add_argument("--repo", help="org/name to upload to; omit to build and verify locally only")
     p.add_argument(
@@ -643,6 +718,9 @@ def main(argv: list[str] | None = None) -> int:
         help="skip local CPU EmbeddingGemmaMAVLLite warmup verification (still runs gate g5 file checks)",
     )
     args = p.parse_args(argv)
+
+    if args.update_legal_only and args.update_artifacts_only:
+        p.error("--update-legal-only and --update-artifacts-only are mutually exclusive")
 
     token = os.environ.get("HF_TOKEN") or None
     upload_token = os.environ.get("HF_UPLOAD_TOKEN") or token
@@ -665,6 +743,31 @@ def main(argv: list[str] | None = None) -> int:
                 public=args.public,
                 upload_token=upload_token,
                 commit_message="docs(license): add full HAI-DEF Terms of Use, Section 3.2 notices, and exact NOTICE.txt",
+                create_repo=False,
+            )
+            return rc
+
+    if args.update_artifacts_only:
+        if args.artifacts_dir is None:
+            p.error("--update-artifacts-only requires --artifacts-dir")
+        if not args.repo and args.out is None:
+            p.error("--update-artifacts-only requires --repo and/or --out")
+        if args.out is not None:
+            _validate_non_overlapping_dirs(args.out, args.artifacts_dir)
+            written = stage_artifacts_and_legal(args.out, args.artifacts_dir)
+            print(f"wrote artifacts + legal files to {args.out}: {', '.join(fp.name for fp in written)}")
+            if not args.repo:
+                return 0
+        with tempfile.TemporaryDirectory(prefix="radiant-mavl-artifacts-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            written = stage_artifacts_and_legal(tmp_path, args.artifacts_dir)
+            print(f"staged artifacts + legal files: {', '.join(fp.name for fp in written)}")
+            rc, _ = _upload_folder_checked(
+                repo=args.repo,
+                folder_path=tmp_path,
+                public=args.public,
+                upload_token=upload_token,
+                commit_message="feat(weights): retrain MAVL-lite prototypes on commercially permissive CXR datasets",
                 create_repo=False,
             )
             return rc

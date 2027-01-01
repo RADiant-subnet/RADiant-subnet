@@ -34,7 +34,7 @@ fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; exit 1; }
 
 if [[ $STACK_ONLY -eq 0 && -z "$RESUME" ]] && grep -q '^HF_REPO_ID=torchxrayvision/' radiant_sdk/reference_miner/.env.template; then
   fail "the reference miner still points at the pickle weights; publish the safetensors copy first:
-    HF_TOKEN=<write token> uv run --extra sdk --extra r0-models python scripts/publish_reference_weights.py --out /tmp/ref-weights --repo <org>/densenet121-res224-all-safetensors
+    HF_TOKEN=<write token> uv run --extra sdk --extra r0-models python scripts/reference_miner/publish_reference_weights.py --out /tmp/ref-weights --repo <org>/densenet121-res224-all-safetensors
   then set HF_REPO_ID and HF_REVISION in radiant_sdk/reference_miner/.env.template"
 fi
 
