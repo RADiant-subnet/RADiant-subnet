@@ -1,4 +1,4 @@
-"""Unit tests for scripts/publish_reference_weights.py HAI-DEF legal artifacts & --update-legal-only."""
+"""Unit tests for scripts/reference_miner/publish_reference_weights.py HAI-DEF legal artifacts & update modes."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from radiant_sdk.checks import check_weight_files
-from scripts import publish_reference_weights as prw
+from scripts.reference_miner import publish_reference_weights as prw
 
 
 def test_write_legal_files_meets_hai_def_section_3_1_and_g5(tmp_path: Path) -> None:

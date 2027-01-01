@@ -4,7 +4,7 @@
 # image already provides. The validator installs it with --no-deps
 # --require-hashes, so the lock must list every extra package.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BASE=radiant_sdk/base_image/requirements.txt
 OUT=radiant_sdk/reference_miner/requirements.lock
 TMP=$(mktemp)

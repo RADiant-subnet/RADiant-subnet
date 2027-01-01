@@ -8,7 +8,7 @@ Run from the repository root with build + inference dependencies installed:
         --with torch --with pillow \\
         --with "transformers>=5.27.0" --with "sentence-transformers[image]>=6.3.0" \\
         --with accelerate \\
-        python scripts/publish_reference_weights.py \\
+        python scripts/reference_miner/publish_reference_weights.py \\
         --artifacts-dir <dir-with-prototypes> --out /tmp/ref-weights \\
         [--repo <user-or-org>/embeddinggemma-biomed-mavl-lite] [--public]
 
@@ -16,7 +16,7 @@ Or refresh ONLY ``LICENSE``, ``NOTICE.txt``, and ``README.md`` on an existing
 Hugging Face repository (no torch/transformers or 880 MB weight re-upload):
 
     HF_UPLOAD_TOKEN=<org-write-token> \\
-      uv run --extra sdk python scripts/publish_reference_weights.py \\
+      uv run --extra sdk python scripts/reference_miner/publish_reference_weights.py \\
         --update-legal-only \\
         --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
 
@@ -25,7 +25,7 @@ plus legal files (``LICENSE``, ``NOTICE.txt``, ``README.md``) on an existing
 Hugging Face repository without re-uploading ``model.safetensors``:
 
     HF_UPLOAD_TOKEN=<org-write-token> \\
-      uv run --extra sdk python scripts/publish_reference_weights.py \\
+      uv run --extra sdk python scripts/reference_miner/publish_reference_weights.py \\
         --update-artifacts-only \\
         --artifacts-dir <dir-with-prototypes> \\
         --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
@@ -65,7 +65,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 SOURCE_REPO = "google/embeddinggemma-biomed"
