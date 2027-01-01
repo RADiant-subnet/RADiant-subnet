@@ -88,20 +88,40 @@ Other strong vision-language / embedding foundations compatible with this exact 
 
 ## 4. Public Chest X-Ray Datasets for Offline Training
 
-Miners never see validator evaluation images (which come fresh from DataHive on every round). Useful public corpora for offline training, fine-tuning, and calibration include:
+Miners never see validator evaluation images (which come fresh from DataHive on every round). **Miners are expected to train their models on public datasets — ideally with commercially permissive licenses**, because evaluated miner code and validator-pinned Hugging Face weights become **public** after the campaign's reveal delay and downstream clinical/commercial adoption depends on clean licensing.
 
-| Dataset | Highlights & Label Relevance |
-| :--- | :--- |
-| **NIH ChestX-ray14** | 112k frontal CXRs across 14 findings (`pneumonia`, `fibrosis`, `infiltration`, `nodule`, `effusion`, etc.). |
-| **CheXpert** | 224k CXRs with radiologist-validated test set (strong for general cardiopulmonary pre-training). |
-| **MIMIC-CXR v2** | 377k CXRs paired with free-text radiology reports (standard corpus for VLP / MAVL / report-derived pseudo-labels; requires PhysioNet credentialed access). |
-| **PadChest** | 160k CXRs with 150+ fine-grained radiographic findings (valuable long-tail coverage, including TB/fibrotic patterns and non-US distribution shift). |
-| **Shenzhen & Montgomery County CXR** | Dedicated **tuberculosis** chest X-ray datasets (essential since Western datasets under-represent TB). |
-| **TBX11K / NIAID TB Portals** | Larger **tuberculosis** classification & localization corpora. |
-| **RSNA Pneumonia** | 26k+ CXRs with radiologist-annotated **pneumonia** labels and bounding boxes. |
-| **VinDr-CXR** | 18k CXRs annotated by multiple radiologists across 22 local + 6 global findings (includes `tuberculosis`, `pneumonia`, `pulmonary fibrosis`). |
+*(Always verify each dataset's and upstream backbone's current license terms directly before publishing weights — the summaries below are technical guidance, not legal advice.)*
 
-> **Note on `silicosis`:** Dedicated public silicosis datasets are small compared to general CXR pools (e.g., ILO pneumoconiosis / coal workers' pneumoconiosis subsets). Multi-aspect vision-language models (Section 2, e.g. MAVL) and teacher distillation (see [`medgemma2-and-vlm-campaigns.md`](./medgemma2-and-vlm-campaigns.md)) are particularly effective for bridging scarce `silicosis` labels using visual descriptors (*bilateral upper/mid-zone small rounded opacities, hilar/eggshell calcification, progressive massive fibrosis*).
+### Commercially Permissive Public Datasets (Recommended Core Stack for `testnet-cxr-002`)
+
+| Dataset | Scale | `testnet-cxr-002` Labels Covered | License / Terms | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **NIH ChestX-ray14** | 112k frontal CXRs | **`pneumonia`**, **`fibrosis`**, healthy (`No Finding`), + 12 competing-pathology negatives | **NIH Open Access** (free for commercial & research use; attribution required) | Core commercial foundation for `fibrosis`, healthy specificity, and other-disease negatives (`atelectasis`, `effusion`, `infiltration`, `nodule`, etc.). |
+| **RSNA Pneumonia Detection** | ~30k CXRs | **`pneumonia`** (radiologist-adjudicated), healthy, non-pneumonia lung opacity | **RSNA Terms** (commercial & non-commercial allowed w/ attribution; built on NIH images) | Cleaner radiologist-annotated `pneumonia` labels than NIH NLP labels; deduplicate patient IDs against NIH ChestX-ray14. |
+| **TBX11K** *(core split)* | 11.2k CXRs | **`tuberculosis`** (1.2k), healthy (5k), sick-non-TB (5k) | **CC BY 4.0** (commercial use allowed w/ attribution) | Best commercially permissive TB + hard-negative corpus. Exclude the small bundled Montgomery/Shenzhen subsets for strict license hygiene. |
+| **PMC Open Access Commercial Subset** (`PMC-OA` / `BIOMEDICA` **CC BY / CC0** filter) | Tens–low hundreds of clean frontal CXRs after filtering | **`silicosis`**, **silicotuberculosis**, long-tail findings | **CC BY / CC0** *(filter strictly to exclude `CC BY-NC` articles)* | Only truly commercially permissive open source of real `silicosis` CXRs. Filter aggressively to drop CT slices, histopathology, and multi-panel figures; ideal for few-shot visual prototypes and threshold calibration (see [`embeddinggemma-mavl-lite-experiment.md`](./embeddinggemma-mavl-lite-experiment.md)). |
+| **NLM Open-i (Indiana Univ. CXR)** *(optional)* | ~7.5k CXRs + ~4k reports | **`pneumonia`**, **`fibrosis`**, healthy, multi-finding reports | **NLM / Open-i** *(pull directly from NLM Open-i; avoid third-party mirrors tagged `CC BY-NC-ND`)* | Extra multi-site report-paired CXRs for VLP alignment and domain diversity. |
+
+### Research-Only / Non-Commercial Datasets (Restrictive Licenses)
+
+These widely used academic benchmarks carry non-commercial or scientific-research-only clauses — **avoid them if you need commercially clean weights** (or obtain explicit commercial permission from the custodians):
+
+| Dataset | Scale & `testnet-cxr-002` Relevance | License / Restriction |
+| :--- | :--- | :--- |
+| **VinDr-CXR** | 18k multi-radiologist CXRs covering `tuberculosis`, `pneumonia`, `pulmonary fibrosis`, and normal from shared sites. | PhysioNet Credentialed Health Data License 1.5.0 (**scientific research only**). |
+| **MIMIC-CXR v2** | 377k CXRs + free-text radiology reports (standard VLP / MAVL corpus; `pneumonia`, report-mined `fibrosis`). | PhysioNet Credentialed Health Data License 1.5.0 (**scientific research only**). |
+| **CheXpert** | 224k CXRs with radiologist-validated test set (`pneumonia`, general cardiopulmonary pre-training). | Stanford Research License (**strictly non-commercial**). |
+| **PadChest** | 160k CXRs across 150+ findings (`fibrosis`, `TB`, and a small rare tail of **`silicosis` / `pneumoconiosis`**). | BIMCV-PadChest Research Use Agreement (**research only**). |
+| **Silicodata** ([`IAB-IITJ/Silicodata`](https://github.com/IAB-IITJ/Silicodata)) | ~3,044 labeled CXRs (Set A) + 445 annotated CXRs (Set B): **`silicosis`**, **silicotuberculosis**, `TB`, normal. | IIT Jodhpur IAB Lab signed DUA (**research / educational use only**). |
+| **Shenzhen & Montgomery County CXR** | ~800 dedicated **`tuberculosis`** & normal CXRs. | NLM / partner hospital IRB terms (**research / educational focus**). |
+| **NIAID TB Portals** | Multi-modal **`tuberculosis`** cohort (CXRs, CT, clinical metadata). | NIH / NIAID Data Use Agreement (registration required; verify commercial terms with NIAID). |
+
+### Practical Blueprint for `silicosis` & Anti-Shortcut Training (`testnet-cxr-002`)
+- **Why `silicosis` needs special handling:** Under `testnet-cxr-002`'s dual geometric aggregation (`label_aggregation: "geometric"`, `metric_aggregation: "geometric"`), a near-chance `silicosis` head collapses overall round quality **`Q -> 0.0`**. Yet standard Western hospital datasets lack a `silicosis` label, and dedicated cohorts like Silicodata carry research-only DUAs.
+- **Recommended commercial-clean approach:**
+  1. Train/adapt strong heads on **NIH ChestX-ray14** (`fibrosis` + normals + other-disease negatives) + **RSNA Pneumonia** (clean `pneumonia`, patient-deduped against NIH14) + **TBX11K CC BY 4.0 core** (`tuberculosis` + sick-non-TB + normals), using **domain-debiased negative sampling** so the classifier does not overfit dataset/scanner shortcuts across sources.
+  2. Pair a commercially usable biomedical vision-language / foundation backbone (e.g., **BioViL-T** [MIT], **Google HAI-DEF** models like `EmbeddingGemma-Biomed` / `MedSigLIP` [commercial use permitted under HAI-DEF Terms of Use], or Apache-2.0/MIT `timm` backbones) with **MAVL multi-aspect visual descriptors** (Section 2: *bilateral upper/mid-zone small rounded opacities, hilar/eggshell calcification, progressive massive fibrosis*) or offline teacher distillation ([`medgemma2-and-vlm-campaigns.md`](./medgemma2-and-vlm-campaigns.md)).
+  3. Anchor and calibrate the `silicosis` `0.20` operating threshold (`5%` clinic prevalence `F₂`) with few-shot visual prototypes from the **CC BY / CC0 PMC-OA Commercial Subset** (and optionally reference **ILO / NIOSH B-Reader** standard radiographs for visual sanity-checking).
 
 ---
 
