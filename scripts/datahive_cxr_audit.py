@@ -26,6 +26,14 @@ Examples:
         --log-to-db \\
         --serve 8765
 
+    # Sample only from specific UTC ingestion date(s) (comma- or space-separated):
+    uv run --extra validator python -m scripts.datahive_cxr_audit \\
+        --manifest campaign/fixtures/testnet-cxr-002.json \\
+        --dates 2027-01-01 \\
+        --per-category 2 \\
+        --reset-after \\
+        --serve 8765
+
     # Staging sample + HTML gallery + reset served state afterward:
     uv run --extra validator python -m scripts.datahive_cxr_audit \\
         --manifest campaign/fixtures/testnet-cxr-002.json \\
@@ -51,7 +59,7 @@ import sys
 import warnings
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Sequence
@@ -132,15 +140,44 @@ class AuditedImage:
 # ── Listing classification & per-category selection ──────────────────────────
 
 
+def parse_dates(raw_values: Sequence[str] | None) -> list[str]:
+    """Parse and validate optional UTC YYYY-MM-DD date arguments.
+
+    Accepts comma-separated strings and/or multiple tokens. Returns deduplicated
+    ISO dates preserving first-seen order.
+    """
+    if not raw_values:
+        return []
+    seen: set[str] = set()
+    parsed: list[str] = []
+    for raw in raw_values:
+        for token in raw.split(","):
+            val = token.strip()
+            if not val:
+                continue
+            if len(val) != 10:
+                raise ValueError(f"invalid date {val!r}; expected YYYY-MM-DD")
+            try:
+                norm = date.fromisoformat(val).isoformat()
+            except ValueError as exc:
+                raise ValueError(f"invalid date {val!r}; expected YYYY-MM-DD") from exc
+            if norm not in seen:
+                seen.add(norm)
+                parsed.append(norm)
+    return parsed
+
+
 def _dedup_and_filter_entries(
     entries: Sequence[dict[str, Any]],
     *,
     labels: Sequence[str],
     positive_certainty: Sequence[str],
     countries: Sequence[str] = (),
+    dates: Sequence[str] = (),
 ) -> list[tuple[dict[str, Any], dict[str, int], int, bool]]:
-    """Deduplicate by filename & sha256, filter by country, and extract labels."""
+    """Deduplicate by filename & sha256, filter by country and date, and extract labels."""
     country_set = {c.strip().upper() for c in countries if c}
+    date_set = {d.strip() for d in dates if d and d.strip()}
     seen_names: set[str] = set()
     seen_hashes: set[str] = set()
     out: list[tuple[dict[str, Any], dict[str, int], int, bool]] = []
@@ -150,6 +187,8 @@ def _dedup_and_filter_entries(
         if not name or name in seen_names:
             continue
         if country_set and str(entry.get("country", "")).strip().upper() not in country_set:
+            continue
+        if date_set and str(entry.get("date", "")).strip() not in date_set:
             continue
         digest = str(entry.get("sha256", "")).strip().lower()
         if digest and digest in seen_hashes:
@@ -187,6 +226,7 @@ def select_audit_samples(
     labels: Sequence[str],
     positive_certainty: Sequence[str],
     countries: Sequence[str] = (),
+    dates: Sequence[str] = (),
     per_category: int = DEFAULT_PER_CATEGORY,
     categories: Sequence[str] | None = None,
     include_other_negative: bool = False,
@@ -203,6 +243,7 @@ def select_audit_samples(
         labels=norm_labels,
         positive_certainty=positive_certainty,
         countries=countries,
+        dates=dates,
     )
 
     normal_pool = [item for item in cleaned if item[3]]
@@ -495,6 +536,7 @@ def render_html_gallery(
     ran_at: str,
     categories: Sequence[str],
     pool_counts: dict[str, int],
+    dates: Sequence[str] = (),
 ) -> str:
     """Build a single self-contained HTML audit gallery with inline CSS/JS and zero CDN deps."""
     by_cat: dict[str, list[AuditedImage]] = {c: [] for c in categories}
@@ -581,6 +623,12 @@ def render_html_gallery(
             </section>"""
         )
 
+    dates_html = (
+        f" · Dates: <code>{html.escape(', '.join(dates))}</code>"
+        if dates
+        else ""
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -648,7 +696,7 @@ def render_html_gallery(
     <div>
       <h1>RADiant CXR Quality Audit — {html.escape(campaign_id)}</h1>
       <div class="sub">
-        Source: <code>{html.escape(base_url)}</code> · Manifest: <code>{html.escape(manifest_hash[:22])}…</code> ·
+        Source: <code>{html.escape(base_url)}</code>{dates_html} · Manifest: <code>{html.escape(manifest_hash[:22])}…</code> ·
         Sampled: <strong>{len(items)}</strong> · Warnings: <strong>{warn_count}</strong> · Errors: <strong>{err_count}</strong> ·
         UTC: <code>{html.escape(ran_at)}</code>
       </div>
@@ -833,7 +881,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=int(os.getenv("DATAHIVE_MAX_RPM", "0") or 0),
         help="Optional client-side request pacing in req/min (default: $DATAHIVE_MAX_RPM or 0)",
     )
-    p.add_argument("--date", default=None, help="Optional UTC YYYY-MM-DD filter for GET /files")
+    p.add_argument(
+        "--dates",
+        "--date",
+        dest="dates",
+        action="extend",
+        nargs="+",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help=(
+            "Optional UTC YYYY-MM-DD date(s) to sample from; accepts comma-separated, "
+            "space-separated, or repeated flags (e.g. --dates 2027-01-01 or "
+            "--dates 2026-12-31,2027-01-01)"
+        ),
+    )
     p.add_argument(
         "--per-category",
         type=int,
@@ -921,9 +982,12 @@ def _print_summary(
     pool_counts: dict[str, int],
     selected: Sequence[SelectedStudy],
     audited: Sequence[AuditedImage] | None = None,
+    dates: Sequence[str] = (),
 ) -> None:
     print(f"Campaign: {campaign_id} ({manifest_hash})")
     print(f"DataHive: {base_url}")
+    if dates:
+        print(f"Dates:    {', '.join(dates)}")
     print("\nCategory pool summary:")
     sel_counts = Counter(s.category for s in selected)
     for cat in categories:
@@ -961,6 +1025,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.max_images < 1:
         print("error: --max-images must be >= 1", file=sys.stderr)
+        return 2
+
+    try:
+        target_dates = parse_dates(args.dates)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.dates is not None and not target_dates:
+        print("error: --dates requires at least one YYYY-MM-DD value", file=sys.stderr)
         return 2
 
     base = (args.base or "").strip()
@@ -1022,9 +1095,28 @@ def main(argv: list[str] | None = None) -> int:
             except DataHiveError as exc:
                 print(f"warning: GET /usage failed ({exc}); continuing", file=sys.stderr)
 
-        entries = client.list_all_files(date=args.date, page_size=1000)
-        for _ in range(max(1, client.last_list_http_attempts)):
-            fetch_events.append(("listed", None, {"source": "datahive_cxr_audit", "campaign_id": campaign_id}))
+        entries: list[dict[str, Any]] = []
+        if target_dates:
+            for d in target_dates:
+                try:
+                    batch = client.list_all_files(date=d, page_size=1000)
+                finally:
+                    for _ in range(max(0, client.last_list_http_attempts)):
+                        fetch_events.append(
+                            (
+                                "listed",
+                                None,
+                                {"source": "datahive_cxr_audit", "campaign_id": campaign_id, "date": d},
+                            )
+                        )
+                entries.extend(batch)
+            entries.sort(key=lambda e: str(e.get("filename", "")))
+        else:
+            try:
+                entries = client.list_all_files(date=None, page_size=1000)
+            finally:
+                for _ in range(max(0, client.last_list_http_attempts)):
+                    fetch_events.append(("listed", None, {"source": "datahive_cxr_audit", "campaign_id": campaign_id}))
     except Exception as exc:
         if db_url and fetch_events:
             _log_fetch_events(db_url, fetch_events)
@@ -1043,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
             labels=labels,
             positive_certainty=positive_certainty,
             countries=countries,
+            dates=target_dates,
             per_category=args.per_category,
             categories=cat_filter,
             include_other_negative=args.include_other_negative,
@@ -1064,6 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
             pool_counts=pool_counts,
             selected=selected,
             audited=None,
+            dates=target_dates,
         )
         return 0
 
@@ -1177,6 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
         pool_counts=pool_counts,
         selected=selected,
         audited=audited,
+        dates=target_dates,
     )
 
     html_doc = render_html_gallery(
@@ -1187,6 +1282,7 @@ def main(argv: list[str] | None = None) -> int:
         ran_at=ran_at,
         categories=categories,
         pool_counts=pool_counts,
+        dates=target_dates,
     )
 
     if args.html_out:
@@ -1202,6 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
             "manifest_hash": manifest_hash,
             "base_url": client.base_url,
             "ran_at": ran_at,
+            "dates": list(target_dates),
             "categories": list(categories),
             "pool_counts": pool_counts,
             "items": [it.to_json_dict() for it in audited],
