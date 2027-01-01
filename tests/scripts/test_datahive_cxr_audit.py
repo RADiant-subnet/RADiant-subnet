@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 from PIL import Image, PngImagePlugin
 
 from data import standin
@@ -281,3 +282,178 @@ def test_loopback_ram_server_serves_html_with_no_store_headers():
         server.shutdown()
         server.server_close()
         t.join(timeout=5)
+
+
+def test_parse_dates_handles_comma_space_dedup_and_validation():
+    assert audit.parse_dates(None) == []
+    assert audit.parse_dates([]) == []
+    assert audit.parse_dates(["2027-01-01"]) == ["2027-01-01"]
+    assert audit.parse_dates(["2026-12-31, 2027-01-01", "2027-01-01", "2026-12-30"]) == [
+        "2026-12-31",
+        "2027-01-01",
+        "2026-12-30",
+    ]
+    for bad in ("2027-1-1", "2027/01/01", "2027-02-30", "not-a-date"):
+        with pytest.raises(ValueError, match="invalid date"):
+            audit.parse_dates([bad])
+
+
+def test_select_audit_samples_filters_by_dates():
+    recs = [
+        _make_record(1, [], date="2026-12-30"),
+        _make_record(2, ["tuberculosis"], date="2026-12-30"),
+        _make_record(3, [], date="2026-12-31"),
+        _make_record(4, ["silicosis"], date="2026-12-31"),
+        _make_record(5, ["pneumonia"], date="2027-01-01"),
+        _make_record(6, ["tuberculosis", "fibrosis"], date="2027-01-01"),
+    ]
+    entries = [
+        {
+            "filename": r.filename,
+            "date": r.date,
+            "country": r.country,
+            "sex": r.sex,
+            "size_bytes": len(r.png_bytes),
+            "sha256": f"{i:064x}",
+            "findings": r.findings,
+        }
+        for i, r in enumerate(recs)
+    ]
+
+    sel_one, counts_one = audit.select_audit_samples(
+        entries,
+        labels=LABELS,
+        positive_certainty=("definite", "probable", "possible"),
+        dates=("2027-01-01",),
+        per_category=2,
+    )
+    assert {s.entry["date"] for s in sel_one} == {"2027-01-01"}
+    assert {s.entry["filename"] for s in sel_one} == {"1.2.840.00005.png", "1.2.840.00006.png"}
+    assert counts_one["normal"] == 0
+    assert counts_one["pneumonia"] == 1
+    assert counts_one["multi_label"] == 1
+
+    sel_two, _ = audit.select_audit_samples(
+        entries,
+        labels=LABELS,
+        positive_certainty=("definite", "probable", "possible"),
+        dates=("2026-12-31", "2027-01-01"),
+        per_category=2,
+    )
+    assert {s.entry["date"] for s in sel_two} == {"2026-12-31", "2027-01-01"}
+    assert all(s.entry["date"] != "2026-12-30" for s in sel_two)
+
+
+def test_cli_dates_argument_filters_standin_queries_and_records_metadata(tmp_path: Path, monkeypatch):
+    recs = [
+        _make_record(1, [], date="2026-12-30"),
+        _make_record(2, ["tuberculosis"], date="2026-12-30"),
+        _make_record(3, [], date="2026-12-31"),
+        _make_record(4, ["silicosis"], date="2026-12-31"),
+        _make_record(5, ["pneumonia"], date="2027-01-01"),
+        _make_record(6, ["fibrosis"], date="2027-01-01"),
+    ]
+    store = standin.StandInStore(recs, api_key="k")
+    monkeypatch.setenv("DATAHIVE_API_KEY", "k")
+
+    with standin.running_standin(store) as base_url:
+        # 1. Single date via --dates
+        html_1 = tmp_path / "one.html"
+        json_1 = tmp_path / "one.json"
+        rc1 = audit.main(
+            [
+                "--manifest",
+                str(TESTNET_MANIFEST),
+                "--base",
+                base_url,
+                "--dates",
+                "2027-01-01",
+                "--per-category",
+                "2",
+                "--html-out",
+                str(html_1),
+                "--json-out",
+                str(json_1),
+                "--reset-after",
+            ]
+        )
+        assert rc1 == 0
+        rep1 = json.loads(json_1.read_text(encoding="utf-8"))
+        assert rep1["dates"] == ["2027-01-01"]
+        assert {it["date"] for it in rep1["items"]} == {"2027-01-01"}
+        assert {it["filename"] for it in rep1["items"]} == {"1.2.840.00005.png", "1.2.840.00006.png"}
+        assert "Dates: <code>2027-01-01</code>" in html_1.read_text(encoding="utf-8")
+
+        # 2. Multiple comma-separated dates via --dates
+        json_2 = tmp_path / "two_comma.json"
+        rc2 = audit.main(
+            [
+                "--manifest",
+                str(TESTNET_MANIFEST),
+                "--base",
+                base_url,
+                "--dates",
+                "2026-12-31,2027-01-01",
+                "--per-category",
+                "2",
+                "--json-out",
+                str(json_2),
+                "--reset-after",
+            ]
+        )
+        assert rc2 == 0
+        rep2 = json.loads(json_2.read_text(encoding="utf-8"))
+        assert rep2["dates"] == ["2026-12-31", "2027-01-01"]
+        assert {it["date"] for it in rep2["items"]} == {"2026-12-31", "2027-01-01"}
+
+        # 3. Multiple space-separated dates + backwards-compatible --date alias
+        json_3 = tmp_path / "two_space.json"
+        rc3 = audit.main(
+            [
+                "--manifest",
+                str(TESTNET_MANIFEST),
+                "--base",
+                base_url,
+                "--date",
+                "2026-12-31",
+                "2027-01-01",
+                "--per-category",
+                "2",
+                "--json-out",
+                str(json_3),
+                "--reset-after",
+            ]
+        )
+        assert rc3 == 0
+        rep3 = json.loads(json_3.read_text(encoding="utf-8"))
+        assert rep3["dates"] == ["2026-12-31", "2027-01-01"]
+        assert {it["date"] for it in rep3["items"]} == {"2026-12-31", "2027-01-01"}
+
+        # 4. Invalid or empty --dates fails with exit code 2 without serving anything
+        assert (
+            audit.main(
+                [
+                    "--manifest",
+                    str(TESTNET_MANIFEST),
+                    "--base",
+                    base_url,
+                    "--dates",
+                    "not-a-date",
+                ]
+            )
+            == 2
+        )
+        assert (
+            audit.main(
+                [
+                    "--manifest",
+                    str(TESTNET_MANIFEST),
+                    "--base",
+                    base_url,
+                    "--dates",
+                    "",
+                ]
+            )
+            == 2
+        )
+        assert store.served_at == {}

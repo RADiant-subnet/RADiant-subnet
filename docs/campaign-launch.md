@@ -85,7 +85,7 @@ sudo bash -c '
 '
 ```
 
-*(Pass `--html-out /tmp/cxr-audit.html` to write a single `0600` self-contained HTML file instead, and delete it after review. On staging, pass `--reset-after` to clear served state afterward; `--reset-after` is blocked on production hosts.)*
+*(Pass `--dates YYYY-MM-DD[,YYYY-MM-DD...]` — or `--date` — to restrict sampling to specific UTC ingestion date(s) reported by `GET /dates`. Pass `--html-out /tmp/cxr-audit.html` to write a single `0600` self-contained HTML file instead, and delete it after review. On staging, pass `--reset-after` to clear served state afterward; `--reset-after` is blocked on production hosts.)*
 
 ---
 
