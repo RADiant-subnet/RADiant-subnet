@@ -12,15 +12,26 @@ Run from the repository root with build + inference dependencies installed:
         --artifacts-dir <dir-with-prototypes> --out /tmp/ref-weights \\
         [--repo <user-or-org>/embeddinggemma-biomed-mavl-lite] [--public]
 
+Or refresh ONLY ``LICENSE``, ``NOTICE.txt``, and ``README.md`` on an existing
+Hugging Face repository (no torch/transformers or 880 MB weight re-upload):
+
+    HF_UPLOAD_TOKEN=<org-write-token> \\
+      uv run --extra sdk python scripts/publish_reference_weights.py \\
+        --update-legal-only \\
+        --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
+
 What this script does:
 1. Downloads ``google/embeddinggemma-biomed`` at a pinned commit (requires
    ``HF_TOKEN`` with access after accepting Google's HAI-DEF Terms of Use).
 2. Strips the unused 300M audio encoder tensors (``audio_tower.*``,
    ``embed_audio.*``) from ``model.safetensors`` (~1,526 MB -> ~880 MB BF16),
-   sets ``audio_config: null`` in ``config.json``, and omits gate-g5-forbidden
-   files (``canonical_genes.tsv``, ``chat_template.jinja``, ``tokenizer.model``).
+   sets ``audio_config: null`` in ``config.json``, converts ``chat_template.jinja``
+   into ``chat_template.json``, and omits gate-g5-forbidden files
+   (``canonical_genes.tsv``, ``chat_template.jinja``, ``tokenizer.model``).
 3. Copies ``prototypes.safetensors`` and ``mavl_config.json`` from
-   ``--artifacts-dir`` and writes ``LICENSE``, ``NOTICE.txt``, and ``README.md``.
+   ``--artifacts-dir`` and writes HAI-DEF Section 3.1-compliant ``LICENSE``
+   (full HAI-DEF Terms of Use + Section 3.2 flow-down notice), ``NOTICE.txt``,
+   and ``README.md``.
 4. Checks the bundle against ``radiant_sdk.checks.check_weight_files`` and the
    ``2048 MB`` weight cap, then verifies offline loading + label coverage +
    deterministic warmup inference using the reference miner's own
@@ -41,6 +52,7 @@ import math
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +61,14 @@ sys.path.insert(0, str(REPO_ROOT))
 SOURCE_REPO = "google/embeddinggemma-biomed"
 SOURCE_REVISION = "a25d1dc4e8aa30d1c18f0dec5562e8fdeb08ef56"
 MAX_WEIGHTS_MB = 2048
+HAI_DEF_TERMS_URL = "https://developers.google.com/health-ai-developer-foundations/terms"
+HAI_DEF_PROHIBITED_USE_URL = (
+    "https://developers.google.com/health-ai-developer-foundations/prohibited-use-policy"
+)
+REQUIRED_HAI_DEF_NOTICE = (
+    "HAI-DEF is provided under and subject to the Health AI Developer Foundations "
+    f"Terms of Use found at {HAI_DEF_TERMS_URL}"
+)
 
 # Gate g5 allows only .safetensors, .json, .txt, .md, .yaml, .yml, LICENSE,
 # README, and .gitattributes. Explicitly exclude canonical_genes.tsv,
@@ -68,40 +88,352 @@ KEEP_CONFIG_FILES = (
 
 CARD = """---
 license: other
+license_name: health-ai-developer-foundations
+license_link: LICENSE
 library_name: sentence-transformers
 tags: [chest-x-ray, embeddinggemma, mavl-lite, safetensors, radiant]
 ---
 
 # EmbeddingGemma-Biomed MAVL-lite (RADiant reference miner weights)
 
-Gate-g5-compliant safetensors bundle derived from
+Gate-g5-compliant safetensors **Model Derivative** derived from
 [{src}](https://huggingface.co/{src}) at commit `{rev}`:
 
-- Removed unused 300M audio encoder weights (`audio_tower.*`, `embed_audio.*`)
-  and set `"audio_config": null` in `config.json`.
-- Excluded gate-g5-forbidden files (`canonical_genes.tsv`,
-  `chat_template.jinja`, `tokenizer.model`).
-- Added MAVL-lite multi-aspect text prototypes, Tip-Adapter visual prototypes,
-  domain-debiased linear head, and 5%-clinic-prior calibration tensors in
-  `prototypes.safetensors` + `mavl_config.json`.
+## Modifications to Upstream Files
 
-Upstream weights are governed by Google's Health AI Developer Foundations
-(HAI-DEF) Terms of Use:
-https://developers.google.com/health-ai-developer-foundations/terms
+- **`model.safetensors`**: Stripped unused 300M audio encoder weights
+  (`audio_tower.*`, `embed_audio.*`); recorded upstream source commit in
+  safetensors metadata.
+- **`config.json`**: Set `"audio_config": null`.
+- **`chat_template.json`**: Converted from upstream `chat_template.jinja` into
+  gate-g5-compliant JSON format.
+- **Omitted non-g5 files**: Excluded `canonical_genes.tsv`,
+  `chat_template.jinja`, and `tokenizer.model`.
+- **Added MAVL-lite artifacts**: Added multi-aspect text prototypes,
+  Tip-Adapter visual prototypes, domain-debiased linear head, and
+  5%-clinic-prior calibration tensors in `prototypes.safetensors` and
+  `mavl_config.json`.
+
+## License & Use Restrictions (HAI-DEF Terms of Use)
+
+{required_notice}.
+
+By using, reproducing, modifying, distributing, performing, or displaying any
+portion of this repository or any derivative thereof, you agree to be bound by
+the **Health AI Developer Foundations (HAI-DEF) Terms of Use** (included in full
+in [`LICENSE`](./LICENSE) and referenced in [`NOTICE.txt`](./NOTICE.txt)),
+including the enforceable **Section 3.2 Use Restrictions**:
+
+- You must **not** use these weights or any Model Derivative for any restricted
+  use in the [HAI-DEF Prohibited Use Policy]({prohibited_url}) (which
+  includes making automated decisions in domains affecting individual rights or
+  well-being such as healthcare, or engaging in unlicensed medical practice).
+- You must **not** use these weights or any Model Derivative in any way that
+  could cause a Health Regulatory Authority to deem Google a "manufacturer" of a
+  medical device.
+- You must **not** use these weights or any Model Derivative in violation of
+  applicable laws and regulations, and you must seek Health Regulatory
+  Authorization when applicable (Section 3.1).
+- Any further redistribution of these weights or any Model Derivative
+  (including fine-tunes and models distilled from intermediate representations
+  or outputs under Section 1.1(h)) must preserve the Section 3.2 use
+  restrictions, include a copy of `LICENSE`, include `NOTICE.txt`, and carry
+  prominent notices on modified files.
+
+## Testnet Reference Calibration Note
+
+`prototypes.safetensors` is provided as a RADiant testnet seed baseline
+calibrated on Montgomery + Shenzhen (TB), NIH ChestX-ray14, and Open-i / PMC-OA
+studies. Miners targeting commercially deployable models should recalibrate
+their own prototypes/heads on verified commercially permissive datasets.
 """
 
-LICENSE_NOTICE = """HAI-DEF is provided under and subject to the Health AI Developer Foundations
-Terms of Use found at:
-https://developers.google.com/health-ai-developer-foundations/terms
+MODIFICATIONS_SUMMARY = """Derived from {src}@{rev}.
 
-Derived from google/embeddinggemma-biomed@a25d1dc4e8aa30d1c18f0dec5562e8fdeb08ef56.
-Modifications:
-- Stripped unused audio_tower and embed_audio tensors from model.safetensors
-  and set "audio_config": null in config.json.
-- Omitted non-g5 files (canonical_genes.tsv, chat_template.jinja, tokenizer.model).
-- Added MAVL-lite prototypes and calibration tensors (prototypes.safetensors,
-  mavl_config.json).
+Modified / derived files in this distribution:
+- model.safetensors: Stripped unused audio_tower and embed_audio tensors and
+  added upstream source metadata.
+- config.json: Set "audio_config": null.
+- chat_template.json: Converted from upstream chat_template.jinja into
+  gate-g5-compliant JSON format.
+- Omitted non-g5 files: canonical_genes.tsv, chat_template.jinja,
+  tokenizer.model.
+- Added files: prototypes.safetensors, mavl_config.json (MAVL-lite prototypes
+  and calibration tensors).
 """
+
+NOTICE_TEXT = (
+    f"{REQUIRED_HAI_DEF_NOTICE}\n\n"
+    + MODIFICATIONS_SUMMARY.format(src=SOURCE_REPO, rev=SOURCE_REVISION)
+    + "\n"
+    + "Use and redistribution of these weights and any Model Derivatives are\n"
+    + "governed by the full Health AI Developer Foundations Terms of Use in\n"
+    + "LICENSE, including the enforceable Section 3.2 Use Restrictions and the\n"
+    + f"HAI-DEF Prohibited Use Policy ({HAI_DEF_PROHIBITED_USE_URL}).\n"
+)
+
+HAI_DEF_TERMS_FULL_TEXT = """Health AI Developer Foundations Terms of Use
+Last modified: November 15, 2024
+Source: https://developers.google.com/health-ai-developer-foundations/terms
+
+By using, reproducing, modifying, distributing, performing, or displaying any
+portion or element of the HAI-DEF Services (as defined below), or otherwise
+accepting these Health AI Developer Foundations Terms of Use (the
+"Agreement"), you agree to be bound by this Agreement.
+
+Section 1: DEFINITIONS
+
+1.1 Definitions
+
+(a) "Clinical Use" means, any use in diagnosis or treatment of patients
+(including as part of a research study).
+
+(b) "Distribution" or "Distribute" means any transmission, publication, or
+other sharing of HAI-DEF or Model Derivatives to a third party, including by
+providing or making HAI-DEF or its functionality available as a hosted service
+via API, web access, or any other electronic or remote means ("Hosted
+Service").
+
+(c) "Google" means Google LLC.
+
+(d) "Health AI Developer Foundations" or "HAI-DEF" means the set of machine
+learning language models, trained model weights, and parameters identified at
+developers.google.com/health-ai-developer-foundations, regardless of the
+source that you obtained it from.
+
+(e) "Health AI Developer Foundations Services" or "HAI-DEF Services" means
+collectively HAI-DEF or Model Derivatives, including as may be accessed or
+used via a Hosted Service.
+
+(f) "Health Regulatory Authority" means any regulatory authority that oversees
+health-related products and services, including any national, supra national,
+regional, state, or local regulatory authority, department, bureau,
+commission, council, or other authority that is responsible for granting
+Health Regulatory Authorizations allowing distribution of products, or
+overseeing the development, use, manufacture, transport, storage, or
+commercialization of products and services for the diagnosis, cure,
+prevention, treatment, and/or mitigation of disorders, diseases, or conditions
+in humans.
+
+(g) "Health Regulatory Authorization" means, with respect to any country or
+jurisdiction, all approvals, registrations, licenses, or authorizations from
+the relevant Regulatory Authority in a country or jurisdiction for conducting
+research, Clinical Use, marketing and/or commercializing of a product or
+service in such country or jurisdiction.
+
+(h) "Model Derivatives" means (i) all modifications to HAI-DEF, (ii) all works
+based on HAI-DEF, or (iii) any other machine learning model which is created
+by transfer of patterns of the weights, parameters, operations, or Output of
+HAI-DEF, to that model in order to cause that model to perform similarly to
+HAI-DEF, including distillation methods that use intermediate data
+representations or methods based on the generation of synthetic data Outputs
+by HAI-DEF for training that model. Outputs are not deemed Model Derivatives.
+
+(i) "Output" means the information content output of HAI-DEF or a Model
+Derivative that results from operating or otherwise using HAI-DEF or the Model
+Derivative, including via a Hosted Service.
+
+1.2
+
+In this Agreement, "including" means "including but not limited to".
+
+Section 2: ELIGIBILITY AND USAGE
+
+2.1 Eligibility
+
+You represent and warrant that you have the legal capacity to enter into this
+Agreement (including being of sufficient age of consent). If you are accessing
+or using any of the HAI-DEF Services for or on behalf of a legal entity, (a)
+you are entering into this Agreement on behalf of yourself and that legal
+entity, (b) you represent and warrant that you have the authority to act on
+behalf of and bind that entity to this Agreement, and (c) references to "you"
+or "your" in the remainder of this Agreement refers to both you (as an
+individual) and that entity.
+
+2.2 Use
+
+You may use, reproduce, modify, Distribute, perform, or display any of the
+HAI-DEF Services only in accordance with the terms of this Agreement, and must
+not violate (or encourage or permit anyone else to violate) any term of this
+Agreement. HAI-DEF's recipe source code, model inference code, model training
+code, utility code, and other source code deliverables are licensed under
+Apache 2.0 available at https://www.apache.org/licenses/LICENSE-2.0.
+
+Section 3: DISTRIBUTION AND RESTRICTIONS
+
+3.1 Distribution and Redistribution
+
+You may reproduce or Distribute copies of HAI-DEF or Model Derivatives if you
+meet all of the following conditions:
+
+- You must include the use restrictions in Section 3.2 as an enforceable
+  provision in any agreement (e.g., license agreement, terms of use, etc.)
+  governing the use and/or Distribution of HAI-DEF or Model Derivatives and
+  you must notify subsequent users you Distribute to that HAI-DEF or Model
+  Derivatives are subject to the use restrictions in Section 3.2.
+- You must provide all third party recipients of HAI-DEF or Model Derivatives
+  a copy of this Agreement.
+- You must, when applicable, seek Health Regulatory Authorization from the
+  relevant Health Regulatory Authority.
+- You must cause any modified files to carry prominent notices stating that
+  you modified the files.
+- All Distributions (other than through a Hosted Service) must be accompanied
+  by a "Notice" text file that contains the following notice: "HAI-DEF is
+  provided under and subject to the Health AI Developer Foundations Terms of
+  Use found at
+  https://developers.google.com/health-ai-developer-foundations/terms".
+
+You may add your own intellectual property statement to your modifications
+and, except as set forth in this Section, may provide additional or different
+terms and conditions for use, reproduction, or Distribution of your
+modifications, or for any such Model Derivatives as a whole, provided your
+use, reproduction, modification, Distribution, performance, and display of
+HAI-DEF otherwise complies with the terms and conditions of this Agreement. Any
+additional or different terms and conditions you impose must not conflict with
+the terms of this Agreement.
+
+3.2 Use Restrictions
+
+You must not use any of the HAI-DEF Services:
+
+- for the restricted uses described in the Health AI Developer Foundations
+  Prohibited Use Policy at
+  https://developers.google.com/health-ai-developer-foundations/prohibited-use-policy
+  ("Prohibited Use Policy"), which is hereby incorporated by reference into
+  this Agreement;
+- for any use that could cause a Health Regulatory Authority to deem Google to
+  be a "manufacturer" of a medical device; or
+- in violation of applicable laws and regulations.
+
+To the maximum extent permitted by law and without limiting any of Google's
+other rights, Google reserves the right to restrict (remotely or otherwise)
+usage of any of the HAI-DEF Services that Google reasonably believes are in
+violation of this Agreement.
+
+3.3 Generated Output
+
+Google will not claim ownership over any original Outputs you generate using
+HAI-DEF. You acknowledge that Google or HAI-DEF may generate the same or
+similar Outputs for others, including Google, and that Google reserves all of
+Google's rights in the Outputs it generates independently of you. You and your
+users are solely responsible for Outputs and their subsequent uses.
+
+Section 4: ADDITIONAL PROVISIONS
+
+4.1 Updates
+
+Google may update HAI-DEF from time to time.
+
+4.2 Trademarks
+
+Nothing in this Agreement grants you any rights to use Google's trademarks,
+trade names, logos or to otherwise suggest endorsement or misrepresent the
+relationship between you and Google. Google reserves any rights not expressly
+granted herein.
+
+4.3 DISCLAIMER OF WARRANTY
+
+UNLESS REQUIRED BY APPLICABLE LAW, THE HAI-DEF SERVICES AND OUTPUTS ARE
+PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+EITHER EXPRESS OR IMPLIED, INCLUDING ANY WARRANTIES OR CONDITIONS OF TITLE,
+NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE. YOU
+ARE SOLELY RESPONSIBLE FOR DETERMINING THE APPROPRIATENESS OF USING,
+REPRODUCING, MODIFYING, PERFORMING, DISPLAYING, OR DISTRIBUTING ANY OF THE
+HAI-DEF SERVICES OR OUTPUTS AND ASSUME ANY AND ALL RISKS ASSOCIATED WITH YOUR
+USE OR DISTRIBUTION OF ANY OF THE HAI-DEF SERVICES OR OUTPUTS AND YOUR
+EXERCISE OF RIGHTS AND PERMISSIONS UNDER THIS AGREEMENT. YOU AGREE THAT GOOGLE
+WILL NOT BE DEEMED TO BE FURNISHING ANY MEDICAL ADVICE OR HEALTH CARE SERVICES
+BY VIRTUE OF PROVIDING THE HAI-DEF SERVICES.
+
+4.4 LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT AND UNDER NO
+LEGAL THEORY, WHETHER IN TORT (INCLUDING NEGLIGENCE), PRODUCT LIABILITY,
+CONTRACT, OR OTHERWISE, UNLESS REQUIRED BY APPLICABLE LAW, WILL GOOGLE OR ITS
+AFFILIATES BE LIABLE TO YOU FOR DAMAGES, INCLUDING ANY DIRECT, INDIRECT,
+SPECIAL, INCIDENTAL, EXEMPLARY, CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR LOST
+PROFITS OF ANY KIND ARISING FROM THIS AGREEMENT OR RELATED TO ANY OF THE
+HAI-DEF SERVICES OR OUTPUTS EVEN IF GOOGLE OR ITS AFFILIATES HAVE BEEN ADVISED
+OF THE POSSIBILITY OF SUCH DAMAGES.
+
+4.5 Indemnification
+
+Unless prohibited by applicable law, you will defend and indemnify Google, and
+its affiliates, directors, officers, employees, and contractors against all
+liabilities, damages, losses, costs, fees (including legal fees), and expenses
+relating to any allegations or third-party legal proceeding (including
+regulatory proceedings) to the extent arising from: (a) your violation of any
+term of this Agreement; (b) damage or injury to any person or property as a
+result of your use of HAI-DEF (including your modification, Distribution,
+reproduction, performance, display, or adaptation of HAI-DEF); (c) your gross
+negligence or willful misconduct in connection with HAI-DEF; or (d) any claim
+that any modifications or combinations to HAI-DEF made by you, including Model
+Derivatives, infringe or violate a third party's intellectual property or
+other rights, including applicable privacy or data protection rights.
+
+4.6 Term, Termination, and Survival
+
+The term of this Agreement will commence upon your acceptance of this
+Agreement (including acceptance by your use, modification, or Distribution,
+reproduction, performance, or display of any portion or element of the HAI-DEF
+Services) and will continue in full force and effect until terminated in
+accordance with the terms of this Agreement. Google may terminate this
+Agreement if you are in breach of any term of this Agreement or if Google
+reasonably determines that a Health Regulatory Authority may deem that Google
+is, or is reasonably likely to be considered a "manufacturer" of a medical
+device in connection with your use of the HAI-DEF Services. Upon termination
+of this Agreement, you must delete and cease use and Distribution of all
+copies of HAI-DEF and Model Derivatives in your possession or control.
+Sections 1, 2.1, 3.3, and 4.2 to 4.7 will survive the termination of this
+Agreement.
+
+4.7 General Legal Terms
+
+This Agreement states all terms agreed between the parties and supersedes all
+other agreements between the parties relating to its subject matter. If any
+provision of this Agreement is held to be invalid, illegal or unenforceable,
+the rest of the Agreement will remain in effect. Google's delay or omission in
+exercising any right under this Agreement will not be treated as a waiver of
+that right. CALIFORNIA LAW WILL GOVERN ALL DISPUTES ARISING OUT OF OR RELATING
+TO THIS AGREEMENT AND THE HAI-DEF SERVICES, REGARDLESS OF ANY CONFLICT OF LAWS
+RULES. THESE DISPUTES WILL BE RESOLVED EXCLUSIVELY IN THE FEDERAL OR STATE
+COURTS OF SANTA CLARA COUNTY, CALIFORNIA, USA, AND THE PARTIES CONSENT TO
+PERSONAL JURISDICTION IN THOSE COURTS.
+"""
+
+LICENSE_TEXT = (
+    f"{REQUIRED_HAI_DEF_NOTICE}\n\n"
+    + "DISTRIBUTION & ENFORCEABLE USE RESTRICTIONS NOTICE (HAI-DEF SECTION 3.1 / 3.2)\n"
+    + "===============================================================================\n"
+    + "By using, reproducing, modifying, distributing, performing, or displaying any\n"
+    + "portion of this Model Derivative repository, you agree to be bound by the\n"
+    + "Health AI Developer Foundations (HAI-DEF) Terms of Use reproduced in full\n"
+    + "below, including the enforceable Use Restrictions in Section 3.2 and the\n"
+    + f"HAI-DEF Prohibited Use Policy ({HAI_DEF_PROHIBITED_USE_URL}).\n\n"
+    + MODIFICATIONS_SUMMARY.format(src=SOURCE_REPO, rev=SOURCE_REVISION)
+    + "\n===============================================================================\n\n"
+    + HAI_DEF_TERMS_FULL_TEXT
+)
+
+
+def write_legal_files(out_dir: Path) -> list[Path]:
+    """Write HAI-DEF-compliant LICENSE, NOTICE.txt, and README.md into ``out_dir``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    license_path = out_dir / "LICENSE"
+    notice_path = out_dir / "NOTICE.txt"
+    readme_path = out_dir / "README.md"
+    license_path.write_text(LICENSE_TEXT, encoding="utf-8")
+    notice_path.write_text(NOTICE_TEXT, encoding="utf-8")
+    readme_path.write_text(
+        CARD.format(
+            src=SOURCE_REPO,
+            rev=SOURCE_REVISION,
+            required_notice=REQUIRED_HAI_DEF_NOTICE,
+            prohibited_url=HAI_DEF_PROHIBITED_USE_URL,
+        ),
+        encoding="utf-8",
+    )
+    return [license_path, notice_path, readme_path]
 
 
 def _load_reference_miner_cls():
@@ -215,90 +547,144 @@ def build_bundle(out_dir: Path, artifacts_dir: Path, token: str | None) -> Path:
 
     shutil.copy2(proto_src, out_dir / "prototypes.safetensors")
     shutil.copy2(cfg_src, out_dir / "mavl_config.json")
-    (out_dir / "LICENSE").write_text(LICENSE_NOTICE, encoding="utf-8")
-    (out_dir / "NOTICE.txt").write_text(LICENSE_NOTICE, encoding="utf-8")
-    (out_dir / "README.md").write_text(
-        CARD.format(src=SOURCE_REPO, rev=SOURCE_REVISION), encoding="utf-8"
-    )
+    write_legal_files(out_dir)
     return out_dir
 
 
-def main() -> int:
+def _upload_folder_checked(
+    *,
+    repo: str,
+    folder_path: Path,
+    public: bool,
+    upload_token: str | None,
+    commit_message: str,
+    create_repo: bool = True,
+) -> tuple[int, str | None]:
+    from huggingface_hub import HfApi
+    from radiant_sdk import reasons as R
+    from radiant_sdk.checks import check_weight_files
+
+    api = HfApi(token=upload_token)
+    if create_repo:
+        api.create_repo(repo, repo_type="model", private=not public, exist_ok=True)
+    if not public and not api.repo_info(repo_id=repo, repo_type="model").private:
+        print(
+            f"refusing to upload to public repository {repo}; "
+            "pass --public only after verifying redistribution rights",
+            file=sys.stderr,
+        )
+        return 1, None
+
+    # Reject forbidden pre-existing files in the target repo before creating an upload commit.
+    existing_files = api.list_repo_files(repo_id=repo, repo_type="model")
+    if existing_files:
+        try:
+            check_weight_files([*existing_files, "model.safetensors"], ["safetensors"])
+        except R.SolutionRejected as exc:
+            print(
+                f"refusing to upload to {repo}: existing repository files fail gate g5 "
+                f"({exc}). Publish to a clean repository instead.",
+                file=sys.stderr,
+            )
+            return 1, None
+
+    commit = api.upload_folder(
+        repo_id=repo,
+        folder_path=str(folder_path),
+        commit_message=commit_message,
+    )
+    remote_files = api.list_repo_files(repo_id=repo, revision=commit.oid, repo_type="model")
+    try:
+        check_weight_files(remote_files, ["safetensors"])
+    except R.SolutionRejected as exc:
+        print(
+            f"refusing to publish revision pin {repo}@{commit.oid}: remote repository contains "
+            f"files that gate g5 will reject ({exc}). Publish to a clean repository instead.",
+            file=sys.stderr,
+        )
+        return 1, None
+    print(f"published {repo} at {commit.oid}")
+    print(
+        f"set in radiant_sdk/reference_miner/.env:\n"
+        f"  HF_REPO_ID={repo}\n"
+        f"  HF_REVISION={commit.oid}"
+    )
+    return 0, commit.oid
+
+
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--out", type=Path, required=True, help="output directory for the stripped weights bundle")
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="output directory for the stripped weights bundle (optional with --update-legal-only)",
+    )
     p.add_argument(
         "--artifacts-dir",
         type=Path,
-        required=True,
-        help="directory containing prototypes.safetensors and mavl_config.json",
+        default=None,
+        help="directory containing prototypes.safetensors and mavl_config.json (required unless --update-legal-only)",
+    )
+    p.add_argument(
+        "--update-legal-only",
+        action="store_true",
+        help="write/upload only LICENSE, NOTICE.txt, and README.md without downloading or re-uploading weights",
     )
     p.add_argument("--repo", help="org/name to upload to; omit to build and verify locally only")
     p.add_argument(
         "--public",
         action="store_true",
-        help="create a public HF repo (default is private; verify HAI-DEF redistribution terms first)",
+        help="allow uploading to a public HF repo (default is private; verify HAI-DEF redistribution terms first)",
     )
     p.add_argument(
         "--skip-inference-verify",
         action="store_true",
         help="skip local CPU EmbeddingGemmaMAVLLite warmup verification (still runs gate g5 file checks)",
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     token = os.environ.get("HF_TOKEN") or None
     upload_token = os.environ.get("HF_UPLOAD_TOKEN") or token
+
+    if args.update_legal_only:
+        if not args.repo and args.out is None:
+            p.error("--update-legal-only requires --repo and/or --out")
+        if args.out is not None:
+            written = write_legal_files(args.out)
+            print(f"wrote legal files to {args.out}: {', '.join(fp.name for fp in written)}")
+            if not args.repo:
+                return 0
+        with tempfile.TemporaryDirectory(prefix="radiant-hai-def-legal-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            written = write_legal_files(tmp_path)
+            print(f"staged legal files: {', '.join(fp.name for fp in written)}")
+            rc, _ = _upload_folder_checked(
+                repo=args.repo,
+                folder_path=tmp_path,
+                public=args.public,
+                upload_token=upload_token,
+                commit_message="docs(license): add full HAI-DEF Terms of Use, Section 3.2 notices, and exact NOTICE.txt",
+                create_repo=False,
+            )
+            return rc
+
+    if args.out is None or args.artifacts_dir is None:
+        p.error("--out and --artifacts-dir are required unless --update-legal-only is set")
+
     build_bundle(args.out, args.artifacts_dir, token)
     verify_bundle(args.out, skip_inference=args.skip_inference_verify)
 
     if args.repo:
-        from huggingface_hub import HfApi
-        from radiant_sdk import reasons as R
-        from radiant_sdk.checks import check_weight_files
-
-        api = HfApi(token=upload_token)
-        api.create_repo(args.repo, repo_type="model", private=not args.public, exist_ok=True)
-        if not args.public and not api.repo_info(repo_id=args.repo, repo_type="model").private:
-            print(
-                f"refusing to upload to public repository {args.repo}; "
-                "pass --public only after verifying redistribution rights",
-                file=sys.stderr,
-            )
-            return 1
-
-        # Reject forbidden pre-existing files in the target repo before creating an upload commit.
-        existing_files = api.list_repo_files(repo_id=args.repo, repo_type="model")
-        if existing_files:
-            try:
-                check_weight_files([*existing_files, "model.safetensors"], ["safetensors"])
-            except R.SolutionRejected as exc:
-                print(
-                    f"refusing to upload to {args.repo}: existing repository files fail gate g5 "
-                    f"({exc}). Publish to a clean repository instead.",
-                    file=sys.stderr,
-                )
-                return 1
-
-        commit = api.upload_folder(
-            repo_id=args.repo,
-            folder_path=str(args.out),
+        rc, _ = _upload_folder_checked(
+            repo=args.repo,
+            folder_path=args.out,
+            public=args.public,
+            upload_token=upload_token,
             commit_message=f"EmbeddingGemma-Biomed MAVL-lite stripped bundle from {SOURCE_REPO}@{SOURCE_REVISION[:12]}",
+            create_repo=True,
         )
-        remote_files = api.list_repo_files(repo_id=args.repo, revision=commit.oid, repo_type="model")
-        try:
-            check_weight_files(remote_files, ["safetensors"])
-        except R.SolutionRejected as exc:
-            print(
-                f"refusing to publish revision pin {args.repo}@{commit.oid}: remote repository contains "
-                f"files that gate g5 will reject ({exc}). Publish to a clean repository instead.",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"published {args.repo} at {commit.oid}")
-        print(
-            f"set in radiant_sdk/reference_miner/.env:\n"
-            f"  HF_REPO_ID={args.repo}\n"
-            f"  HF_REVISION={commit.oid}"
-        )
+        return rc
     return 0
 
 
