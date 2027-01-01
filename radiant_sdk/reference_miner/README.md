@@ -32,9 +32,12 @@ radiant-sdk validate build/solution.zip --campaign testnet-cxr-002
 
 The pre-stripped, gate-`g5`-compliant reference weights (~911 MB BF16, with
 the unused 300M audio encoder and non-`g5` files removed, plus
-`prototypes.safetensors` and `mavl_config.json`) are pinned in `.env.template`
-at [`radiant-bittensor/embeddinggemma-biomed-mavl-lite`](https://huggingface.co/radiant-bittensor/embeddinggemma-biomed-mavl-lite)
-(commit `43fb682593fbadbdff98d6755e1b0f802972d920`).
+`prototypes.safetensors` and `mavl_config.json` trained on commercially
+permissive public CXR datasets: NIH ChestX-ray14, RSNA Pneumonia, TBX11K
+CC BY 4.0 core split, and XML-verified CC BY/CC0 PMC-OA silicosis) are pinned
+in `.env.template` at
+[`radiant-bittensor/embeddinggemma-biomed-mavl-lite`](https://huggingface.co/radiant-bittensor/embeddinggemma-biomed-mavl-lite)
+(commit `b2a30446b109bbbcbbc76e8c89c7d047daa5cd41`).
 
 To rebuild the bundle with customized MAVL prototypes (`prototypes.safetensors` and `mavl_config.json`) on top of the pinned upstream encoder:
 
@@ -46,7 +49,7 @@ To test or deploy the same solution locally as a production HTTP `/inference`
 service, download the pinned weights into `./weights` and run:
 
 ```bash
-python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/embeddinggemma-biomed-mavl-lite", revision="43fb682593fbadbdff98d6755e1b0f802972d920", local_dir="./weights")'
+python -c 'from huggingface_hub import snapshot_download; snapshot_download("radiant-bittensor/embeddinggemma-biomed-mavl-lite", revision="b2a30446b109bbbcbbc76e8c89c7d047daa5cd41", local_dir="./weights")'
 radiant-sdk serve . --weights ./weights --labels tuberculosis,silicosis,pneumonia,fibrosis --port 8000
 ```
 

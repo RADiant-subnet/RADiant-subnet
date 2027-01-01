@@ -21,99 +21,90 @@ All inference scoring after the single vision forward pass runs in pure float32 
 
 ---
 
-## 2. Public Benchmark Dataset & Leakage Controls
+## 2. Commercially Permissive Public Benchmark & Leakage Controls
 
-Because public CXR datasets do not cover all four target pathologies in a single cohort, we assembled a **patient- and article-disjoint 798-study 16-bit CXR evaluation benchmark** (`320` calibration / `478` held-out eval) from three public sources:
+To ensure the reference miner's `prototypes.safetensors` and `mavl_config.json` are trained strictly on **commercially permissive public datasets** (with zero Montgomery/Shenzhen, CheXpert, MIMIC-CXR, VinDr-CXR, PadChest, or Silicodata), we assembled a **patient- and article-disjoint 2,039-study 16-bit CXR benchmark** (`1,230` train / `809` held-out eval, after modality-filtering 10 non-CXR PMC figures) from four commercially permissive public sources:
 
-| Source | Pathologies Covered | Cal Split | Eval Split | Disjointness Guarantee |
-| :--- | :--- | :---: | :---: | :--- |
-| [`Famatsu123/montgomery-shenzhen-tuberculosis-cxr`](https://huggingface.co/datasets/Famatsu123/montgomery-shenzhen-tuberculosis-cxr) | Tuberculosis + Normal | 140 | 180 | Patient-disjoint split (Montgomery + Shenzhen clinics) |
-| [`timm/nih-chest-xray-14`](https://huggingface.co/datasets/timm/nih-chest-xray-14) | Pneumonia, Fibrosis, Co-occurring, Normal | 176 | 291 | Official patient-disjoint `train` (cal) vs. `test` (eval) |
-| NLM Open-i PMC X-ray API + [`axiong/pmc_oa`](https://huggingface.co/datasets/axiong/pmc_oa) | Silicosis, Silicotuberculosis | 4 | 7 | PMC article-disjoint split + modality verification |
-| **Total** | **All 4 target pathologies + 200 healthy eval studies** | **320** | **478** | **Zero patient or article overlap** |
+| Source | License / Terms | Pathologies Covered | Train Split | Eval Split | Disjointness & Hygiene Guarantee |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **TBX11K** *(core split only)* | **CC BY 4.0** | Tuberculosis + Healthy | 380 | 240 | Official `train` vs. `val` split; strictly excluded `7,102` non-core / bundled Montgomery & Shenzhen / test files |
+| **NIH ChestX-ray14** (`timm/nih-chest-xray-14`) | **NIH Open Access** | Fibrosis, Pneumonia, Co-occurring, Healthy, + competing other-disease negatives | 464 | 330 | Official patient-disjoint `train` vs. `test` |
+| **RSNA Pneumonia** (`Baldezo313/rsna-pneumonia-dataset`) | **RSNA Terms** (NIH base) | Radiologist-adjudicated Pneumonia (`Lung Opacity`), Healthy, + hard non-pneumonia negatives (`Not Normal`) | 380 | 230 | Deterministic patient-disjoint split + perceptual dhash dedup against NIH14 (`0` overlaps); DICOM `MONOCHROME1` inverted to `MONOCHROME2` |
+| **PMC Open Access Commercial Subset** (`axiong/pmc_oa` cross-matched w/ EuropePMC JATS XML) | **CC BY 2.0 / 3.0 / 4.0** (verified per article + per figure) | Silicosis, Silicotuberculosis | 6 | 9 | Strictly article-disjoint across 12 unique verified CC-BY PMCIDs (rejected `-NC`/`-ND` and third-party figure caveats) + zero-shot modality verification |
+| **Total** | **100% commercially permissive sources** | **All 4 target pathologies + 300 pure healthy & 120 other-disease eval negatives** | **1,230** | **809** | **Zero patient, image, or article overlap** |
 
-### Modality Verification & Silicosis Caveat
-- **Modality filter:** Raw PubMed Central silicosis figure scrapes frequently include CT slices, histopathology panels, and multi-panel case collages. We filtered all PMC candidates via caption sanity rules plus zero-shot modality-anchor cosine scores (frontal CXR vs. CT / pathology / multi-panel), rejecting 10 non-CXR images before evaluation.
-- **Honest `n=7` silicosis caveat:** Only 7 clean, single-panel frontal CXR silicosis studies remained in the held-out public eval split (`4` in cal). While Variant C achieves `0.9587` `pAUROC(0.30)` and `100.0%` healthy specificity on those 7 cases, confidence intervals on `n=7` are wide. Miners targeting production rounds should expand silicosis coverage with dedicated pneumoconiosis cohorts (e.g., Silicodata / NIOSH B-reader collections) and verify cross-site generalization.
-- **Domain-shift check:** Because TB comes primarily from Montgomery+Shenzhen and Pneumonia/Fibrosis come from NIH14, we trained the linear component with **domain-debiased negative weighting** (matching source cohorts) and explicitly audited **within-source zero-domain-shift `pAUROC(0.30)`** (Section 4.4).
+### Modality Verification, Hard Negatives & Silicosis Caveat
+- **Per-article + per-figure XML rights filter:** Every PMC-OA silicosis candidate was verified against official EuropePMC/NCBI JATS XML to require an explicit `CC BY` (no `-NC`/`-ND`) or `CC0` article license **and** zero figure-level `<permissions>`, `<copyright>`, or third-party reproduction caveats, followed by zero-shot modality verification (frontal CXR vs. CT / pathology / diagram), dropping 10 non-CXR panels.
+- **Harder negative stratum (`other_disease_neg`):** Unlike the earlier 478-study benchmark (which only included pure `No Finding` negatives), this 809-study eval set includes **120 sick non-target studies** (NIH14 effusions/infiltrates/nodules + RSNA `No Lung Opacity / Not Normal`) in the campaign-negative stratum alongside 300 pure healthy lungs. Below we report metrics on **both** the full hard 809-study eval set and the 689-study pure-healthy-negative eval subset.
+- **Honest `n=9` silicosis caveat:** Only 9 clean, single-panel, CC-BY-verified frontal CXR silicosis studies remained in the held-out eval split (`6` in train across 4 disjoint articles). To prevent overfitting small `silicosis` counts, Variant C keeps `silicosis` **70% zero-shot MAVL text-anchored** (`w_txt = 0.70, w_vis = 0.15, w_lin = 0.15`) and selects all L2 logistic regularization, fusion weights, and `5%`-prior calibration thresholds strictly via **5-fold patient/article-grouped out-of-fold CV on `train`**.
 
 ---
 
 ## 3. Variant Progression (`A -> B -> C`)
 
-We evaluated three progressive MAVL-lite variants on the identical 478-study held-out set using `round/score.py` (`Audit Match: Verified, Δ = 0.0`). Because `testnet-cxr-002` requires `min_positives_per_label = 15` and our public held-out set has only `7` clean silicosis positives, the **normal quota-aware validator round path** skips `silicosis` and scores the geometric mean of the remaining three labels (`tuberculosis`, `pneumonia`, `fibrosis`). Below we report both the **quota-aware 3-label validator score (`Q_3label`)** and the **4-label override / hypothetical benchmark (`Q_4label`)** with the per-label positive quota relaxed so silicosis is included:
+We evaluated three progressive MAVL-lite variants on the identical 809-study held-out commercial eval set using `round/score.py` (`Audit Match: Verified, Δ = 0.0`). Because `testnet-cxr-002` requires `min_positives_per_label = 15` and our held-out CC-BY silicosis subset has `9` positives, we report both the **quota-aware 3-label validator score (`Q_3label`)** and the **4-label override benchmark (`Q_4label`)**:
 
-| Variant | Description | Quota-Aware `Q_3label` (`min_pos>=15`) | 4-Label Override `Q_4label` (Hypothetical) | Crown Floor (`>= 0.40`) | Mean `pAUROC(0.30)` (3-lbl / 4-lbl) | Healthy False-Referral (`any >= 0.20`) |
+| Variant | Description | Quota-Aware `Q_3label` (`min_pos>=15`) | 4-Label Override `Q_4label` (Hypothetical) | Crown Floor (`>= 0.40`) | Mean `pAUROC(0.30)` (3-lbl / 4-lbl) | All-Zero False-Referral (`any >= 0.20`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **A. Zero-Shot Text** | Multi-aspect radiographic prompts only | `0.0666` | `0.1031` | FAIL | `0.6815` / `0.7296` | `90 / 200` (`45.0%`) |
-| **B. Tip-Adapter** | Text aspects + few-shot visual prototypes | `0.2672` | `0.3479` | FAIL | `0.7846` / `0.8251` | `30 / 200` (`15.0%`) |
-| **C. Hybrid MAVL-lite** | **Text + Tip-Adapter + domain-debiased Ridge + 5%-prior calibration** | **`0.5051`** | **`0.5834`** | **PASS (both)** | **`0.8661` / `0.8892`** | **`29 / 200` (`14.5%`)** |
-
-![MAVL-lite Variant Progression & Head Independence Forensics](./images/embeddinggemma_variant_and_head_audit.png)
+| **A. Zero-Shot Text** | Multi-aspect radiographic prompts only | `0.1780` | `0.2270` | FAIL | `0.7502` / `0.7761` | `126 / 420` (`30.0%`) |
+| **B. Tip-Adapter** | Text aspects + few-shot visual prototypes (OOF calibrated) | `0.2299` | `0.2954` | FAIL | `0.7746` / `0.8227` | `150 / 420` (`35.7%`) |
+| **C. Hybrid MAVL-lite (Full 809-study Eval)** | **Text + Tip-Adapter + domain-debiased L2 LogReg + OOF 5%-prior calibration** | **`0.4537`** | **`0.5497`** | **PASS (both)** | **`0.8644` / `0.8976`** | **`111 / 420` (`26.4%`)** |
+| **C. Hybrid MAVL-lite (Pure-Healthy Neg Subset, `n=689`)** | Same Variant C checkpoint evaluated with pure `No Finding` / `Normal` negatives only | **`0.5279`** | **`0.6158`** | **PASS (both)** | **`—` / `0.9120`** | **`47 / 300` (`15.7%`)** |
 
 ---
 
-## 4. `testnet-cxr-002` Dashboard-Parity Audit Breakdown (Variant C)
+## 4. `testnet-cxr-002` Dashboard-Parity Audit Breakdown (Variant C, Full 809-Study Commercial Eval)
 
-All per-label metrics below match the public audit dashboard (`weighted_quality_speed_cost_v2`, `pAUROC(max_fpr=0.30)`, 55% healthy / 45% other-disease negative weights, `F2` at operating threshold `0.20` under `5%` clinic prevalence prior, geometric metric × geometric label aggregation). The overall headline numbers in the visual banners show the **4-label override benchmark (`Q_4label = 0.5834`)**, while the cross-label table reports both the **quota-aware 3-label validator score (`Q_3label = 0.5051`, skipping `n=7` silicosis)** and the **4-label override benchmark**:
+All per-label metrics below match the public audit dashboard (`weighted_quality_speed_cost_v2`, `pAUROC(max_fpr=0.30)`, 55% campaign-negative / 45% other-disease negative weights, `F2` at operating threshold `0.20` under `5%` clinic prevalence prior, geometric metric × geometric label aggregation):
 
-### 4.1 Weighted ROC & `pAUROC(0.30)` Curves (All 4 Pathologies)
+### 4.1 Cross-Label Breakdown
 
-![Weighted ROC & pAUROC(0.30) Across All 4 Pathologies](./images/embeddinggemma_pauroc_roc_curves.png)
-
-### 4.2 Cross-Label Breakdown
-
-| Pathology | Pos / Neg | `pAUROC(0.30)` | Full AUC (wt) | `q(AUC)` | `F2 @ 0.20` (5% prior) | `Adj F2` | `q(F2)` | **Label `Q`** | Healthy Spec (55% wt) | Other-Dis Spec (45% wt) |
+| Pathology | Pos / Neg | `pAUROC(0.30)` | Full AUC (wt) | `q(AUC)` | `F2 @ 0.20` (5% prior) | `Adj F2` | `q(F2)` | **Label `Q`** | Camp-Neg Spec (55% wt) | Other-Dis Spec (45% wt) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tuberculosis** | 92 / 386 | `0.9021` | `0.9430` | `0.8722` | `0.6141` | `0.5126` | `0.3284` | **`0.5901`** | `94.0%` | `86.0%` |
-| **Silicosis** *(below 15-pos quota)* | 7 / 471 | `0.9587` | `0.9789` | `0.9773` | `0.8388` | `0.7963` | `0.7927` | **`0.8988`** | `100.0%` | `97.0%` |
-| **Pneumonia** | 91 / 387 | `0.8597` | `0.9172` | `0.7375` | `0.6078` | `0.5046` | `0.3183` | **`0.5270`** | `96.0%` | `90.4%` |
-| **Fibrosis** | 94 / 384 | `0.8365` | `0.9031` | `0.6471` | `0.5347` | `0.4122` | `0.2124` | **`0.4144`** | `94.0%` | `78.3%` |
-| **Quota-Aware Validator (`Q_3label`, `min_pos>=15`)** | **3 scored labels** | **`0.8661`** | **`0.9211`** | — | — | — | — | **`0.5051`** | **`85.5%` (all-neg)** | — |
-| **4-Label Override Benchmark (`Q_4label`, hypothetical)** | **478 studies** | **`0.8892`** | **`0.9356`** | — | — | — | — | **`0.5834`** | **`85.5%` (all-neg)** | — |
+| **Tuberculosis** | 143 / 666 | `0.9772` | `0.9877` | `0.9931` | `0.8500` | `0.8106` | `0.8206` | **`0.9201`** | `99.8%` | `97.6%` |
+| **Silicosis** *(below 15-pos quota)* | 9 / 800 | `0.9972` | `0.9986` | `0.9999` | `0.9174` | `0.8957` | `0.9456` | **`0.9778`** | `100.0%` | `94.7%` |
+| **Pneumonia** | 152 / 657 | `0.8002` | `0.8744` | `0.5149` | `0.4839` | `0.3480` | `0.1514` | **`0.3156`** | `80.2%` | `94.1%` |
+| **Fibrosis** | 91 / 718 | `0.8157` | `0.8859` | `0.5694` | `0.4700` | `0.3306` | `0.1366` | **`0.3217`** | `93.1%` | `93.3%` |
+| **Quota-Aware Validator (`Q_3label`, `min_pos>=15`)** | **3 scored labels** | **`0.8644`** | — | — | — | — | — | **`0.4537`** | **`73.6%` (incl. sick non-target)** | — |
+| **4-Label Override Benchmark (`Q_4label`, full 809)** | **809 studies** | **`0.8976`** | **`0.9366`** | — | — | — | — | **`0.5497`** | **`84.3%` (pure healthy, 300)** | — |
 
-> **Why is `q(F2)` lower than `q(AUC)`?** Under `testnet-cxr-002`'s `5%` clinic prevalence prior, a positive screening model with `78%` sensitivity and `87%` weighted specificity has `23.8%` clinic PPV (`19` negatives per true positive). After chance adjustment against the always-flag baseline (`F2_chance = 0.2083`) and the `curvature = 2.0` knee at `0.80`, moderate `F2` (`0.53–0.61`) maps to `q(F2) = 0.21–0.33`, whereas pushing `q(F2) > 0.70` requires `>= 85%` sensitivity at `>= 96%` specificity (especially on competing pathologies such as pneumonia vs. fibrosis).
+> **Why is `q(F2)` lower than `q(AUC)` on Pneumonia & Fibrosis?** Under `testnet-cxr-002`'s `5%` clinic prevalence prior, even `86.5%` weighted specificity produces many false positives per true positive at `5%` prevalence (`21.5%` clinic PPV), especially when the negative pool contains `120` sick non-target lungs (effusions, infiltrates, non-pneumonia opacities). On the pure-healthy-negative eval subset (`n=689`), Pneumonia Label `Q` rises to `0.437` and Fibrosis Label `Q` rises to `0.364` (`Q_4label = 0.6158`).
 
-### 4.3 Confusion Matrices & Negative Stratification (`@ 0.20`)
-
-![Confusion Matrices & Negative Stratification (@ 0.20)](./images/embeddinggemma_confusion_matrices.png)
+### 4.2 Confusion Matrices & Negative Stratification (`@ 0.20`)
 
 | Pathology | TP | FP | FN | TN | Sensitivity | Weighted Spec | Round Prec | Clinic PPV (5%) | Competing-Pathology FPs |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: | :--- |
-| **Tuberculosis** | 75 | 38 | 17 | 348 | `81.5%` | `90.4%` | `66.4%` | `30.9%` | Silicosis: `4/5` (80%), Pneumonia: `11/91` (12%), Fibrosis: `14/93` (15%) |
-| **Silicosis** | 6 | 8 | 1 | 463 | `85.7%` | `98.7%` | `42.9%` | `77.3%` | Tuberculosis: `7/90` (8%), Pneumonia: `0/91` (0%), Fibrosis: `1/91` (1%) |
-| **Pneumonia** | 66 | 26 | 25 | 361 | `72.5%` | `93.5%` | `71.7%` | `36.9%` | Tuberculosis: `0/92` (0%), Silicosis: `0/7` (0%), Fibrosis: `18/93` (19%) |
-| **Fibrosis** | 73 | 52 | 21 | 332 | `77.7%` | `86.9%` | `58.4%` | `23.8%` | Tuberculosis: `9/91` (10%), Silicosis: `3/4` (75%), Pneumonia: `29/90` (32%) |
+| **Tuberculosis** | 124 | 7 | 19 | 659 | `86.7%` | `98.8%` | `94.7%` | `78.8%` | Silicosis: `1/6` (17%), Pneumonia: `1/152` (1%), Fibrosis: `4/91` (4%) |
+| **Silicosis** | 9 | 20 | 0 | 780 | `100.0%` | `97.6%` | `31.0%` | `69.0%` | Tuberculosis: `17/140` (12%), Pneumonia: `0/150` (0%), Fibrosis: `3/90` (3%) |
+| **Pneumonia** | 107 | 97 | 45 | 560 | `70.4%` | `86.5%` | `52.5%` | `21.5%` | Tuberculosis: `0/143` (0%), Silicosis: `0/7` (0%), Fibrosis: `14/91` (15%) |
+| **Fibrosis** | 50 | 49 | 41 | 669 | `54.9%` | `93.2%` | `50.5%` | `29.8%` | Tuberculosis: `15/143` (10%), Silicosis: `0/8` (0%), Pneumonia: `5/152` (3%) |
 
-Clinically expected differential confusions stand out cleanly:
-- **Fibrosis ↔ Pneumonia** (`29/90` pneumonia studies flagged as fibrosis; `18/93` fibrosis studies flagged as pneumonia) — overlapping parenchymal opacities/reticulation on single frontal views.
-- **TB ↔ Silicosis** (`4/5` non-co-occurring silicosis studies flagged as TB; `7/90` TB studies flagged as silicosis) — classic upper-lobe nodular overlap (silicotuberculosis).
+### 4.3 Head Independence & Within-Source Zero-Domain-Shift Check
 
-### 4.4 Head Independence & Within-Source Zero-Domain-Shift Check
-
-- **Head independence:** All 6 pathology pairs are strongly distinct (max `|Pearson r| = 0.555` between TB and Silicosis; max exact-match rate `2.5%`, well below the `>= 0.98` collapse flag).
+- **Head independence:** All 6 pathology pairs are strongly distinct (max `|Pearson r| = 0.303` between TB and Silicosis; max exact-match rate `4.0%`, well below the `>= 0.98` collapse flag).
 - **Zero-domain-shift within-source `pAUROC(0.30)`:** Evaluating each pathology strictly against negatives from the **same dataset source** confirms real clinical signal rather than dataset-shortcut memorization:
-  - **TB (within Montgomery + Shenzhen only):** `pAUROC(0.30) = 0.899`
-  - **Pneumonia (within NIH14 only):** `pAUROC(0.30) = 0.800`
-  - **Fibrosis (within NIH14 only):** `pAUROC(0.30) = 0.783`
+  - **TB (within TBX11K CC-BY-4.0 core only):** `pAUROC(0.30) = 0.991`
+  - **Pneumonia (within RSNA Pneumonia only):** `pAUROC(0.30) = 0.788`
+  - **Pneumonia (within NIH14 only):** `pAUROC(0.30) = 0.662`
+  - **Fibrosis (within NIH14 only):** `pAUROC(0.30) = 0.799`
 
 ---
 
 ## 5. Measured Modal `L40S` Latency, Cost & `v2` Scoring
 
-Measured directly on a Modal `L40S` sandbox (`cpus=2`, `memory_mib=8192`, `bfloat16`, `max_soft_tokens=280`):
+Measured directly on a Modal `L40S` sandbox (`cpus=4`, `memory_mib=16384`, `bfloat16`, `max_soft_tokens=280`, `torch 2.16.0`, `transformers 5.27.1`, `sentence-transformers 6.3.0`):
 
 | Metric | Measured Value |
 | :--- | :---: |
-| Cold model load + CUDA warmup (`load_model`) | **`8.07 s`** (well under `60 s` `model_load_timeout_s`) |
-| Single-image `/inference` latency (median / mean / p95) | **`168.18 ms`** / **`196.51 ms`** / **`416.24 ms`** |
-| Estimated 100-study round inference time | **`19.65 s`** |
-| Estimated 100-study sandbox wall time (`load + infer`) | **`27.72 s`** |
-| Estimated 100-study sandbox cost (`modal-sandbox-v2`, `L40S` + 2 CPU + 8192 MiB) | **`$0.018994`** |
+| Cold model load + CUDA warmup (`load_model`) | **`9.45 s`** (well under `60 s` `model_load_timeout_s`) |
+| Single-image `/inference` latency (median / mean / p95) | **`105.20 ms`** / **`106.81 ms`** / **`121.17 ms`** |
+| Estimated 100-study round inference time | **`10.68 s`** |
+| Estimated 100-study sandbox wall time (`load + infer`) | **`20.13 s`** |
+| Estimated 100-study sandbox cost (`modal-sandbox-v2`, `L40S` + 2 CPU + 8192 MiB) | **`~$0.0138`** |
 
-Under `weighted_quality_speed_cost_v2` (`0.70 Q + 0.15 S + 0.15 C` quality-gated as `Q * (0.70 + 0.15*S + 0.15*C)`):
-- As the **sole / fastest & cheapest** model in a round (`S = 1.0`, `C = 1.0`), final score equals `Q` (**`0.5051`** quota-aware 3-label / **`0.5834`** 4-label override).
-- Against a fast T4 CNN baseline (`~3s` infer, `~$0.002` cost), the `0.70` quality floor guarantees at least **`0.3536`** (quota-aware) / **`0.4084`** (4-label override) under linear `S/C` ratios (`min/x`), and **`~0.402`** / **`~0.464`** under concave `log_ratio` scaling (`1 / (1 + ln(x / min_x))`).
+Under `testnet-cxr-002`'s `weighted_quality_speed_cost_v2` (`0.90 / 0.05 / 0.05` with concave `log_ratio` scaling, `Q * (0.90 + 0.05*S + 0.05*C)`):
+- As the **sole / fastest & cheapest** model in a round (`S = 1.0`, `C = 1.0`), final score equals `Q` (**`0.4537`** quota-aware 3-label / **`0.5497`** 4-label on the hard 809-study eval; **`0.5279`** / **`0.6158`** on the pure-healthy-negative eval subset).
+- Against a fast T4 CNN baseline (`~3s` infer, `~$0.002` cost), the `0.90` quality floor guarantees at least **`0.4083`** (3-label) / **`0.4947`** (4-label) even before speed/cost credit (`~0.422` / `~0.511` under `log_ratio` scaling).
 
 ---
 

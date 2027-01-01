@@ -20,6 +20,16 @@ Hugging Face repository (no torch/transformers or 880 MB weight re-upload):
         --update-legal-only \\
         --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
 
+Or update ONLY MAVL artifacts (``prototypes.safetensors``, ``mavl_config.json``)
+plus legal files (``LICENSE``, ``NOTICE.txt``, ``README.md``) on an existing
+Hugging Face repository without re-uploading ``model.safetensors``:
+
+    HF_UPLOAD_TOKEN=<org-write-token> \\
+      uv run --extra sdk python scripts/publish_reference_weights.py \\
+        --update-artifacts-only \\
+        --artifacts-dir <dir-with-prototypes> \\
+        --repo radiant-bittensor/embeddinggemma-biomed-mavl-lite --public
+
 What this script does:
 1. Downloads ``google/embeddinggemma-biomed`` at a pinned commit (requires
    ``HF_TOKEN`` with access after accepting Google's HAI-DEF Terms of Use).
@@ -140,12 +150,26 @@ including the enforceable **Section 3.2 Use Restrictions**:
   restrictions, include a copy of `LICENSE`, include `NOTICE.txt`, and carry
   prominent notices on modified files.
 
-## Testnet Reference Calibration Note
+## Prototype Training & Calibration Provenance
 
-`prototypes.safetensors` is provided as a RADiant testnet seed baseline
-calibrated on Montgomery + Shenzhen (TB), NIH ChestX-ray14, and Open-i / PMC-OA
-studies. Miners targeting commercially deployable models should recalibrate
-their own prototypes/heads on verified commercially permissive datasets.
+`prototypes.safetensors` and `mavl_config.json` (MAVL-lite Variant C:
+multi-aspect text prompts + Tip-Adapter visual prototypes + domain-debiased L2
+logistic head + 5%-clinic-prior calibration) were trained strictly on
+commercially permissive public chest X-ray datasets (`1,230` train / `809`
+patient- and article-disjoint held-out eval):
+
+- **NIH ChestX-ray14** (*NIH Open Access*, attribution required) — `fibrosis`,
+  `pneumonia`, healthy normals, and competing-pathology negatives.
+- **RSNA Pneumonia Detection** (*RSNA Terms*, NIH base) — radiologist-adjudicated
+  `pneumonia`, healthy normals, and hard non-pneumonia negatives.
+- **TBX11K (core split only)** (*CC BY 4.0*, excluding bundled
+  Montgomery/Shenzhen subsets) — `tuberculosis` and healthy normals.
+- **PMC Open Access Commercial Subset** (*JATS XML-verified `CC BY` / `CC0`
+  articles with per-figure third-party rights filtering*) — modality-verified
+  frontal `silicosis` / silicotuberculosis exemplars.
+
+See `radiant_sdk/docs/embeddinggemma-mavl-lite-experiment.md` in the RADiant
+repository for the full held-out `testnet-cxr-002` audit metrics.
 """
 
 MODIFICATIONS_SUMMARY = """Derived from {src}@{rev}.
@@ -612,13 +636,29 @@ def _upload_folder_checked(
     return 0, commit.oid
 
 
+def stage_artifacts_and_legal(out_dir: Path, artifacts_dir: Path) -> list[Path]:
+    """Copy ``prototypes.safetensors`` + ``mavl_config.json`` and write legal files into ``out_dir``."""
+    proto_src = artifacts_dir / "prototypes.safetensors"
+    cfg_src = artifacts_dir / "mavl_config.json"
+    for required in (proto_src, cfg_src):
+        if not required.is_file():
+            raise FileNotFoundError(f"missing required MAVL artifact: {required}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proto_dst = out_dir / "prototypes.safetensors"
+    cfg_dst = out_dir / "mavl_config.json"
+    shutil.copy2(proto_src, proto_dst)
+    shutil.copy2(cfg_src, cfg_dst)
+    legal = write_legal_files(out_dir)
+    return [proto_dst, cfg_dst, *legal]
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="output directory for the stripped weights bundle (optional with --update-legal-only)",
+        help="output directory for the stripped weights bundle (optional with --update-legal-only / --update-artifacts-only)",
     )
     p.add_argument(
         "--artifacts-dir",
@@ -630,6 +670,11 @@ def main(argv: list[str] | None = None) -> int:
         "--update-legal-only",
         action="store_true",
         help="write/upload only LICENSE, NOTICE.txt, and README.md without downloading or re-uploading weights",
+    )
+    p.add_argument(
+        "--update-artifacts-only",
+        action="store_true",
+        help="write/upload only prototypes.safetensors, mavl_config.json, and legal files without re-uploading model.safetensors",
     )
     p.add_argument("--repo", help="org/name to upload to; omit to build and verify locally only")
     p.add_argument(
@@ -643,6 +688,9 @@ def main(argv: list[str] | None = None) -> int:
         help="skip local CPU EmbeddingGemmaMAVLLite warmup verification (still runs gate g5 file checks)",
     )
     args = p.parse_args(argv)
+
+    if args.update_legal_only and args.update_artifacts_only:
+        p.error("--update-legal-only and --update-artifacts-only are mutually exclusive")
 
     token = os.environ.get("HF_TOKEN") or None
     upload_token = os.environ.get("HF_UPLOAD_TOKEN") or token
@@ -665,6 +713,31 @@ def main(argv: list[str] | None = None) -> int:
                 public=args.public,
                 upload_token=upload_token,
                 commit_message="docs(license): add full HAI-DEF Terms of Use, Section 3.2 notices, and exact NOTICE.txt",
+                create_repo=False,
+            )
+            return rc
+
+    if args.update_artifacts_only:
+        if args.artifacts_dir is None:
+            p.error("--update-artifacts-only requires --artifacts-dir")
+        if not args.repo and args.out is None:
+            p.error("--update-artifacts-only requires --repo and/or --out")
+        if args.out is not None:
+            _validate_non_overlapping_dirs(args.out, args.artifacts_dir)
+            written = stage_artifacts_and_legal(args.out, args.artifacts_dir)
+            print(f"wrote artifacts + legal files to {args.out}: {', '.join(fp.name for fp in written)}")
+            if not args.repo:
+                return 0
+        with tempfile.TemporaryDirectory(prefix="radiant-mavl-artifacts-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            written = stage_artifacts_and_legal(tmp_path, args.artifacts_dir)
+            print(f"staged artifacts + legal files: {', '.join(fp.name for fp in written)}")
+            rc, _ = _upload_folder_checked(
+                repo=args.repo,
+                folder_path=tmp_path,
+                public=args.public,
+                upload_token=upload_token,
+                commit_message="feat(weights): retrain MAVL-lite prototypes on commercially permissive CXR datasets",
                 create_repo=False,
             )
             return rc

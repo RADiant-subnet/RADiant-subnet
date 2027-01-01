@@ -148,3 +148,52 @@ def test_update_legal_only_with_dirty_out_dir_never_uploads_stray_files(
     assert (dirty_dir / "LICENSE").is_file()
     assert (dirty_dir / "NOTICE.txt").is_file()
     assert (dirty_dir / "README.md").is_file()
+
+
+def test_update_artifacts_only_uploads_prototypes_and_legal_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir()
+    (art_dir / "prototypes.safetensors").write_bytes(b"fake-safetensors")
+    (art_dir / "mavl_config.json").write_text('{"labels":["tuberculosis","silicosis","pneumonia","fibrosis"]}\n')
+    (art_dir / "unrelated_debug.log").write_text("do not upload\n")
+
+    uploaded_files: list[str] = []
+
+    class _FakeHfApi:
+        def __init__(self, token=None) -> None:
+            self.token = token
+
+        def repo_info(self, *, repo_id: str, repo_type: str):
+            return types.SimpleNamespace(private=False)
+
+        def list_repo_files(self, *, repo_id: str, repo_type: str, revision=None):
+            return [
+                "model.safetensors",
+                "prototypes.safetensors",
+                "mavl_config.json",
+                "LICENSE",
+                "NOTICE.txt",
+                "README.md",
+            ]
+
+        def upload_folder(self, *, repo_id: str, folder_path: str, commit_message: str):
+            uploaded_files.extend(sorted(p.name for p in Path(folder_path).iterdir() if p.is_file()))
+            return types.SimpleNamespace(oid="d" * 40)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=_FakeHfApi))
+    rc = prw.main(
+        [
+            "--update-artifacts-only",
+            "--artifacts-dir",
+            str(art_dir),
+            "--repo",
+            "radiant-bittensor/embeddinggemma-biomed-mavl-lite",
+            "--public",
+        ]
+    )
+    assert rc == 0
+    assert uploaded_files == ["LICENSE", "NOTICE.txt", "README.md", "mavl_config.json", "prototypes.safetensors"]
+    out = capsys.readouterr().out
+    assert f"HF_REVISION={'d' * 40}" in out
